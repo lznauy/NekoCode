@@ -15,12 +15,12 @@ import (
 	"nekocode/util/fs"
 )
 
-func TestBusyWorkspaceLeavesGoalUnchanged(t *testing.T) {
+func TestGoalStartsWhileAnotherWindowOwnsAnExternalRoot(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	project := t.TempDir()
 	t.Chdir(project)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		t.Error("rejected goal started a model request")
+		// A model failure ends the goal without scheduling further turns.
 		http.Error(w, "unexpected", http.StatusBadRequest)
 	}))
 	defer server.Close()
@@ -58,14 +58,14 @@ func TestBusyWorkspaceLeavesGoalUnchanged(t *testing.T) {
 		t.Fatal(err)
 	}
 	view, ok := engine.LookupRun(id)
-	if !ok || view.Status != rt.RunFailed || view.InputAccepted || view.Error != filelock.ErrWorkspaceBusy.Error() {
-		t.Fatalf("rejected goal: %+v", view)
+	if !ok || view.Status != rt.RunFailed || !view.InputAccepted || view.Error == filelock.ErrWorkspaceBusy.Error() {
+		t.Fatalf("goal failed to enter the model: %+v", view)
 	}
 	saved, err := manager.Load(old.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if saved.Goal == nil || saved.Goal.Objective != old.Goal.Objective || saved.Goal.Status != "paused" {
-		t.Fatalf("previous goal changed: %+v", saved.Goal)
+	if saved.Goal == nil || saved.Goal.Objective != "replacement" {
+		t.Fatalf("replacement goal missing: %+v", saved.Goal)
 	}
 }

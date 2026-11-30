@@ -58,7 +58,11 @@ func (t *WriteTool) PreviewContext(ctx context.Context, args map[string]any) str
 		return ""
 	}
 
-	return formatWriteDiff(path, existingContent(safePath), content)
+	data, err := toolutil.ReadSafeFileContext(ctx, safePath)
+	if err != nil && !os.IsNotExist(err) {
+		return ""
+	}
+	return formatWriteDiff(path, string(data), content)
 }
 
 func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
@@ -91,7 +95,7 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 	if checked != safePath {
 		return core.ToolOutput{}, fmt.Errorf("write target changed while waiting; retry after reading it")
 	}
-	data, readErr := os.ReadFile(safePath)
+	data, readErr := toolutil.ReadSafeFileContext(ctx, safePath)
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return core.ToolOutput{}, fmt.Errorf("cannot inspect write target: %w", readErr)
 	}
@@ -103,6 +107,8 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 		if err := reads.Check(safePath, data); err != nil {
 			return core.ToolOutput{}, err
 		}
+	} else if err := reads.CheckMissing(safePath); err != nil {
+		return core.ToolOutput{}, err
 	}
 	existing := string(data)
 
@@ -151,12 +157,4 @@ func formatWriteDiff(path, existing, content string) string {
 		Context: diff.DefaultContext,
 		Header:  diff.ToolHeader("write", path),
 	})
-}
-
-func existingContent(path string) string {
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return ""
-	}
-	return string(data)
 }

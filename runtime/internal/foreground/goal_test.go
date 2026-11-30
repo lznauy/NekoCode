@@ -16,7 +16,6 @@ import (
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/filelock"
 )
 
 type interactiveGoalRunner struct {
@@ -153,6 +152,147 @@ func TestGoalIdleAdmissionStartsOneContinuation(t *testing.T) {
 	}
 }
 
+func TestGoalStartsAndContinuesDuringAnotherSessionsWorker(t *testing.T) {
+	runner := &interactiveGoalRunner{continued: make(chan core.RunID, 1)}
+	services := testsupport.Services(t.TempDir())
+	services.Modes.Current = func() mode.ID { return mode.Standard }
+	services.Modes.Resolve = func(string) (mode.Snapshot, error) { def, err := mode.Resolve(mode.Standard); return def.Snapshot, err }
+	rt := New(runner, services)
+	defer rt.Close()
+	holdForeignWorker(t, rt)
+	first, err := rt.StartRun(t.Context(), core.Input{Text: "/goal draft", Source: core.SourceRef{Kind: "gui"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForRun(t, rt, first)
+	if v, ok := rt.LookupRun(first); !ok || v.Status != core.RunDone {
+		t.Fatalf("goal admission: %+v", v)
+	}
+	select {
+	case next := <-runner.continued:
+		waitForRun(t, rt, next)
+	case <-time.After(3 * time.Second):
+		t.Fatal("independent worker prevented goal continuation")
+	}
+}
+
+func TestGoalCanBeInspectedAndPausedDuringOwnSessionsWorker(t *testing.T) {
+	for _, window := range []string{"local", "remote"} {
+		t.Run(window, func(t *testing.T) {
+			services := testsupport.Services(t.TempDir())
+			var handled atomic.Int32
+			services.Commands.ExecuteCommand = func(context.Context, string, api.RunHost) (api.CommandResult, error) {
+				handled.Add(1)
+				return api.CommandResult{Action: api.CommandHandled}, nil
+			}
+			services.Commands.CommandMenu = func(context.Context, string) (api.CommandMenu, bool) { return api.CommandMenu{}, false }
+			rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+				return "", errors.New("unexpected model turn")
+			}), services)
+			defer rt.Close()
+			owner := rt
+			if window == "remote" {
+				owner = New(rt.runner, services)
+				defer owner.Close()
+			}
+			started := make(chan struct{})
+			_, err := owner.background.Submit(t.Context(), protocol.BackgroundWork{ID: "worker", SessionID: rt.CurrentSessionID(), Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+				close(started)
+				<-ctx.Done()
+				return protocol.BackgroundResult{}, ctx.Err()
+			}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			testsupport.Await(t, started)
+			for _, command := range []string{"/goal", "/goal pause", "/goal resume"} {
+				t.Run(command, func(t *testing.T) {
+					before := handled.Load()
+					id, err := rt.StartRun(t.Context(), core.Input{Text: command})
+					if err != nil {
+						t.Fatal(err)
+					}
+					waitForRun(t, rt, id)
+					view, _ := rt.LookupRun(id)
+					if command == "/goal resume" {
+						if view.Status != core.RunFailed || handled.Load() != before {
+							t.Fatalf("goal resumed during worker: %+v", view)
+						}
+					} else if view.Status != core.RunDone || handled.Load() != before+1 {
+						t.Fatalf("goal control was blocked: %+v", view)
+					}
+				})
+			}
+		})
+	}
+}
+
+func TestGoalContinuationWaitsForOtherWindowsWorker(t *testing.T) {
+	runner := &interactiveGoalRunner{continued: make(chan core.RunID, 1)}
+	services := testsupport.Services(t.TempDir())
+	services.Modes.Current = func() mode.ID { return mode.Standard }
+	services.Modes.Resolve = func(string) (mode.Snapshot, error) { def, err := mode.Resolve(mode.Standard); return def.Snapshot, err }
+	rt := New(runner, services)
+	defer rt.Close()
+	owner := New(runner, services)
+	defer owner.Close()
+
+	started, release := make(chan struct{}), make(chan struct{})
+	_, err := owner.background.Submit(t.Context(), protocol.BackgroundWork{
+		ID: "worker", SessionID: rt.CurrentSessionID(),
+		Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return protocol.BackgroundResult{}, ctx.Err()
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, started)
+	deferred := make(chan struct{}, 1)
+	rt.events.AddOrderedObserver(func(event core.Event) {
+		msg, ok := event.Payload.(core.MessagePayload)
+		if ok && event.Type == core.EventSystemMessage && strings.Contains(msg.Content, "Goal continuation deferred") {
+			select {
+			case deferred <- struct{}{}:
+			default:
+			}
+		}
+	})
+	if _, err := rt.StartRun(t.Context(), core.Input{Text: "work", Source: core.SourceRef{Kind: "gui"}}); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, deferred)
+	if runner.calls.Load() != 1 {
+		t.Fatal("goal continued during another window's worker")
+	}
+	close(release)
+	select {
+	case id := <-runner.continued:
+		waitForRun(t, rt, id)
+	case <-time.After(5 * time.Second):
+		t.Fatal("goal failed to resume after the worker finished")
+	}
+}
+
+func holdForeignWorker(t *testing.T, rt *Runtime) {
+	t.Helper()
+	started := make(chan struct{})
+	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "worker", SessionID: "other", Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+		close(started)
+		<-ctx.Done()
+		return protocol.BackgroundResult{}, ctx.Err()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, started)
+}
+
 type pausableGoalRunner struct {
 	started chan struct{}
 }
@@ -218,91 +358,6 @@ func TestGoalAdmissionUsesSessionCreatedByFirstRun(t *testing.T) {
 		waitForRun(t, rt, id)
 	case <-time.After(time.Second):
 		t.Fatal("goal never continued in its newly created session")
-	}
-}
-
-func TestGoalRetriesAfterOtherWindowReleasesWorkspace(t *testing.T) {
-	aServices := testsupport.Services(t.TempDir())
-	aServices.Modes.Current = func() mode.ID { return mode.Standard }
-	aServices.Modes.Resolve = func(string) (mode.Snapshot, error) { d, e := mode.Resolve(mode.Standard); return d.Snapshot, e }
-	aServices.Commands.CommandMenu = func(context.Context, string) (api.CommandMenu, bool) { return api.CommandMenu{}, false }
-	aServices.Commands.ExecuteCommand = func(ctx context.Context, input string, _ api.RunHost) (api.CommandResult, error) {
-		switch input {
-		case "/goal":
-			return api.CommandResult{Action: protocol.CommandHandled, Output: "active"}, nil
-		case "/goal replacement":
-			return api.CommandResult{}, protocol.AdmitGoal(ctx)
-		}
-		return api.CommandResult{Action: protocol.CommandIgnored}, nil
-	}
-	bServices := aServices
-	bServices.Sessions.CurrentSessionID = func() string { return "another" }
-	owner := &interactiveGoalRunner{continued: make(chan core.RunID, 4)}
-	a := New(owner, aServices)
-	defer a.Close()
-	occupied := make(chan core.RunID, 1)
-	resume := make(chan struct{})
-	b := New(api.RunnerFunc(func(ctx context.Context, _ string, _ api.RunHost) (string, error) {
-		select {
-		case <-resume:
-		case <-ctx.Done():
-		}
-		return "done", nil
-	}), bServices)
-	defer b.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
-	deferred := make(chan struct{}, 1)
-	var first atomic.Bool
-	a.events.AddOrderedObserver(func(e core.Event) {
-		if e.Type == core.EventRunDone && first.CompareAndSwap(false, true) {
-			id, err := b.StartRun(ctx, core.Input{Text: "independent user input in another session"})
-			if err != nil {
-				t.Error(err)
-				return
-			}
-			occupied <- id
-		}
-		if msg, ok := e.Payload.(core.MessagePayload); e.Type == core.EventSystemMessage && ok && strings.Contains(msg.Content, "Goal continuation deferred") {
-			deferred <- struct{}{}
-		}
-	})
-	firstID, err := a.StartRun(ctx, core.Input{Text: "continue this goal", Source: core.SourceRef{Kind: "tui"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case <-deferred:
-	case <-ctx.Done():
-		t.Fatal("expected a workspace-conflict notice", ctx.Err())
-	}
-	status, err := a.StartRun(ctx, core.Input{Text: "/goal", Source: core.SourceRef{Kind: "gui"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.WaitRun(ctx, status); err != nil {
-		t.Fatal(err)
-	}
-	replacement, err := a.StartRun(ctx, core.Input{Text: "/goal replacement", Source: core.SourceRef{Kind: "gui"}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = a.WaitRun(ctx, replacement); err != nil {
-		t.Fatal(err)
-	}
-	if view, ok := a.LookupRun(replacement); !ok || view.Status != core.RunFailed || view.InputAccepted || view.Error != filelock.ErrWorkspaceBusy.Error() {
-		t.Fatalf("workspace should reject the replacement: %+v", view)
-	}
-	close(resume)
-	id := <-occupied
-	if err = b.WaitRun(ctx, id); err != nil {
-		t.Fatal(err)
-	}
-	select {
-	case id := <-owner.continued:
-		waitForRun(t, a, id)
-	case <-ctx.Done():
-		t.Errorf("workspace released, goal pending=%v, calls=%d; no automatic retry", owner.PendingGoalRun(string(firstID)), owner.calls.Load())
 	}
 }
 

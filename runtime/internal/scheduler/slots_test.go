@@ -6,22 +6,17 @@ import (
 
 func TestBackgroundQueueReasons(t *testing.T) {
 	var slots Slots
-	slots.Start(Candidate{Workspace: "shared"})
+	slots.Start(Candidate{Group: "a"})
 	for _, tc := range []struct {
-		status, workspace  string
-		reader, foreground bool
-		want               string
+		status string
+		limit  int
+		want   string
 	}{
-		{"waiting_dependencies", "shared", false, true, "waiting_dependencies"},
-		{"queued", "shared", false, true, "foreground_writer"},
-		{"queued", "shared", false, false, "workspace_busy"},
-		{"queued", "separate", false, false, "concurrency_limit"},
-		{"queued", "shared", true, true, "concurrency_limit"},
-		{"running", "shared", false, true, ""},
+		{"waiting_dependencies", 2, "waiting_dependencies"},
+		{"queued", 1, "concurrency_limit"}, {"queued", 2, "dispatch_pending"}, {"running", 1, ""},
 	} {
-		c := Candidate{Status: tc.status, Workspace: tc.workspace, ReadOnly: tc.reader}
-		if got := slots.Reason(c, 1, tc.foreground); got != tc.want {
-			t.Fatalf("%+v: %q", tc, got)
+		if got := slots.Reason(Candidate{Status: tc.status}, tc.limit); got != tc.want {
+			t.Fatalf("%+v: %s", tc, got)
 		}
 	}
 }

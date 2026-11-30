@@ -19,11 +19,20 @@ NekoCode daemon 可以作为 A2A 1.0 HTTP+JSON 服务，接收其他 Agent 发�
     },
     "research": {
       "card_url": "https://research.example.com/.well-known/agent-card.json",
-      "bearer_token_env": "RESEARCH_A2A_TOKEN"
+      "bearer_token": "replace-with-your-token"
     }
   }
 }
 ```
+
+**如果服务商给了你一串密钥，并要求使用 `Authorization: Bearer …`，就把上例中 `bearer_token` 的值换成实际密钥。** NekoCode 会自动加上 `Bearer ` 前缀。保存后运行 `/a2a reload`，无需设置环境变量或执行 `export`。
+
+| 服务商要求的请求头 | 直接填实际密钥 | 从环境变量读取时，只填变量名 |
+| --- | --- | --- |
+| `Authorization: Bearer …` | `"bearer_token": "replace-with-your-token"` | `"bearer_token_env": "RESEARCH_A2A_TOKEN"` |
+| `X-API-Key` 等 API Key 请求头 | `"api_key": "replace-with-your-key"` | `"api_key_env": "RESEARCH_API_KEY"` |
+
+每组凭证只选表中的一个字段。直接填写的密钥会以明文保存在 `~/.nekocode/.a2a.json`。使用 `_env` 字段时，请在启动客户端前设置对应的环境变量，JSON 里只写变量名，省略 `$`。
 
 每个 Agent 的 `enabled` 默认为 `true`。打开 `/a2a` 后，每个 Agent 占一行。已启用行的第一个操作是「停用」，第二个是「检查」。已停用的行提供「启用」。终端用 ↑↓ 选 Agent、←→ 选操作、Enter 执行。启停成功后，菜单在当前行更新状态，可继续操作下一项。图形界面可直接点击按钮。用键盘时，刚输入 `/a2a` 并看到 Agent 行后，按 Enter 聚焦第一个操作，用方向键选择，按 Enter 执行，按 Esc 返回输入框。
 
@@ -33,17 +42,17 @@ NekoCode daemon 可以作为 A2A 1.0 HTTP+JSON 服务，接收其他 Agent 发�
 
 每个对象中的配置字段只能出现一次，同一别名也只能定义一次。重载发现重复项会指出键名，启停操作会保留原文件，方便手动修正。
 
-新的任务和对话引用保存发现地址的摘要，恢复时会校验包括查询参数在内的完整地址。旧引用保留原先记录的地址。任务和对话引用也会校验派单时使用的凭据配置。在同一环境变量中轮换令牌后，原引用仍可使用。如果改用另一个凭据变量，需恢复原配置才能继续使用该引用。缺少凭据绑定字段（`credential_binding`）或该字段为空的旧引用无法恢复。`/a2a tasks` 会跳过这类任务记录，直接使用旧引用查询任务或续接对话会返回错误。
+新的任务和对话引用保存发现地址的摘要，恢复时会校验包括查询参数在内的完整地址。旧引用保留原先记录的地址。任务和对话引用也会校验派单时使用的凭据配置。在同一环境变量中轮换令牌后，原引用仍可使用。直接填写密钥时，更换密钥会使原引用无法继续用于远端请求。如果改用另一个凭据变量，需恢复原配置才能继续使用该引用。缺少凭据绑定字段（`credential_binding`）或该字段为空的旧引用无法恢复。`/a2a tasks` 会跳过这类任务记录，直接使用旧引用查询任务或续接对话会返回错误。
 
 也可以运行 `/a2a disable reviewer` 或 `/a2a enable reviewer`。启停设置会保存并立即生效。手动编辑 JSON 后运行 `/a2a reload`，其他已启动的客户端也需重载。如果配置文件的软链接改指另一个文件，或同名 Agent 的地址、凭证配置已更换，请按提示重载，再打开菜单核对目标。停用后，模型的可用列表会隐藏它，新的连接检查、派单、查询、回复和取消请求也会被阻止。远端已接收的任务可继续执行，本地引用保留，重新启用后即可查询。
 
-1. 标准部署只需填写服务根地址 `base_url`，例如 `https://review.example.com`，客户端自动读取 `/.well-known/agent-card.json`。自定义路径使用完整的 `card_url`。每个 Agent 只填其中一个字段。免认证服务只需地址；Bearer 认证服务填写 `bearer_token_env`。OAuth2 服务可在同一变量中配置已取得且具备所需权限的 Bearer 访问令牌。使用请求头 API Key 的服务填写 `"api_key_env": "SPHERE_API_KEY"`。客户端识别 `X-API-Key`、`Api-Key`、`Apikey`、`X-Goog-Api-Key`、`Ocp-Apim-Subscription-Key` 和 `X-Auth-Token`；需要指定其他请求头或在多个候选中选择时，填写与 Card 一致的 `api_key_header`。两种方式任选其一，在启动客户端的进程环境中设置对应变量。
+1. 标准部署只需填写服务根地址 `base_url`，例如 `https://review.example.com`，客户端自动读取 `/.well-known/agent-card.json`。自定义路径使用完整的 `card_url`。每个 Agent 只填其中一个字段。免认证服务只需地址。OAuth2 服务可使用已取得且具备所需权限的 Bearer 访问令牌。客户端识别 `X-API-Key`、`Api-Key`、`Apikey`、`X-Goog-Api-Key`、`Ocp-Apim-Subscription-Key` 和 `X-Auth-Token`；需要指定其他请求头或在多个候选中选择时，填写与 Card 一致的 `api_key_header`。
 2. 在 TUI 或 GUI 中输入 `/a2a` 打开菜单，选择「配置示例」「重新加载配置」，或在目标 Agent 的行内选择「检查」。在文本客户端也可输入 `/a2a setup` 查看路径和示例、`/a2a reload` 读取配置。`/a2a check reviewer` 检查 Card、协议接口和本地认证配置，不发送任务。对端公布认证扩展卡且配置了任务凭证时，检查会先用该凭证读取扩展卡。配置无效时，菜单会显示错误，所有外部 Agent 暂停使用。修正文件后运行 `/a2a reload` 恢复。删除文件并重载可停用所有外部 Agent。
 3. 在 Standard 模式的对话中输入「把当前 git diff 发给 reviewer 审查，汇总它返回的问题」。主 Agent 用 `a2a_agents()` 查看本机已启用的别名，使用 `a2a_agents(agent="reviewer")` 读取远端技能 ID、示例和输入输出格式，再通过 `a2a_task` 派单。对端有独立的工作区，需要的上下文应包含在派发文本里。
 4. 对端可以直接返回消息，也可以返回任务。工具返回本地 `ref` 后，用 `status` 查询、`cancel` 申请取消。`reply` 获取当前待答问题或审批，在原会话向用户询问并发送实际答案。同一会话的多个本地客户端同时回复同一任务时，仅第一个客户端会打开答复表单。远端 NekoCode 的结构化审批和问题携带其原始 interactionId；普通第三方文本追问使用标准的任务和上下文 ID。
 5. 恢复会话后，输入 `/a2a tasks` 查看最近保存的 20 个任务，按时间从新到旧排列。选择一项或输入 `/a2a status <ref>` 获取远端状态、文本和结构化 JSON 结果摘要。模型也可以通过 `a2a_task(action=list)` 找回引用。打开列表只读取本机记录。遇到损坏记录时，菜单会显示跳过的数量，其他任务仍可查看。TUI 内查询远端状态需等待当前本地运行结束。A2A 任务和对话引用绑定发起角色及其配置版本。换角色后，列表、查询、回复、取消和续接对话都只接受当前角色的记录。任务引用保存在所属会话目录的 `a2a/`，包含远端身份和任务 ID，可在客户端重启后使用。客户端会在会话目录保存已收到的终态、状态消息、产物和历史末尾属于该任务的 Agent 答复，每条结果上限为 8 MiB。后续查询会标明「本地已保存的终态」，即使对端只实现派单也能查看。运行中的任务和无法读取的本地结果仍会查询远端。若终态结果保存失败，工具会提示保留本次返回内容。若远端已受理但本机保存引用失败，错误信息会给出消息 ID 和可显示的远端标识，供在服务端核对。发送后断线可能表示任务已经被接收，客户端不会自动重新派发。
 
-出站支持 **A2A 1.0** 的 HTTP+JSON、JSON-RPC 和 gRPC，可派发文本、JSON 对象和文件并轮询结果。gRPC 使用 Card 公布的服务地址；仅有 `host:port` 时沿用 Card 的 HTTP 或 HTTPS 设置。新任务按 Agent Card 的顺序选取第一个符合连接策略的兼容接口，已有任务继续使用派发时的接口。`/a2a check <别名>` 显示选中的协议和端点。客户端只会向与配置的 Card 同源的任务端点发送凭证。默认匿名读取 Card。若发现地址本身需要凭证，在该 Agent 下配置 `"card_auth": {"bearer_token_env": "RESEARCH_CARD_TOKEN"}`。也可以在 `card_auth` 里设置 `api_key_env` 和可选的 `api_key_header`（默认 `X-API-Key`）。这组凭证只用于读取指定的 Card URL，任务凭证仍由外层字段配置。服务重定向不会自动跟随。
+出站支持 **A2A 1.0** 的 HTTP+JSON、JSON-RPC 和 gRPC，可派发文本、JSON 对象和文件并轮询结果。gRPC 使用 Card 公布的服务地址；仅有 `host:port` 时沿用 Card 的 HTTP 或 HTTPS 设置。新任务按 Agent Card 的顺序选取第一个符合连接策略的兼容接口，已有任务继续使用派发时的接口。`/a2a check <别名>` 显示选中的协议和端点。客户端只会向与配置的 Card 同源的任务端点发送凭证。默认匿名读取 Card。若发现地址本身需要凭证，在该 Agent 下配置 `"card_auth": {"bearer_token_env": "RESEARCH_CARD_TOKEN"}`。在 `card_auth` 里同样可以直接填写 `bearer_token` 或 `api_key`，也支持 `api_key_env`。使用 API Key 时可配置 `api_key_header`（默认 `X-API-Key`）。这组凭证只用于读取指定的 Card URL，任务凭证仍由外层字段配置。服务重定向不会自动跟随。
 
 技能查询结果中的 `source` 表示卡片来源。首次发现的卡片标为 `discovery`。如果对端声明支持认证扩展卡，且已配置任务凭证或客户端证书，NekoCode 会通过所选协议读取扩展卡，结果标为 `extended`。派单用扩展卡校验输入格式，并重新检查任务端点和鉴权要求。凭证被拒时，技能查询会返回初始卡片和原因，派单会在发送任务前报错。对端明确回复未提供扩展卡时，仍可使用初始卡片派单。
 

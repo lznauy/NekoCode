@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -31,7 +32,7 @@ func TestChangeKindKeepsManifestJSONCompatible(t *testing.T) {
 	}
 }
 
-func TestFinalizeSkipsManifestWriteWhenChangeKindIsUnchanged(t *testing.T) {
+func TestFinalizeReportsFailureToPersistWrittenVersion(t *testing.T) {
 	m := New(t.TempDir())
 	m.Activate("session", nil, 0)
 	turn, err := m.BeginMessage("session", "create")
@@ -58,8 +59,8 @@ func TestFinalizeSkipsManifestWriteWhenChangeKindIsUnchanged(t *testing.T) {
 		_ = os.Remove(manifestPath)
 		_ = os.Rename(savedPath, manifestPath)
 	}()
-	if err := m.Finalize(path); err != nil {
-		t.Fatalf("unchanged finalize rewrote manifest: %v", err)
+	if err := m.Finalize(path); err == nil {
+		t.Fatal("missing written version persistence error")
 	}
 }
 
@@ -578,7 +579,7 @@ func TestActivateRecoversInterruptedRewindJournal(t *testing.T) {
 	if err != nil || string(data) != "after" {
 		t.Fatalf("recovered workspace = %q err=%v", data, err)
 	}
-	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o600 {
+	if info, err := os.Stat(path); err != nil || info.Mode().Perm() != 0o640 {
 		t.Fatalf("recovered mode = %v err=%v", info, err)
 	}
 	if got := reloaded.Index("session"); !reflect.DeepEqual(got, []string{turn}) {
@@ -779,7 +780,7 @@ func TestChangedFileStates(t *testing.T) {
 					}
 				}
 			}
-			changed, kind, err := m.changed(m.active.Entries[0])
+			changed, kind, _, err := m.changed(m.active.Entries[0])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -810,13 +811,13 @@ func TestChangedRetainsSnapshotErrorsForDifferentSize(t *testing.T) {
 	if err := os.Remove(snapshot); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.changed(item); err == nil {
+	if _, _, _, err := m.changed(item); err == nil {
 		t.Fatal("missing snapshot was ignored")
 	}
 	if err := os.Mkdir(snapshot, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := m.changed(item); err == nil {
+	if _, _, _, err := m.changed(item); err == nil {
 		t.Fatal("non-file snapshot was ignored")
 	}
 }
@@ -835,11 +836,11 @@ func BenchmarkChangedLargeUnmodifiedFile(b *testing.B) {
 		b.Fatal(err)
 	}
 	item := m.active.Entries[0]
-	b.SetBytes(size * 2)
+	b.SetBytes(size)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for b.Loop() {
-		changed, _, err := m.changed(item)
+		changed, _, _, err := m.changed(item)
 		if err != nil || changed {
 			b.Fatalf("changed=%v, err=%v", changed, err)
 		}
@@ -931,7 +932,7 @@ func stageInterruptedRewind(t *testing.T) (string, string, string) {
 	}
 	journal := rewindJournal{
 		ID: filepath.Base(stageDir), Session: "session", Phase: "staged", Target: turn, Turns: []string{turn},
-		Files:   []rewindRollback{{Path: path, Exists: true, Snapshot: rollbackName, Digest: contentDigest([]byte("after")), Mode: 0o600}},
+		Files:   []rewindRollback{{Path: path, Exists: true, Snapshot: rollbackName, Digest: contentDigest([]byte("after")), Mode: 0o640}},
 		Changes: []RollbackChange{{Path: path, Action: RollbackRestoredFile}},
 	}
 	if err := m.writeRewindJournal(stageDir, journal); err != nil {
@@ -1032,6 +1033,51 @@ func TestRecoverInterruptedRewindKeepsLaterEdits(t *testing.T) {
 	}
 }
 
+func TestRecoveryCanReserveTargetsReplacedByOtherFileTypes(t *testing.T) {
+	for _, replacement := range []string{"regular parent", "dangling link"} {
+		t.Run(replacement, func(t *testing.T) {
+			root, path, turn := stageInterruptedRewind(t)
+			changed := path
+			if replacement == "regular parent" {
+				changed = filepath.Dir(path)
+				if err := os.Rename(changed, filepath.Join(t.TempDir(), "previous")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(changed, []byte("replacement"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				if err := os.Remove(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink("missing", path); err != nil {
+					t.Skipf("symlink unavailable: %v", err)
+				}
+			}
+			m := New(root)
+			paths, err := m.RecoveryPaths("session")
+			if err != nil {
+				t.Fatal(err)
+			}
+			lease, err := filelock.WorkspaceWriter(filepath.Join(t.TempDir(), "session", "state"), paths...)
+			if err != nil {
+				t.Fatalf("cannot enter session with replaced rewind target: %v", err)
+			}
+			defer lease.Close()
+			if err := m.ActivateForWrite("session", []string{turn}, 1); err != nil {
+				t.Fatal(err)
+			}
+			if replacement == "regular parent" {
+				if data, err := os.ReadFile(changed); err != nil || string(data) != "replacement" {
+					t.Fatalf("replacement changed: %q, %v", data, err)
+				}
+			} else if target, err := os.Readlink(path); err != nil || target != "missing" {
+				t.Fatalf("replacement link changed: %q, %v", target, err)
+			}
+		})
+	}
+}
+
 func TestLateInterruptedRewindReservesRecoveryTargets(t *testing.T) {
 	root, file, turn := stageInterruptedRewind(t)
 	matches, err := filepath.Glob(filepath.Join(root, "session", ".rewind-*"))
@@ -1099,5 +1145,630 @@ func TestLateInterruptedRewindReservesRecoveryTargets(t *testing.T) {
 	})
 	if err != nil || !reflect.DeepEqual(admitted, []string{"before", "after"}) {
 		t.Fatalf("recovery followed by requested rewind: files at admission %v, err %v", admitted, err)
+	}
+}
+
+func TestRewindPreservesOtherSessionsFiles(t *testing.T) {
+	for _, scenario := range []string{"later edit", "deleted", "interleaved in turn", "interleaved between turns", "legacy"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, project := t.TempDir(), t.TempDir()
+			m := New(root)
+			first, err := m.BeginMessage("session", "change both files")
+			if err != nil {
+				t.Fatal(err)
+			}
+			change := func(path, content string) {
+				t.Helper()
+				if err := m.Capture(path); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Finalize(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			a, b := filepath.Join(project, "a"), filepath.Join(project, "b")
+			change(a, "first")
+			change(b, "first")
+			if scenario == "legacy" {
+				mf, err := m.readManifest(m.activeDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				mf.Entries[1].After = nil
+				if err := m.writeManifest(m.activeDir(), mf); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "deleted" {
+				if err := os.Remove(b); err != nil {
+					t.Fatal(err)
+				}
+			} else if scenario != "legacy" {
+				if err := os.WriteFile(b, []byte("second"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			wantB := "second"
+			switch scenario {
+			case "legacy":
+				wantB = "first"
+			case "interleaved between turns":
+				if err := m.Finish("session"); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.BeginMessage("session", "change b again"); err != nil {
+					t.Fatal(err)
+				}
+				fallthrough
+			case "interleaved in turn":
+				change(b, "third")
+				wantB = "third"
+			}
+			if err := m.Finish("session"); err != nil {
+				t.Fatal(err)
+			}
+			turns := m.Index("session")
+			reader := New(root)
+			reader.Activate("session", turns, len(turns))
+			if _, err := reader.Rewind("session", first); err == nil {
+				t.Fatal("expected conflict")
+			}
+			if data, err := os.ReadFile(a); err != nil || string(data) != "first" {
+				t.Fatalf("partial rewind: %q %v", data, err)
+			}
+			data, err := os.ReadFile(b)
+			if scenario == "deleted" {
+				if !os.IsNotExist(err) {
+					t.Fatal("deleted target recreated")
+				}
+			} else if err != nil || string(data) != wantB {
+				t.Fatalf("other edit lost: %q %v", data, err)
+			}
+			if !reflect.DeepEqual(reader.Index("session"), turns) {
+				t.Fatal("conflict consumed history")
+			}
+		})
+	}
+}
+
+func TestUnfinishedRepeatEditRetainsInterveningConflict(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), "draft")
+	m := New(root)
+	turn, err := m.BeginMessage("session", "update draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	put := func(body string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("draft")
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	put("other session")
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	put("draft")
+	// The process exits after the second write, before Finalize can persist
+	// its result. The surviving first receipt describes the same bytes.
+	restarted := New(root)
+	if err := restarted.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Rewind("session", turn); err == nil {
+		t.Fatal("rewound across an interrupted edit that observed another writer")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "draft" {
+		t.Fatalf("workspace changed: %q %v", data, err)
+	}
+}
+
+func TestRewindDetectsRelocatedProjectDirectory(t *testing.T) {
+	for _, kind := range []string{"symlink", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			project := t.TempDir()
+			dir := filepath.Join(project, "module")
+			if err := os.Mkdir(dir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(dir, "notes")
+			m := New(t.TempDir())
+			turn, err := m.BeginMessage("session", "write notes")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Capture(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("same notes"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Finalize(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Finish("session"); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(dir, filepath.Join(project, "archive")); err != nil {
+				t.Fatal(err)
+			}
+			checkout := replacementDirectory(t, dir, kind)
+			copyPath := filepath.Join(checkout, "notes")
+			if err := os.WriteFile(copyPath, []byte("same notes"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := m.Rewind("session", turn); err == nil {
+				t.Fatal("expected relocated path conflict")
+			}
+			if data, err := os.ReadFile(copyPath); err != nil || string(data) != "same notes" {
+				t.Fatalf("other checkout changed: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func TestRecoverySkipsRelocatedProjectDirectory(t *testing.T) {
+	for _, kind := range []string{"symlink", "directory"} {
+		t.Run(kind, func(t *testing.T) {
+			root, path, turn := stageInterruptedRewind(t)
+			dir := filepath.Dir(path)
+			if err := os.Rename(dir, filepath.Join(t.TempDir(), "archive")); err != nil {
+				t.Fatal(err)
+			}
+			other := replacementDirectory(t, dir, kind)
+			otherFile := filepath.Join(other, filepath.Base(path))
+			if err := os.WriteFile(otherFile, []byte("before"), 0o640); err != nil {
+				t.Fatal(err)
+			}
+			if err := New(root).ActivateForWrite("session", []string{turn}, 1); err != nil {
+				t.Fatal(err)
+			}
+			if data, err := os.ReadFile(otherFile); err != nil || string(data) != "before" {
+				t.Fatalf("recovery changed other checkout: %q %v", data, err)
+			}
+		})
+	}
+}
+
+func replacementDirectory(t *testing.T, dir, kind string) string {
+	t.Helper()
+	if kind == "directory" {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	dest := t.TempDir()
+	if err := os.Symlink(dest, dir); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	return dest
+}
+
+func TestRejectedRepeatEditPreservesLastWrittenVersion(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), "draft")
+	m := New(root)
+	turn, err := m.BeginMessage("session", "create draft")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("theirs"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	// The stale tool call exits without touching the other writer's file.
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finish("session"); err != nil {
+		t.Fatal(err)
+	}
+	restarted := New(root)
+	if err := restarted.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Rewind("session", turn); err == nil {
+		t.Fatal("rejected call claimed another writer's result")
+	}
+	if err := os.WriteFile(path, []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := restarted.Rewind("session", turn); err != nil {
+		t.Fatalf("original receipt was lost after failed edit: %v", err)
+	}
+}
+
+func TestRewindAcrossNestedDirectoryCreationAndRemoval(t *testing.T) {
+	project := t.TempDir()
+	dir := filepath.Join(project, "nested")
+	path := filepath.Join(dir, "new.txt")
+	m := New(t.TempDir())
+	first, err := m.BeginMessage("session", "create nested file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("draft"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RotateMessage("remove last file in directory"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finish("session"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Rewind("session", first); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("nested file was recreated: %v", err)
+	}
+}
+
+func TestFinalizeRefusesReplacedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "draft")
+	m := New(t.TempDir())
+	if _, err := m.BeginMessage("session", "write draft"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(dir, filepath.Join(t.TempDir(), "previous")); err != nil {
+		t.Fatal(err)
+	}
+	replacementDirectory(t, dir, "directory")
+	if err := os.WriteFile(path, []byte("other checkout"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err == nil {
+		t.Fatal("claimed output from a different directory")
+	}
+	if _, err := m.Rewind("session", ""); err == nil {
+		t.Fatal("rewind used unfinished capture")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "other checkout" {
+		t.Fatalf("other checkout changed: %q, %v", data, err)
+	}
+}
+
+func TestRewindAfterDeletionOfLastFileInDirectory(t *testing.T) {
+	for _, scenario := range []string{"recreated before rewind", "project replaced before rewind", "same directory at recovery", "replaced before recovery", "project replaced before recovery"} {
+		t.Run(scenario, func(t *testing.T) {
+			root, project := t.TempDir(), t.TempDir()
+			dir := filepath.Join(project, "module")
+			path := filepath.Join(dir, "notes.txt")
+			if err := os.Mkdir(dir, 0755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, []byte("notes"), 0644); err != nil {
+				t.Fatal(err)
+			}
+			m := New(root)
+			turn, err := m.BeginMessage("session", "delete last tracked file")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Capture(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.RemoveAll(dir); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Finalize(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Finish("session"); err != nil {
+				t.Fatal(err)
+			}
+			replaceProject := func() string {
+				t.Helper()
+				archive := filepath.Join(t.TempDir(), "archive")
+				if err := os.Rename(project, archive); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(project, 0755); err != nil {
+					t.Fatal(err)
+				}
+				return archive
+			}
+			if scenario == "recreated before rewind" || scenario == "project replaced before rewind" {
+				if scenario == "project replaced before rewind" {
+					replaceProject()
+				} else if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := m.Rewind("session", turn); err == nil {
+					t.Error("rewind accepted the directory created by another session")
+				}
+				if _, err := os.Stat(path); !os.IsNotExist(err) {
+					t.Fatalf("rewind populated the other directory: %v", err)
+				}
+				return
+			}
+			result, err := m.Rewind("session", turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Recreate the crash boundary between applying the last file and
+			// committing the rewind journal, retaining all actual staging data.
+			stage := filepath.Join(root, "session", result.RewindID)
+			journal, err := m.readRewindJournal(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal.Phase = "staged"
+			if err := m.writeRewindJournal(stage, journal); err != nil {
+				t.Fatal(err)
+			}
+			if scenario == "project replaced before recovery" {
+				archive := replaceProject()
+				// Even a moved directory with the expected inode belongs to
+				// the new checkout now.
+				if err := os.Rename(filepath.Join(archive, "module"), dir); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if scenario == "replaced before recovery" {
+				if err := os.Rename(dir, filepath.Join(project, "archived")); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Mkdir(dir, 0755); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte("notes"), 0644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := New(root).ActivateForWrite("session", []string{turn}, 1); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if scenario == "same directory at recovery" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("recovery failed to undo interrupted rewind: %q, %v", data, err)
+				}
+			} else if err != nil || string(data) != "notes" {
+				t.Fatalf("recovery removed another session's file: %q, %v", data, err)
+			}
+		})
+	}
+}
+
+func TestRecoverPartiallyRecreatedDirectoriesAndRetry(t *testing.T) {
+	for _, phase := range []string{"prepared", "staged"} {
+		t.Run(phase, func(t *testing.T) {
+			root, project := t.TempDir(), t.TempDir()
+			module := filepath.Join(project, "module")
+			nested := filepath.Join(module, "sub")
+			if err := os.MkdirAll(nested, 0755); err != nil {
+				t.Fatal(err)
+			}
+			files := []string{filepath.Join(module, "first"), filepath.Join(nested, "second")}
+			m := New(root)
+			turn, err := m.BeginMessage("session", "delete directory tree")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range files {
+				if err := os.WriteFile(path, []byte("draft"), 0644); err != nil {
+					t.Fatal(err)
+				}
+				if err := m.Capture(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.RemoveAll(module); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range files {
+				if err := m.Finalize(path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			result, err := m.Rewind("session", turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stage := filepath.Join(root, "session", result.RewindID)
+			journal, err := m.readRewindJournal(stage)
+			if err != nil {
+				t.Fatal(err)
+			}
+			journal.Phase = phase
+			if err := os.Remove(files[1]); err != nil {
+				t.Fatal(err)
+			}
+			if phase == "prepared" {
+				// The first directory was published. The second exists only
+				// under its transaction-private name, before its ID was saved.
+				if err := os.Remove(files[0]); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Rename(nested, journal.parentTemp(nested)); err != nil {
+					t.Fatal(err)
+				}
+				journal.CreatedParents[nested] = ""
+			}
+			if err := m.writeRewindJournal(stage, journal); err != nil {
+				t.Fatal(err)
+			}
+			restarted := New(root)
+			if err := restarted.ActivateForWrite("session", []string{turn}, 1); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(module); !os.IsNotExist(err) {
+				t.Fatalf("interrupted restore left a directory in the workspace: %v", err)
+			}
+			if _, err := restarted.Rewind("session", turn); err != nil {
+				t.Fatal(err)
+			}
+			for _, path := range files {
+				if data, err := os.ReadFile(path); err != nil || string(data) != "draft" {
+					t.Fatalf("retry did not restore %s: %q, %v", path, data, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRewindRejectsDirectoryRecreatedBetweenTurns(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "module")
+	path := filepath.Join(dir, "draft")
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("original"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	m := New(t.TempDir())
+	turn, err := m.BeginMessage("session", "delete module")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.RotateMessage("add draft to new module"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("new module draft"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.Rewind("session", turn); err == nil {
+		t.Fatal("rewound across a directory recreated between turns")
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "new module draft" {
+		t.Fatalf("replacement directory changed: %q %v", data, err)
+	}
+}
+
+func TestRewindSiblingDeletionsRestoresDirectoryModes(t *testing.T) {
+	for _, legacy := range []bool{false, true} {
+		t.Run("legacy="+strconv.FormatBool(legacy), func(t *testing.T) {
+			root, project := t.TempDir(), t.TempDir()
+			parent := filepath.Join(project, "private")
+			child := filepath.Join(parent, "group")
+			a, b := filepath.Join(child, "a"), filepath.Join(child, "b")
+			must := func(err error) {
+				t.Helper()
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			must(os.Mkdir(parent, 0700))
+			must(os.Mkdir(child, 0700))
+			must(os.Chmod(child, 0750))
+			must(os.WriteFile(a, []byte("first"), 0644))
+			must(os.WriteFile(b, []byte("last"), 0644))
+			m := New(root)
+			first, err := m.BeginMessage("s", "remove first file")
+			must(err)
+			must(m.Capture(a))
+			must(os.Remove(a))
+			must(m.Finalize(a))
+			must(m.RotateMessage("remove final file"))
+			must(m.Capture(b))
+			must(os.Remove(b))
+			must(os.Remove(child))
+			must(os.Remove(parent))
+			must(m.Finalize(b))
+			if legacy {
+				// Previous manifests only identify the direct parent.
+				m.active.Entries[0].RemovedParents = nil
+				must(m.writeManifest(m.activeDir(), m.active))
+			}
+			must(m.Finish("s"))
+			result, err := m.Rewind("s", first)
+			must(err)
+			wantChild := os.FileMode(0750)
+			if legacy {
+				wantChild = 0700
+			}
+			for dir, want := range map[string]os.FileMode{parent: 0700, child: wantChild} {
+				info, err := os.Stat(dir)
+				must(err)
+				if runtime.GOOS != "windows" && info.Mode().Perm() != want {
+					t.Fatalf("%s: mode %o, want %o", dir, info.Mode().Perm(), want)
+				}
+			}
+			for path, want := range map[string]string{a: "first", b: "last"} {
+				data, err := os.ReadFile(path)
+				must(err)
+				if string(data) != want {
+					t.Fatalf("%s: content %q", path, data)
+				}
+			}
+			// Recover from the point after both files were published but before
+			// the rewind committed, then retry with the recovered anchors.
+			stage := filepath.Join(root, "s", result.RewindID)
+			j, err := m.readRewindJournal(stage)
+			must(err)
+			j.Phase = "staged"
+			must(m.writeRewindJournal(stage, j))
+			restarted := New(root)
+			must(restarted.ActivateForWrite("s", j.Turns, len(j.Turns)))
+			if _, err := os.Stat(parent); !os.IsNotExist(err) {
+				t.Fatalf("interrupted rewind left its restore tree: %v", err)
+			}
+			_, err = restarted.Rewind("s", first)
+			must(err)
+		})
 	}
 }

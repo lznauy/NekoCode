@@ -40,6 +40,18 @@ func Load(path, sessionID string, recovery Recovery) (Snapshot, error) {
 }
 
 func Decode(file *os.File, sessionID string, recovery Recovery) (Snapshot, error) {
+	state, err := ReadSnapshot(file, sessionID)
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if err := recovery.reconcile(&state, sessionID); err != nil {
+		return Snapshot{}, err
+	}
+	return state, nil
+}
+
+// ReadSnapshot validates a scheduler revision without loading worker history.
+func ReadSnapshot(file *os.File, sessionID string) (Snapshot, error) {
 	var state Snapshot
 	info, err := file.Stat()
 	if err != nil {
@@ -52,9 +64,6 @@ func Decode(file *os.File, sessionID string, recovery Recovery) (Snapshot, error
 		return Snapshot{}, fmt.Errorf("read background state: %w", err)
 	}
 	if err := state.validate(sessionID); err != nil {
-		return Snapshot{}, err
-	}
-	if err := recovery.reconcile(&state, sessionID); err != nil {
 		return Snapshot{}, err
 	}
 	return state, nil

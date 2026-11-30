@@ -9,7 +9,6 @@ import (
 	"nekocode/bot/checkpoint"
 	"nekocode/bot/command"
 	"nekocode/bot/worktree"
-	"nekocode/util/filelock"
 )
 
 type worktreeApplyCheckpoint struct {
@@ -127,11 +126,6 @@ func (b *Bot) registerWorktreeCommands(p *command.Parser) {
 			}
 			return message, true
 		case "remove":
-			_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(b.sess.CurrentID()), []string{lease.Info.Path})
-			if err != nil {
-				return err.Error(), true
-			}
-			defer release()
 			if err = lease.Remove(ctx, discard); err != nil {
 				return err.Error(), true
 			}

@@ -174,6 +174,11 @@ func (l *Lease) open(ctx context.Context, cwd, id string, resume, snapshot bool)
 		return Info{}, err
 	}
 	path := filepath.Join(l.dir, "tree")
+	_, release, err := filelock.UseWorkspaceWriter(ctx, l.workspaceState, []string{path})
+	if err != nil {
+		return Info{}, err
+	}
+	defer release()
 	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
 		if err == nil {
 			err = fmt.Errorf("unregistered worktree files exist; inspect before explicit discard")
@@ -201,7 +206,7 @@ func (l *Lease) open(ctx context.Context, cwd, id string, resume, snapshot bool)
 		}
 		cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
-		if err := l.Remove(cleanupCtx, true); err != nil {
+		if err := l.removeLocked(cleanupCtx, true); err != nil {
 			runErr = errors.Join(runErr, fmt.Errorf("workspace creation cleanup failed; retry /worktree remove %s --discard: %w", id, err))
 			return
 		}
@@ -326,7 +331,7 @@ func (l *Lease) diff(ctx context.Context, forRemoval bool) (patch, raw []byte, e
 	if _, err = git(ctx, l.Info.Path, entries, env, "update-index", "-z", "--index-info"); err != nil {
 		return nil, nil, err
 	}
-	if _, err = git(ctx, l.Info.Path, nil, env, "add", "--all", "--", "."); err != nil {
+	if err = freezeWorkingTreeIndex(ctx, l.Info.Path, env, forRemoval); err != nil {
 		return nil, nil, err
 	}
 	base := []string{"diff", "--cached", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv"}
@@ -339,6 +344,21 @@ func (l *Lease) diff(ctx context.Context, forRemoval bool) (patch, raw []byte, e
 		return nil, nil, err
 	}
 	return patch, raw, nil
+}
+
+// Git reads every tracked and untracked file for this refresh. Exclude tool
+// writes only until the private index is frozen. Git reads immutable objects
+// afterwards. The removal command already reserves its checkout.
+func freezeWorkingTreeIndex(ctx context.Context, checkout string, env []string, reserved bool) error {
+	if !reserved {
+		release, err := filelock.LockToolPath(ctx, checkout, true)
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	_, err := git(ctx, checkout, nil, env, "add", "--all", "--", ".")
+	return err
 }
 
 // Parent status cannot see ignored files or detached history inside a populated
@@ -439,13 +459,15 @@ func (l *Lease) Apply(ctx context.Context, checkpoints ...ApplyCheckpoint) (chan
 	if err != nil {
 		return false, err
 	}
-	// Git can create, unlink or replace a directory entry (including a symlink).
-	// Reserve each containing directory from the same frozen index as the patch.
-	dirs := make([]string, 0, len(paths))
-	for _, path := range paths {
-		dirs = append(dirs, filepath.Dir(path))
+	targets := paths
+	if cp == nil {
+		// Without a checkpoint Git can also replace a symlink directory entry.
+		targets = make([]string, 0, len(paths))
+		for _, path := range paths {
+			targets = append(targets, filepath.Dir(path))
+		}
 	}
-	ctx, release, err := filelock.UseWorkspaceWriter(ctx, l.workspaceState, dirs)
+	ctx, release, err := filelock.UseWorkspaceWriter(ctx, l.workspaceState, targets)
 	if err != nil {
 		return false, err
 	}
@@ -513,6 +535,16 @@ func (l *Lease) LoadForRemoval(ctx context.Context, cwd, id string) (Info, error
 }
 
 func (l *Lease) Remove(ctx context.Context, discard bool) error {
+	ctx, release, err := filelock.UseWorkspaceWriter(ctx, l.workspaceState, []string{l.Info.Path})
+	if err != nil {
+		return err
+	}
+	defer release()
+	return l.removeLocked(ctx, discard)
+}
+
+// The caller owns the checkout's workspace reservation through cleanup.
+func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 	_, pathErr := os.Lstat(l.Info.Path)
 	if pathErr != nil && !errors.Is(pathErr, os.ErrNotExist) {
 		return pathErr

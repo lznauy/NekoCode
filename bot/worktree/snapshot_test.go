@@ -1,6 +1,7 @@
 package worktree
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -9,7 +10,37 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"nekocode/util/filelock"
 )
+
+func TestSnapshotRejectsInProgressSourceWrite(t *testing.T) {
+	root := fixture(t)
+	source := filepath.Join(root, "same.txt")
+	l, err := Acquire("parent", "partial-write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	release, err := filelock.LockToolPath(t.Context(), source, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	put(t, source, "partial")
+	if info, err := l.OpenSnapshot(t.Context(), root, "partial-write"); !errors.Is(err, filelock.ErrWorkspaceBusy) {
+		t.Fatalf("snapshot during pending write: %+v, %v", info, err)
+	}
+	put(t, source, "complete\n")
+	release()
+	info, err := l.OpenSnapshot(t.Context(), root, "partial-write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Join(info.Path, "same.txt")); err != nil || string(data) != "complete\n" {
+		t.Fatalf("snapshot after completed write: %q, %v", data, err)
+	}
+}
 
 func TestDirtyWorkspaceSnapshotsPreserveReviewAndApplyOnlyTaskDelta(t *testing.T) {
 	root := fixture(t)

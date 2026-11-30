@@ -3,7 +3,6 @@ package foreground
 import (
 	"bytes"
 	"context"
-	"errors"
 	"image"
 	"image/png"
 	"os"
@@ -33,7 +32,7 @@ func (r preparationRunner) BeginSubmission(ctx context.Context, _ string) (conte
 	return ctx, func() {}, nil
 }
 
-func TestRejectedSubmissionReleasesWorkspaceBeforeRunFailed(t *testing.T) {
+func TestRejectedSubmissionNeverReservesWorkspace(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	project := t.TempDir()
 	services.Tools.WorkspaceRoot = func() string { return project }
@@ -46,8 +45,8 @@ func TestRejectedSubmissionReleasesWorkspaceBeforeRunFailed(t *testing.T) {
 		return err
 	}
 	rt := New(preparationRunner{before: func() error {
-		if err := otherWriter(); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-			t.Errorf("workspace admission did not hold the writer: %v", err)
+		if err := otherWriter(); err != nil {
+			t.Errorf("workspace reserved during submission: %v", err)
 		}
 		return protocol.ErrSessionWriteConflict
 	}}, services)

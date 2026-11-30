@@ -166,7 +166,7 @@ Super Agent 的模型请求还会过滤工具描述，使协调者只看到编�
 
 ## 6. 子任务如何执行和返回
 
-Super Agent 调用 `task_submit` 后，由 Runtime 的后台服务接管独立执行。跨轮次共用 `max_concurrent_subagents` 指定的并发名额（默认 8 个）和有界队列，任务组轮转；共享工作区写任务串行，隔离 worktree 可独立调度。Standard 的 `task` 仍同步等待结果。任务 ID 标识可继续的子会话，attempt ID 标识其中一次执行，两者不可互换。历史容量检查仅针对新增任务 ID；恢复已有 ID 不增加条目。需要新增空间时清理足量已消费且无未读追加的终态记录，不能淘汰未处理结果。后台最终状态在短时状态锁内判定；结算开始前的取消优先于部分完成结果，结算开始后不再改写该 attempt 的结果。存储操作在状态锁外执行，运行取消不等待持久化写入。
+Super Agent 调用 `task_submit` 后，由 Runtime 的后台服务接管独立执行。跨轮次共用 `max_concurrent_subagents` 指定的并发名额（默认 8 个）和有界队列，任务组轮转；共享工作区任务和隔离 worktree 均可并行调度。Standard 的 `task` 仍同步等待结果。任务 ID 标识可继续的子会话，attempt ID 标识其中一次执行，两者不可互换。历史容量检查仅针对新增任务 ID；恢复已有 ID 不增加条目。需要新增空间时清理足量已消费且无未读追加的终态记录，不能淘汰未处理结果。后台最终状态在短时状态锁内判定；结算开始前的取消优先于部分完成结果，结算开始后不再改写该 attempt 的结果。存储操作在状态锁外执行，运行取消不等待持久化写入。
 
 ```mermaid
 sequenceDiagram
@@ -241,7 +241,7 @@ SubagentMetadata.result_inputs 保存引用范围，快照克隆会复制切片�
 
 可信注册处以 `DelegationAllowed` 明确标记可交给执行者的工具。动态能力不是“所有已注册工具”：派发时取父注册表声明和独立工具箱支持范围的交集，加入捕获的具体 MCP 目标，排除委派、模式/会话管理等控制能力。配置媒体模型后，相应工具才进入范围；原有 permission planner、预览和沙箱仍有效。
 
-`tool_scope="read_tools_only"` 为同一个 executor 选择只读工具，默认范围为 `general`。SubmitTool 会拒绝旧的 `read_only` 参数。装配层将工具白名单与可信注册项的 PlanAllowed 标记取交集，因此 shell、写入和 MCP 不进入只读执行者。默认能力仍支持命令。恢复先与保存的 tool_ceiling 取交集，再核对私有历史的执行绑定。只读任务省略 tool_scope 后仍可按原权限继续；改变实际工具范围需新建任务。只读任务以 ReadOnly 身份参与 Runtime 调度，共享工作区写任务仍串行。
+`tool_scope="read_tools_only"` 为同一个 executor 选择只读工具，默认范围为 `general`。SubmitTool 会拒绝旧的 `read_only` 参数。装配层将工具白名单与可信注册项的 PlanAllowed 标记取交集，因此 shell、写入和 MCP 不进入只读执行者。默认能力仍支持命令。恢复先与保存的 tool_ceiling 取交集，再核对私有历史的执行绑定。只读任务省略 tool_scope 后仍可按原权限继续；改变实际工具范围需新建任务。只读任务以 ReadOnly 身份参与 Runtime 调度，共享写任务按文件协调。
 
 MCP 的 `ToolSnapshot` 捕获就绪工具的 schema、具体 server/tool 身份和原连接。后台的 `capability` 使用该受限快照，list、inspect、call 均不能扩展范围。真正的调用仍以转义后的 `mcp__server__tool` 身份参与权限校验；FULL 不绕过 deny。服务关闭或同名替换后，旧绑定拒绝执行，不重定向至新连接。连接生命周期由现有 MCP Manager 管理，Runtime 的后台资源变更屏障负责保持资源有效。
 

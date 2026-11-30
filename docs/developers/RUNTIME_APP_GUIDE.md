@@ -691,4 +691,4 @@ TUI 主窗口按任务 ID 汇总当前父 run 的状态，成功的 `task` 调�
 
 Runtime 支持 `Subagents(SubagentFilter{AllSessions:true,...})`、`DeleteSubagent(ctx,parent,id)`、`SearchSubagentOutputs(ctx,parent,id,query,after,limit)` 和 `ExportSubagentOutputs(ctx,parent,id,writer)`。跨会话视图按父会话分组；删除与恢复不得依赖 UI 的状态缓存。`BackgroundTasks` 提供状态与验收诊断，`BackgroundUsage` 提供含已删除任务的父会话汇总；`RetryBackgroundNotification` 只重试验收，不重新执行操作。TUI/GUI 及 HTTP 共享这些 Runtime DTO。
 
-前台空闲可切换会话、模式和模型。旧 worker 的执行资源、结果、用量与归档保持原归属；未开始的协调轮次绑定原会话和 Super Agent 模式，切走后等待返回。共享工作区写入仍串行，破坏性资源重配置须等持有资源的后台任务结束。
+前台空闲可切换会话、模式和模型。旧 worker 的执行资源、结果、用量与归档保持原归属；未开始的协调轮次绑定原会话和 Super Agent 模式，切走后等待返回。共享工作区的内置文件编辑按目标路径互斥，破坏性资源重配置须等持有资源的后台任务结束。

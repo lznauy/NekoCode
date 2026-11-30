@@ -6,7 +6,6 @@ import (
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
-	"nekocode/util/filelock"
 	"nekocode/util/modelbudget"
 )
 
@@ -37,10 +36,10 @@ type runExecution struct {
 	cancel           context.CancelFunc
 	lease            *runcontrol.Lease
 	admissionContext context.Context
-	workspaceLease   *filelock.WorkspaceLease
-	releaseWriter    func()
-	finishSession    func() (bool, error)
-	selectsSession   bool // session navigation or restoration outside the admission lock
+
+	releaseWriter  func()
+	finishSession  func() (bool, error)
+	selectsSession bool // session navigation or restoration outside the admission lock
 
 	// The runner writes the final facts before closing settled. A cancelling
 	// caller waits on settled, publishes the event, then closes cancelPublished.

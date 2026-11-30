@@ -38,7 +38,7 @@ func (r *Runtime) newRunHost(id core.RunID, lease *runcontrol.Lease, images []co
 func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 	runID, execution := turn.id, turn.execution
 	lease := execution.lease
-	ctx := execution.workspaceLease.Context(execution.ctx)
+	ctx := execution.ctx
 	ctx = protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{RunID: string(runID)})
 	stopMetricsUpdates := func() {}
 	withMetrics := false
@@ -84,10 +84,6 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 
 	releaseWrite := execution.releaseWriter
 	releaseWriter := func() {
-		if execution.workspaceLease != nil {
-			execution.workspaceLease.Close()
-			execution.workspaceLease = nil
-		}
 		if releaseWrite != nil {
 			releaseWrite()
 			releaseWrite = nil
@@ -150,15 +146,7 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 	if !protocol.IsGoalContinuation(ctx) {
 		var proceed bool
 		var err error
-		commandCtx := protocol.WithGoalAdmission(ctx, func() error {
-			if execution.workspaceLease != nil {
-				return nil
-			}
-			writer, err := r.background.WorkspaceLease(ctx, sessionID, "")
-			execution.workspaceLease = writer
-			return err
-		})
-		agentInput, proceed, err = r.handleBotCommand(commandCtx, runID, input.Text, host)
+		agentInput, proceed, err = r.handleBotCommand(ctx, runID, input.Text, host)
 		if !proceed {
 			finish("", err, false)
 			return
@@ -174,14 +162,7 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 			finish("", err, false)
 			return
 		}
-		if snapshot.ID == mode.Standard && execution.workspaceLease == nil && protocol.IsSlashCommandInput(input.Text) {
-			execution.workspaceLease, err = r.background.WorkspaceLease(ctx, sessionID, "")
-			if err != nil {
-				finish("", err, false)
-				return
-			}
-		}
-		ctx = mode.WithSnapshot(execution.workspaceLease.Context(ctx), snapshot)
+		ctx = mode.WithSnapshot(ctx, snapshot)
 		if snapshot.ID == mode.SuperAgent {
 			release, err := r.background.Acquire(r.CurrentSessionID())
 			if release != nil {
@@ -246,30 +227,32 @@ func (r *Runtime) publishAcceptedInput(ctx context.Context, runID core.RunID, in
 }
 
 func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input string, host runHost) (string, bool, error) {
-	if r.background.Busy() && protocol.IsSlashCommandInput(input) {
+	if protocol.IsSlashCommandInput(input) {
 		fields := strings.Fields(input)
-		safe := false
-		switch fields[0] {
-		case "/help", "/tasks", "/sessions", "/new", "/mode", "/model", "/reasoning":
-			safe = true
+		var busy bool
+		switch strings.ToLower(fields[0]) {
+		case "/goal":
+			if len(fields) > 1 && !protocol.IsGoalPauseCommand(input) {
+				var err error
+				busy, err = r.background.GoalBusy(r.CurrentSessionID())
+				if err != nil {
+					return "", false, err
+				}
+			}
+		case "/help", "/tasks", "/sessions", "/new", "/mode", "/model", "/reasoning", "/rewind":
+			// These controls are available during background work.
+		case "/worktree":
+			safe := len(fields) == 1 || fields[1] == "list" || fields[1] == "diff" || (fields[1] == "apply" && len(fields) == 3)
+			busy = !safe && r.background.Busy()
+		default:
+			busy = r.background.Busy()
 		}
-		if !safe {
+		if busy {
 			return "", false, fmt.Errorf("background tasks are active; finish or cancel them before control commands")
 		}
 	}
 	if r.services.Commands.ExecuteCommand == nil {
 		return input, true, nil
-	}
-	fields := strings.Fields(input)
-	if len(fields) > 0 && strings.EqualFold(fields[0], "/rewind") || len(fields) > 1 && strings.EqualFold(fields[0], "/worktree") && strings.EqualFold(fields[1], "apply") {
-		lease, err := r.background.WorkspaceLease(ctx, r.CurrentSessionID(), "")
-		if err != nil {
-			return "", false, err
-		}
-		if lease != nil {
-			defer lease.Close()
-			ctx = lease.Context(ctx)
-		}
 	}
 	sessionID := ""
 	if r.services.Sessions.CurrentSessionID != nil {
@@ -378,11 +361,15 @@ func (r *Runtime) continueGoal(ctx context.Context, previous core.RunID, session
 			if sessionID != r.CurrentSessionID() || role != r.currentTaskRole() || (r.services.Modes.Current != nil && r.services.Modes.Current() != mode.Standard) || !pending(string(previous)) {
 				return nil
 			}
-			if r.background.Busy() {
+			busy, err := r.background.GoalBusy(sessionID)
+			if err != nil {
+				return err
+			}
+			if busy {
 				return api.NewError(api.ErrorBusy, "continue_goal", "another operation is active")
 			}
 			goalCtx := protocol.WithTaskRole(protocol.WithGoalContinuation(ctx), role)
-			_, err := r.startRunLocked(goalCtx, core.Input{Text: "Continue the active session goal from the last verified result.", Source: source}, nil, "", nil)
+			_, err = r.startRunLocked(goalCtx, core.Input{Text: "Continue the active session goal from the last verified result.", Source: source}, nil, "", nil)
 			return err
 		}()
 		if err == nil {

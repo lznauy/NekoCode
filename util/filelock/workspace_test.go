@@ -199,7 +199,7 @@ func TestWorkspaceLeaseUsesVolumeCaseRulesForFutureRoots(t *testing.T) {
 	}
 }
 
-func TestWorkspaceLeaseCoalescesFilesBelowRequestedRoot(t *testing.T) {
+func TestWorkspaceLeaseCoalescesLargeFileBatches(t *testing.T) {
 	root := t.TempDir()
 	state := filepath.Join(t.TempDir(), "session", "background.json")
 	initial, err := WorkspaceWriter(state, root)
@@ -209,7 +209,11 @@ func TestWorkspaceLeaseCoalescesFilesBelowRequestedRoot(t *testing.T) {
 	baseLocks := len(initial.locks)
 	var paths []string
 	for i := 0; i < 128; i++ {
-		path := filepath.Join(root, fmt.Sprintf("file-%d", i))
+		dir := filepath.Join(root, fmt.Sprintf("group-%d", i/16))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, fmt.Sprintf("file-%d", i))
 		if err := os.WriteFile(path, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -219,7 +223,6 @@ func TestWorkspaceLeaseCoalescesFilesBelowRequestedRoot(t *testing.T) {
 	if err := os.Link(paths[0], alias); err != nil {
 		t.Fatal(err)
 	}
-	paths = append(paths, root)
 	for _, nested := range []bool{true, false} {
 		l := initial
 		if nested {
@@ -251,5 +254,36 @@ func TestWorkspaceLeaseCoalescesFilesBelowRequestedRoot(t *testing.T) {
 			}
 		}
 		l.Close()
+	}
+}
+
+func TestWorkspaceLeaseCoalescesDeepIndependentPaths(t *testing.T) {
+	root := t.TempDir()
+	state := filepath.Join(t.TempDir(), "session", "background.json")
+	var paths []string
+	for i := range 24 {
+		dir := filepath.Join(root, fmt.Sprintf("package-%d", i), "src", "main", "resources", "templates")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(dir, "source.go")
+		if err := os.WriteFile(path, nil, 0600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	parent, err := WorkspaceWriter(state, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := len(parent.locks)
+	parent.Close()
+	l, err := WorkspaceWriter(state, paths...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if got := len(l.locks); got != want {
+		t.Fatalf("deep branch reservation holds %d descriptors; directory reservation holds %d", got, want)
 	}
 }

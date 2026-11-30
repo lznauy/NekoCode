@@ -46,6 +46,28 @@ func TestOwnWriteThenEditsRequireDeliveredCurrentVersion(t *testing.T) {
 	}
 }
 
+func TestUndeliveredCreationCannotRecreateDeletedFile(t *testing.T) {
+	root := t.TempDir()
+	ctx := execution.WithExecutionState(testutil.Context(root), execution.NewExecutionState())
+	path := filepath.Join(root, "draft.txt")
+	create := func() error {
+		_, err := (&WriteTool{}).Execute(ctx, map[string]any{"path": path, "content": "draft"})
+		return err
+	}
+	if err := create(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := create(); err == nil {
+		t.Fatal("a retry recreated the deleted file before the original write receipt was delivered")
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("expected the deleted file to remain absent, got %v", err)
+	}
+}
+
 func TestCompactWritePreservesDiffAndRevokesOnMissingReceipt(t *testing.T) {
 	root := testutil.SetupTemp(t)
 	state := execution.NewExecutionState()

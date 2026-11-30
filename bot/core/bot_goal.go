@@ -184,9 +184,6 @@ func (b *Bot) goalCommand(ctx context.Context, cmd *command.Command) (protocol.C
 		if b.InteractionMode() != mode.Standard {
 			return handled("Select /mode standard to work on a goal.")
 		}
-		if err := protocol.AdmitGoal(ctx); err != nil {
-			return protocol.CommandResult{}, err
-		}
 		g.Status = "active"
 		g.Attempts = 0
 		g.LastObservation = ""

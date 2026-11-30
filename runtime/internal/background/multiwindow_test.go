@@ -34,7 +34,13 @@ func TestBackgroundObserverCannotRecoverAnotherWindowsWorker(t *testing.T) {
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) { return nil, nil }
 	runner := api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil })
-	owner, other := newTestRuntime(runner, services), newTestRuntime(runner, services)
+	owner := newTestRuntime(runner, services)
+	var historyReads atomic.Int32
+	services.Sessions.SubagentUsage = func(string, string) (api.BackgroundUsage, error) {
+		historyReads.Add(1)
+		return api.BackgroundUsage{}, nil
+	}
+	other := newTestRuntime(runner, services)
 	defer owner.Close()
 	defer other.Close()
 	started, finish := make(chan struct{}), make(chan struct{})
@@ -61,6 +67,12 @@ func TestBackgroundObserverCannotRecoverAnotherWindowsWorker(t *testing.T) {
 		return data
 	}
 	before := read()
+	if busy, err := other.background.GoalBusy("session"); err != nil || !busy {
+		t.Fatalf("remote goal admission: busy=%v, err=%v", busy, err)
+	}
+	if n := historyReads.Load(); n != 0 {
+		t.Fatalf("goal admission read task usage %d times", n)
+	}
 	for range 2 {
 		tasks, err := other.BackgroundTasks("session")
 		if err != nil || len(tasks) != 1 || tasks[0].Status != "running" {
@@ -300,13 +312,15 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 		services.Modes.Current = func() mode.ID { return mode.Standard }
 		services.Sessions.CurrentSessionID = func() string { return "other-process" }
 		window := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
-			t.Error("other process entered a busy workspace")
 			return "", nil
 		}), services)
 		defer window.Close()
-		var failure *api.ProtocolError
-		if _, err := window.StartRun(t.Context(), core.Input{Text: "edit from another process"}); !errors.As(err, &failure) || failure.Code != api.ErrorBusy {
+		id, err := window.StartRun(t.Context(), core.Input{Text: "edit from another process"})
+		if err != nil {
 			t.Fatalf("process admission: %v", err)
+		}
+		if err := window.WaitRun(t.Context(), id); err != nil {
+			t.Fatal(err)
 		}
 		return
 	}
@@ -330,7 +344,7 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	submit := func(id string, readOnly bool, isolation string) (chan struct{}, chan struct{}) {
 		t.Helper()
 		start, finish := make(chan struct{}), make(chan struct{})
-		workspace := id
+		workspace := root
 		if isolation == "worktree" {
 			workspace = filepath.Join(root, id)
 		}
@@ -354,12 +368,6 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	if out, err := child.CombinedOutput(); err != nil {
 		t.Fatalf("second process: %s, %v", out, err)
 	}
-	var failure *api.ProtocolError
-	if _, err := foreground.StartRun(t.Context(), core.Input{Text: "edit the draft"}); !errors.As(err, &failure) || failure.Code != api.ErrorBusy {
-		t.Fatalf("foreign writer admission: %v", err)
-	}
-	close(stop)
-	waitBackgroundStatus(t, worker, "first-writer", "completed")
 	run, err := foreground.StartRun(t.Context(), core.Input{Text: "edit the draft"})
 	if err != nil {
 		t.Fatal(err)
@@ -367,11 +375,10 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	testsupport.Await(t, entered)
 	services.Sessions.CurrentSessionID = func() string { return "third" }
 	other := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
-		t.Error("competing foreground ran")
 		return "", nil
 	}), services)
 	defer other.Close()
-	if _, err := other.StartRun(t.Context(), core.Input{Text: "another edit"}); !errors.As(err, &failure) || failure.Code != api.ErrorBusy {
+	if _, err := other.StartRun(t.Context(), core.Input{Text: "another edit"}); err != nil {
 		t.Fatalf("competing foreground admission: %v", err)
 	}
 	blocked, finishWorker := submit("second-writer", false, "shared")
@@ -379,11 +386,8 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	isolated, finishIsolated := submit("isolated", false, "worktree")
 	testsupport.Await(t, reading)
 	testsupport.Await(t, isolated)
-	select {
-	case <-blocked:
-		t.Fatal("worker entered during foreground write")
-	default:
-	}
+	testsupport.Await(t, blocked)
+	close(stop)
 	close(finishRead)
 	close(finishIsolated)
 	close(finishForeground)

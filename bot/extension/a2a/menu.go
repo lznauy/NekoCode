@@ -231,7 +231,7 @@ func (m *Manager) Command(ctx context.Context, args []string) string {
 		return args[1] + " 已停用。"
 	}
 	if len(args) == 1 && args[0] == "setup" {
-		return fmt.Sprintf("配置文件：%s\n\n%s\n\n将 reviewer 和服务地址换成实际值。enabled 默认为 true；设为 false 可停用该 Agent。保存后运行 /a2a reload，再用 /a2a check <别名> 检查连接。", m.path(), `{
+		return fmt.Sprintf("配置文件：%s\n\n%s\n\n将 reviewer 和服务地址换成实际值。enabled 默认为 true，设为 false 可停用。\n\n服务要求 Authorization: Bearer 时，用 bearer_token 填实际密钥，只填密钥本身。服务要求 X-API-Key 时，用 api_key 填实际密钥。这两种写法都无需 export。\n如果密钥已存在环境变量中，改用 bearer_token_env 或 api_key_env，只填变量名，例如 RESEARCH_A2A_TOKEN。每组凭证只选一个字段。\n\n保存后运行 /a2a reload，再用 /a2a check <别名> 检查连接。", m.path(), `{
   "agents": {
     "reviewer": { "base_url": "https://review.example.com", "enabled": true }
   }

@@ -147,7 +147,7 @@ func TestWorkspaceApprovalIdentifiesTargetOnWire(t *testing.T) {
 	}
 }
 
-func TestWriteGrantWaitsForOtherWorkspaceWriter(t *testing.T) {
+func TestWriteGrantDoesNotReserveAuthorizedDirectory(t *testing.T) {
 	for _, full := range []bool{false, true} {
 		t.Run(fmt.Sprintf("full=%t", full), func(t *testing.T) {
 			e := newPermTestExecutor(t)
@@ -175,27 +175,10 @@ func TestWriteGrantWaitsForOtherWorkspaceWriter(t *testing.T) {
 				_, message, ok := e.ensureWorkspaceAccess(turn.Context(t.Context()), call, approve)
 				return message, ok
 			}
-			if message, ok := check(); ok || !strings.Contains(message, filelock.ErrWorkspaceBusy.Error()) {
-				t.Fatalf("expected competing writer, got %t %q", ok, message)
-			}
-			saved, err := e.permStore.WorkspaceRoots()
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, _, allowed, _ := e.workspace.CheckWrite(path); allowed || len(saved) != 0 {
-				t.Fatal("competing workspace grant was installed or saved")
+			if message, ok := check(); !ok {
+				t.Fatal(message)
 			}
 			other.Close()
-			if message, ok := check(); !ok {
-				t.Fatalf("cannot use newly available workspace: %s", message)
-			}
-			if next, err := filelock.WorkspaceWriter(state, extra); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-				if next != nil {
-					next.Close()
-				}
-				t.Fatalf("turn did not reserve approved root: %v", err)
-			}
-			turn.Close()
 			hold(extra).Close()
 		})
 	}

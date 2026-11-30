@@ -62,18 +62,3 @@ func IsGoalPauseCommand(input string) bool {
 	fields := strings.Fields(input)
 	return len(fields) == 2 && strings.EqualFold(fields[0], "/goal") && strings.EqualFold(fields[1], "pause")
 }
-
-type goalAdmissionKey struct{}
-
-// WithGoalAdmission reserves a workspace writer before a goal that needs a
-// model turn is persisted. Status and pause commands need no workspace lease.
-func WithGoalAdmission(ctx context.Context, reserve func() error) context.Context {
-	return context.WithValue(ctx, goalAdmissionKey{}, reserve)
-}
-
-func AdmitGoal(ctx context.Context) error {
-	if reserve, ok := ctx.Value(goalAdmissionKey{}).(func() error); ok {
-		return reserve()
-	}
-	return nil
-}

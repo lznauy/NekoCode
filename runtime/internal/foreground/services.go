@@ -73,7 +73,7 @@ func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op s
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, fmt.Sprintf("run %s is %s", id, status))
 	}
-	if op != "delete_session" && !backgroundSnapshotMutation(op) && r.background.Busy() {
+	if op != "delete_session" && op != "delete_inactive_session" && op != "rewind" && !backgroundSnapshotMutation(op) && r.background.Busy() {
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, "background tasks are active; finish or cancel them before changing execution resources")
 	}
@@ -253,23 +253,28 @@ func (r *Runtime) DeleteSession(id string) error {
 		if r.services.Sessions.CurrentSessionID != nil {
 			previousID = r.services.Sessions.CurrentSessionID()
 		}
-		if _, err := r.background.RefreshTransferred(id); err != nil {
-			return err
-		}
-		if r.background.SessionBusy(id) {
-			return api.NewError(api.ErrorBusy, "delete_session", "session has active background work")
-		}
-		err := r.services.Sessions.DeleteSession(id)
-		if err == nil || mutationCommitted(err) {
-			r.mu.Lock()
-			delete(r.sessionDrafts, id)
-			r.mu.Unlock()
-			r.background.ForgetBudgets(id)
-		}
-		return err
+		return r.deleteSessionLocked(id, "delete_session")
 	})
 	if err == nil || mutationCommitted(err) {
 		r.publishSessionChanged("delete", id, previousID == id)
+	}
+	return err
+}
+
+// Caller holds mutationMu so task admission and session selection cannot race deletion.
+func (r *Runtime) deleteSessionLocked(id, op string) error {
+	if _, err := r.background.RefreshTransferred(id); err != nil {
+		return err
+	}
+	if r.background.SessionBusy(id) {
+		return api.NewError(api.ErrorBusy, op, "session has active background work")
+	}
+	err := r.services.Sessions.DeleteSession(id)
+	if err == nil || mutationCommitted(err) {
+		r.mu.Lock()
+		delete(r.sessionDrafts, id)
+		r.mu.Unlock()
+		r.background.ForgetBudgets(id)
 	}
 	return err
 }
@@ -310,14 +315,7 @@ func mutationCommitted(err error) bool {
 // Rewind restores checkpointed workspace files while the runtime is idle.
 func (r *Runtime) Rewind(ctx context.Context, id string) (message string, err error) {
 	err = r.mutationForSession(ctx, nil, "rewind", r.services.Tools.Rewind != nil, func() error {
-		lease, err := r.background.WorkspaceLease(ctx, r.CurrentSessionID(), "")
-		if err != nil {
-			return err
-		}
-		if lease != nil {
-			defer lease.Close()
-		}
-		message, err = r.services.Tools.Rewind(lease.Context(ctx), id)
+		message, err = r.services.Tools.Rewind(ctx, id)
 		return err
 	})
 	return

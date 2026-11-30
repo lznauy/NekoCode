@@ -463,9 +463,6 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			if err != nil {
 				return protocol.BackgroundResult{}, err
 			}
-			if err := reserveWorktreeRoots(taskCtx, manager); err != nil {
-				return protocol.BackgroundResult{}, err
-			}
 		} else {
 			manager = workspace.New(target, nil)
 		}
@@ -631,7 +628,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	}
 	workspaceNote := " Isolation: " + spec.Isolation + "."
 	if schedulingNote != "" && spec.Isolation == "shared" {
-		workspaceNote += " Shared workspace reason: " + schedulingNote + "; writers in this workspace execute sequentially."
+		workspaceNote += " Shared workspace reason: " + schedulingNote + "; coordinate shared file changes with other workers."
 	}
 	if snapshotWorkspace {
 		workspaceNote += " Private snapshot includes staged, unstaged and non-ignored untracked files; the original working copy and its index remain unchanged."

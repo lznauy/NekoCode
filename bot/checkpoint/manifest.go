@@ -18,13 +18,40 @@ const (
 	rewindJournalName = "rewind.json"
 )
 
+// fileVersion describes the on-disk result while the tool still owns its path.
+type fileVersion struct {
+	Digest string `json:"sha256,omitempty"` // empty for absence
+	Mode   uint32 `json:"mode,omitempty"`
+}
+
+// directoryAnchor binds a missing directory to its closest surviving ancestor.
+type directoryAnchor struct {
+	Path   string `json:"path"`
+	Object string `json:"object"`
+}
+
+const directoryModeBits = os.ModePerm | os.ModeSticky | os.ModeSetgid | os.ModeSetuid
+
+type removedDirectory struct {
+	directoryAnchor
+	Mode uint32 `json:"mode"`
+}
+
 type entry struct {
-	Path     string     `json:"path"`
-	Before   string     `json:"before"`           // absent | file
-	Change   ChangeKind `json:"change,omitempty"` // created | modified | deleted
-	Snapshot string     `json:"snapshot,omitempty"`
-	Digest   string     `json:"snapshot_sha256,omitempty"`
-	Mode     uint32     `json:"mode,omitempty"`
+	Path               string             `json:"path"`
+	Parent             string             `json:"resolved_parent,omitempty"`
+	BeforeParentObject string             `json:"before_parent_object,omitempty"`
+	ParentObject       string             `json:"parent_object,omitempty"`
+	BeforeAncestor     directoryAnchor    `json:"before_ancestor,omitzero"`
+	Ancestor           directoryAnchor    `json:"ancestor,omitzero"`
+	RemovedParents     []removedDirectory `json:"removed_parents,omitempty"`
+	Before             string             `json:"before"`           // absent | file
+	Change             ChangeKind         `json:"change,omitempty"` // created | modified | deleted
+	Snapshot           string             `json:"snapshot,omitempty"`
+	Digest             string             `json:"snapshot_sha256,omitempty"`
+	Mode               uint32             `json:"mode,omitempty"`
+	After              *fileVersion       `json:"after,omitempty"`
+	Interleaved        bool               `json:"interleaved,omitempty"`
 }
 
 type manifest struct {
@@ -46,15 +73,17 @@ type rewindRollback struct {
 }
 
 type rewindJournal struct {
-	ID      string           `json:"id"`
-	Session string           `json:"session"`
-	Phase   string           `json:"phase"`
-	Target  string           `json:"target"`
-	Message string           `json:"message,omitempty"`
-	Turns   []string         `json:"turns"`
-	Files   []rewindRollback `json:"files"`
-	Changes []RollbackChange `json:"changes"`
-	MAC     string           `json:"mac,omitempty"`
+	ID             string            `json:"id"`
+	Session        string            `json:"session"`
+	Phase          string            `json:"phase"`
+	Target         string            `json:"target"`
+	Message        string            `json:"message,omitempty"`
+	Turns          []string          `json:"turns"`
+	Files          []rewindRollback  `json:"files"`
+	Changes        []RollbackChange  `json:"changes"`
+	MAC            string            `json:"mac,omitempty"`
+	CreatedParents map[string]string `json:"created_parents,omitempty"`
+	ParentBases    map[string]string `json:"parent_bases,omitempty"`
 }
 
 func snapshotName(path string) string {
@@ -213,6 +242,7 @@ func validateRewindJournal(value rewindJournal, session string) error {
 		return fmt.Errorf("checkpoint: rewind journal target %q does not match consumed turns", value.Target)
 	}
 	seenPaths := make(map[string]struct{}, len(value.Files))
+	validParents := make(map[string]bool)
 	for _, item := range value.Files {
 		if item.Path == "" || !filepath.IsAbs(item.Path) || filepath.Clean(item.Path) != item.Path {
 			return fmt.Errorf("checkpoint: invalid rewind rollback path %q", item.Path)
@@ -221,6 +251,11 @@ func validateRewindJournal(value rewindJournal, session string) error {
 			return fmt.Errorf("checkpoint: duplicate rewind rollback path %s", item.Path)
 		}
 		seenPaths[item.Path] = struct{}{}
+		if len(value.CreatedParents) > 0 && !item.Exists {
+			for dir := filepath.Dir(item.Path); dir != filepath.Dir(dir); dir = filepath.Dir(dir) {
+				validParents[dir] = true
+			}
+		}
 		if item.Mode&^0o777 != 0 {
 			return fmt.Errorf("checkpoint: invalid rewind rollback mode %#o for %s", item.Mode, item.Path)
 		}
@@ -233,6 +268,16 @@ func validateRewindJournal(value rewindJournal, session string) error {
 			}
 		} else if item.Snapshot != "" || item.Digest != "" {
 			return fmt.Errorf("checkpoint: unexpected rewind rollback snapshot for %s", item.Path)
+		}
+	}
+	for parent, object := range value.CreatedParents {
+		if !validParents[parent] || (object == "" && value.Phase != "prepared") {
+			return fmt.Errorf("checkpoint: invalid restored directory %q", parent)
+		}
+		base := filepath.Dir(parent)
+		_, nested := value.CreatedParents[base]
+		if !nested && value.ParentBases[base] == "" && (value.Phase == "prepared" || value.Phase == "staged") {
+			return fmt.Errorf("checkpoint: cannot verify the original directory for %s; review the interrupted rewind manually", parent)
 		}
 	}
 	seenChanges := make(map[string]struct{}, len(value.Changes))
@@ -274,6 +319,31 @@ func validateManifest(value manifest, expectedSession, expectedTurn string) erro
 		seen[item.Path] = struct{}{}
 		if item.Mode&^0o777 != 0 {
 			return fmt.Errorf("checkpoint: invalid mode %#o for %s", item.Mode, item.Path)
+		}
+		for _, anchor := range []directoryAnchor{item.Ancestor, item.BeforeAncestor} {
+			if anchor != (directoryAnchor{}) {
+				rel, err := filepath.Rel(anchor.Path, item.Parent)
+				if err != nil || anchor.Object == "" || !filepath.IsAbs(anchor.Path) || !filepath.IsLocal(rel) || rel == "." {
+					return fmt.Errorf("checkpoint: invalid directory ancestor for %s", item.Path)
+				}
+			}
+		}
+		if len(item.RemovedParents) > 0 {
+			dir := item.Parent
+			for _, removed := range item.RemovedParents {
+				if removed.Path != dir || removed.Object == "" || os.FileMode(removed.Mode)&^directoryModeBits != 0 || dir == filepath.Dir(dir) {
+					return fmt.Errorf("checkpoint: invalid removed directory for %s", item.Path)
+				}
+				dir = filepath.Dir(dir)
+			}
+			if item.ParentObject != "" || dir != item.Ancestor.Path {
+				return fmt.Errorf("checkpoint: inconsistent removed directories for %s", item.Path)
+			}
+		}
+		if v := item.After; v != nil {
+			if v.Mode&^0o777 != 0 || (v.Digest == "" && v.Mode != 0) || (v.Digest != "" && !validContentDigest(v.Digest)) {
+				return fmt.Errorf("checkpoint: invalid written version for %s", item.Path)
+			}
 		}
 		switch item.Change {
 		case ChangeCreated, ChangeModified, ChangeDeleted:

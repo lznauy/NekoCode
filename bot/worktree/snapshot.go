@@ -96,8 +96,9 @@ func (l *Lease) captureSnapshot(ctx context.Context, root, cwd, head string) (wo
 		return fail(err)
 	}
 	// Detect changes while scanning, including newly staged/untracked files.
-	// No source file or real index is ever rewritten during this operation.
-	if _, err = git(ctx, root, nil, env, "add", "--all", "--", "."); err != nil {
+	// Only the final refresh needs a quiet source. The initial scan and
+	// creation of each private checkout can proceed concurrently.
+	if err = freezeWorkingTreeIndex(ctx, root, env, false); err != nil {
 		return fail(err)
 	}
 	checkTree, err := readTree()

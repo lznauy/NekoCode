@@ -129,6 +129,22 @@ func TestDeleteInactiveSessionRejectsCurrentSession(t *testing.T) {
 	}
 }
 
+func TestRetentionChecksOnlyTheSessionBeingDeleted(t *testing.T) {
+	runner := &sessionCommandRunner{current: "main"}
+	services := sessionRunnerServices(runner)
+	var deleted string
+	services.Sessions.DeleteSession = func(id string) error { deleted = id; return nil }
+	rt := New(runner, services)
+	defer rt.Close()
+	holdForeignWorker(t, rt)
+	if err := rt.DeleteInactiveSession("other"); err == nil || deleted != "" {
+		t.Fatalf("session with active work was deleted: %q, %v", deleted, err)
+	}
+	if err := rt.DeleteInactiveSession("expired"); err != nil || deleted != "expired" {
+		t.Fatalf("unrelated session could not be cleaned up: %q, %v", deleted, err)
+	}
+}
+
 func TestRetentionNotifiesSessionListObserversOnlyAfterDeletion(t *testing.T) {
 	for _, tc := range []struct {
 		name      string

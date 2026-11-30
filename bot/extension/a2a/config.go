@@ -32,19 +32,53 @@ import (
 type cardAuth struct {
 	TLS          *tlsFiles `json:"tls,omitempty"`
 	TokenEnv     string    `json:"bearer_token_env,omitempty"`
+	BearerToken  string    `json:"bearer_token,omitempty"`
+	APIKey       string    `json:"api_key,omitempty"`
 	APIKeyEnv    string    `json:"api_key_env,omitempty"`
 	APIKeyHeader string    `json:"api_key_header,omitempty"`
 }
 
-func (a cardAuth) credential() (header, env string) {
-	if a.APIKeyEnv != "" {
+func (a cardAuth) usesAPIKey() bool { return a.APIKey != "" || a.APIKeyEnv != "" }
+
+func (a cardAuth) hasCredential() bool {
+	return a.usesAPIKey() || a.TokenEnv != "" || a.BearerToken != ""
+}
+
+func (a cardAuth) credential() (header, env, literal string) {
+	if a.usesAPIKey() {
 		header = a.APIKeyHeader
 		if header == "" {
 			header = "X-API-Key"
 		}
-		return header, a.APIKeyEnv
+		return header, a.APIKeyEnv, a.APIKey
 	}
-	return "Authorization", a.TokenEnv
+	return "Authorization", a.TokenEnv, a.BearerToken
+}
+
+func (a cardAuth) validateCredential() error {
+	count := 0
+	for _, field := range []string{a.TokenEnv, a.APIKeyEnv, a.BearerToken, a.APIKey} {
+		if field != "" {
+			count++
+		}
+	}
+	if count > 1 {
+		return fmt.Errorf("choose only one of bearer_token, api_key, bearer_token_env or api_key_env")
+	}
+	if a.TokenEnv != "" && !envPattern.MatchString(a.TokenEnv) {
+		return fmt.Errorf("invalid bearer_token_env: use an environment variable name, or put the token in bearer_token")
+	}
+	if a.APIKeyEnv != "" && !envPattern.MatchString(a.APIKeyEnv) {
+		return fmt.Errorf("invalid api_key_env: use an environment variable name, or put the key in api_key")
+	}
+	_, _, literal := a.credential()
+	if !validCredentialValue(literal) {
+		return fmt.Errorf("credential must contain only visible ASCII characters without spaces")
+	}
+	if a.APIKeyHeader != "" && (!a.usesAPIKey() || !validAPIKeyHeader(a.APIKeyHeader)) {
+		return fmt.Errorf("api_key_header requires api_key or api_key_env and a non-reserved header name")
+	}
+	return nil
 }
 
 type agentConfig struct {
@@ -56,6 +90,8 @@ type agentConfig struct {
 	CardURL           string    `json:"card_url,omitempty"`
 	AllowHTTP         bool      `json:"allow_insecure_http,omitempty"`
 	TokenEnv          string    `json:"bearer_token_env,omitempty"`
+	BearerToken       string    `json:"bearer_token,omitempty"`
+	APIKey            string    `json:"api_key,omitempty"`
 	APIKeyEnv         string    `json:"api_key_env,omitempty"`
 	APIKeyHeader      string    `json:"api_key_header,omitempty"`
 	WaitForCompletion bool      `json:"wait_for_completion,omitempty"`
@@ -80,11 +116,8 @@ func (a agentConfig) displayDescription() string {
 	return strings.Join(strings.Fields(displayOutput(a.Description)), " ")
 }
 
-func (a agentConfig) credentialEnv() string {
-	if a.APIKeyEnv != "" {
-		return a.APIKeyEnv
-	}
-	return a.TokenEnv
+func (a agentConfig) taskAuth() cardAuth {
+	return cardAuth{TLS: a.TLS, TokenEnv: a.TokenEnv, APIKeyEnv: a.APIKeyEnv, BearerToken: a.BearerToken, APIKey: a.APIKey, APIKeyHeader: a.APIKeyHeader}
 }
 
 type Manager struct {
@@ -166,12 +199,11 @@ func (m *Manager) Reload(ctx context.Context) error {
 func (m *Manager) applyConfig(agents map[string]agentConfig) {
 	for _, agent := range agents {
 		if agent.CardAuth != nil {
-			_, env := agent.CardAuth.credential()
-			secrets.Register(os.Getenv(env))
+			_, env, literal := agent.CardAuth.credential()
+			secrets.Register(os.Getenv(env), literal)
 		}
-		if env := agent.credentialEnv(); env != "" {
-			secrets.Register(os.Getenv(env))
-		}
+		_, env, literal := agent.taskAuth().credential()
+		secrets.Register(os.Getenv(env), literal)
 	}
 	m.agents = agents
 }
@@ -228,7 +260,6 @@ func parseConfig(data []byte) (map[string]agentConfig, error) {
 			return nil, fmt.Errorf("%s.card_url: %w", name, err)
 		}
 		if auth := a.CardAuth; auth != nil {
-			_, env := auth.credential()
 			if auth.TLS != nil {
 				if err := auth.TLS.validate(); err != nil {
 					return nil, fmt.Errorf("%s.card_auth.tls: %w", name, err)
@@ -237,11 +268,11 @@ func parseConfig(data []byte) (map[string]agentConfig, error) {
 					return nil, fmt.Errorf("%s.card_auth.tls requires an HTTPS card_url", name)
 				}
 			}
-			if (env == "" && auth.TLS == nil) || (env != "" && !envPattern.MatchString(env)) || (auth.TokenEnv != "" && auth.APIKeyEnv != "") {
-				return nil, fmt.Errorf("%s.card_auth: provide exactly one credential environment variable", name)
+			if !auth.hasCredential() && auth.TLS == nil {
+				return nil, fmt.Errorf("%s.card_auth: provide a credential or TLS settings", name)
 			}
-			if auth.APIKeyHeader != "" && (auth.APIKeyEnv == "" || !validAPIKeyHeader(auth.APIKeyHeader)) {
-				return nil, fmt.Errorf("%s.card_auth: api_key_header requires api_key_env and a non-reserved header", name)
+			if err := auth.validateCredential(); err != nil {
+				return nil, fmt.Errorf("%s.card_auth: %w", name, err)
 			}
 		}
 		if a.TLS != nil {
@@ -249,14 +280,8 @@ func parseConfig(data []byte) (map[string]agentConfig, error) {
 				return nil, fmt.Errorf("%s.tls: %w", name, err)
 			}
 		}
-		if a.APIKeyEnv != "" && (a.TokenEnv != "" || !envPattern.MatchString(a.APIKeyEnv)) {
-			return nil, fmt.Errorf("%s: api_key_env requires a valid environment variable name and cannot be combined with bearer_token_env", name)
-		}
-		if a.APIKeyHeader != "" && (a.APIKeyEnv == "" || !validAPIKeyHeader(a.APIKeyHeader)) {
-			return nil, fmt.Errorf("%s: api_key_header requires api_key_env and a non-reserved credential header name", name)
-		}
-		if a.TokenEnv != "" && !envPattern.MatchString(a.TokenEnv) {
-			return nil, fmt.Errorf("%s: invalid bearer_token_env", name)
+		if err := a.taskAuth().validateCredential(); err != nil {
+			return nil, fmt.Errorf("%s: %w", name, err)
 		}
 	}
 	return config.Agents, nil

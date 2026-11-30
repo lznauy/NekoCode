@@ -180,35 +180,12 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 		}
 		return runID, api.NewError(api.ErrorBusy, "start_run", fmt.Sprintf("run %s is %s", runID, status))
 	}
-	workspaceTurn := r.services.Modes.Current != nil && r.services.Modes.Current() == mode.Standard && !protocol.IsSlashCommandInput(input.Text)
-	if workspaceTurn {
-		if r.background.HasWorkspaceWriter() {
-			r.mu.Unlock()
-			return "", api.NewError(api.ErrorBusy, "start_run", "shared workspace writer is active; use Plan/Super Agent or wait for it to finish")
-		}
-	}
 	r.nextRun++
 	runID := core.RunID(fmt.Sprintf("run_%d_%s", r.nextRun, uuid.NewString()))
 	if queued, ok := ctx.Value(coordination.QueuedRunKey{}).(core.RunID); ok {
 		runID = queued
 	}
 	r.mu.Unlock()
-	var workspaceLease *filelock.WorkspaceLease
-	if workspaceTurn {
-		var err error
-		workspaceLease, err = r.background.WorkspaceLease(ctx, sessionID, "")
-		if errors.Is(err, filelock.ErrWorkspaceBusy) {
-			return "", api.NewError(api.ErrorBusy, "start_run", err.Error())
-		}
-		if err != nil {
-			return "", err
-		}
-		defer func() {
-			if workspaceLease != nil {
-				workspaceLease.Close()
-			}
-		}()
-	}
 	// Automatic turns can retry an occupied writer only before publishing a
 	// run. Their executor inherits this reservation for the entire turn.
 	var reserved func()
@@ -218,7 +195,7 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 			operation = "continue_goal"
 		}
 		if writer, ok := r.runner.(submissionWriter); ok {
-			admitted, release, err := writer.BeginSubmission(workspaceLease.Context(ctx), input.Text)
+			admitted, release, err := writer.BeginSubmission(ctx, input.Text)
 			if errors.Is(err, protocol.ErrSessionWriteBusy) || errors.Is(err, filelock.ErrWorkspaceBusy) {
 				return "", api.NewError(api.ErrorBusy, operation, err.Error())
 			}
@@ -257,8 +234,8 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 		r.releaseRecordedRun(runID)
 		return "", err
 	}
-	// Allocate the first TUI session only after admission can commit. A busy
-	// workspace or a recording failure must leave the displayed draft retryable.
+	// Allocate the first TUI session only after admission can commit. A recording
+	// failure must leave the displayed draft retryable.
 	if input.Source.Kind == "tui" && sessionID == "" && r.services.Sessions.EnsureSessionIdentity != nil {
 		sessionID = r.services.Sessions.EnsureSessionIdentity()
 		r.bindRecordedRun(runID)
@@ -280,11 +257,11 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 	execution := &runExecution{
 		ctx: runCtx, cancel: cancel, lease: runcontrol.NewLease(),
 		settled: make(chan struct{}), cancelPublished: make(chan struct{}), done: make(chan struct{}),
-		workspaceLease: workspaceLease, releaseWriter: reserved,
+		releaseWriter: reserved,
 		finishSession: finishSession, admissionContext: executionCtx,
 		selectsSession: finishSession != nil || (protocol.IsSlashCommandInput(input.Text) && selectsSession(strings.Fields(input.Text))),
 	}
-	workspaceLease, reserved = nil, nil
+	reserved = nil
 	turn := foregroundTurn{id: runID, status: core.RunRunning, execution: execution}
 	r.turn = turn
 	r.mu.Unlock()

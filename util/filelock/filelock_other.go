@@ -26,3 +26,5 @@ func unlockFile(f *os.File) error { return errors.New("file locking is unsupport
 func workspaceKeys(string) (workspacePath, error) {
 	return workspacePath{}, errors.New("file locking is unsupported on this platform")
 }
+
+func workspaceName(path string) string { return path }

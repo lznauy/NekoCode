@@ -10,6 +10,7 @@ import (
 	"nekocode/bot/extension/tool/builtin/filesystem/testutil"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/toolutil"
+	"nekocode/bot/extension/tool/runtime/workspace"
 )
 
 func TestReadTool(t *testing.T) {
@@ -30,6 +31,30 @@ func TestReadTool(t *testing.T) {
 	}
 	if out.Render() == "" {
 		t.Error("empty output")
+	}
+}
+
+func TestMissingFileSuggestionsRequireDirectoryAccess(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "draft.txt")
+	if err := os.WriteFile(filepath.Join(dir, "draft.txt.bak"), nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager := workspace.New(t.TempDir(), []workspace.Root{{Path: path, Access: workspace.AccessReadOnly, FileOnly: true}})
+	for _, test := range []struct {
+		name    string
+		ctx     context.Context
+		suggest bool
+	}{
+		{"file only", workspace.WithManager(t.Context(), manager), false},
+		{"directory", testutil.Context(dir), true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := (&ReadTool{}).Execute(test.ctx, map[string]any{"path": path})
+			if err == nil || !strings.Contains(err.Error(), "File not found") || strings.Contains(err.Error(), "draft.txt.bak") != test.suggest {
+				t.Fatalf("unexpected missing-file hint: %v", err)
+			}
+		})
 	}
 }
 

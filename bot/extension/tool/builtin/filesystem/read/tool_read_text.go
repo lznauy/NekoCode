@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -71,13 +70,6 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 func readFileData(ctx context.Context, path string) ([]byte, error) {
 	data, err := utilfs.ReadRegularFile(ctx, path, maxReadFileBytes)
 	if err != nil {
-		if os.IsNotExist(err) {
-			msg := fmt.Sprintf("File not found: %s", filepath.Base(path))
-			if s := suggestSimilar(path); len(s) > 0 {
-				msg += "\nDid you mean one of these?\n  - " + strings.Join(s, "\n  - ")
-			}
-			return nil, fmt.Errorf("%s", msg)
-		}
 		return nil, fmt.Errorf("failed to read file: %w", err)
 	}
 	if isBinary(data) {

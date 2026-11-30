@@ -170,8 +170,10 @@ func TestReloadAndEndpointPolicy(t *testing.T) {
 	}
 	cardURL, _ := url.Parse("https://known.example/card")
 	card := wire.AgentCard{SupportedInterfaces: []*wire.AgentInterface{wire.NewAgentInterface("https://other.example/service", wire.TransportProtocolHTTPJSON)}}
-	if _, err := selectEndpoint(&card, cardURL, agentConfig{TokenEnv: "TOKEN"}); err == nil {
-		t.Fatal("cross-origin bearer accepted")
+	for _, cfg := range []agentConfig{{TokenEnv: "TOKEN"}, {BearerToken: "inline-token"}, {APIKey: "inline-key"}} {
+		if _, err := selectEndpoint(&card, cardURL, cfg); err == nil {
+			t.Fatal("cross-origin credential accepted")
+		}
 	}
 	card.SupportedInterfaces = append(card.SupportedInterfaces, wire.NewAgentInterface("https://known.example:443/service", wire.TransportProtocolHTTPJSON))
 	if _, err := selectEndpoint(&card, cardURL, agentConfig{TokenEnv: "TOKEN"}); err != nil {

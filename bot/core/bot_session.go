@@ -349,7 +349,7 @@ func (b *Bot) restoreWriterCheckpoints(ctx context.Context, id string) error {
 		return nil
 	}
 	if paths != nil {
-		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), append(paths, b.cwd))
+		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), paths)
 		if err != nil {
 			return err
 		}
@@ -513,7 +513,7 @@ func (b *Bot) rewindCheckpoint(ctx context.Context, turn string) (string, error)
 	}
 	id := b.sess.CurrentID()
 	result, err := b.checkpoints.RewindWithWriter(id, turn, func(paths []string) (func(), error) {
-		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), append(paths, b.cwd))
+		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), paths)
 		return release, err
 	})
 	if err != nil {

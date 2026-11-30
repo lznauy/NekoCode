@@ -27,7 +27,6 @@ import (
 	"nekocode/bot/worktree"
 	interactionmode "nekocode/mode"
 	"nekocode/protocol"
-	"nekocode/util/filelock"
 	"nekocode/util/fs"
 	"nekocode/util/modelbudget"
 )
@@ -180,16 +179,6 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		var isolated *catalog.Toolbox
 		var workInfo worktree.Info
 		if mode == "worktree" {
-			checkout, err := fs.WorktreeCheckoutPath(parentID, id)
-			if err != nil {
-				return nil, err
-			}
-			var release func()
-			ctx, release, err = filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(parentID), []string{checkout})
-			if err != nil {
-				return nil, err
-			}
-			defer release()
 			lease, err := acquireTaskWorktree(parentID, id, spec.ResumeID != "")
 			if err != nil {
 				return nil, err
@@ -201,9 +190,6 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 			}
 			workerWorkspace, err := worktreeWorkspace(workInfo.Cwd)
 			if err != nil {
-				return nil, err
-			}
-			if err := reserveWorktreeRoots(ctx, workerWorkspace); err != nil {
 				return nil, err
 			}
 			isolated = catalog.NewToolboxWithConfig(catalog.ToolboxConfig{

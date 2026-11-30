@@ -15,8 +15,6 @@ import (
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/filelock"
-	"nekocode/util/fs"
 )
 
 func TestBackgroundConfiguredLimitAndIndependentWorkspaces(t *testing.T) {
@@ -113,7 +111,7 @@ func TestBackgroundConfiguredLimitAndIndependentWorkspaces(t *testing.T) {
 	close(release)
 }
 
-func TestWorktreeApplyCannotBypassActiveBackgroundBarrier(t *testing.T) {
+func TestWorktreeReviewAndApplyDuringBackgroundWork(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	var commandCalls atomic.Int32
 	services.Commands.ExecuteCommand = func(context.Context, string, api.RunHost) (api.CommandResult, error) {
@@ -133,83 +131,22 @@ func TestWorktreeApplyCannotBypassActiveBackgroundBarrier(t *testing.T) {
 		t.Fatal(err)
 	}
 	testsupport.Await(t, started)
-	id, err := rt.StartRun(t.Context(), core.Input{Text: "/worktree apply completed-task"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := rt.WaitRun(t.Context(), id); err != nil {
-		t.Fatal(err)
-	}
-	view, ok := rt.LookupRun(id)
-	if !ok || view.Status != core.RunFailed || commandCalls.Load() != 0 {
-		t.Fatalf("apply bypassed background barrier: %+v calls=%d", view, commandCalls.Load())
-	}
-}
-
-func TestIsolatedTaskWaitsForItsCheckoutAndReleasesAfterCompletion(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	t.Setenv("USERPROFILE", t.TempDir())
-	checkout, err := fs.WorktreeCheckoutPath("session", "private")
-	if err != nil {
-		t.Fatal(err)
-	}
-	testIsolatedCheckoutAdmission(t, checkout, checkout)
-}
-func testIsolatedCheckoutAdmission(t *testing.T, submitted, checkout string) {
-	t.Helper()
-	services := testsupport.Services(t.TempDir())
-	state := services.Sessions.BackgroundStatePath("session")
-	window, err := filelock.WorkspaceWriter(state, filepath.Join(checkout, "module"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer window.Close()
-	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
-	started, finish := make(chan struct{}), make(chan struct{})
-	_, err = rt.background.Submit(t.Context(), protocol.BackgroundWork{
-		ID: "private", SessionID: "session", Workspace: submitted, Isolation: "worktree",
-		Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
-			if err := filelock.WithWorkspaceWriteGrant(ctx, checkout, func() error { return nil }); err != nil {
-				return protocol.BackgroundResult{}, err
+	for _, command := range []string{"/worktree", "/worktree list", "/worktree list --all", "/worktree diff completed-task", "/worktree apply completed-task"} {
+		t.Run(command, func(t *testing.T) {
+			before := commandCalls.Load()
+			id, err := rt.StartRun(t.Context(), core.Input{Text: command})
+			if err != nil {
+				t.Fatal(err)
 			}
-			close(started)
-			select {
-			case <-finish:
-				return protocol.BackgroundResult{Text: "ok"}, nil
-			case <-ctx.Done():
-				return protocol.BackgroundResult{}, ctx.Err()
+			if err := rt.WaitRun(t.Context(), id); err != nil {
+				t.Fatal(err)
 			}
-		},
-	})
-	if err != nil {
-		t.Fatal(err)
+			view, ok := rt.LookupRun(id)
+			if !ok || view.Status != core.RunDone || commandCalls.Load() != before+1 {
+				t.Fatalf("command blocked by unrelated background work: %+v calls=%d", view, commandCalls.Load()-before)
+			}
+		})
 	}
-	if err := rt.background.dispatch(); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-		t.Fatalf("competing checkout: %v", err)
-	}
-	queued := waitBackgroundStatus(t, rt, "private", "queued")
-	if queued.AttemptID != "" || queued.AttemptSeq != 0 || queued.QueueReason != "workspace_busy" {
-		t.Fatalf("busy checkout consumed attempt: %+v", queued)
-	}
-	window.Close()
-	testsupport.Await(t, started)
-	if l, err := filelock.WorkspaceWriter(state, checkout); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-		if l != nil {
-			l.Close()
-		}
-		t.Fatalf("running task did not reserve its checkout: %v", err)
-	}
-	close(finish)
-	done := waitBackgroundStatus(t, rt, "private", "completed")
-	if done.AttemptSeq != 1 {
-		t.Fatalf("unexpected attempts: %+v", done)
-	}
-	next, err := filelock.WorkspaceWriter(state, checkout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	next.Close()
 }
 
 func TestIdleCoordinatorSkipsRoleForAbsentAndSettledReceipts(t *testing.T) {

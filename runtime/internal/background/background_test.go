@@ -270,7 +270,7 @@ func TestBackgroundQueuedWaitCancelAndMutationBoundary(t *testing.T) {
 	}
 }
 
-func TestBackgroundSharedWritersSerializeAndReadTasksProceed(t *testing.T) {
+func TestBackgroundSharedWritersAndReadersRunConcurrently(t *testing.T) {
 	started := make(chan string, 8)
 	releases := map[string]chan struct{}{"write1": make(chan struct{}), "write2": make(chan struct{}), "read": make(chan struct{})}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "review", nil }), testsupport.Services(t.TempDir()))
@@ -291,33 +291,17 @@ func TestBackgroundSharedWritersSerializeAndReadTasksProceed(t *testing.T) {
 		}
 	}
 	seen := map[string]bool{}
-	for len(seen) < 2 {
+	for len(seen) < 3 {
 		select {
 		case id := <-started:
 			seen[id] = true
 		case <-time.After(5 * time.Second):
-			t.Fatal("independent read task was blocked")
+			t.Fatal("shared tasks did not overlap")
 		}
 	}
-	if !seen["read"] || (seen["write1"] && seen["write2"]) {
-		t.Fatalf("workspace writers overlapped: %v", seen)
+	for _, release := range releases {
+		close(release)
 	}
-	first := "write1"
-	second := "write2"
-	if seen["write2"] {
-		first, second = second, first
-	}
-	close(releases[first])
-	select {
-	case id := <-started:
-		if id != second {
-			t.Fatal(id)
-		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("queued writer did not start")
-	}
-	close(releases[second])
-	close(releases["read"])
 }
 
 func TestBackgroundCloseCancelsTaskWaitingForApproval(t *testing.T) {

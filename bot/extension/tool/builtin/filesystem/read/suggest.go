@@ -1,14 +1,20 @@
 package read
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"nekocode/bot/extension/tool/runtime/toolutil"
 )
 
-func suggestSimilar(path string) []string {
-	dir := filepath.Dir(path)
+func suggestSimilar(ctx context.Context, path string) []string {
+	dir, err := toolutil.ValidatePathReadableContext(ctx, filepath.Dir(path))
+	if err != nil {
+		return nil
+	}
 	base := strings.ToLower(filepath.Base(path))
 	entries, _ := os.ReadDir(dir)
 

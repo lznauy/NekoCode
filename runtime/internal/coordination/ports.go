@@ -12,7 +12,6 @@ import (
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/taskview"
-	"nekocode/util/filelock"
 	"nekocode/util/modelbudget"
 )
 
@@ -34,23 +33,21 @@ type TaskStorage struct {
 }
 
 type Host struct {
-	Storage             TaskStorage
-	SuperAgent          func() bool
-	WorkspaceRoot       func() string
-	WorkspaceWriteRoots func() []string
-	Gate                runcontrol.Gate
-	Approvals           *broker.ApprovalBroker
-	Questions           *broker.QuestionBroker
-	EnsureOpen          func() error
-	Idle                func() bool
-	Session             func() string
-	Role                func() protocol.TaskRoleScope
-	Scheduling          func() (int, bool)
-	Notify              func(string)
-	PublishStep         func(recordingID core.RunID, step protocol.StepEvent, sessionID string)
-	BeginRecording      func(core.RunID, string) func()
-	RunCoordinator      func(context.Context, context.Context, core.Input, func() error) (Outcome, error)
-	StopForeground      func(string) (core.RunID, func(), error)
+	Storage        TaskStorage
+	SuperAgent     func() bool
+	Gate           runcontrol.Gate
+	Approvals      *broker.ApprovalBroker
+	Questions      *broker.QuestionBroker
+	EnsureOpen     func() error
+	Idle           func() bool
+	Session        func() string
+	Role           func() protocol.TaskRoleScope
+	Scheduling     func() int
+	Notify         func(string)
+	PublishStep    func(recordingID core.RunID, step protocol.StepEvent, sessionID string)
+	BeginRecording func(core.RunID, string) func()
+	RunCoordinator func(context.Context, context.Context, core.Input, func() error) (Outcome, error)
+	StopForeground func(string) (core.RunID, func(), error)
 }
 
 // TaskControl contains only operations exposed to runtime consumers.
@@ -70,7 +67,8 @@ type TaskControl interface {
 type Tasks interface {
 	CancelBackgroundTask(context.Context, string, string) error
 	protocol.BackgroundResultReader
-	Busy() bool
+	Busy(...string) bool
+	GoalBusy(string) (bool, error)
 	SessionBusy(string) bool
 	Signal()
 	Close()
@@ -85,12 +83,10 @@ type Tasks interface {
 	RefreshTransferred(string) (bool, error)
 	ForgetBudgets(string)
 	Acquire(string) (func(), error)
-	HasWorkspaceWriter() bool
-	WorkspaceLease(context.Context, string, string) (*filelock.WorkspaceLease, error)
 	ReleaseIdleHandoffs(*modelbudget.Budget)
 	RecordingTarget(string) (core.RunID, string)
 	// ObserveAdmissions pins the session while the caller reads stored and live data.
-	ObserveAdmissions(string) (func(int, bool) map[string]taskview.Admission, func(), error)
+	ObserveAdmissions(string) (func(int) map[string]taskview.Admission, func(), error)
 }
 
 type QueuedRunKey struct{}

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -18,7 +19,6 @@ import (
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/sessionlease"
-	"nekocode/util/filelock"
 	"nekocode/util/modelbudget"
 	"path/filepath"
 	"strings"
@@ -27,8 +27,8 @@ import (
 const backgroundQueueLimit = 128
 
 type backgroundEntry struct {
-	roleScope            protocol.TaskRoleScope // captured with the executable work at admission
-	workspaceBusy        bool                   // physical workspace lock held by another writer at the last admission check
+	roleScope protocol.TaskRoleScope // captured with the executable work at admission
+
 	callBudget           *modelbudget.Budget
 	recording            bool
 	interactionID        core.RunID
@@ -112,16 +112,76 @@ func (b *Service) Signal() {
 	default:
 	}
 }
-func (b *Service) Busy() bool {
+
+// Busy reports work this runtime is executing or can dispatch. An omitted
+// session list covers every session; transferred inputs belong to their owner.
+func (b *Service) Busy(sessions ...string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.busyLocked(sessions...)
+}
+
+func (b *Service) busyLocked(sessions ...string) bool {
+	matches := func(id string) bool { return len(sessions) == 0 || slices.Contains(sessions, id) }
+	if b.coordinating && matches(b.coordinatorSession) {
+		return true
+	}
 	for _, in := range b.pending {
-		if !in.handedOff {
+		if !in.handedOff && matches(in.sessionID) {
 			return true
 		}
 	}
-	return b.slots.Active() > 0 || b.hasQueuedLocked() || b.coordinating
+	for _, e := range b.entries {
+		if matches(e.SessionID) && (e.cancel != nil || e.Status == "queued" || e.Status == "waiting_dependencies") {
+			return true
+		}
+	}
+	return false
 }
+
+// GoalBusy observes the worker's owning scheduler, including other windows.
+// A recovered, interrupted task no longer prevents goal continuation.
+func (b *Service) GoalBusy(sessionID string) (bool, error) {
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return false, fmt.Errorf("task service closed")
+	}
+	busy := b.busyLocked(sessionID)
+	if busy || sessionID == "" || b.hasLocalSessionLocked(sessionID) {
+		b.mu.Unlock()
+		return busy, nil
+	}
+	b.mu.Unlock()
+	path := b.path(sessionID)
+	if path == "" {
+		return false, nil
+	}
+	file, orphan, err := sessionlease.OpenSnapshot(path)
+	if err != nil || file == nil {
+		return false, err
+	}
+	defer file.Close()
+	if orphan {
+		return false, nil
+	}
+	state, err := backgroundstate.ReadSnapshot(file, sessionID)
+	if err != nil {
+		return false, err
+	}
+	for _, task := range state.Tasks {
+		if backgroundstate.Pending(task.Status) || task.Delivery == "claimed" {
+			return true, nil
+		}
+	}
+	for _, demand := range state.Demands {
+		if demand.Status == "queued" || demand.Status == "claimed" {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
 func (b *Service) SessionBusy(id string) bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -140,15 +200,6 @@ func (b *Service) SessionBusy(id string) bool {
 	}
 	return false
 }
-func (b *Service) hasQueuedLocked() bool {
-	for _, e := range b.entries {
-		if e.Status == "queued" || e.Status == "waiting_dependencies" {
-			return true
-		}
-	}
-	return false
-}
-
 func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (protocol.BackgroundReceipt, error) {
 	if err := ctx.Err(); err != nil {
 		return protocol.BackgroundReceipt{}, err
@@ -310,10 +361,7 @@ func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (pro
 
 func (b *Service) schedule() (bool, error) {
 	dispatchErr := b.dispatch()
-	waiting := dispatchErr == filelock.ErrWorkspaceBusy
-	if waiting {
-		dispatchErr = nil
-	}
+	waiting := false
 	coordinationErr := b.coordinate()
 	if errors.Is(coordinationErr, errObserveBackground) {
 		waiting = true
@@ -323,8 +371,7 @@ func (b *Service) schedule() (bool, error) {
 }
 
 func (e *backgroundEntry) candidate() scheduler.Candidate {
-	return scheduler.Candidate{Group: e.GroupID, Workspace: e.work.Workspace, Status: e.Status,
-		Isolation: e.Isolation, ReadOnly: e.work.ReadOnly, WorkspaceBusy: e.workspaceBusy}
+	return scheduler.Candidate{Group: e.GroupID, Status: e.Status}
 }
 
 func (b *Service) dispatch() (err error) {
@@ -336,53 +383,31 @@ func (b *Service) dispatch() (err error) {
 	}()
 	b.host.Gate.Lock()
 	defer b.host.Gate.Unlock()
-	limit, foregroundWriter := b.host.Scheduling()
+	limit := b.host.Scheduling()
 	b.lockMutation()
 	defer b.unlockMutation()
 	if b.closed {
 		return nil
 	}
 	defer func() {
-		if saveErr := b.saveQueueReasonsLocked(limit, foregroundWriter); saveErr != nil {
+		if saveErr := b.saveQueueReasonsLocked(limit); saveErr != nil {
 			err = errors.Join(err, saveErr)
 		}
 	}()
 	blocked, dependencyErr := b.resolveDependenciesLocked()
-	waitingForWorkspace := false
 	for b.slots.Active() < limit {
 		var next *backgroundEntry
-		var workspaceLease *filelock.WorkspaceLease
 		for id := range b.slots.Candidates(b.order, func(id string) scheduler.Candidate {
 			return b.entries[id].candidate()
-		}, foregroundWriter) {
+		}) {
 			e := b.entries[id]
 			if e.work.Run == nil {
 				continue
-			}
-			// Even a read-only isolated task may initialize its Git checkout.
-			if !e.work.ReadOnly || e.Isolation == "worktree" {
-				var err error
-				sessionID, workspace := e.SessionID, e.work.Workspace
-				b.mu.Unlock()
-				workspaceLease, err = b.WorkspaceLease(b.ctx, sessionID, workspace)
-				b.mu.Lock()
-				e.workspaceBusy = errors.Is(err, errWorkspaceBusy)
-				if e.workspaceBusy {
-					waitingForWorkspace = true
-					continue
-				}
-				if err != nil {
-					dependencyErr = errors.Join(dependencyErr, err)
-					continue
-				}
 			}
 			next = e
 			break
 		}
 		if next == nil {
-			if dependencyErr == nil && waitingForWorkspace {
-				return errWorkspaceBusy
-			}
 			return dependencyErr
 		}
 		e := next
@@ -391,9 +416,6 @@ func (b *Service) dispatch() (err error) {
 		admitted.AttemptSeq++
 		admitted.Status = "running"
 		if err := b.saveTaskLocked(e, admitted); err != nil {
-			if workspaceLease != nil {
-				workspaceLease.Close()
-			}
 			return errors.Join(dependencyErr, fmt.Errorf("persist background attempt admission: %w", err))
 		}
 		ctx, cancel := context.WithCancel(modelbudget.WithRole(modelbudget.WithBudget(b.ctx, e.callBudget), modelbudget.Work, e.ID))
@@ -403,13 +425,13 @@ func (b *Service) dispatch() (err error) {
 		b.wg.Add(1)
 		go func() {
 			defer b.wg.Done()
-			b.execute(ctx, e, workspaceLease)
+			b.execute(ctx, e)
 		}()
 	}
 	return dependencyErr
 }
 
-func (b *Service) execute(ctx context.Context, e *backgroundEntry, workspaceLease *filelock.WorkspaceLease) {
+func (b *Service) execute(ctx context.Context, e *backgroundEntry) {
 	// Receipt updates replace backgroundstate.Task under mu. Capture the execution
 	// identity once rather than reading even unchanged fields concurrently.
 	b.mu.Lock()
@@ -420,7 +442,7 @@ func (b *Service) execute(ctx context.Context, e *backgroundEntry, workspaceLeas
 	if release := b.host.BeginRecording(interactionID, sessionID); release != nil {
 		defer release()
 	}
-	ctx = protocol.WithCoordination(workspaceLease.Context(ctx), protocol.Coordination{GroupID: groupID})
+	ctx = protocol.WithCoordination(ctx, protocol.Coordination{GroupID: groupID})
 	ctx = protocol.WithExecutionIdentity(ctx, identity)
 	ctx = protocol.WithTaskRole(ctx, e.roleScope)
 	ctx = protocol.WithBackgroundResultReader(ctx, workerResultReader{service: b, session: sessionID, scope: e.roleScope})
@@ -485,10 +507,7 @@ func (b *Service) execute(ctx context.Context, e *backgroundEntry, workspaceLeas
 	e.cancel = nil
 	releaseBackgroundWork(e)
 	e.work.Run = nil
-	b.slots.Finish(e.candidate())
-	if workspaceLease != nil {
-		workspaceLease.Close()
-	}
+	b.slots.Finish()
 	attemptID, attemptSeq := e.AttemptID, e.AttemptSeq
 	summary := e.workerSummary
 	b.unlockMutation()
@@ -516,9 +535,8 @@ func (b *Service) BackgroundTasks(sessionID string) ([]backgroundstate.Task, err
 	}
 	defer doneReading()
 	var limit int
-	var foregroundWriter bool
 	if view == b {
-		limit, foregroundWriter = b.host.Scheduling()
+		limit = b.host.Scheduling()
 	}
 	view.mu.Lock()
 	defer view.mu.Unlock()
@@ -527,7 +545,7 @@ func (b *Service) BackgroundTasks(sessionID string) ([]backgroundstate.Task, err
 		if e := view.entries[id]; e.SessionID == sessionID {
 			task := e.Task
 			if view == b {
-				task.QueueReason = b.queueReasonLocked(e, limit, foregroundWriter)
+				task.QueueReason = b.queueReasonLocked(e, limit)
 			}
 			task.Prompt = protocol.SubagentTextPreview(task.Prompt, 1024)
 			task.PendingUpdates = append([]string(nil), task.PendingUpdates...)

@@ -6,11 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
+	"syscall"
 
+	"nekocode/util/filelock"
 	"nekocode/util/fs"
 )
 
@@ -70,8 +74,48 @@ func (m *Manager) recoveryPathsLocked(session string) ([]string, error) {
 				paths = append(paths, file.Path)
 			}
 		}
+		if journal.Phase == "prepared" || journal.Phase == "staged" {
+			for parent := range journal.CreatedParents {
+				paths = append(paths, parent)
+			}
+		}
+	}
+	for i, path := range paths {
+		paths[i], err = recoveryLockPath(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 	return paths, nil
+}
+
+// If another writer replaced a path component, the original leaf may no
+// longer have a resolvable lock name. Reserve the blocking file itself (or
+// the directory containing a dangling link) so it stays put during recovery.
+func recoveryLockPath(path string) (string, error) {
+	_, resolveErr := fs.CanonicalPath(path)
+	if resolveErr == nil {
+		return path, nil
+	}
+	for p := path; p != filepath.Dir(p); p = filepath.Dir(p) {
+		info, err := os.Lstat(p)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Stat(p)
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				return filepath.Dir(p), nil
+			}
+			if err == nil && p != path && !target.IsDir() {
+				return filepath.Dir(p), nil
+			}
+		} else if p != path && !info.IsDir() {
+			return p, nil
+		}
+		break
+	}
+	return "", resolveErr
 }
 
 // Recovery may restore different files than the requested rewind. Release its
@@ -108,9 +152,16 @@ func (m *Manager) appliedRewindFiles(stageDir string, journal rewindJournal) ([]
 			return nil, err
 		}
 		for _, item := range mf.Entries {
-			if _, ok := expected[item.Path]; !ok {
-				expected[item.Path] = item
+			if first, ok := expected[item.Path]; ok {
+				// The first snapshot supplies the rewound contents. The last
+				// edit identifies the directory where the rewind took place.
+				first.Parent = item.Parent
+				first.Ancestor = item.Ancestor
+				first.ParentObject = item.ParentObject
+				first.BeforeParentObject = item.BeforeParentObject
+				item = first
 			}
+			expected[item.Path] = item
 		}
 	}
 	var files []rewindRollback
@@ -118,6 +169,25 @@ func (m *Manager) appliedRewindFiles(stageDir string, journal rewindJournal) ([]
 		target, ok := expected[item.Path]
 		if !ok {
 			return nil, fmt.Errorf("checkpoint: no staged anchor for %s", item.Path)
+		}
+		lockedPath, err := recoveryLockPath(item.Path)
+		if err != nil {
+			return nil, err
+		}
+		if lockedPath != item.Path {
+			continue
+		}
+		dir := filepath.Dir(item.Path)
+		restoredObject := journal.CreatedParents[dir]
+		if restoredObject != "" {
+			target.Ancestor = journal.parentBase(dir)
+		}
+		same, err := target.sameParent(restoredObject)
+		if err != nil {
+			return nil, err
+		}
+		if !same {
+			continue
 		}
 		info, err := os.Lstat(item.Path)
 		if errors.Is(err, os.ErrNotExist) {
@@ -285,6 +355,27 @@ func (m *Manager) rollbackRewind(stageDir string, journal rewindJournal) error {
 			}
 		}
 	}
+	// A replaced directory or one populated by another session belongs to
+	// that writer. Remove only our original, still-empty directories.
+	for _, dir := range slices.Backward(slices.Sorted(maps.Keys(journal.CreatedParents))) {
+		// A crash releases our workspace lease. A replaced checkout may
+		// contain even the original staged directory after a move.
+		if base := journal.parentBase(dir); base.Object != "" {
+			object, err := filelock.ObjectID(base.Path)
+			if errors.Is(err, syscall.ENOTDIR) || errors.Is(err, syscall.ELOOP) {
+				continue // an ancestor was replaced while the process was down
+			}
+			if err != nil || object != base.Object {
+				rollbackErr = errors.Join(rollbackErr, err)
+				continue
+			}
+		}
+		object := journal.CreatedParents[dir]
+		if object != "" {
+			rollbackErr = errors.Join(rollbackErr, removeRestoreParent(dir, object))
+		}
+		rollbackErr = errors.Join(rollbackErr, removeRestoreParent(journal.parentTemp(dir), object))
+	}
 	for idx := len(journal.Turns) - 1; idx >= 0; idx-- {
 		turn := journal.Turns[idx]
 		staged := filepath.Join(stageDir, turn)
@@ -324,4 +415,37 @@ func (m *Manager) rollbackRewind(stageDir string, journal rewindJournal) error {
 		return fmt.Errorf("sync rewind staging cleanup: %w", err)
 	}
 	return nil
+}
+
+func (j rewindJournal) parentBase(dir string) directoryAnchor {
+	for base := filepath.Dir(dir); ; base = filepath.Dir(base) {
+		if _, created := j.CreatedParents[base]; !created {
+			return directoryAnchor{base, j.ParentBases[base]}
+		}
+	}
+}
+
+func removeRestoreParent(dir, expected string) error {
+	lockedPath, err := recoveryLockPath(dir)
+	if err != nil || lockedPath != dir {
+		return err
+	}
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) || err == nil && !info.IsDir() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if expected != "" {
+		object, err := filelock.ObjectID(dir)
+		if err != nil || object != expected {
+			return err
+		}
+	}
+	err = os.Remove(dir)
+	if errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ENOTEMPTY) || errors.Is(err, syscall.EEXIST) {
+		return nil
+	}
+	return err
 }

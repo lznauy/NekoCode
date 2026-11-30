@@ -99,11 +99,11 @@ func (r *Runtime) StartRunInSession(ctx context.Context, sessionID string, input
 	}
 	r.mu.Unlock()
 
-	if r.background.Busy() {
-		return "", "", api.NewError(api.ErrorBusy, "start_run_in_session", "background tasks are active")
+	previousSessionID := r.services.Sessions.CurrentSessionID()
+	if r.background.Busy(previousSessionID, sessionID) {
+		return "", "", api.NewError(api.ErrorBusy, "start_run_in_session", "background tasks are active in the current or requested session")
 	}
 
-	previousSessionID := r.services.Sessions.CurrentSessionID()
 	foregroundDraft, err := r.captureSessionDraft()
 	if err != nil {
 		return "", "", err
@@ -229,14 +229,7 @@ func (r *Runtime) DeleteInactiveSession(id string) error {
 		if current == id {
 			return api.NewError(api.ErrorConflict, "delete_inactive_session", "session is currently active")
 		}
-		err := r.services.Sessions.DeleteSession(id)
-		if err == nil || mutationCommitted(err) {
-			r.mu.Lock()
-			delete(r.sessionDrafts, id)
-			r.mu.Unlock()
-			r.background.ForgetBudgets(id)
-		}
-		return err
+		return r.deleteSessionLocked(id, "delete_inactive_session")
 	})
 	if err == nil || mutationCommitted(err) {
 		r.publishSessionChange(core.SessionPayload{ID: current, ChangedID: id, Reason: "delete"})

@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/url"
 	"slices"
 	"strings"
@@ -11,8 +12,8 @@ import (
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/permission"
 	"nekocode/bot/extension/tool/runtime/workspace"
-	"nekocode/logger"
 	"nekocode/protocol"
+	"nekocode/util/filelock"
 	textutil "nekocode/util/text"
 )
 
@@ -197,15 +198,32 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	if dec.policy != nil && !dec.policy.current(e) {
 		return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: errApprovalContextChanged.Error()}
 	}
+	if (tc.Name == "write" || tc.Name == "edit" || tc.Name == "read") && len(boundFileTarget) == 1 {
+		release, err := filelock.LockToolPath(ctx, boundFileTarget[0].canonical, tc.Name != "read")
+		if err != nil {
+			return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: err.Error()}
+		}
+		defer release()
+	}
 	if err := validateFileTargetBinding(boundFileTarget); err != nil {
 		return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: err.Error()}
 	}
 	captured, captureErr := e.captureMutationPaths(tc)
+	defer func() {
+		for _, path := range captured {
+			if err := e.state.Checkpoints.Finalize(path); err != nil {
+				failure := fmt.Errorf("checkpoint finalization for %s failed; inspect the file before retrying: %w", path, err)
+				if result.Error != "" {
+					result.Error += "\n"
+				}
+				result.Error += failure.Error()
+				invocationErr = errors.Join(invocationErr, failure)
+			}
+		}
+	}()
 	if captureErr != nil {
-		e.finalizeMutationPaths(captured)
 		return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: captureErr.Error()}
 	}
-	defer e.finalizeMutationPaths(captured)
 
 	stage = "dispatch"
 	if err := ctx.Err(); err != nil {
@@ -270,17 +288,6 @@ func (e *Executor) captureMutationPaths(tc core.ToolCallItem) ([]string, error) 
 		captured = append(captured, path)
 	}
 	return captured, nil
-}
-
-func (e *Executor) finalizeMutationPaths(paths []string) {
-	if e.state == nil || e.state.Checkpoints == nil {
-		return
-	}
-	for _, path := range paths {
-		if err := e.state.Checkpoints.Finalize(path); err != nil {
-			logger.Log("checkpoint finalize %s: %v", path, err)
-		}
-	}
 }
 
 // permissionDecision is the outcome of evaluating the engine for one call.

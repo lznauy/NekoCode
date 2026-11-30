@@ -2,10 +2,14 @@ package read
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/core"
+	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/toolutil"
 )
 
@@ -41,14 +45,33 @@ func (t *ReadTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
+	var output core.ToolOutput
+	var textFile bool
 	switch strings.ToLower(filepath.Ext(safePath)) {
 	case ".png", ".jpg", ".jpeg", ".gif", ".webp":
-		toolText, toolErr := t.readImage(ctx, safePath)
-		return core.ToolOutput{Text: toolText}, toolErr
+		output.Text, err = t.readImage(ctx, safePath)
 	case ".pdf":
-		toolText, toolErr := t.readPDF(safePath)
-		return core.ToolOutput{Text: toolText}, toolErr
+		output.Text, err = t.readPDF(safePath)
 	default:
-		return t.readTextCached(ctx, safePath, args)
+		textFile = true
+		output, err = t.readTextCached(ctx, safePath, args)
 	}
+	if err == nil && !textFile {
+		execution.FileReadsFromContext(ctx).RecordMetadata(safePath)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return output, err
+	}
+	message := fmt.Sprintf("File not found: %s", safePath)
+	if id := execution.FileReadsFromContext(ctx).RecordMissing(safePath, message); id != "" {
+		return core.ToolOutput{Text: message, ReadID: id}, nil
+	}
+	if !textFile {
+		return output, err
+	}
+	message = fmt.Sprintf("File not found: %s", filepath.Base(safePath))
+	if names := suggestSimilar(ctx, safePath); len(names) > 0 {
+		message += "\nDid you mean one of these?\n  - " + strings.Join(names, "\n  - ")
+	}
+	return core.ToolOutput{}, errors.New(message)
 }

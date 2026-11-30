@@ -50,7 +50,7 @@ func openWorkspaceAttributes(path string) (windows.Handle, error) {
 	return windows.CreateFile(p, windows.FILE_READ_ATTRIBUTES, windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil, windows.OPEN_EXISTING, windows.FILE_FLAG_BACKUP_SEMANTICS, 0)
 }
 
-func workspaceKeys(path string) (workspacePath, error) {
+func workspaceName(path string) string {
 	name := strings.ToLower(path)
 	for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
 		h, err := openWorkspaceAttributes(dir)
@@ -67,6 +67,11 @@ func workspaceKeys(path string) (workspacePath, error) {
 		}
 		break
 	}
+	return name
+}
+
+func workspaceKeys(path string) (workspacePath, error) {
+	name := workspaceName(path)
 	h, err := openWorkspaceAttributes(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return workspacePath{name: name}, nil

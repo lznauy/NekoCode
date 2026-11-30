@@ -155,3 +155,108 @@ func TestManagedWriteCreatesNewFile(t *testing.T) {
 		t.Fatalf("created file = %q, %v", data, err)
 	}
 }
+
+// A retried edit must use the most recent observation delivered to this actor,
+// even while earlier reads are still in its conversation.
+func TestRereadAfterAnotherActorDeletesFile(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "draft.txt")
+	state := execution.NewExecutionState()
+	ctx := execution.WithExecutionState(testutil.Context(root), state)
+	args := map[string]any{"path": path}
+	set := func(content string) {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	change := func() error {
+		_, err := (&write.WriteTool{}).Execute(ctx, map[string]any{"path": path, "content": "replacement"})
+		return err
+	}
+	set("initial")
+	first, err := (&read.ReadTool{}).Execute(ctx, args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	delivered := map[string]string{first.ReadID: first.Render()}
+	state.Reads.Observe(delivered)
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := change(); err == nil {
+		t.Fatal("recreated file using stale read")
+	}
+	missing, err := (&read.ReadTool{}).Execute(ctx, args)
+	if err != nil || missing.ReadID == "" {
+		t.Fatalf("reread did not report observed absence: %+v, %v", missing, err)
+	}
+	if err := change(); err == nil {
+		t.Fatal("undelivered reread authorized recreation")
+	}
+	delivered[missing.ReadID] = missing.Render()
+	state.Reads.Observe(delivered)
+	set("initial")
+	if err := change(); err == nil {
+		t.Fatal("replaced reappearing file using an older read")
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := change(); err != nil {
+		t.Fatalf("could not recreate after observing absence: %v", err)
+	}
+}
+
+func TestWriteChecksLatestDeliveredVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "file")
+	var reads execution.ReadEvidence
+	first := reads.Record(path, []byte("first"), "first")
+	second := reads.Record(path, []byte("second"), "second")
+	reads.Observe(map[string]string{first: "first", second: "second"})
+	if err := reads.Check(path, []byte("first")); err == nil {
+		t.Fatal("accepted an older version after a newer read was delivered")
+	}
+	if err := reads.Check(path, []byte("second")); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMediaReadRequiresConfirmationBeforeRecreation(t *testing.T) {
+	for name, data := range map[string]string{"notes.pdf": "%PDF-1.4", "image.gif": "GIF89a\x01\x00\x01\x00\x00\x00\x00"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			state := execution.NewExecutionState()
+			ctx := execution.WithExecutionState(testutil.Context(dir), state)
+			readMedia := func() string {
+				t.Helper()
+				out, err := (&read.ReadTool{}).Execute(ctx, map[string]any{"path": path})
+				if err != nil {
+					t.Fatal(err)
+				}
+				state.Reads.Observe(map[string]string{out.ReadID: out.Render()})
+				return out.ReadID
+			}
+			if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if id := readMedia(); id != "" {
+				t.Fatal("metadata granted a content receipt")
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			args := map[string]any{"path": path, "content": "replacement"}
+			if _, err := (&write.WriteTool{}).Execute(ctx, args); err == nil {
+				t.Fatal("recreated media without confirming absence")
+			}
+			if id := readMedia(); id == "" {
+				t.Fatal("missing media did not produce an absence receipt")
+			}
+			if _, err := (&write.WriteTool{}).Execute(ctx, args); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}

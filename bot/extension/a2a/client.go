@@ -172,15 +172,15 @@ func (m *Manager) discover(ctx context.Context, alias string, cfg agentConfig) (
 	}
 	clientForCard := discoveryClient
 	if auth := cfg.CardAuth; auth != nil {
-		header, env := auth.credential()
+		header, env, literal := auth.credential()
 		var token string
-		if env != "" {
-			token, err = readCredential(env)
+		if auth.hasCredential() {
+			token, err = readCredential(env, literal)
 			if err != nil {
 				return nil, err
 			}
 			value := token
-			if auth.TokenEnv != "" {
+			if !auth.usesAPIKey() {
 				value = "Bearer " + token
 			}
 			req.Header.Set(header, value)
@@ -229,7 +229,7 @@ func (m *Manager) effectiveCard(ctx context.Context, alias string, cfg agentConf
 	if !public.Capabilities.ExtendedAgentCard {
 		return public, "", nil
 	}
-	if cfg.credentialEnv() == "" && (cfg.TLS == nil || cfg.TLS.CertFile == "") {
+	if !cfg.taskAuth().hasCredential() && (cfg.TLS == nil || cfg.TLS.CertFile == "") {
 		return public, "Extended skills require a configured task credential.", nil
 	}
 	conn, err := m.connectCard(ctx, alias, cfg, *public, nil)
@@ -301,6 +301,7 @@ func (m *Manager) connectCard(ctx context.Context, alias string, cfg agentConfig
 	// Recheck after discovery and before each task request. Configuration may
 	// change while discovery, a status check, or user interaction is in flight.
 	credentialBinding := cfg.credentialBinding()
+	_, env, _ := cfg.taskAuth().credential()
 	check := func() error {
 		current, err := m.enabledAgent(alias)
 		if err != nil {
@@ -309,7 +310,7 @@ func (m *Manager) connectCard(ctx context.Context, alias string, cfg agentConfig
 		if current.CardURL != cfg.CardURL || current.AllowHTTP != cfg.AllowHTTP ||
 			current.WaitForCompletion != cfg.WaitForCompletion ||
 			current.credentialBinding() != credentialBinding ||
-			(cfg.credentialEnv() != "" && os.Getenv(cfg.credentialEnv()) != token) {
+			(env != "" && os.Getenv(env) != token) {
 			return fmt.Errorf("A2A agent %q connection settings changed", alias)
 		}
 		return nil
@@ -329,7 +330,7 @@ func (m *Manager) connectCard(ctx context.Context, alias string, cfg agentConfig
 		return nil, err
 	}
 	var auth a2aclient.ServiceParams
-	if cfg.APIKeyEnv != "" {
+	if cfg.taskAuth().usesAPIKey() {
 		auth = a2aclient.ServiceParams{header: {token}}
 	} else if token != "" {
 		auth = a2aclient.ServiceParams{"Authorization": {"Bearer " + token}}
@@ -390,7 +391,7 @@ func selectEndpoint(card *a2a.AgentCard, cardURL *url.URL, cfg agentConfig) (*a2
 			reason = fmt.Errorf("A2A endpoint would downgrade HTTPS")
 		case cfg.TLS != nil && u.Scheme != "https":
 			reason = fmt.Errorf("A2A task TLS requires a secure endpoint")
-		case (cfg.credentialEnv() != "" || (cfg.TLS != nil && cfg.TLS.CertFile != "")) && !sameOrigin(u, cardURL):
+		case (cfg.taskAuth().hasCredential() || (cfg.TLS != nil && cfg.TLS.CertFile != "")) && !sameOrigin(u, cardURL):
 			reason = fmt.Errorf("credentialed A2A endpoint must use the configured card origin")
 		case endpoint.Tenant != "" && !validIdentifier(endpoint.ProtocolBinding, endpoint.Tenant):
 			reason = fmt.Errorf("invalid A2A tenant")

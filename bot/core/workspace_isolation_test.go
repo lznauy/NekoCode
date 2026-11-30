@@ -1,14 +1,13 @@
 package core
 
 import (
-	"errors"
-	"nekocode/bot/extension/tool/runtime/permission"
-	"nekocode/bot/prompt"
-	"nekocode/util/filelock"
 	"os"
 	"path/filepath"
 	"slices"
 	"testing"
+
+	"nekocode/bot/extension/tool/runtime/permission"
+	"nekocode/bot/prompt"
 )
 
 func TestNewAtPinsIndependentProjectsWithoutChdir(t *testing.T) {
@@ -41,7 +40,7 @@ func TestNewAtPinsIndependentProjectsWithoutChdir(t *testing.T) {
 	}
 }
 
-func TestRestoredWorktreeRootsReserveOnlyItsOwnWritableTargets(t *testing.T) {
+func TestRestoredWorktreeRootsAuthorizeOnlyItsOwnWritableTargets(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	checkout, sibling, extra := t.TempDir(), t.TempDir(), t.TempDir()
 	if err := permission.NewStore(checkout).RememberWorkspaceRoot(permission.WorkspaceRoot{Path: extra, Access: "read-write"}); err != nil {
@@ -66,22 +65,5 @@ func TestRestoredWorktreeRootsReserveOnlyItsOwnWritableTargets(t *testing.T) {
 	if _, _, allowed, err := other.CheckWrite(path); err != nil || allowed {
 		t.Fatalf("sibling has unexpected authority: allowed=%t err=%v", allowed, err)
 	}
-	state := filepath.Join(t.TempDir(), "background.json")
-	turn, err := filelock.WorkspaceWriter(state, checkout)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer turn.Close()
-	competitor, err := filelock.WorkspaceWriter(state, extra)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer competitor.Close()
-	if err := reserveWorktreeRoots(turn.Context(t.Context()), worker); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-		t.Fatalf("restored root failed to respect competing writer: %v", err)
-	}
-	competitor.Close()
-	if err := reserveWorktreeRoots(turn.Context(t.Context()), worker); err != nil {
-		t.Fatalf("cannot reserve restored root: %v", err)
-	}
+
 }

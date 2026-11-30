@@ -80,7 +80,8 @@ type Manager struct {
 	next          map[string]int
 	activeSession string
 	active        manifest
-	inFlight      map[string]int
+	inFlight      map[string]captureState
+	intervening   map[string]repeatCapture
 	macKey        []byte
 	pending       map[string]map[string]pendingRewind
 }
@@ -108,6 +109,7 @@ func (m *Manager) ActivateForWrite(session string, turns []string, next int) err
 	m.activeSession = ""
 	m.active = manifest{}
 	m.inFlight = nil
+	m.intervening = nil
 	if !validID(session) {
 		return nil
 	}
@@ -158,6 +160,7 @@ func (m *Manager) ActivateView(session string, turns []string, next int) {
 	m.activeSession = ""
 	m.active = manifest{}
 	m.inFlight = nil
+	m.intervening = nil
 	m.turns[session] = cleanTurns(turns)
 	m.next[session] = max(next, highestTurn(m.turns[session]))
 }
@@ -210,7 +213,8 @@ func (m *Manager) beginMessage(session, userMessage string) (string, error) {
 	m.next[session] = number
 	m.activeSession = session
 	m.active = next
-	m.inFlight = make(map[string]int)
+	m.inFlight = make(map[string]captureState)
+	m.intervening = make(map[string]repeatCapture)
 	m.turns[session] = append(m.turns[session], turn)
 	return turn, nil
 }
@@ -239,6 +243,7 @@ func (m *Manager) finish(session string) error {
 	m.activeSession = ""
 	m.active = manifest{}
 	m.inFlight = nil
+	m.intervening = nil
 	turns := m.turns[session]
 	for len(turns) > MaxTurnsPerSession {
 		oldest := turns[0]
@@ -273,10 +278,24 @@ func (m *Manager) RotateMessage(userMessage string) error {
 		// it as the active safety net so later file tools cannot run untracked.
 		m.activeSession = session
 		m.active = previous
-		m.inFlight = make(map[string]int)
+		m.inFlight = make(map[string]captureState)
+		m.intervening = make(map[string]repeatCapture)
 		return errors.Join(finishErr, err)
 	}
 	return finishErr
+}
+
+type captureState struct {
+	count   int
+	parents []removedDirectory
+}
+
+// A repeat edit starting from another writer's bytes invalidates the previous
+// result on disk. Restore it only when the tool made no change.
+type repeatCapture struct {
+	observed     fileVersion
+	previous     fileVersion
+	parentObject string
 }
 
 // Capture records path's state once for the active turn. A capture failure is
@@ -291,14 +310,53 @@ func (m *Manager) Capture(path string) error {
 	if !filepath.IsAbs(path) {
 		return fmt.Errorf("checkpoint: path must be absolute: %s", path)
 	}
-	for _, entry := range m.active.Entries {
+	parent, err := fs.CanonicalPath(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	object, ancestor, err := parentIdentity(parent)
+	if err != nil {
+		return err
+	}
+	pending := m.inFlight[path]
+	if pending.count == 0 && object != "" {
+		pending.parents, err = snapshotParentDirectories(parent)
+		if err != nil {
+			return err
+		}
+	}
+	pending.count++
+	for i := range m.active.Entries {
+		entry := &m.active.Entries[i]
 		if entry.Path == path {
-			m.inFlight[path]++
+			if entry.Parent != parent {
+				return fmt.Errorf("checkpoint: parent directory changed for %s", path)
+			}
+			if pending.count == 1 {
+				if entry.After == nil {
+					return fmt.Errorf("checkpoint: previous edit of %s was not finalized; finish this turn before editing again", path)
+				}
+				version, err := currentVersion(path)
+				if err != nil {
+					return err
+				}
+				delete(m.intervening, path)
+				if version != *entry.After || entry.ParentObject != object || entry.Ancestor != ancestor {
+					previous := entry.After
+					entry.After = nil
+					if err := m.writeManifest(m.activeDir(), m.active); err != nil {
+						entry.After = previous
+						return err
+					}
+					m.intervening[path] = repeatCapture{observed: version, previous: *previous, parentObject: object}
+				}
+			}
+			m.inFlight[path] = pending
 			return nil
 		}
 	}
 
-	entry := entry{Path: path, Before: "absent"}
+	entry := entry{Path: path, Parent: parent, BeforeParentObject: object, BeforeAncestor: ancestor, Before: "absent"}
 	info, err := os.Lstat(path)
 	switch {
 	case errors.Is(err, os.ErrNotExist):
@@ -333,7 +391,7 @@ func (m *Manager) Capture(path string) error {
 		}
 		return fmt.Errorf("checkpoint: update manifest: %w", err)
 	}
-	m.inFlight[path]++
+	m.inFlight[path] = pending
 	return nil
 }
 
@@ -345,8 +403,10 @@ func (m *Manager) Finalize(path string) error {
 		return nil
 	}
 	path = filepath.Clean(path)
-	if count := m.inFlight[path]; count > 1 {
-		m.inFlight[path] = count - 1
+	pending := m.inFlight[path]
+	if pending.count > 1 {
+		pending.count--
+		m.inFlight[path] = pending
 		return nil
 	} else {
 		delete(m.inFlight, path)
@@ -356,31 +416,85 @@ func (m *Manager) Finalize(path string) error {
 		if entry.Path != path {
 			continue
 		}
-		changed, kind, err := m.changed(*entry)
+		parent, err := fs.CanonicalPath(filepath.Dir(path))
 		if err != nil {
 			return err
 		}
-		if changed && entry.Change == kind {
+		if parent != entry.Parent {
+			return fmt.Errorf("checkpoint: parent directory changed for %s", path)
+		}
+		object, ancestor, err := parentIdentity(parent)
+		if err != nil {
+			return err
+		}
+		external, interleaved := m.intervening[path]
+		startObject := entry.BeforeParentObject
+		if interleaved {
+			startObject = external.parentObject
+		} else if entry.After != nil {
+			startObject = entry.ParentObject
+		}
+		// Creating or removing a last file can create or remove its parent.
+		// Replacing one existing directory with another is a separate edit.
+		if startObject != "" && object != "" && startObject != object {
+			return fmt.Errorf("checkpoint: parent directory changed for %s", path)
+		}
+		changed, kind, version, err := m.changed(*entry)
+		if err != nil {
+			return err
+		}
+		if interleaved && external.observed == version {
+			// A stale edit was refused. Never claim the other writer's version.
+			entry.After = &external.previous
+			if err := m.writeManifest(m.activeDir(), m.active); err != nil {
+				entry.After = nil
+				return err
+			}
+			delete(m.intervening, path)
 			return nil
 		}
-		if !changed {
+		if changed && entry.Change == kind && entry.After != nil && *entry.After == version && entry.ParentObject == object && entry.Ancestor == ancestor && !interleaved {
+			return nil
+		}
+		if !changed && !interleaved && !entry.Interleaved {
 			next := m.active
 			next.Entries = append(m.active.Entries[:i:i], m.active.Entries[i+1:]...)
 			if err := m.writeManifest(m.activeDir(), next); err != nil {
 				return err
 			}
 			m.active.Entries = next.Entries
+			delete(m.intervening, path)
 			if entry.Snapshot != "" {
 				_ = os.Remove(filepath.Join(m.activeDir(), entry.Snapshot))
 			}
 			return nil
 		}
-		previous := entry.Change
-		entry.Change = kind
+		removed := entry.RemovedParents
+		if startObject != "" && object == "" {
+			// Bind the removed chain to the same surviving ancestor observed
+			// before the mutation, including its original access modes.
+			idx := slices.IndexFunc(pending.parents, func(dir removedDirectory) bool { return dir.directoryAnchor == ancestor })
+			if idx < 1 {
+				return fmt.Errorf("checkpoint: surviving ancestor changed for %s", path)
+			}
+			removed = pending.parents[:idx]
+		} else if object != "" {
+			removed = nil
+		}
+		previous := *entry
+		entry.RemovedParents = removed
+		entry.After = &version
+		entry.ParentObject = object
+		entry.Ancestor = ancestor
+		entry.Interleaved = interleaved || entry.Interleaved
+		if kind != "" {
+			entry.Change = kind
+		}
 		if err := m.writeManifest(m.activeDir(), m.active); err != nil {
-			entry.Change = previous
+			*entry = previous
 			return err
 		}
+		delete(m.intervening, path)
 		return nil
 	}
 	return nil
@@ -494,6 +608,7 @@ func (m *Manager) Delete(session string) error {
 		m.activeSession = ""
 		m.active = manifest{}
 		m.inFlight = nil
+		m.intervening = nil
 	}
 	return os.RemoveAll(filepath.Join(m.root, session))
 }

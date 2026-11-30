@@ -4,14 +4,15 @@ import (
 	"context"
 	"fmt"
 	"hash/fnv"
+	"math"
 	nethttp "net/http"
-	"os"
 	"strings"
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
 	"nekocode/bot/extension/tool/runtime/workspace"
+	"nekocode/util/fs"
 	utilhttp "nekocode/util/http"
 )
 
@@ -88,7 +89,9 @@ func ReadSafeFileContext(ctx context.Context, path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	return os.ReadFile(safePath)
+	// Mutation planning requires the full existing file. Leave room for
+	// ReadRegularFile's extra byte used to detect growth past the limit.
+	return fs.ReadRegularFile(ctx, safePath, math.MaxInt64-1)
 }
 
 func NewToolHTTPClient(timeout time.Duration) *nethttp.Client {

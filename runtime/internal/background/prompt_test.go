@@ -16,12 +16,15 @@ import (
 func TestQueuedBackgroundPromptIsVisibleAndDurable(t *testing.T) {
 	root := t.TempDir()
 	services := testsupport.Services(root)
+
 	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) { return nil, nil }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
 	prompt := "Inspect these files:\n" + strings.Repeat("details and constraints\n", 100) + "PROMPT_END"
 	b := rt.background
 	b.mu.Lock()
-	b.slots.Start(scheduler.Candidate{Workspace: "occupied"})
+	for range rt.background.host.Scheduling() {
+		b.slots.Start(scheduler.Candidate{})
+	}
 	b.mu.Unlock()
 	_, err := b.Submit(t.Context(), protocol.BackgroundWork{ID: "queued-task", SessionID: "session", Workspace: "occupied", Profile: "executor", Prompt: prompt, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		t.Error("queued task executed before slot available")
@@ -57,13 +60,16 @@ func TestQueuedBackgroundPromptIsVisibleAndDurable(t *testing.T) {
 
 func TestQueuedResumeUsesNewPromptRatherThanPreviousAttempt(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
+
 	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) {
 		return []api.SubagentSummary{{ID: "task", Recorded: true, Status: "completed", Prompt: "old instruction", LatestAttempt: &api.SubagentAttemptSummary{ID: "old-attempt", Seq: 1, Status: "completed", Prompt: "old instruction"}}}, nil
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
 	defer rt.Close()
 	rt.background.mu.Lock()
-	rt.background.slots.Start(scheduler.Candidate{Workspace: "occupied"})
+	for range rt.background.host.Scheduling() {
+		rt.background.slots.Start(scheduler.Candidate{})
+	}
 	rt.background.mu.Unlock()
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", Workspace: "occupied", Prompt: "new queued instruction", Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: ""}, nil

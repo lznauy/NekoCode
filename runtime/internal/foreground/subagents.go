@@ -51,8 +51,7 @@ func (r *Runtime) sessionSubagents(filter api.SubagentFilter) (api.SubagentPage,
 	if err != nil {
 		return api.SubagentPage{}, err
 	}
-	limit, foregroundWriter := r.backgroundScheduling()
-	current := admissions(limit, foregroundWriter)
+	current := admissions(r.backgroundScheduling())
 	live := r.runs.Subagents(filter.SessionID, func(id string) bool {
 		entry, ok := current[id]
 		return ok && entry.AttemptID == ""

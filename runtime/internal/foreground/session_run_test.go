@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -81,6 +82,29 @@ func TestSessionRunDoesNotSwitchSessionDuringBackgroundWork(t *testing.T) {
 	}
 	if runner.current != "main_session" {
 		t.Fatalf("current=%q", runner.current)
+	}
+}
+
+func TestScopedRunIgnoresWorkersOutsideBothSessions(t *testing.T) {
+	runner := &sessionCommandRunner{}
+	services := sessionRunnerServices(runner)
+	var selected atomic.Value
+	selected.Store("main")
+	services.Sessions.CurrentSessionID = func() string { return selected.Load().(string) }
+	services.Sessions.ResumeSession = func(id string) error { selected.Store(id); return nil }
+	rt := New(runner, services)
+	defer rt.Close()
+	holdForeignWorker(t, rt)
+	if _, _, err := rt.StartRunInSession(t.Context(), "other", core.Input{Text: "worker session"}); err == nil {
+		t.Fatal("selected a session with active work")
+	}
+	id, _, err := rt.StartRunInSession(t.Context(), "remote", core.Input{Text: "independent session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForRun(t, rt, id)
+	if got := selected.Load(); got != "main" {
+		t.Fatalf("restored %v", got)
 	}
 }
 

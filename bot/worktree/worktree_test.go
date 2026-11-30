@@ -90,13 +90,67 @@ func TestApplyReservesTargetsOutsideOriginalSubdirectory(t *testing.T) {
 		t.Fatalf("busy apply changed source: %q, %v", data, err)
 	}
 	competing.Close()
-	unrelated, err := filelock.WorkspaceWriter(state, filepath.Join(root, "docs"))
+	unrelated, err := filelock.WorkspaceWriter(state, filepath.Join(root, "library", "different-file"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer unrelated.Close()
 	if changed, err := task.Apply(ctx, cp); err != nil || !changed || cp.begin != 1 {
 		t.Fatalf("apply after release: changed=%v checkpoint=%d err=%v", changed, cp.begin, err)
+	}
+}
+
+func TestRemoveHonorsActiveFileTool(t *testing.T) {
+	root := fixture(t)
+	ctx := t.Context()
+	task := openTask(t, ctx, root, "remove-busy")
+	path := filepath.Join(task.Info.Path, "same.txt")
+	release, err := filelock.LockToolPath(ctx, path, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	if err := task.Remove(ctx, true); !errors.Is(err, filelock.ErrWorkspaceBusy) {
+		t.Fatalf("remove during active file write: %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
+	}
+	release()
+	if err := task.Remove(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestWorktreePatchWaitsForCompletedSourceWrite(t *testing.T) {
+	root := fixture(t)
+	ctx := t.Context()
+	task := openTask(t, ctx, root, "integration")
+	source := filepath.Join(task.Info.Path, "same.txt")
+	release, err := filelock.LockToolPath(ctx, source, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	put(t, source, "partial")
+	if patch, err := task.Diff(ctx); !errors.Is(err, filelock.ErrWorkspaceBusy) || len(patch) != 0 {
+		t.Errorf("diff during checkout write: %q, %v", patch, err)
+	}
+	cp := new(recordingApplyCheckpoint)
+	if changed, err := task.Apply(ctx, cp); !errors.Is(err, filelock.ErrWorkspaceBusy) || changed || cp.begin != 0 {
+		t.Errorf("apply during checkout write: changed=%v begun=%d err=%v", changed, cp.begin, err)
+	}
+	target := filepath.Join(root, "same.txt")
+	if data, err := os.ReadFile(target); err != nil || string(data) != "base\n" {
+		t.Fatalf("parent received incomplete edit: %q, %v", data, err)
+	}
+	put(t, source, "completed\n")
+	release()
+	if changed, err := task.Apply(ctx, cp); err != nil || !changed {
+		t.Fatalf("apply after release: changed=%v err=%v", changed, err)
+	}
+	if data, err := os.ReadFile(target); err != nil || string(data) != "completed\n" {
+		t.Fatalf("parent after completed write: %q, %v", data, err)
 	}
 }
 

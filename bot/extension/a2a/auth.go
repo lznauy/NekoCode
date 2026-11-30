@@ -18,7 +18,8 @@ import (
 var credentialHeaderName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]*$`)
 
 // Bind a saved reference to its configured discovery and task credentials.
-// Keys and certificates may rotate in place. Their contents never enter the binding.
+// Environment-backed credentials and certificate files may rotate in place.
+// For inline credentials a value change also changes the saved digest.
 func (cfg agentConfig) credentialBinding() string {
 	normalize := func(auth cardAuth) cardAuth {
 		auth.APIKeyHeader = strings.ToLower(auth.APIKeyHeader)
@@ -33,11 +34,11 @@ func (cfg agentConfig) credentialBinding() string {
 		}
 		return auth
 	}
-	task := cardAuth{TokenEnv: cfg.TokenEnv, APIKeyEnv: cfg.APIKeyEnv, APIKeyHeader: cfg.APIKeyHeader, TLS: cfg.TLS}
+	task := cfg.taskAuth()
 	var discovery cardAuth
 	if cfg.CardAuth != nil {
 		discovery = *cfg.CardAuth
-		if discovery.APIKeyEnv != "" && discovery.APIKeyHeader == "" {
+		if discovery.usesAPIKey() && discovery.APIKeyHeader == "" {
 			discovery.APIKeyHeader = "X-API-Key"
 		}
 	}
@@ -132,9 +133,10 @@ func credential(card *a2a.AgentCard, cfg agentConfig) (token, header string, err
 		}
 	}
 
-	env := cfg.credentialEnv()
+	auth := cfg.taskAuth()
+	_, env, literal := auth.credential()
 	switch {
-	case cfg.APIKeyEnv != "":
+	case auth.usesAPIKey():
 		switch {
 		case slices.Contains(keyHeaders, "X-Api-Key"):
 			header = "X-Api-Key" // Prefer the original default when the peer offers several keys.
@@ -145,7 +147,7 @@ func credential(card *a2a.AgentCard, cfg agentConfig) (token, header string, err
 		default:
 			return "", "", fmt.Errorf("agent advertises several API key headers; select one with api_key_header")
 		}
-	case cfg.TokenEnv != "":
+	case cfg.TokenEnv != "" || cfg.BearerToken != "":
 		if named && !bearer {
 			return "", "", fmt.Errorf("agent does not advertise a compatible bearer authentication alternative")
 		}
@@ -153,24 +155,30 @@ func credential(card *a2a.AgentCard, cfg agentConfig) (token, header string, err
 	case !named || noHeader:
 		return "", "", nil
 	case bearer:
-		return "", "", fmt.Errorf("agent requires bearer_token_env")
+		return "", "", fmt.Errorf("agent requires bearer_token or bearer_token_env")
 	case len(keyHeaders) > 0:
-		return "", "", fmt.Errorf("agent requires api_key_env")
+		return "", "", fmt.Errorf("agent requires api_key or api_key_env")
 	case needsCertificate:
 		return "", "", fmt.Errorf("agent requires a client certificate: configure tls.cert_file and tls.key_file")
 	default:
 		return "", "", fmt.Errorf("agent requires an unsupported authentication scheme or a custom API key header")
 	}
-	token, err = readCredential(env)
+	token, err = readCredential(env, literal)
 	return token, header, err
 }
 
-func readCredential(env string) (string, error) {
-	token := os.Getenv(env)
+func validCredentialValue(token string) bool {
+	return !strings.ContainsFunc(token, func(r rune) bool { return r < '!' || r > '~' })
+}
+
+func readCredential(env, token string) (string, error) {
+	if env != "" {
+		token = os.Getenv(env)
+	}
 	if token == "" {
 		return "", fmt.Errorf("missing credential environment variable %s", env)
 	}
-	if strings.ContainsFunc(token, func(r rune) bool { return r < '!' || r > '~' }) {
+	if !validCredentialValue(token) {
 		return "", fmt.Errorf("invalid credential in %s", env)
 	}
 	secrets.Register(token)

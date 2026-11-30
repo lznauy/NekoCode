@@ -1072,7 +1072,7 @@ func TestCloseSettlesRunWhileScopedMenuWaitsForIt(t *testing.T) {
 	}
 }
 
-func TestFirstTUIDraftCanRetryAfterWorkspaceContention(t *testing.T) {
+func TestFirstTUIDraftStartsDuringWorkspaceContention(t *testing.T) {
 	root, project := t.TempDir(), t.TempDir()
 	services := testsupport.Services(root)
 	services.Tools.WorkspaceRoot = func() string { return project }
@@ -1100,13 +1100,9 @@ func TestFirstTUIDraftCanRetryAfterWorkspaceContention(t *testing.T) {
 	defer otherWindow.Close()
 	input := core.Input{Text: "draft", Source: core.SourceRef{Kind: "tui"}}
 	displayed := rt.CurrentSessionID()
-	if _, err := rt.StartRunIfCurrent(t.Context(), displayed, input); err == nil {
-		t.Fatal("missing contention")
-	}
-	otherWindow.Close()
 	id, err := rt.StartRunIfCurrent(t.Context(), displayed, input)
 	if err != nil {
-		t.Fatalf("retry after workspace release: displayed=%q current=%q error=%v", displayed, rt.CurrentSessionID(), err)
+		t.Fatalf("start during workspace contention: displayed=%q current=%q error=%v", displayed, rt.CurrentSessionID(), err)
 	}
 	if _, err := os.Stat(filepath.Join(recordings, "allocated", "runs", string(id))); err != nil {
 		t.Fatalf("first run is not recorded under its session while active: %v", err)

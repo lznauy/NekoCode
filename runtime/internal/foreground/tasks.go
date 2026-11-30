@@ -22,19 +22,15 @@ func (r *Runtime) currentTaskRole() protocol.TaskRoleScope {
 
 // Read application configuration before taking the background lock: config
 // callbacks may take application locks also used by task admission.
-func (r *Runtime) backgroundScheduling() (limit int, foregroundWriter bool) {
+func (r *Runtime) backgroundScheduling() int {
 	const defaultConcurrency = 8
-	limit = defaultConcurrency
+	limit := defaultConcurrency
 	if view := r.services.Config.ConfigView; view != nil {
 		if configured := view().MaxConcurrentSubagents; configured > 0 {
 			limit = configured
 		}
 	}
-	r.mu.Lock()
-	busy := r.turn.status != core.RunIdle
-	r.mu.Unlock()
-	foregroundWriter = busy && r.services.Modes.Current != nil && r.services.Modes.Current() == mode.Standard
-	return
+	return limit
 }
 
 type coordinatorRoleChangeKey struct{}
@@ -111,16 +107,14 @@ func (r *Runtime) taskHost() coordination.Host {
 			Usage:     sessions.SubagentUsage,
 			Delete:    sessions.DeleteSubagent,
 		},
-		SuperAgent:          r.superAgent,
-		WorkspaceRoot:       r.services.Tools.WorkspaceRoot,
-		WorkspaceWriteRoots: r.services.Tools.WorkspaceWriteRoots,
-		Gate:                r.mutationMu,
-		Approvals:           r.approvals,
-		Questions:           r.questions,
-		Session:             r.CurrentSessionID,
-		Role:                r.currentTaskRole,
-		Notify:              r.Notify,
-		EnsureOpen:          r.ensureOpen,
+		SuperAgent: r.superAgent,
+		Gate:       r.mutationMu,
+		Approvals:  r.approvals,
+		Questions:  r.questions,
+		Session:    r.CurrentSessionID,
+		Role:       r.currentTaskRole,
+		Notify:     r.Notify,
+		EnsureOpen: r.ensureOpen,
 		Idle: func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()

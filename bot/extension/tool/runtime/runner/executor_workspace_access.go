@@ -10,7 +10,6 @@ import (
 	"nekocode/bot/extension/tool/runtime/toolutil"
 	"nekocode/bot/extension/tool/runtime/workspace"
 	"nekocode/protocol"
-	"nekocode/util/filelock"
 )
 
 func (e *Executor) ensureWorkspaceAccess(ctx context.Context, tc core.ToolCallItem, confirmFn protocol.ConfirmFunc) (core.ToolCallItem, string, bool) {
@@ -94,7 +93,7 @@ func (e *Executor) ensureFilePathAccess(ctx context.Context, toolName, callID, p
 	}
 	if policy.store != nil && e.workspace.BindingPending(rootApproval) {
 		var restored bool
-		err := e.withWorkspaceApproval(ctx, policy, rootApproval, func() error {
+		err := e.withWorkspaceApproval(policy, func() error {
 			var err error
 			restored, err = e.workspace.RetryRootBinding(rootApproval, func(root workspace.Root) (bool, error) {
 				return policy.store.HasWorkspaceRoot(root.Path, string(root.Access), root.FileOnly)
@@ -109,7 +108,7 @@ func (e *Executor) ensureFilePathAccess(ctx context.Context, toolName, callID, p
 		}
 	}
 	if e.FullAccess() {
-		if err := e.commitWorkspaceApproval(ctx, policy, rootApproval, false); err != nil {
+		if err := e.commitWorkspaceApproval(policy, rootApproval, false); err != nil {
 			return "", err.Error(), false
 		}
 		return safePath, "", true
@@ -150,13 +149,13 @@ func (e *Executor) ensureFilePathAccess(ctx context.Context, toolName, callID, p
 	if !reply.Allowed {
 		return "", "workspace access denied by user; do not retry the same request — ask the user how to proceed", false
 	}
-	if err := e.commitWorkspaceApproval(ctx, policy, rootApproval, reply.Remember); err != nil {
+	if err := e.commitWorkspaceApproval(policy, rootApproval, reply.Remember); err != nil {
 		return "", err.Error(), false
 	}
 	return safePath, "", true
 }
 
-func (e *Executor) commitWorkspaceApproval(ctx context.Context, policy permissionSnapshot, approval workspace.RootApproval, remember bool) error {
+func (e *Executor) commitWorkspaceApproval(policy permissionSnapshot, approval workspace.RootApproval, remember bool) error {
 	var persist func(workspace.Root) error
 	if remember && policy.store == nil {
 		return fmt.Errorf("cannot save workspace approval: project permission store is unavailable")
@@ -169,20 +168,17 @@ func (e *Executor) commitWorkspaceApproval(ctx context.Context, policy permissio
 			return nil
 		}
 	}
-	return e.withWorkspaceApproval(ctx, policy, approval, func() error {
+	return e.withWorkspaceApproval(policy, func() error {
 		_, err := e.workspace.CommitRootApproval(approval, persist)
 		return err
 	})
 }
 
-func (e *Executor) withWorkspaceApproval(ctx context.Context, policy permissionSnapshot, approval workspace.RootApproval, commit func() error) error {
+func (e *Executor) withWorkspaceApproval(policy permissionSnapshot, commit func() error) error {
 	e.fnMu.Lock()
 	defer e.fnMu.Unlock()
 	if !policy.currentLocked(e) {
 		return errApprovalContextChanged
-	}
-	if approval.Root().Access == workspace.AccessReadWrite {
-		return filelock.WithWorkspaceWriteGrant(ctx, approval.Root().Path, commit)
 	}
 	return commit()
 }

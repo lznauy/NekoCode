@@ -114,7 +114,7 @@ func TestBusyReaderDefersRewindRecoveryUntilItCanWrite(t *testing.T) {
 	}
 }
 
-func TestResumeDefersCheckpointRecoveryUntilWorkspaceIsAvailable(t *testing.T) {
+func TestEmptyRecoveryJournalNeedsNoWorkspaceReservation(t *testing.T) {
 	for _, late := range []bool{false, true} {
 		name := "pending-at-open"
 		if late {
@@ -150,21 +150,7 @@ func TestResumeDefersCheckpointRecoveryUntilWorkspaceIsAvailable(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if _, err = os.Stat(stage); err != nil {
-				t.Fatalf("session browse ran recovery: %v", err)
-			}
-			if _, release, err := b.BeginSubmission(t.Context(), "new input"); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-				if release != nil {
-					release()
-				}
-				t.Fatalf("writing during recovery: %v", err)
-			}
-			if _, err := b.Run(t.Context(), "new checkpoint", nil, nil); !errors.Is(err, filelock.ErrWorkspaceBusy) {
-				t.Fatalf("foreground run began a checkpoint while recovery was blocked: %v", err)
-			}
-			// A turn that owns the workspace must be able to finish the deferred
-			// recovery without trying to lock itself out.
-			_, release, err := b.BeginSubmission(lease.Context(t.Context()), "new input")
+			_, release, err := b.BeginSubmission(t.Context(), "new input")
 			if err != nil {
 				t.Fatal(err)
 			}
