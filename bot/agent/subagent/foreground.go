@@ -97,7 +97,7 @@ func isProcessWait(name string, args map[string]any) bool {
 
 // Allow the model to use a finished test result or to complete the task.
 // Yield only when it asks to spend another turn waiting.
-func (w *processWaitHistory) deferWait(name string, args map[string]any, process core.Tool) bool {
+func (w *processWaitHistory) deferWait(name string, args map[string]any, process core.Tool, actors ...string) bool {
 	if !isProcessWait(name, args) || w.observations < 2 || w.elapsed < 2*time.Minute {
 		return false
 	}
@@ -112,7 +112,13 @@ func (w *processWaitHistory) deferWait(name string, args map[string]any, process
 	}
 	// The previous observation can be stale by the time the model asks again.
 	// Let the tool deliver a ready result through its normal execution path.
-	if probe, ok := process.(interface{ WaitReady(map[string]any) bool }); ok && probe.WaitReady(args) {
+	if probe, ok := process.(interface {
+		WaitReadyFor(string, map[string]any) bool
+	}); ok && len(actors) > 0 {
+		if probe.WaitReadyFor(actors[0], args) {
+			return false
+		}
+	} else if probe, ok := process.(interface{ WaitReady(map[string]any) bool }); ok && probe.WaitReady(args) {
 		return false
 	}
 	if w.reviewTask == "" {

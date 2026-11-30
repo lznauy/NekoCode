@@ -781,8 +781,8 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		if p, ok := msg.event.Payload.(controlruntime.ToolPayload); ok && p.CallID != "" && d.acceptsAttempt(p.AttemptID) {
 			tool, exists := d.tools[p.CallID]
 			if exists || len(d.tools) < 64 {
-				if p.Args != "" {
-					tool.payload.Args = p.Args
+				if args := p.DisplayArguments(); args != "" {
+					tool.payload.Args = args
 				}
 				if p.ToolName != "" {
 					tool.payload.ToolName = p.ToolName
@@ -1200,6 +1200,20 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch msg.String() {
+	case "m", "i":
+		target := "/background"
+		if msg.String() == "i" {
+			target = "/inbox"
+		}
+		if _, ok := m.Runtime.(backgroundController); !ok {
+			return nil
+		}
+		m.closeTasks()
+		m.manageTaskDraft = m.Input.CaptureDraft()
+		m.Input.Reset()
+		m.Input.SetValue(target)
+		m.openCommandMenu(target)
+		return nil
 	case "a":
 		s.allSessions = !s.allSessions
 		s.listOffset = 0

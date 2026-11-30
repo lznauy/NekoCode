@@ -13,6 +13,52 @@ import (
 type pollTestTransport func(*http.Request) (*http.Response, error)
 
 func (f pollTestTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestPollSkipsUpdateCommittedByAnotherWindow(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := saveConfig(Config{Profiles: []BotProfile{{Name: "x", BotToken: "token", Owner: &Device{UserID: 123, ChatID: 123}}}}); err != nil {
+		t.Fatal(err)
+	}
+	rt := &photoStubRuntime{}
+	c := New(rt)
+	ctx, gen := c.base.Start(t.Context())
+	client := newAPIClient("token")
+	polls := 0
+	client.client = &http.Client{Transport: pollTestTransport(func(r *http.Request) (*http.Response, error) {
+		body := `{"ok":true,"result":{}}`
+		if strings.HasSuffix(r.URL.Path, "/getUpdates") {
+			polls++
+			if polls > 1 {
+				c.base.Stop()
+				return nil, context.Canceled
+			}
+			// A second window consumed this update while this request was in flight.
+			other := New(nil)
+			for _, update := range []Update{
+				{UpdateID: 8, Message: &Message{From: &User{ID: 123}, Chat: Chat{ID: -42}, Text: "old message"}},
+				{UpdateID: 9, Message: &Message{From: &User{ID: 123}, Chat: Chat{ID: 123}, Text: "/status"}},
+			} {
+				if _, _, err := other.preparePolledUpdate(ctx, client, "x", update); err != nil {
+					t.Fatal(err)
+				}
+			}
+			body = `{"ok":true,"result":[
+				{"update_id":8,"message":{"from":{"id":123},"chat":{"id":-42},"text":"old message"}},
+				{"update_id":10,"message":{"from":{"id":123},"chat":{"id":123},"text":"new message"}}
+			]}`
+		}
+		return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+	})}
+	c.pollLoop(ctx, client, gen)
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rt.started) != 1 || rt.started[0].Text != "new message" || cfg.Profiles[0].UpdateOffset != 11 {
+		t.Fatalf("dispatched %+v at offset %d", rt.started, cfg.Profiles[0].UpdateOffset)
+	}
+}
+
 func TestPollDoesNotRestoreRevokedOwner(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	if err := saveConfig(Config{ActiveProfile: "x", Profiles: []BotProfile{{Name: "x", BotToken: "token", Owner: &Device{UserID: 123}}}}); err != nil {
@@ -189,5 +235,17 @@ func TestPreparePhotoCaptionPairingPersists(t *testing.T) {
 	}
 	if !paired || !cfg.Profiles[0].isAllowed(123) || cfg.Profiles[0].Nonce != "" || cfg.Profiles[0].UpdateOffset != 2 {
 		t.Fatalf("pairing not persisted: paired=%v config=%+v", paired, cfg)
+	}
+}
+func TestOtherBotsGroupCommandOnlyAdvancesUpdateOffset(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	profile := BotProfile{Name: "x", BotToken: "token", BotUsername: "nekocode_bot", Owner: &Device{UserID: 123, ChatID: 123}}
+	if err := saveConfig(Config{Profiles: []BotProfile{profile}}); err != nil {
+		t.Fatal(err)
+	}
+	msg := &Message{From: &User{ID: 123}, Chat: Chat{ID: -42}, Text: "/a2a@other_bot"}
+	got, paired, err := New(nil).preparePolledUpdate(t.Context(), newAPIClient("token"), "x", Update{UpdateID: 8, Message: msg})
+	if err != nil || paired || got.UpdateOffset != 9 || got.Owner.ChatID != 123 {
+		t.Fatalf("foreign command changed routing: owner=%+v offset=%d paired=%v err=%v", got.Owner, got.UpdateOffset, paired, err)
 	}
 }

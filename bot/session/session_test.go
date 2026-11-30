@@ -68,7 +68,7 @@ func TestSnapshotCaptureContext(t *testing.T) {
 	if len(sess.Messages) != 2 || sess.Messages[1].Source != types.MessageSourceRuntimeEvent {
 		t.Fatalf("runtime event was not captured: %+v", sess.Messages)
 	}
-	if sess.TrackerPrompt != 1000 || sess.TrackerCompletion != 0 || sess.TrackerNewTokens != 50 || sess.CacheHitTokens != 70 || sess.CacheMissTokens != 30 || sess.SubCount != 2 || sess.SubTokens != 500 || sess.SubCacheHit != 40 || sess.SubCacheMiss != 60 {
+	if sess.TrackerPrompt != 1000 || sess.TrackerNewTokens != 50 || sess.CacheHitTokens != 70 || sess.CacheMissTokens != 30 || sess.SubCount != 2 || sess.SubTokens != 500 || sess.SubCacheHit != 40 || sess.SubCacheMiss != 60 {
 		t.Fatalf("tracker fields not applied: %+v", sess)
 	}
 	if sess.PrefixSystemHash != "syshash" || sess.PrefixToolsHash != "toolshash" {
@@ -78,26 +78,22 @@ func TestSnapshotCaptureContext(t *testing.T) {
 
 func TestSnapshotContextSnapshot(t *testing.T) {
 	sess := &Snapshot{
-		SystemPrompt:    "sys",
-		Skills:          "skills",
-		Memory:          "mem",
-		Archive:         "arch",
-		CompactBoundary: 2,
+		SystemPrompt: "sys",
+		Skills:       "skills",
+		Memory:       "mem",
+		Archive:      "arch",
 		Messages: []types.Message{
-			{Role: "user", Content: "hidden one"},
-			{Role: "assistant", Content: "hidden two"},
 			{Role: "user", Content: "visible"},
 		},
-		ContextWindow:     50,
-		TrackerPrompt:     1000,
-		TrackerCompletion: 200,
-		TrackerNewTokens:  50,
-		CacheHitTokens:    70,
-		CacheMissTokens:   30,
-		SubCount:          2,
-		SubTokens:         500,
-		SubCacheHit:       40,
-		SubCacheMiss:      60,
+		ContextWindow:    50,
+		TrackerPrompt:    1000,
+		TrackerNewTokens: 50,
+		CacheHitTokens:   70,
+		CacheMissTokens:  30,
+		SubCount:         2,
+		SubTokens:        500,
+		SubCacheHit:      40,
+		SubCacheMiss:     60,
 
 		PrefixSystemHash: "syshash",
 		PrefixToolsHash:  "toolshash",
@@ -107,7 +103,7 @@ func TestSnapshotContextSnapshot(t *testing.T) {
 		t.Fatalf("snapshot mismatch: %+v", got)
 	}
 	if len(got.Messages) != 1 || got.Messages[0].Content != "visible" {
-		t.Fatalf("legacy boundary was not normalized: %+v", got.Messages)
+		t.Fatalf("unexpected active context: %+v", got.Messages)
 	}
 	if got.Tracker.CacheHitTokens != 70 || got.Tracker.CacheMissTokens != 30 || got.Tracker.Sub.Count != 2 || got.Tracker.Sub.TotalTokens != 500 {
 		t.Fatalf("tracker mismatch: %+v", got.Tracker)

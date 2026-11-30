@@ -3,9 +3,11 @@ package lspcore
 import (
 	"context"
 	"fmt"
+	"nekocode/bot/extension/tool/runtime/workspace"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -197,7 +199,7 @@ func (m *Manager) Definition(ctx context.Context, file string, line int, symbol 
 	if err != nil {
 		return indexingOr(err)
 	}
-	return m.formatLocations("definition", parseLocations(raw)), nil
+	return m.formatLocations(ctx, "definition", parseLocations(raw)), nil
 }
 
 // indexingOr turns a persistent ContentModified into a retry-shortly message
@@ -221,7 +223,7 @@ func (m *Manager) References(ctx context.Context, file string, line int, symbol 
 	if err != nil {
 		return indexingOr(err)
 	}
-	return m.formatLocations("reference", locs), nil
+	return m.formatLocations(ctx, "reference", locs), nil
 }
 
 // Hover returns the type signature and documentation for a symbol.
@@ -274,7 +276,8 @@ func (m *Manager) rel(path string) string {
 	return path
 }
 
-func (m *Manager) formatLocations(kind string, locs []Location) string {
+func (m *Manager) formatLocations(ctx context.Context, kind string, locs []Location) string {
+	locs = slices.DeleteFunc(locs, func(l Location) bool { return workspace.CheckPrivateRead(ctx, uriToPath(l.URI)) != nil })
 	if len(locs) == 0 {
 		return "no " + kind + " found"
 	}

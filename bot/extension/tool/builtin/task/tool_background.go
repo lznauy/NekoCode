@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/toolutil"
 	"nekocode/mode"
@@ -42,11 +43,11 @@ func (t *SubmitTool) Parameters() []core.Parameter {
 		result = append(result, p)
 	}
 	result = append(result, core.Parameter{Name: "tool_scope", Type: "string", Enum: []string{"general", "read_tools_only"}, Description: "Default general: normal executor tools, including shell, subject to approvals. Use general for read-only code reviews that need git or tests. read_tools_only removes shell, edits and MCP; choose it only for file reading/searching with no commands. This selects available tools, not whether the task should modify files."})
-	result = append(result, core.Parameter{Name: "required_tools", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Required for new tasks: essential tool names checked before a worker starts. Include shell for git, tests, lint, builds or other commands; use [] only if none are needed. On resume, omit to reuse the saved capability ceiling; supplying names can only narrow that ceiling. These are requirements, not permission grants."})
-	result = append(result, core.Parameter{Name: "inputs", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Optional up to 8 exact result_ref values returned by task_result. Shares only these completed attempt results with this worker, not other tasks or session files. Omit on resume to reuse saved inputs; resumed inputs may only narrow. Upstream tasks must already have terminal results. New tasks with inputs must choose isolation explicitly; to verify upstream file changes, resume that task instead."})
+	result = append(result, core.Parameter{Name: "required_tools", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Required for new tasks: essential tool names checked before a worker starts. Include shell for git, tests, lint, builds or other commands; use [] only if none are needed. On resume, omit to reuse the saved capability ceiling; supplying names checks them against that ceiling. These are requirements, not permission grants."})
+	result = append(result, core.Parameter{Name: "inputs", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Optional up to 8 exact result_ref values returned by task_result. Shares only these completed attempt results with this worker, not other tasks or session files. Omit on resume to reuse saved inputs. To change the shared reports, start a new task. Upstream tasks must already have terminal results. New tasks with inputs must choose isolation explicitly; to verify upstream file changes, resume that task instead."})
 	result = append(result, core.Parameter{Name: "fork_from", Type: "string", Description: "Continue knowledge from a terminal executor task by full task ID, in a NEW task and explicitly chosen workspace (normally isolation=snapshot to test parent fixes). Captures its exact saved attempt result and a bounded handoff; does not copy its full tool history or import its worktree edits. The old task/workspace stays intact. Use resume_id instead when continuing in the same saved workspace. Cannot combine with resume_id or after. Execution tools cannot expand beyond the source ceiling; only explicitly shared results are readable."})
 
-	result = append(result, core.Parameter{Name: "review_policy", Type: "string", Enum: []string{"immediate", "batch"}, Description: "Default batch for new independent tasks; omission on resume preserves its policy. Explicit continue/complete outcomes allow grouped delivery after pending batch peers settle, independently of verification quality. Blocked/decision outcomes, host errors, cancellation and approval/question waits bypass batching. Reports without outcome are delivered immediately. UI progress and dependency scheduling remain immediate; choose immediate for incremental decisions."})
+	result = append(result, core.Parameter{Name: "review_policy", Type: "string", Enum: []string{"immediate", "batch"}, Description: "Default batch for new independent tasks; omission on resume preserves its policy. Explicit continue/complete outcomes allow grouped delivery after pending batch peers settle, independently of verification quality. Blocked/decision outcomes, host errors, cancellation and approval/question waits bypass batching. UI progress and dependency scheduling remain immediate; choose immediate for incremental decisions."})
 	result = append(result, core.Parameter{Name: "after", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Optional up to 8 already accepted task IDs in this parent session. Wait without occupying an execution slot; start only after every upstream completes successfully. Failed, partial or cancelled upstreams block execution. Their final reports are shared automatically, never workspace files. New tasks with after must choose isolation explicitly; to test upstream code, resume the source task instead. No forward references or cycles."})
 	return result
 }
@@ -86,7 +87,7 @@ func (t *SubmitTool) Execute(ctx context.Context, args map[string]any) (core.Too
 	}
 	prepared := make(map[string]any, len(args)+1)
 	maps.Copy(prepared, args)
-	prepared["profile"] = "executor"
+	prepared["profile"] = roles.ExecutorID
 	if _, supplied := args["review_policy"]; !supplied {
 		if id, _ := args["resume_id"].(string); id == "" {
 			prepared["review_policy"] = "batch"

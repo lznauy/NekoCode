@@ -361,7 +361,7 @@ func TestAuthOverrideSurvivesRebuildAndIsConsumed(t *testing.T) {
 	// AuthorizationAction("login") records the interactive state under the
 	// owner id so a rebuild (config reload, error restart) keeps it.
 	m.mu.Lock()
-	m.authOverrides["config:srv"] = authOverride{interactive: true, scopes: []string{"docs.read"}, gen: 1}
+	m.authOverrides["config:srv"] = authOverride{target: ServerConfig{Command: cmd.Path}, interactive: true, scopes: []string{"docs.read"}, gen: 1}
 	m.mu.Unlock()
 
 	if err := m.AddBackground("config:srv", "srv", ServerConfig{Command: cmd.Path}); err != nil {
@@ -411,11 +411,24 @@ func TestAuthOverrideSurvivesRebuildAndIsConsumed(t *testing.T) {
 	}
 }
 
+func TestPendingLoginCannotFollowUserProjectShadow(t *testing.T) {
+	m := New()
+	defer m.Close()
+	base := ServerConfig{URL: "https://example.org/mcp", CWD: t.TempDir()}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.authOverrides["config:docs"] = authOverride{target: base.WithCredentialName("user/docs"), interactive: true, gen: 1}
+	next, generation := m.applyAuthOverrideLocked("config:docs", "docs", base.WithCredentialName("project/docs"))
+	if next.interactive || generation != 0 || len(m.authOverrides) != 0 {
+		t.Fatal("pending user login transferred to a project source")
+	}
+}
+
 func TestAuthOverrideFailedStartConsumesOverride(t *testing.T) {
 	m := New()
 	defer m.Close()
 	m.mu.Lock()
-	m.authOverrides["config:bad"] = authOverride{interactive: true, scopes: []string{"docs.read"}, gen: 1}
+	m.authOverrides["config:bad"] = authOverride{target: ServerConfig{Command: "/nonexistent-mcp-server"}, interactive: true, scopes: []string{"docs.read"}, gen: 1}
 	m.mu.Unlock()
 
 	if err := m.AddBackground("config:bad", "bad", ServerConfig{Command: "/nonexistent-mcp-server"}); err != nil {

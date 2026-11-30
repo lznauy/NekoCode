@@ -2,9 +2,10 @@ package connect
 
 import (
 	"context"
-	"nekocode/interaction"
+	"errors"
 	"time"
 
+	"nekocode/interaction"
 	controlruntime "nekocode/runtime"
 )
 
@@ -135,27 +136,37 @@ type Tracker interface {
 // in exactly one place (Translate) and capability gating in exactly one
 // place (deliverable).
 func Dispatch(ctx context.Context, rt controlruntime.ConnectorRuntime, sink Sink) error {
-	return dispatch(ctx, rt, sink, nil)
+	events, err := subscribeEvents(ctx, rt)
+	if err != nil {
+		return err
+	}
+	dispatch(ctx, events, sink)
+	return nil
 }
 
 // DispatchReady is Dispatch with a startup result. It reports nil only after
 // the runtime event subscription exists, allowing connectors to avoid
 // accepting an inbound task before its outbound path is ready.
 func DispatchReady(ctx context.Context, rt controlruntime.ConnectorRuntime, sink Sink, ready chan<- error) error {
-	return dispatch(ctx, rt, sink, ready)
+	events, err := subscribeEvents(ctx, rt)
+	if ready != nil {
+		ready <- err
+	}
+	if err == nil {
+		dispatch(ctx, events, sink)
+	}
+	return err
 }
 
-func dispatch(ctx context.Context, rt controlruntime.ConnectorRuntime, sink Sink, ready chan<- error) error {
+func subscribeEvents(ctx context.Context, rt controlruntime.ConnectorRuntime) (<-chan controlruntime.Event, error) {
 	events, err := interaction.SubscribeRunEvents(ctx, rt, controlruntime.EventFilter{})
-	if err != nil {
-		if ready != nil {
-			ready <- err
-		}
-		return err
+	if err == nil && events == nil {
+		err = errors.New("runtime event subscription unavailable")
 	}
-	if ready != nil {
-		ready <- nil
-	}
+	return events, err
+}
+
+func dispatch(ctx context.Context, events <-chan controlruntime.Event, sink Sink) {
 	caps := sink.Caps()
 	tracker, _ := sink.(Tracker)
 
@@ -173,12 +184,12 @@ func dispatch(ctx context.Context, rt controlruntime.ConnectorRuntime, sink Sink
 	for {
 		select {
 		case <-ctx.Done():
-			return nil
+			return
 		case <-tick:
 			flusher.Flush(ctx)
 		case ev, ok := <-events:
 			if !ok {
-				return nil
+				return
 			}
 			if tracker != nil {
 				tracker.Track(ev)
@@ -191,6 +202,29 @@ func dispatch(ctx context.Context, rt controlruntime.ConnectorRuntime, sink Sink
 			}
 		}
 	}
+}
+
+// StartDispatch establishes outbound delivery before the connector accepts
+// messages. A permanently closed stream also stops its own inbound generation.
+func (b *Base) StartDispatch(caller context.Context, sink Sink) (context.Context, int, error) {
+	ctx, generation := b.begin(caller, false)
+	events, err := subscribeEvents(ctx, b.rt)
+	if err != nil {
+		b.MarkStopped(generation)
+		return nil, generation, err
+	}
+	b.mu.Lock()
+	if b.generation != generation || b.cancel == nil {
+		b.mu.Unlock()
+		return nil, generation, context.Canceled
+	}
+	b.running = true
+	b.mu.Unlock()
+	go func() {
+		defer b.MarkStopped(generation)
+		dispatch(ctx, events, sink)
+	}()
+	return ctx, generation, nil
 }
 
 // deliverable reports whether a channel with these capabilities can render

@@ -16,7 +16,7 @@ func TestHistoryWrapImportAndReplay(t *testing.T) {
 		bus.Publish(core.Event{Type: core.EventAssistantDelta})
 	}
 	before := bus.History(core.EventFilter{})
-	bus.ImportHistory([]core.Event{{ID: "evt_20", Type: core.EventRunDone}, {ID: "evt_21", Type: core.EventRunDone}})
+	bus.ImportHistory([]core.Event{{ID: "evt_20", Sequence: 20, Type: core.EventRunDone}, {ID: "evt_21", Sequence: 21, Type: core.EventRunDone}}, 0)
 	history := bus.History(core.EventFilter{})
 	for i, want := range []uint64{8, 20, 21} {
 		if len(history) != 3 || history[i].Sequence != want {
@@ -59,5 +59,14 @@ func BenchmarkPublishFullHistory(b *testing.B) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		bus.Publish(ev)
+	}
+}
+
+func TestImportUsesExplicitSequence(t *testing.T) {
+	b := NewEventBus()
+	defer b.Close()
+	b.ImportHistory([]core.Event{{ID: "evt_999", Sequence: 7, Version: core.ProtocolVersion, Type: core.EventRunDone}}, 0)
+	if got := b.Publish(core.Event{Type: core.EventRunStarted}); got.Sequence != 8 {
+		t.Fatalf("next sequence = %d", got.Sequence)
 	}
 }

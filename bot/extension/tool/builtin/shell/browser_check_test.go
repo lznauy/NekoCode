@@ -19,7 +19,8 @@ func TestBrowserCheckInLocalShell(t *testing.T) {
 		}
 	}
 	tool := testShellTool()
-	tool.initialWait = 30 * time.Second
+	// The fixture launches a fresh browser for each check and screenshot.
+	tool.initialWait = 90 * time.Second
 	cleanupShellTool(t, tool)
 	prior, err := tool.ExecuteWithPermission(t.Context(), map[string]any{"command": `printf 'stale fixture' > "$NEKOCODE_SCRATCH/browser-check.mjs"`}, permReq())
 	if err != nil || !prior.Process.ExitCodeKnown || prior.Process.ExitCode != 0 {

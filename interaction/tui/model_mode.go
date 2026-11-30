@@ -4,14 +4,14 @@ import (
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
-	"nekocode/interaction/tui/components/message"
+
 	"nekocode/mode"
 	controlruntime "nekocode/runtime"
 )
 
 type modeRuntime interface {
 	InteractionMode() controlruntime.InteractionMode
-	SetInteractionMode(mode.ID) error
+	SetInteractionModeIfCurrent(string, mode.ID) error
 }
 
 type modeChangedMsg struct {
@@ -37,10 +37,10 @@ func (m *Model) applyModeStatus(state controlruntime.InteractionMode) {
 		if d, err := mode.Resolve(m.activeMode.ID); err == nil {
 			label = d.Label
 		}
-		m.Input.SetInteractionMode(label, m.activeModeOneShot, len(state.Options) > 0)
+		m.Input.SetInteractionMode(label, m.activeModeOneShot)
 		return
 	}
-	m.Input.SetInteractionMode(modeLabel(state), false, len(state.Options) > 0)
+	m.Input.SetInteractionMode(modeLabel(state), false)
 }
 
 func (m *Model) openModePicker() tea.Cmd {
@@ -57,6 +57,7 @@ func (m *Model) openModePicker() tea.Cmd {
 		items = append(items, controlruntime.CommandMenuItem{Key: string(d.ID), Label: d.Label, Description: d.Description, Current: d.ID == state.Selected})
 	}
 	m.modePicker = true
+	m.commandMenuSession = nil
 	m.commandMenuBack = nil
 	m.Suggestions.OpenMenu("Work mode · Ctrl+O", "No modes available", items)
 	m.resizeMessages()
@@ -83,10 +84,10 @@ func (m *Model) handleModeKey(msg tea.KeyPressMsg) tea.Cmd {
 			return nil
 		}
 		m.modePicker, m.modeChanging = false, true
-		generation := m.sessionLoadGeneration
+		sessionID, generation := m.displayedSession, m.sessionLoadGeneration
 		m.resizeMessages()
 		return func() tea.Msg {
-			err := source.SetInteractionMode(mode.ID(item.Key))
+			err := source.SetInteractionModeIfCurrent(sessionID, mode.ID(item.Key))
 			return modeChangedMsg{generation: generation, err: err}
 		}
 	}
@@ -105,7 +106,7 @@ func (m *Model) applyModeChange(msg modeChangedMsg) tea.Cmd {
 		return nil
 	}
 	if msg.err != nil {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "Mode unchanged: " + msg.err.Error()})
+		m.showCommandResult("/mode", msg.err.Error())
 	}
 	// Restoring suggestions reads the draft without replacing text or attachments.
 	m.refreshSuggestions()
@@ -121,5 +122,5 @@ func (m *Model) showRunMode(p controlruntime.MessagePayload) {
 	if d, err := mode.Resolve(p.InteractionMode.ID); err == nil {
 		label = d.Label
 	}
-	m.Input.SetInteractionMode(label, m.activeModeOneShot, true)
+	m.Input.SetInteractionMode(label, m.activeModeOneShot)
 }

@@ -5,7 +5,7 @@ import { motion, useReducedMotion } from "motion/react";
 const layers = [
   { name: "TUI / GUI", desc: "Bubble Tea · Wails v2 · React 18", color: "var(--accent-cyan)" },
   { name: "Bot Engine", desc: "Agent Loop · Tools · Hooks · Policy", color: "var(--accent)" },
-  { name: "Extension", desc: "Plugin · MCP · Skill · Sub-Agent", color: "var(--accent-warm)" },
+  { name: "Extension", desc: "Role · MCP · Skill · A2A", color: "var(--accent-warm)" },
   { name: "Infrastructure", desc: "SQLite · Tree-sitter · LRU · Config", color: "var(--muted)" },
 ];
 

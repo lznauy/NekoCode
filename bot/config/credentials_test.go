@@ -2,9 +2,11 @@ package config
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
 	"log/slog"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -47,6 +49,13 @@ func TestConfigurationRegistersCredentialFields(t *testing.T) {
 				if err := os.WriteFile(Path(), data, 0600); err != nil {
 					t.Fatal(err)
 				}
+				mcpData, err := json.Marshal(map[string]any{"mcpServers": cfg.MCPServers})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(MCPPath(), mcpData, 0600); err != nil {
+					t.Fatal(err)
+				}
 				if _, err := Load(); err != nil {
 					t.Fatal(err)
 				}
@@ -71,6 +80,61 @@ func TestConfigurationRegistersCredentialFields(t *testing.T) {
 				t.Errorf("ordinary configuration value was registered: %q", got)
 			}
 		})
+	}
+}
+
+func TestSaveMergedChangesProtectsRepublishedCredentials(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	previous := Default.Clone()
+	if err := Save(previous); err != nil {
+		t.Fatal(err)
+	}
+	// Another editor rotates the provider key while this editor is open.
+	other := previous.Clone()
+	rotated := rand.Text()
+	other.Providers[0].APIKey = rotated
+	data, err := json.Marshal(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	draft := previous.Clone()
+	draft.AutoCompactPercent = 75
+	installed, err := SaveMergedChanges(previous, draft)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if installed.Providers[0].APIKey != previous.Providers[0].APIKey {
+		t.Fatal("an unrelated edit changed the active provider")
+	}
+	if secrets.Redact(rotated) != secrets.Replacement {
+		t.Fatal("the merged provider credential was published without output filtering")
+	}
+}
+
+func TestMCPEnabledProtectsRepublishedCredentials(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg := Default.Clone()
+	cfg.MCPServers = map[string]MCPServerConfig{"a": {Command: "a"}, "b": {Command: "b"}}
+	if err := Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	rotated := rand.Text()
+	cfg.MCPServers["b"] = MCPServerConfig{Command: "b", Env: map[string]string{"API_KEY": rotated}}
+	data, err := json.Marshal(map[string]any{"mcpServers": cfg.MCPServers})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(MCPPath(), data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := UpdateMCPEnabled(t.Context(), "a", cfg.MCPServers["a"], true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if secrets.Redact(rotated) != secrets.Replacement {
+		t.Fatal("republished user MCP credential was not filtered")
 	}
 }
 
@@ -152,6 +216,17 @@ func TestFailedConfigurationDoesNotRegisterCredentials(t *testing.T) {
 }
 
 func TestPrefixedMCPCredentials(t *testing.T) {
+	// Other settings tests register short credentials for the entire process.
+	// Start with an empty register so an ordinary value is tested verbatim.
+	const child = "NEKOCODE_TEST_PREFIXED_MCP_CREDENTIALS"
+	if os.Getenv(child) != "1" {
+		cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestPrefixedMCPCredentials$")
+		cmd.Env = append(os.Environ(), child+"=1")
+		if output, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("credential registration: %v\n%s", err, output)
+		}
+		return
+	}
 	credentials := map[string]string{
 		"GITHUB_TOKEN":         "review-github-credential-sentinel",
 		"BRAVE_API_KEY":        "review-brave-credential-sentinel",

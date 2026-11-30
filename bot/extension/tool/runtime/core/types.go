@@ -102,6 +102,7 @@ type Descriptor struct {
 // PermissionRequest describes a capability a tool needs beyond its default
 // sandbox. The executor may satisfy it from a persisted grant or ask the user.
 type PermissionRequest struct {
+	WritePaths   []string
 	Reason       string
 	Capabilities []string
 	Scope        string

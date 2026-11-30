@@ -1,12 +1,10 @@
 package session
 
 import (
-	"bytes"
-	"encoding/json"
+	"crypto/rand"
 	"fmt"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // BackupCurrent copies the durable pre-compaction snapshot without replacing
@@ -31,68 +29,36 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	var header snapshotHeader
-	if err := json.Unmarshal(data, &header); err != nil {
-		return "", err
-	}
-	if header.FormatVersion == currentSnapshotVersion {
-		messages, err := readMessages(filepath.Dir(source), header)
-		if err != nil {
-			return "", err
-		}
-		messageData, err := json.Marshal(messages)
-		if err != nil {
-			return "", err
-		}
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal(data, &fields); err != nil {
-			return "", err
-		}
-		fields["messages"] = messageData
-		fields["format_version"] = json.RawMessage("2")
-		data, err = json.MarshalIndent(fields, "", "  ")
-		if err != nil {
-			return "", err
-		}
-	}
-	backupDir := filepath.Join(dir(), id, "backups")
-	if err := os.MkdirAll(backupDir, 0o700); err != nil {
-		return "", err
-	}
-	name := fmt.Sprintf("pre-compact-%s-%s.session.json", time.Now().UTC().Format("20060102T150405.000000000Z"), compactionID)
-	path := filepath.Join(backupDir, name)
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	stored, err := decodeManifest(data, id)
 	if err != nil {
 		return "", err
 	}
-	if _, err = file.Write(data); err == nil {
-		err = file.Sync()
-	}
-	if closeErr := file.Close(); err == nil {
-		err = closeErr
-	}
+	ref := stored.Messages
+	_, messages, err := readMessageSlot(os.DirFS(filepath.Dir(source)), ref)
 	if err != nil {
-		_ = os.Remove(path)
 		return "", err
 	}
-	backupData, err := os.ReadFile(path)
-	if err != nil || !bytes.Equal(backupData, data) {
-		_ = os.Remove(path)
-		if err == nil {
-			err = fmt.Errorf("backup verification mismatch")
-		}
+	backupDir := filepath.Join(filepath.Dir(source), "backups")
+	if err := os.MkdirAll(backupDir, 0700); err != nil {
 		return "", err
 	}
-	var snapshot Snapshot
-	if err := json.Unmarshal(backupData, &snapshot); err != nil || snapshot.ID != id {
-		_ = os.Remove(path)
-		if err == nil {
-			err = fmt.Errorf("backup session id mismatch")
-		}
+	stage, err := os.MkdirTemp(backupDir, ".pending-")
+	if err != nil {
+		return "", err
+	}
+	defer os.RemoveAll(stage)
+	if err := writeAtomic(messagesPath(stage, ref.Slot), messages, 0600); err != nil {
+		return "", err
+	}
+	if err := writeAtomic(filepath.Join(stage, "session.json"), data, 0600); err != nil {
+		return "", err
+	}
+	target := filepath.Join(backupDir, "pre-compact-"+compactionID+"-"+rand.Text())
+	if err := os.Rename(stage, target); err != nil {
 		return "", err
 	}
 	if err := syncDir(backupDir); err != nil {
 		return "", err
 	}
-	return path, nil
+	return filepath.Join(target, "session.json"), nil
 }

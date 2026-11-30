@@ -3,6 +3,7 @@ package indexer
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	graphpkg "nekocode/bot/extension/tool/builtin/index/core/internal/graph"
@@ -37,6 +38,15 @@ func TestLoadOrBuildInvalidatesOldParserResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			g, err := i.LoadOrBuild(dir)
+			if oldVersion != "" {
+				if err == nil || !strings.Contains(err.Error(), "/index rebuild") {
+					t.Fatalf("incompatible graph accepted: %v", err)
+				}
+				if version, err := i.db.IndexVersion(); err != nil || version != oldVersion {
+					t.Fatal("incompatible graph rewritten")
+				}
+				return
+			}
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -246,7 +256,7 @@ func TestLoadOrBuildRebuildsStaleIndex(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrBuild stale: %v", err)
 	}
-	if got := g.QuerySymbol("AddedAfterIndex"); len(got) != 1 {
+	if got := g.FindNodesByName("AddedAfterIndex"); len(got) != 1 {
 		t.Fatalf("stale index was not rebuilt, got %d symbols", len(got))
 	}
 }

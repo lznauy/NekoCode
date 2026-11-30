@@ -20,7 +20,7 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 			if err := rec.BeginRun("broken", "scope"); err != nil {
 				t.Fatal(err)
 			}
-			if err := rec.RecordRunEvent(core.Event{RunID: "broken", Type: core.EventRunStarted}); err != nil {
+			if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "broken", Type: core.EventRunStarted}, false); err != nil {
 				t.Fatal(err)
 			}
 			run := rec.runs["broken"]
@@ -35,7 +35,7 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 				good := run.events
 				run.events = full
 				if mode == "prior_write" {
-					if err := rec.RecordRunEvent(core.Event{RunID: "broken", Type: core.EventAssistantMessage, Payload: core.MessagePayload{Content: "already produced"}}); err == nil {
+					if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "broken", Type: core.EventAssistantMessage, Payload: core.MessagePayload{Content: "already produced"}}, false); err == nil {
 						t.Fatal("expected ENOSPC")
 					}
 					run.events = good
@@ -43,7 +43,7 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 					defer good.Close()
 				}
 			case "encode":
-				if err := rec.RecordRunEvent(core.Event{RunID: "broken", Type: core.EventToolCompleted, Payload: core.ToolPayload{Input: json.RawMessage("{")}}); err == nil {
+				if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "broken", Type: core.EventToolCompleted, Payload: core.ToolPayload{Input: json.RawMessage("{")}}, false); err == nil {
 					t.Fatal("invalid payload silently recorded")
 				}
 			case "close":
@@ -59,8 +59,8 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 					t.Fatal("expected binding collision")
 				}
 			}
-			result := core.Event{RunID: "broken", Type: core.EventRunDone, Payload: core.RunResult{Output: "actual output"}}
-			terminalErr := rec.RecordRunEvent(result)
+			result := core.Event{Sequence: 1, RunID: "broken", Type: core.EventRunDone, Payload: core.RunResult{Output: "actual output"}}
+			terminalErr := rec.RecordRunEvent(result, false)
 			if terminalErr == nil || run.writeErr == nil {
 				t.Fatal("terminal lost recording failure")
 			}
@@ -84,7 +84,7 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 			if err := rec.BeginRun("healthy", "scope"); err != nil {
 				t.Fatal(err)
 			}
-			if err := rec.RecordRunEvent(core.Event{RunID: "healthy", Type: core.EventRunDone, Payload: core.RunResult{Output: "next"}}); err != nil {
+			if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "healthy", Type: core.EventRunDone, Payload: core.RunResult{Output: "next"}}, false); err != nil {
 				t.Fatalf("earlier run contaminated healthy recording: %v", err)
 			}
 			rec.EndRun("healthy")

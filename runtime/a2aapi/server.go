@@ -4,6 +4,7 @@ package a2aapi
 import (
 	"context"
 	"fmt"
+
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,8 +16,15 @@ import (
 
 const maxRequestBodyBytes = 8 << 20
 
+// PublicRole contains only fields published in the Agent Card.
+type PublicRole struct {
+	Name, Description string
+	Skills            []a2a.AgentSkill
+}
+
 // Options configures the public A2A surface.
 type Options struct {
+	Role         *PublicRole
 	Endpoint     string
 	AgentVersion string
 	Secured      bool
@@ -39,6 +47,11 @@ func New(rt Runtime, options Options) (*Server, error) {
 		return nil, err
 	}
 	card := newAgentCard(endpoint, options.AgentVersion, options.Secured)
+	if p := options.Role; p != nil {
+		card.Name = p.Name
+		card.Description = p.Description
+		card.Skills = p.Skills
+	}
 	executor := newExecutor(rt)
 	store := newRetainedTaskStore(maxStoredTasks, a2asrv.NewTaskStoreAuthenticator())
 	executor.store = store

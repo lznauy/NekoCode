@@ -27,7 +27,7 @@ func runPluginCommandEvent(pluginRoot string, event Event, action hookAction) (o
 
 	c := exec.CommandContext(ctx, "sh", "-c", cmd)
 	c.Dir = pluginRoot
-	c.Env = append(os.Environ(), "PLUGIN_ROOT="+pluginRoot, "CLAUDE_PLUGIN_ROOT="+pluginRoot)
+	c.Env = append(os.Environ(), "PLUGIN_ROOT="+pluginRoot)
 	event.PluginRoot = pluginRoot
 	input, err := json.Marshal(event)
 	if err != nil {

@@ -1,6 +1,8 @@
 package runtime
 
-import "context"
+import (
+	"context"
+)
 
 // Consumer-facing capability groups keep transport contracts composable.
 // ServiceGroups supplies application callbacks at the composition root;
@@ -54,3 +56,15 @@ var (
 	_ ModelReader       = (*Runtime)(nil)
 	_ ObservationReader = (*Runtime)(nil)
 )
+
+// Interaction is the stable, transport-neutral contract shared by in-process
+// UIs, HTTP adapters, and connectors. CommandMenu belongs here because command
+// discovery and execution are two halves of the same interaction protocol.
+type Interaction interface {
+	RunControl
+	HumanInteraction
+	RunEvents
+	CommandMenu(context.Context, string) (CommandMenu, bool)
+}
+
+var _ Interaction = (*Runtime)(nil)

@@ -61,13 +61,13 @@ func TestSettingFailureAndBusyStateRemainVisible(t *testing.T) {
 	m, _ := NewModel(runtime)
 	before := len(m.Messages.Items())
 	m.tryLocalCommand("/model next")
-	if len(m.Messages.Items()) != before+1 || runtime.selection.Model != "old" {
+	if m.Messages.Len() != before || m.panel == nil || !strings.Contains(m.panel.content, "invalid setting") || runtime.selection.Model != "old" {
 		t.Fatal("failure was hidden or changed selection")
 	}
 	m.transitionTo(stateProcessing)
 	beforeBusy := len(m.Messages.Items())
 	m.tryLocalCommand("/effort high")
-	if runtime.efforts != 0 || len(m.Messages.Items()) != beforeBusy+1 {
+	if runtime.efforts != 0 || m.Messages.Len() != beforeBusy || m.panel == nil || !strings.Contains(m.panel.content, "结束") {
 		t.Fatal("busy mutation executed or error hidden")
 	}
 }

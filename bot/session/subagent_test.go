@@ -3,13 +3,16 @@ package session
 import (
 	"bytes"
 	"encoding/json"
+	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/provider/types"
+	"nekocode/protocol"
 	"nekocode/util/filelock"
 )
 
@@ -295,24 +298,10 @@ func TestLegacySubagentDoesNotBackfillAttempts(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	resumed, err := OpenSubagent("parent", "child", "/project", true)
-	if err != nil {
-		t.Fatal(err)
+	if resumed, err := OpenSubagent("parent", "child", "/project", true); err == nil {
+		resumed.Close()
+		t.Fatal("resumed task with no attempt history")
 	}
-	if got := resumed.Snapshot().Subagent.CurrentAttempt(); got != nil {
-		t.Fatalf("legacy history was guessed as an attempt: %+v", got)
-	}
-	if err := resumed.Begin("explore", "new execution", nil); err != nil {
-		t.Fatal(err)
-	}
-	attempt := resumed.Snapshot().Subagent.CurrentAttempt()
-	if attempt == nil || attempt.Seq != 2 || len(resumed.Snapshot().Subagent.Attempts) != 1 {
-		t.Fatalf("new attempt after legacy record is invalid: %+v", attempt)
-	}
-	if err := resumed.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "new result"); err != nil {
-		t.Fatal(err)
-	}
-	defer resumed.Close()
 }
 
 func TestSubagentRecoveryKeepsValidTailInInterruptedAttempt(t *testing.T) {
@@ -571,6 +560,37 @@ func TestSubagentDemandOwnershipPersistsBeforeFirstAttempt(t *testing.T) {
 	}
 }
 
+func TestBackgroundBeginCanRetryFailedManifest(t *testing.T) {
+	isolateSaveTestHome(t)
+	child, err := OpenSubagent("parent", "worker", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+
+	manifest := filepath.Join(child.root, "worker", "session.json")
+	if err := os.Mkdir(manifest, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.BeginBackground("run-1", "executor", "review", nil); err == nil {
+		t.Fatal("expected a manifest error")
+	}
+	meta := child.Snapshot().Subagent
+	if meta.Status != "created" || meta.CurrentAttemptID != "" || meta.RunCount != 0 {
+		t.Errorf("failed begin published an attempt: status=%q id=%q count=%d", meta.Status, meta.CurrentAttemptID, meta.RunCount)
+	}
+	if err := os.Remove(manifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.BeginBackground("run-1", "executor", "review", nil); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	info, err := ReadSubagentMetadata("parent", "worker")
+	if err != nil || info.CurrentAttemptID != "run-1" || info.RunCount != 1 {
+		t.Fatalf("retry produced %+v, %v", info, err)
+	}
+}
+
 func TestBackgroundBeginPersistsAdmittedIdentityAndResultOwnership(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	child, err := OpenSubagent("parent", "worker", "/project", false)
@@ -601,5 +621,106 @@ func TestBackgroundBeginPersistsAdmittedIdentityAndResultOwnership(t *testing.T)
 	info, err = ReadSubagentMetadata("parent", "worker")
 	if err != nil || info.CurrentAttemptID != "admitted-second" || info.RunCount != 2 || !info.LatestAttempt.RuntimeResult {
 		t.Fatalf("resumed attempt lost host identity: %+v %v", info, err)
+	}
+}
+
+func TestSubagentPrivateHistoryKeepsItsOriginalResultInputScope(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	child, err := OpenSubagent("parent", "child", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scope := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "owner", Revision: "1"}, Mixed: true}
+	refs := []string{"report-a", "report-b"}
+	if err := child.BindExecution("worker-scope", scope, refs); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.SetResultInputs(refs); err != nil {
+		t.Fatal(err)
+	}
+	child.SetDelegator(types.MessageActor{RoleIdentity: scope.Role})
+	if err := child.Begin("executor", "read the supplied reports", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{Archive: "summary of both private reports"}, "completed", "published finding"); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	child, err = OpenSubagent("parent", "child", "/project", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if err := child.BindExecution("worker-scope", scope, []string{"report-b", "report-a"}); err != nil {
+		t.Fatal(err)
+	}
+	for _, refs := range [][]string{nil, {"report-a"}, {"report-a", "report-c"}} {
+		if err := child.BindExecution("worker-scope", scope, refs); err == nil {
+			t.Fatalf("accepted changed report scope %v", refs)
+		}
+	}
+	if err := child.BindExecution("different-worker", scope, refs); err == nil {
+		t.Fatal("accepted changed worker")
+	}
+	other := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "other", Revision: "1"}, Mixed: true}
+	if err := child.BindExecution("worker-scope", other, refs); err == nil {
+		t.Fatal("accepted changed delegator under task lock")
+	}
+}
+
+func TestUnsupportedTaskFormatIsUnavailableAtAllReaders(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	child := seedObservedSubagent(t, []types.Message{{Role: "user", Content: "check"}})
+	attempt := child.Snapshot().Subagent.CurrentAttemptID
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root, _ := subagentRoot("parent")
+	path := filepath.Join(root, "child", "session.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var manifest map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &manifest); err != nil {
+		t.Fatal(err)
+	}
+	manifest["format_version"] = json.RawMessage("3")
+	raw, err = json.Marshal(manifest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, check := range []func() error{
+		func() error { _, err := ReadSubagentMetadata("parent", "child"); return err },
+		func() error { _, err := SubagentHistory("parent", "child", 0, 1); return err },
+		func() error { _, err := SubagentAttempts("parent", "child", 0, 1); return err },
+		func() error {
+			_, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "child", Limit: 1})
+			return err
+		},
+		func() error {
+			_, _, _, err := SubagentEvidenceSource(t.Context(), "parent", "child", attempt)
+			return err
+		},
+		func() error {
+			c, err := OpenSubagent("parent", "child", "/workspace", true)
+			if c != nil {
+				c.Close()
+			}
+			return err
+		},
+	} {
+		if err := check(); err == nil || !strings.Contains(err.Error(), "unsupported session format v3") {
+			t.Fatalf("obsolete task snapshot: %v", err)
+		}
+	}
+	if saved, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, saved) {
+		t.Fatal("readers changed obsolete task", err)
 	}
 }

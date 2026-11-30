@@ -36,6 +36,9 @@ func (t *IndexTool) ensureInit(ctx context.Context) (*indexcore.Manager, error) 
 	if err != nil {
 		return nil, err
 	}
+	if err := workspace.CheckPrivateRead(ctx, cwd); err != nil {
+		return nil, err
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.closed {

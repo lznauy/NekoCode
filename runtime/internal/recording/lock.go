@@ -5,7 +5,20 @@ import (
 	"path/filepath"
 
 	"nekocode/util/filelock"
+	"nekocode/util/fs"
 )
+
+// JournalSettled reports whether the snapshot can be cached before reading
+// it. Writers acquire the lease before creating a journal and never reuse it.
+func JournalSettled(path string) bool {
+	f, err := fs.OpenRegularFile(filepath.Join(filepath.Dir(path), ".active.lock"))
+	if err != nil {
+		return os.IsNotExist(err)
+	}
+	defer f.Close()
+	ok, err := filelock.TryShared(f)
+	return err == nil && ok
+}
 
 func lockRun(dir string) (*os.File, bool, error) {
 	f, err := openRunLock(filepath.Join(dir, ".active.lock"))

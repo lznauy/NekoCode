@@ -1,9 +1,14 @@
 package mcp
 
-import "encoding/json"
+import (
+	"encoding/json"
+
+	"nekocode/protocol"
+)
 
 // ServerConfig defines how to launch an MCP server.
 type ServerConfig struct {
+	launch                 *launchApproval
 	URL                    string            `json:"url,omitempty"`
 	AllowInsecureHTTP      bool              `json:"allow_insecure_http,omitempty"`
 	Headers                map[string]string `json:"headers,omitempty"`
@@ -12,11 +17,52 @@ type ServerConfig struct {
 	OAuthClientMetadataURL string            `json:"oauth_client_metadata_url,omitempty"`
 	OAuthCallbackPort      int               `json:"oauth_callback_port,omitempty"`
 	interactive            bool
+	privateCredential      bool
+	credentialName         string
+	credentialManifest     string
 	authorizationScopes    []string
 	CWD                    string            `json:"cwd,omitempty"`
 	Command                string            `json:"command"`
 	Args                   []string          `json:"args,omitempty"`
 	Env                    map[string]string `json:"env,omitempty"`
+}
+
+// FromSettings snapshots editable settings for a connection in cwd.
+// The caller selects enabled services before opening a connection.
+func FromSettings(s protocol.MCPServerConfig, cwd string) ServerConfig {
+	s = s.Clone()
+	return ServerConfig{
+		Command: s.Command, Args: s.Args, Env: s.Env, CWD: cwd,
+		URL: s.URL, AllowInsecureHTTP: s.AllowInsecureHTTP, Headers: s.Headers,
+		OAuthClientID: s.OAuthClientID, OAuthClientSecret: s.OAuthClientSecret,
+		OAuthClientMetadataURL: s.OAuthClientMetadataURL, OAuthCallbackPort: s.OAuthCallbackPort,
+	}
+}
+
+// WithCredentialName makes default and role entry points use the same
+// source-qualified identity, independent of their display names.
+func (cfg ServerConfig) WithCredentialName(qualifiedName string) ServerConfig {
+	cfg.credentialName = qualifiedName
+	cfg.credentialManifest = ""
+	cfg.privateCredential = false
+	return cfg
+}
+
+// WithConfiguredCredential also identifies the owning manifest. Projects
+// can configure the same process working directory outside their own tree.
+func (cfg ServerConfig) WithConfiguredCredential(qualifiedName, manifest string) ServerConfig {
+	cfg = cfg.WithCredentialName(qualifiedName)
+	cfg.credentialManifest = manifest
+	return cfg
+}
+
+// WithPrivateCredentialName keeps package tokens separate from all shared
+// records, including shared servers with the same literal configuration key.
+func (cfg ServerConfig) WithPrivateCredentialName(name string) ServerConfig {
+	cfg.credentialName = name
+	cfg.credentialManifest = ""
+	cfg.privateCredential = true
+	return cfg
 }
 
 // Registration binds a lifecycle owner ID and user-visible name to one MCP

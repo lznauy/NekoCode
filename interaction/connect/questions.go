@@ -157,13 +157,12 @@ func buildQuestionReply(qv controlruntime.QuestionView, raw string) (controlrunt
 		return controlruntime.QuestionReply{}, fmt.Errorf("empty answer")
 	}
 	parts := splitAnswerParts(raw, len(qv.Questions))
+	if len(parts) != len(qv.Questions) {
+		return controlruntime.QuestionReply{}, fmt.Errorf("expected %d answer parts separated by |, got %d", len(qv.Questions), len(parts))
+	}
 	answers := make([][]string, len(qv.Questions))
 	for i, item := range qv.Questions {
-		part := ""
-		if i < len(parts) {
-			part = parts[i]
-		}
-		parsed, err := parseQuestionAnswer(item, part)
+		parsed, err := parseQuestionAnswer(item, parts[i])
 		if err != nil {
 			return controlruntime.QuestionReply{}, fmt.Errorf("question %d: %w", i+1, err)
 		}

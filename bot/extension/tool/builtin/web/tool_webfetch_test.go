@@ -109,7 +109,7 @@ func TestWebContentBudgetAndUnmatchedHint(t *testing.T) {
 			t.Errorf("bad budget: %d", len([]rune(got.Text)))
 		}
 	}
-	got, err := tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "prompt": "missing_section"})
+	got, err := tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "keywords": "missing_section"})
 	if err != nil || !strings.Contains(got.Text, "did not match") {
 		t.Fatalf("unmatched hint hidden: %q %v", got.Text, err)
 	}

@@ -73,8 +73,7 @@ func (s *RunStore) Record(ev core.Event) {
 	switch ev.Type {
 	case core.EventInputAccepted:
 		p, ok := ev.Payload.(core.MessagePayload)
-		// Older recordings did not mark steering. Their first accepted input
-		// supplies the origin; later messages remain visible in event history.
+		// Only the first accepted submission owns the run origin.
 		if !ok || p.Steering || rec.snapshot.InputAccepted {
 			break
 		}
@@ -134,7 +133,13 @@ func (s *RunStore) Record(ev core.Event) {
 		}
 	case core.EventSubAgentStarted, core.EventSubAgentEnded, core.EventSubAgentUpdated:
 		if p, ok := ev.Payload.(core.SubAgentPayload); ok {
+			if p.SessionID == "" {
+				p.SessionID = ev.SessionID
+			}
 			rec.applySubAgent(p, ev.Type, ev.Time)
+			if ev.RunID == core.RunID("task_"+p.ID) || strings.HasPrefix(string(ev.RunID), "task_scope_") {
+				rec.updateBackgroundRun(p, ev.Type, ev.Time)
+			}
 		}
 	case core.EventPhaseChanged:
 		if p, ok := ev.Payload.(core.PhasePayload); ok {
@@ -144,18 +149,18 @@ func (s *RunStore) Record(ev core.Event) {
 		// Live context composition is observation-only; it must not mutate the
 		// run snapshot that replay and session restore depend on.
 	case core.EventToolStarted:
-		if p, ok := ev.Payload.(core.ToolPayload); ok {
+		if p, ok := ev.Payload.(core.ToolPayload); ok && p.CallID != "" {
 			if p.SubAgentID == "" {
 				rec.previewSpans = nil
 			}
 			rec.startTool(p, ev.Time)
 		}
 	case core.EventToolPreview:
-		if p, ok := ev.Payload.(core.ToolPayload); ok {
+		if p, ok := ev.Payload.(core.ToolPayload); ok && p.CallID != "" {
 			rec.applyToolPreview(p)
 		}
 	case core.EventToolCompleted, core.EventToolBlocked:
-		if p, ok := ev.Payload.(core.ToolPayload); ok {
+		if p, ok := ev.Payload.(core.ToolPayload); ok && p.CallID != "" {
 			if p.SubAgentID == "" {
 				rec.previewSpans = nil
 			}
@@ -212,10 +217,36 @@ func (s *RunStore) Record(ev core.Event) {
 		core.EventApprovalRequested, core.EventApprovalResolved, core.EventQuestionRequested, core.EventQuestionResolved:
 		rec.metadataBytes = snapshotMetadataBytes(rec.snapshot)
 	}
-	if ev.Type == core.EventRunDone || ev.Type == core.EventRunFailed || ev.Type == core.EventRunCancelled {
+	if ev.IsRunTerminal() || ev.Type == core.EventSubAgentEnded && rec.snapshot.FinishedAt != nil {
 		s.evictBytesLocked()
 	}
 
+}
+
+// Background runs publish subagent lifecycle events; they have no foreground
+// run_done frame. Only the current attempt controls their enclosing snapshot.
+func (r *runRecord) updateBackgroundRun(p core.SubAgentPayload, kind core.EventType, at time.Time) {
+	latest := r.snapshot.SubAgents[len(r.snapshot.SubAgents)-1]
+	if latest.SessionID != "" {
+		r.snapshot.SessionID = latest.SessionID
+	}
+	if latest.Active {
+		if r.snapshot.FinishedAt != nil {
+			r.snapshot.Status, r.snapshot.StartedAt, r.snapshot.FinishedAt = core.RunRunning, latest.StartedAt, nil
+		}
+		return
+	}
+	if kind != core.EventSubAgentEnded || p.AttemptID != latest.AttemptID || p.ID != latest.ID {
+		return
+	}
+	switch p.Status {
+	case "completed", "partial":
+		r.finish(core.RunDone, at)
+	case "interrupted", "not_started":
+		r.finish(core.RunCancelled, at)
+	case "failed", "blocked":
+		r.finish(core.RunFailed, at)
+	}
 }
 
 func (r *runRecord) appendPreview(delta string) {
@@ -376,10 +407,7 @@ func (r *runRecord) findOpenTool(p core.ToolPayload) int {
 		if tool.SubAgentID != p.SubAgentID {
 			continue
 		}
-		if p.CallID != "" && tool.CallID == p.CallID {
-			return idx
-		}
-		if p.CallID == "" && tool.Name == p.ToolName {
+		if tool.CallID == p.CallID {
 			return idx
 		}
 	}
@@ -398,9 +426,6 @@ func (r *runRecord) applySubAgent(p core.SubAgentPayload, kind core.EventType, a
 		}
 	}
 	profile := p.Profile
-	if profile == "" {
-		profile = p.Type
-	}
 	match := -1
 	// The newest placeholder belongs to the latest queued execution. Older
 	// rejected resumes have no attempt ID and must not consume its end event.
@@ -416,7 +441,7 @@ func (r *runRecord) applySubAgent(p core.SubAgentPayload, kind core.EventType, a
 			}
 			continue
 		}
-		// Empty attempt identities are queued placeholders or legacy events.
+		// Queue and pre-admission rejection events have no attempt identity.
 		// Never let them overwrite an admitted attempt.
 		if view.AttemptID != "" || p.Status == "queued" && !view.Active {
 			continue
@@ -424,8 +449,10 @@ func (r *runRecord) applySubAgent(p core.SubAgentPayload, kind core.EventType, a
 		match = i
 		break
 	}
-	if match < 0 && p.AttemptID != "" && kind == core.EventSubAgentStarted {
-		for i := range r.snapshot.SubAgents {
+	// A worker can fail during setup before publishing its own start frame.
+	// Its first identified update or end still belongs to the queued task.
+	if match < 0 && p.AttemptID != "" {
+		for i := len(r.snapshot.SubAgents) - 1; i >= 0; i-- {
 			view := &r.snapshot.SubAgents[i]
 			if view.ID == p.ID && view.AttemptID == "" && view.Active && view.Status == "queued" {
 				match = i
@@ -445,7 +472,6 @@ func (r *runRecord) applySubAgent(p core.SubAgentPayload, kind core.EventType, a
 			if p.SessionID != "" {
 				view.SessionID = p.SessionID
 			}
-			view.Type = profile
 			view.Profile = profile
 			view.Skills = append([]string(nil), p.Skills...)
 			view.Color = p.Color
@@ -471,7 +497,7 @@ func (r *runRecord) applySubAgent(p core.SubAgentPayload, kind core.EventType, a
 		return
 	}
 	view := core.SubAgentView{
-		Summary: p.Summary, ID: p.ID, Type: profile, Profile: profile, Skills: append([]string(nil), p.Skills...), SessionID: p.SessionID,
+		Summary: p.Summary, ID: p.ID, Profile: profile, Skills: append([]string(nil), p.Skills...), SessionID: p.SessionID,
 		Color: p.Color, Active: started, StartedAt: at,
 		Status: p.Status, Phase: p.Phase, Prompt: p.Prompt, UpdatedAt: at,
 		AttemptID: p.AttemptID, AttemptSeq: p.AttemptSeq,
@@ -582,7 +608,7 @@ func snapshotMetadataBytes(v core.RunSnapshot) int {
 		n += 64 + len(todo.Content)
 	}
 	for _, agent := range v.SubAgents {
-		n += 128 + len(agent.ID) + len(agent.Type) + len(agent.Profile) + len(agent.Status) + len(agent.Phase) + len(agent.Prompt)
+		n += 128 + len(agent.ID) + len(agent.Profile) + len(agent.Status) + len(agent.Phase) + len(agent.Prompt)
 		for _, skill := range agent.Skills {
 			n += 16 + len(skill)
 		}
@@ -641,13 +667,18 @@ func (s *RunStore) CacheRestored(snapshot core.RunSnapshot) {
 }
 
 // Subagents copies only task metadata, never parent tool output or model text.
-func (s *RunStore) Subagents(sessionID string) []core.SubAgentView {
+func (s *RunStore) Subagents(sessionID string, includePendingBackground func(string) bool) []core.SubAgentView {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	var out []core.SubAgentView
 	for _, id := range s.order {
 		for _, agent := range s.runs[id].snapshot.SubAgents {
 			if agent.SessionID != sessionID {
+				continue
+			}
+			// Only the scheduler knows whether this background queue receipt still
+			// exists. Foreground waits have their own run ID and no such receipt.
+			if agent.AttemptID == "" && id == core.RunID("task_"+agent.ID) && includePendingBackground != nil && !includePendingBackground(agent.ID) {
 				continue
 			}
 			agent.Skills = append([]string(nil), agent.Skills...)

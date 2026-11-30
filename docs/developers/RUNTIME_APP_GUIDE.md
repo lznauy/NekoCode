@@ -179,7 +179,7 @@ rt := runtime.New(runner, runner.ServiceGroups())
 
 完整示例见
 [`examples/web-assistant/main.go`](../../examples/web-assistant/main.go)。该示例没有创建
-Extension，也没有注册 Skill、Plugin、MCP 或编码工具，因此这些能力不会进入应用。
+Extension，也没有注册 Skill、角色包、MCP 或编码工具，因此这些能力不会进入应用。
 
 Policy 也是可选组合：
 
@@ -448,7 +448,9 @@ events, err := rt.ReplayEvents(ctx, runtime.EventFilter{
 - `EventFilter`：支持 `RunID`、`SubAgentID`、`After`、`Types`、`Sources` 和 `Reliable`。
 - 默认订阅在积压时可能丢弃部分事件。传输层可设置 `Reliable: true`：积压超限直接关闭订阅，调用方必须把异常关闭视为流失败，并取消对应运行或重建连接；这不提供持久化或自动重传保证。
 
-`tool_completed` 的 `ToolPayload.Evidence` 为可选执行器交付快照，schema=1，保留实际物理调用 UUID 及 run/task/attempt 身份。codec 和 recording 回放保留该字段，旧记录缺省为零值。快照发生在 Context 接纳前，不含后续 visible_hash/admission，也不证明 transcript 已保存；事件消费者不得据此重试工具或覆盖权威历史。
+`tool_completed` 的 `ToolPayload.Evidence` 为可选执行器交付快照，schema=1，保留实际物理调用 UUID 及 run/task/attempt 身份。codec 和 recording 回放保留该字段，未生成执行证据的事件使用零值。快照发生在 Context 接纳前，不含后续 visible_hash/admission，也不证明 transcript 已保存；事件消费者不得据此重试工具或覆盖权威历史。
+
+运行日志 events.jsonl 的每条记录必须使用协议版本 2.0 和正整数 sequence。读取不支持的版本或缺少序号的记录会报告文件和行号。后台调度状态要求版本 2，并使用执行尝试的结果记录。结构化交接报告必须声明 outcome。未完成的交接同时提供 next_action 和 unfinished。
 
 执行历史保存失败通过结构化错误传入终态 `RunResult.evidence_incomplete`，并保留在 `RunSnapshot` 和 recording 回放中。取消和关闭也等待 runner 的保存收尾后派生该标记；普通执行错误不会仅因文字相似而获得标记。它不表示工具未执行，不允许自动重放。录制自身的编码、写入、绑定和终态关闭失败也补充该字段；已有 run_done 和输出保留。最后一帧本身失败时仅能保证实时终态报告，磁盘旧记录可能缺少该标记。
 
@@ -489,8 +491,6 @@ case runtime.EventQuestionRequested:
 `ApprovalView.Args`；动态 Shell 结构、能力、授权范围、工作区和可写目录
 位于强类型 `ApprovalView.Approval`。`Allowed: true` 原子覆盖该事件中
 已展示的全部内容。
-`CanEscalatePermission` 和 `AllowWithPermission` 仅为旧 Go 客户端保留，
-新代码不应再设置。
 
 控制方法使用稳定的 `ProtocolError.Code`：
 
@@ -643,9 +643,10 @@ func (a *limitedAssistant) Run(
 
 - 受限应用：[`examples/web-assistant/main.go`](../../examples/web-assistant/main.go)
 - 标准组装：[`runtime/standard/standard.go`](../../runtime/standard/standard.go)
-- 核心协议：[`runtime/runner.go`](../../runtime/runner.go)
-- 可选能力：[`runtime/runtime_services.go`](../../runtime/runtime_services.go)
+- 核心协议：[`runtime/api/runner.go`](../../runtime/api/runner.go)
+- 可选能力：[`runtime/api/services.go`](../../runtime/api/services.go)
 - 公开事件和 DTO：[`runtime/protocol.go`](../../runtime/protocol.go)
+- 交互层设置视图见 [`runtime/api/config.go`](../../runtime/api/config.go)。
 - Agent 适配：[`runtime/agentrunner/agentrunner.go`](../../runtime/agentrunner/agentrunner.go)
 - TUI：[`interaction/tui/model.go`](../../interaction/tui/model.go)
 - GUI：[`interaction/gui/app/app.go`](../../interaction/gui/app/app.go)
@@ -670,7 +671,7 @@ stream, err := rt.Events(ctx, runtime.EventFilter{
 })
 ```
 
-列表按创建时间和 ID 稳定排序，支持状态筛选；状态包括 `queued`、`running`、`waiting_approval`、`waiting_question`、`completed`、`partial`、`failed`、`interrupted` 和旧事件中的 `unknown`。损坏记录为 `unavailable`。`Recorded` 表示是否已有可读取的子会话快照；排队、验证失败等 live-only 任务可能只有生命周期记录。`not_started` 表示再次调用未进入执行阶段，有已保存记录时保留原记录的状态。
+列表按创建时间和 ID 稳定排序，支持状态筛选；状态包括 `queued`、`running`、`waiting_approval`、`waiting_question`、`completed`、`partial`、`failed`、`interrupted`。损坏记录为 `unavailable`。`Recorded` 表示是否已有可读取的子会话快照；排队、验证失败等 live-only 任务可能只有生命周期记录。`not_started` 表示再次调用未进入执行阶段，有已保存记录时保留原记录的状态。
 
 排队通过 `subagent_started` 的 `Status: queued` 事件预登记，实际进入执行后再发送 `Status: running` 的同编号 start 事件。queued 没有 attempt 身份，正式执行事件携带 `attempt_id` 和递增 `attempt_seq`；适配器应把 queued 占位绑定到正式 attempt，不把两次通知算作两个任务或两次执行。不同 attempt 按序号区分，同 attempt 的持久终态不能被迟到的非终态事件降级；排队期间没有执行颜色槽。子任务使用独立执行池，默认最多 8 个 worker，可通过 `config.json` 的 `max_concurrent_subagents` 配置，不占普通并行工具的 16 worker 执行池。直接构建 agent 时使用 `agent.Config.MaxConcurrentSubagents`。队列按批次存在于内存，取消时终止未执行任务，重启后不会自动恢复等待队列。
 

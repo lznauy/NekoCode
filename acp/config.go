@@ -25,28 +25,47 @@ type sessionConfig struct {
 	FullAccess      bool
 }
 
+// Untagged select values are supported by older clients. When present, the tag
+// must name a supported variant, including when the client explicitly sends null.
+type configOptionType string
+
+func (t *configOptionType) UnmarshalJSON(data []byte) error {
+	var kind string
+	if err := json.Unmarshal(data, &kind); err != nil {
+		return err
+	}
+	if kind != "select" && kind != "boolean" {
+		return errors.New("unknown config option type")
+	}
+	*t = configOptionType(kind)
+	return nil
+}
+
 // setConfigRequest mirrors SetSessionConfigOptionRequest. The value lives at
 // the top level: a plain string for select options, or {"type":"boolean",
 // "value":bool} for boolean options.
 type setConfigRequest struct {
-	SessionID string          `json:"sessionId"`
-	ConfigID  string          `json:"configId"`
-	Type      string          `json:"type"`
-	Value     json.RawMessage `json:"value"`
+	SessionID string           `json:"sessionId"`
+	ConfigID  string           `json:"configId"`
+	Type      configOptionType `json:"type"`
+	Value     json.RawMessage  `json:"value"`
 }
 
 func (r setConfigRequest) boolValue() (bool, bool) {
 	if r.Type != "boolean" {
 		return false, false
 	}
-	var value bool
-	if err := json.Unmarshal(r.Value, &value); err != nil {
+	var value *bool
+	if err := json.Unmarshal(r.Value, &value); err != nil || value == nil {
 		return false, false
 	}
-	return value, true
+	return *value, true
 }
 
 func (r setConfigRequest) stringValue() (string, bool) {
+	if r.Type != "" && r.Type != "select" {
+		return "", false
+	}
 	var value string
 	if err := json.Unmarshal(r.Value, &value); err != nil || value == "" {
 		return "", false
@@ -165,15 +184,7 @@ func (s *server) configForSession(sessionID string) sessionConfig {
 }
 
 func (s *server) applySessionConfig(sessionID string) error {
-	if s.sessionConfigs == nil {
-		s.sessionConfigs = make(map[string]sessionConfig)
-	}
-	config := s.configForSession(sessionID)
-	if err := s.applyBackendConfig(config); err != nil {
-		return err
-	}
-	s.sessionConfigs[sessionID] = config
-	return nil
+	return s.applyBackendConfig(s.configForSession(sessionID))
 }
 
 func (s *server) applyBackendConfig(config sessionConfig) error {

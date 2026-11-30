@@ -359,7 +359,7 @@ func TestEventSinkApprovalAndQuestionFlow(t *testing.T) {
 	ctx := context.Background()
 
 	// Approval intent: interactive message sent and recorded.
-	view := controlruntime.ApprovalView{ID: "apr_1", ToolName: "shell"}
+	view := controlruntime.ApprovalView{Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("shell"), ID: "apr_1", ToolName: "shell"}
 	for _, in := range connect.Translate(controlruntime.Event{Type: controlruntime.EventApprovalRequested, Payload: view}) {
 		if err := sink.Post(ctx, in); err != nil {
 			t.Fatal(err)
@@ -480,5 +480,15 @@ func TestEventSinkResultFallsBackWhenRunUnknown(t *testing.T) {
 	text, _ := calls[0]["text"].(string)
 	if !strings.Contains(text, "final answer") {
 		t.Fatalf("result text = %q", text)
+	}
+}
+
+func TestTelegramMenuScopeFollowsProfileChatAndOwner(t *testing.T) {
+	p := BotProfile{Name: "work"}
+	open := telegramMenuScope(&p, 123, 456)
+	for _, other := range []string{telegramMenuScope(&BotProfile{Name: "personal"}, 123, 456), telegramMenuScope(&p, 321, 456), telegramMenuScope(&p, 123, 654)} {
+		if open == other {
+			t.Fatal("menu selections share an unrelated Telegram profile, chat or owner")
+		}
 	}
 }

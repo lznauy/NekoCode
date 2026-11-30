@@ -18,6 +18,26 @@ import (
 
 type onceBuffer struct{ bytes.Buffer }
 
+type missingEventStreamBackend struct{ *rt.Runtime }
+
+func (missingEventStreamBackend) Events(context.Context, rt.EventFilter) (<-chan rt.Event, error) {
+	return nil, nil
+}
+
+func TestServeRejectsMissingEventStreamBeforeStarting(t *testing.T) {
+	started := make(chan struct{}, 1)
+	backend := missingEventStreamBackend{onceBackend(t, func(context.Context, string, rt.RunHost) (string, error) {
+		started <- struct{}{}
+		return "answer", nil
+	})}
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	err := Serve(ctx, io.NopCloser(strings.NewReader("")), &onceBuffer{}, backend, t.TempDir(), Options{Prompt: "task"})
+	if err == nil || !strings.Contains(err.Error(), "event stream") || len(started) != 0 {
+		t.Fatalf("error=%v, runs started=%d", err, len(started))
+	}
+}
+
 func (*onceBuffer) Close() error { return nil }
 
 func onceBackend(t *testing.T, runner rt.RunnerFunc) *rt.Runtime {
@@ -68,6 +88,31 @@ func TestOnceFinalOutput(t *testing.T) {
 	}
 }
 
+func TestOnceReturnsCommandReply(t *testing.T) {
+	backend := rt.New(rt.RunnerFunc(func(context.Context, string, rt.RunHost) (string, error) {
+		t.Error("local command reached the model")
+		return "", nil
+	}), rt.ServiceGroups{
+		Commands: rt.CommandsServices{
+			ExecuteCommand: func(context.Context, string, rt.RunHost) (rt.CommandResult, error) {
+				return rt.CommandResult{Action: rt.CommandHandled, Output: "active hooks"}, nil
+			},
+			CommandMenu: func(context.Context, string) (rt.CommandMenu, bool) { return rt.CommandMenu{}, false },
+		},
+		Sessions: rt.SessionsServices{
+			NewSession:       func() (rt.SessionMeta, error) { return rt.SessionMeta{ID: "session"}, nil },
+			CurrentSessionID: func() string { return "session" },
+			ListSessions:     func() []rt.SessionMeta { return nil },
+			SessionMessages:  func() []rt.DisplayMessage { return nil },
+		},
+	})
+	t.Cleanup(func() { _ = backend.Close() })
+	out := &onceBuffer{}
+	if err := serveOnce(t.Context(), io.NopCloser(strings.NewReader("")), out, backend, "/workspace", Options{Prompt: "/hooks active"}); err != nil || out.String() != "active hooks\n" {
+		t.Fatalf("output=%q error=%v", out.String(), err)
+	}
+}
+
 func TestOnceFailures(t *testing.T) {
 	for _, kind := range []string{"runner", "step_limit", "incomplete", "approval", "question", "cancelled", "backend_cancelled"} {
 		t.Run(kind, func(t *testing.T) {
@@ -84,7 +129,7 @@ func TestOnceFailures(t *testing.T) {
 				case "incomplete":
 					host.Step(protocol.StepEvent{Action: protocol.StepActionRunSummary, Summary: &protocol.RunSummary{StepCount: 4, StopReason: "incomplete"}})
 				case "approval":
-					if host.Confirm(rt.ConfirmRequest{ToolName: "shell"}).Allowed {
+					if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"}).Allowed {
 						t.Error("approval unexpectedly allowed")
 					}
 				case "question":
@@ -271,6 +316,24 @@ func TestOnceStartFailure(t *testing.T) {
 	err := serveOnce(t.Context(), io.NopCloser(strings.NewReader("")), out, stdioTestBackend{}, "/workspace", Options{Prompt: "run", OutputFormat: "json"})
 	if ExitCode(err) != 1 || !strings.Contains(out.String(), "start rejected") {
 		t.Fatalf("start failure: %v %s", err, out.String())
+	}
+}
+
+type emptyRunIDBackend struct{ *rt.Runtime }
+
+func (emptyRunIDBackend) StartRun(context.Context, rt.Input) (rt.RunID, error) { return "", nil }
+
+func TestOnceRejectsEmptyRunID(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	out := &onceBuffer{}
+	backend := emptyRunIDBackend{onceBackend(t, func(context.Context, string, rt.RunHost) (string, error) {
+		t.Error("runner called after admission returned an empty ID")
+		return "", nil
+	})}
+	err := serveOnce(ctx, io.NopCloser(strings.NewReader("")), out, backend, "/workspace", Options{Prompt: "run", OutputFormat: "json"})
+	if ExitCode(err) != 1 || !strings.Contains(out.String(), "run ID") {
+		t.Fatalf("missing run ID: %v %s", err, out.String())
 	}
 }
 

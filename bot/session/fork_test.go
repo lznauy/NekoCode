@@ -2,10 +2,12 @@ package session
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -16,7 +18,7 @@ func TestForkCopiesCompactedHistoryAndOwnedAttachments(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	manager := New(t.TempDir())
 	source := manager.Current()
-	tools, _ := ToolOutputDir(source.ID)
+	tools, _ := RoleOutputDir(source.ID, types.RoleIdentity{ID: "reader", Revision: "v1"})
 	images, _ := attachment.ImageDir(source.ID)
 	for _, dir := range []string{tools, images} {
 		if e := os.MkdirAll(dir, 0700); e != nil {
@@ -197,5 +199,53 @@ func TestForkFromLazyCompactedSessionPreservesFullHistory(t *testing.T) {
 	original, e := m.Load(s.ID)
 	if e != nil || len(original.Transcript) != 1000 {
 		t.Fatal("fork append changed source history", e)
+	}
+}
+
+func TestForkStopsWaitingForLockedSource(t *testing.T) {
+	isolateSaveTestHome(t)
+	m := New(t.TempDir())
+	source := m.Current()
+	source.Messages = []types.Message{{Role: "user", Content: "history"}}
+	source.Transcript = source.Messages
+	if err := m.Save(source); err != nil {
+		t.Fatal(err)
+	}
+	live := m.Current()
+	live.TranscriptBase, live.Transcript = 1, nil
+	for name, fork := range map[string]func(context.Context) (*Snapshot, error){
+		"current": func(ctx context.Context) (*Snapshot, error) { return m.ForkCurrent(ctx, live) },
+		"saved":   func(ctx context.Context) (*Snapshot, error) { return m.Fork(ctx, source.ID) },
+	} {
+		for lock, acquire := range map[string]func() func(){
+			"manager": func() func() { m.persistMu.Lock(); return m.persistMu.Unlock },
+			"session": func() func() {
+				release, err := lockSession(source.ID)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return release
+			},
+		} {
+			t.Run(name+"/"+lock, func(t *testing.T) {
+				release := acquire()
+				defer release()
+				ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+				defer cancel()
+				done := make(chan error, 1)
+				go func() { _, err := fork(ctx); done <- err }()
+				select {
+				case err := <-done:
+					if !errors.Is(err, context.DeadlineExceeded) {
+						t.Fatalf("fork: %v", err)
+					}
+				case <-time.After(2 * time.Second):
+					t.Fatal("fork still waiting for cancelled read")
+				}
+			})
+		}
+	}
+	if fork, err := m.ForkCurrent(t.Context(), live); err != nil || fork.ForkedFrom != source.ID {
+		t.Fatalf("retry: %+v %v", fork, err)
 	}
 }

@@ -1,6 +1,11 @@
 package impl
 
-import "os"
+import (
+	"errors"
+	"os"
+
+	"nekocode/bot/extension/tool/runtime/workspace"
+)
 
 type SandboxMode string
 
@@ -22,8 +27,10 @@ const (
 // write-capable profile. The native backend provides filesystem, /tmp, and
 // network isolation; reduced fallbacks may only enforce write restrictions.
 type Profile struct {
+	PrivateFiles workspace.PrivateFiles
+
 	// Mode controls the filesystem access level for the workspace.
-	// Empty is treated as ModeWorkspaceWrite for backward compatibility.
+	// Empty is treated as ModeWorkspaceWrite by default.
 	Mode SandboxMode
 
 	// Workspace is the primary working directory, bind-mounted read-write
@@ -68,3 +75,5 @@ type Profile struct {
 	// Callers should not set it — it is assigned automatically.
 	StagingRoot string
 }
+
+var errPrivateFilesUnavailable = errors.New("delegated shell requires private session-file isolation from Linux native namespaces")

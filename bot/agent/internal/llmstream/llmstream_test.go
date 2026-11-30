@@ -10,7 +10,6 @@ import (
 	"time"
 
 	"nekocode/bot/calllog"
-	"nekocode/bot/provider"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 )
@@ -246,20 +245,5 @@ func TestLaterStopCannotCompleteTruncatedToolCall(t *testing.T) {
 	result, err := CallLLM(model, LLMCallOptions{Ctx: t.Context()})
 	if !errors.Is(err, protocol.ErrIncompleteResponse) || len(result.ToolCalls) != 0 {
 		t.Fatalf("calls=%v, err=%v", result.ToolCalls, err)
-	}
-}
-
-func TestWithRetryUsesLegacyProviderDefaults(t *testing.T) {
-	previous := provider.DefaultRetryConfig
-	t.Cleanup(func() { provider.DefaultRetryConfig = previous })
-	provider.DefaultRetryConfig = provider.RetryConfig{MaxAttempts: 2}
-	failure := errors.New("connection reset")
-	calls := 0
-	err := WithRetry(t.Context(), func() error {
-		calls++
-		return failure
-	})
-	if calls != 2 || !errors.Is(err, failure) {
-		t.Fatalf("calls=%d, err=%v", calls, err)
 	}
 }

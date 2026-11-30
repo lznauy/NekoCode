@@ -11,6 +11,7 @@ import (
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/toolutil"
+	"nekocode/util/secrets"
 )
 
 type editRequest struct {
@@ -57,13 +58,14 @@ func (t *EditTool) previewEdit(ctx context.Context, args map[string]any) string 
 	plan, err := buildEditPlan(ctx, args)
 	if err != nil {
 		path, _ := args["path"].(string)
-		return fmt.Sprintf("(%s: %v)", filepath.Base(path), err)
+		return secrets.Redact(fmt.Sprintf("(%s: %v)", filepath.Base(path), err))
 	}
-	preview := diff.RenderTextChange(plan.NormalizedBefore, plan.NormalizedAfter, editTextChangeOptions)
+	replacements := 0
 	if plan.ReplaceAll {
-		preview = fmt.Sprintf("(%d replacements)\n%s", len(plan.Hunks), preview)
+		replacements = len(plan.Hunks)
 	}
-	return appendStructuredDiff(preview, plan.SafePath)
+	hunks := diff.PreviewHunks(plan.NormalizedBefore, plan.NormalizedAfter, editTextChangeOptions.Context)
+	return renderEditPreview(secrets.Redact(plan.SafePath), hunks, replacements)
 }
 
 func (t *EditTool) executeEdit(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
@@ -117,7 +119,11 @@ func (t *EditTool) executeEdit(ctx context.Context, args map[string]any) (core.T
 	if lint := lintFile(plan.SafePath); lint != "" {
 		msg += "\n" + lint
 	}
-	return execution.MutationOutput(ctx, plan.SafePath, []byte(finalText), core.ToolOutput{Text: msg}), nil
+	output := core.ToolOutput{Text: msg}
+	if string(plan.RawBefore) != finalText {
+		output.ChangedPath = plan.SafePath
+	}
+	return execution.MutationOutput(ctx, plan.SafePath, []byte(finalText), output), nil
 }
 
 func buildEditPlan(ctx context.Context, args map[string]any) (editPlan, error) {

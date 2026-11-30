@@ -1,0 +1,66 @@
+package protocol
+
+// ProviderConfig owns connection settings shared by its models.
+type ProviderConfig struct {
+	Name     string            `json:"name"`
+	BaseURL  string            `json:"base_url,omitempty"`
+	APIKey   string            `json:"api_key,omitempty"`
+	Protocol string            `json:"protocol,omitempty"`
+	Models   []ModelDefinition `json:"models"`
+}
+
+type ImageGenConfig struct {
+	Name      string `json:"name"`
+	Provider  string `json:"provider"`
+	APIKey    string `json:"api_key"`
+	SecretKey string `json:"secret_key"`
+	BaseURL   string `json:"base_url,omitempty"`
+	Model     string `json:"model,omitempty"`
+}
+
+// ImageUnderstandConfig describes a multimodal model used by the
+// image_understand tool. Provider is a user-facing label; Protocol controls
+// the wire format and defaults to openai when omitted.
+type ImageUnderstandConfig struct {
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
+	APIKey   string `json:"api_key"`
+	Model    string `json:"model"`
+	BaseURL  string `json:"base_url,omitempty"`
+	Protocol string `json:"protocol,omitempty"`
+}
+
+type WorkspaceConfig struct {
+	Path   string `json:"path"`
+	Access string `json:"access,omitempty"`
+}
+
+// JevConfig enables the optional Jev decision engine. Only api_key (or the
+// TYPESAFE_API_KEY environment variable) is required — every other field
+// carries a sensible default, so a minimal config is three lines:
+//
+//	"jev": { "api_key": "..." }
+type JevConfig struct {
+	APIKey        string   `json:"api_key,omitempty"`        // falls back to the TYPESAFE_API_KEY environment variable
+	Model         string   `json:"model,omitempty"`          // default jev-latest; pin jev-1.x for stable thresholds
+	BaseURL       string   `json:"base_url,omitempty"`       // default https://api.typesafe.ai/v1/systemone
+	KeepThreshold *float64 `json:"keep_threshold,omitempty"` // noul below this prunes a tool result; default 0.2, explicit 0 disables pruning
+	Enabled       *bool    `json:"enabled,omitempty"`        // master switch; nil/true enables the engine, explicit false disables it even when a key is present
+}
+
+// Clone keeps an editable settings snapshot independent of its source.
+func (j *JevConfig) Clone() *JevConfig {
+	if j == nil {
+		return nil
+	}
+	out := *j
+	if j.Enabled != nil {
+		enabled := *j.Enabled
+		out.Enabled = &enabled
+	}
+	if j.KeepThreshold != nil {
+		threshold := *j.KeepThreshold
+		out.KeepThreshold = &threshold
+	}
+	return &out
+}

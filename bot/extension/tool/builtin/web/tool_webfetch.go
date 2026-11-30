@@ -42,17 +42,11 @@ func webKeywordsParameter() core.Parameter {
 }
 
 func webKeywords(args map[string]any) (string, error) {
-	_, current := args["keywords"]
-	_, legacy := args["prompt"]
-	if current && legacy {
-		return "", fmt.Errorf("provide keywords only; legacy prompt cannot be combined with keywords")
+	if _, supplied := args["prompt"]; supplied {
+		return "", fmt.Errorf("unsupported argument prompt; use keywords")
 	}
-	key := "keywords"
-	if legacy {
-		key = "prompt"
-	}
-	if _, supplied := args[key]; supplied {
-		return toolutil.StringArg(args, key)
+	if _, supplied := args["keywords"]; supplied {
+		return toolutil.StringArg(args, "keywords")
 	}
 	return "", nil
 }

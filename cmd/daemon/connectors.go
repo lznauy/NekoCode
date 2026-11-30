@@ -51,22 +51,18 @@ func bootstrapConnectors(ctx context.Context, connect connectorConnect, getenv f
 func selectedConnectors(getenv func(string) string) ([]string, error) {
 	raw := strings.TrimSpace(getenv("NEKOCODE_CONNECTORS"))
 	if raw == "" {
-		var inferred []string
-		if strings.TrimSpace(getenv("NEKOCODE_FEISHU_APP_ID")) != "" || strings.TrimSpace(getenv("NEKOCODE_FEISHU_APP_SECRET")) != "" {
-			inferred = append(inferred, "feishu")
+		for _, key := range []string{
+			"NEKOCODE_FEISHU_APP_ID", "NEKOCODE_FEISHU_APP_SECRET",
+			"NEKOCODE_TELEGRAM_BOT_TOKEN", "NEKOCODE_QQBOT_APP_ID",
+			"NEKOCODE_QQBOT_APP_SECRET", "NEKOCODE_WECOM_BOT_ID", "NEKOCODE_WECOM_BOT_SECRET",
+		} {
+			if strings.TrimSpace(getenv(key)) != "" {
+				return nil, fmt.Errorf("%s is set; select transports with NEKOCODE_CONNECTORS or set it to none", key)
+			}
 		}
-		if strings.TrimSpace(getenv("NEKOCODE_TELEGRAM_BOT_TOKEN")) != "" {
-			inferred = append(inferred, "telegram")
-		}
-		if strings.TrimSpace(getenv("NEKOCODE_QQBOT_APP_ID")) != "" || strings.TrimSpace(getenv("NEKOCODE_QQBOT_APP_SECRET")) != "" {
-			inferred = append(inferred, "qqbot")
-		}
-		if strings.TrimSpace(getenv("NEKOCODE_WECOM_BOT_ID")) != "" || strings.TrimSpace(getenv("NEKOCODE_WECOM_BOT_SECRET")) != "" {
-			inferred = append(inferred, "wecom")
-		}
-		return inferred, nil
+		return nil, nil
 	}
-	if strings.EqualFold(raw, "none") || strings.EqualFold(raw, "off") {
+	if strings.EqualFold(raw, "none") {
 		return nil, nil
 	}
 	seen := make(map[string]bool)

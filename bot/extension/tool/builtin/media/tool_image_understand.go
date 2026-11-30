@@ -298,10 +298,7 @@ func (t *ImageUnderstandTool) resolveUnderstandModel(args map[string]any, mode i
 			return model, nil
 		}
 	}
-	if mode == imageUnderstandModeAccurate {
-		return config.ImageUnderstandConfig{}, fmt.Errorf("accurate image understanding model is not configured; use fast or select an available model: %v", t.modelNames())
-	}
-	return t.models[0], nil
+	return config.ImageUnderstandConfig{}, fmt.Errorf("%s image understanding model is not configured; select a model explicitly from %v", mode, t.modelNames())
 }
 
 func readImageForUnderstanding(ctx context.Context, path string) ([]byte, string, error) {

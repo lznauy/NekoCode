@@ -3,13 +3,14 @@ package recording
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	stdfs "io/fs"
 	"nekocode/logger"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -304,9 +305,13 @@ func (r *EventRecorder) RecordError(ev core.Event) (err error) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	defer func() {
-		r.rememberErrorLocked(r.runs[ev.RunID], err)
-	}()
+	defer func() { r.rememberErrorLocked(r.runs[ev.RunID], err) }()
+	if ev.Version != "" && ev.Version != core.ProtocolVersion {
+		return fmt.Errorf("unsupported runtime event version %q", ev.Version)
+	}
+	if ev.Sequence == 0 {
+		return fmt.Errorf("recorded event is missing its sequence")
+	}
 
 	if err := r.beginRunLocked(ev.RunID, r.sessionID); err != nil {
 		return err
@@ -380,7 +385,7 @@ func recordedEventFrom(ev core.Event) recordedEvent {
 	payload, payloadType := marshalPayload(ev.Payload)
 	return recordedEvent{
 		SessionID:   ev.SessionID,
-		Version:     ev.Version,
+		Version:     core.ProtocolVersion,
 		ID:          ev.ID,
 		Sequence:    ev.Sequence,
 		RunID:       ev.RunID,
@@ -392,131 +397,74 @@ func recordedEventFrom(ev core.Event) recordedEvent {
 	}
 }
 
-func LoadRecordedEvents(baseDir string) ([]core.Event, error) {
-	runs, err := ScanRecordedRuns(baseDir, 0)
-	if err != nil {
-		return nil, err
-	}
-	return LoadRecordedEventFiles(runs), nil
-}
-
-// LoadRecentRecordedEvents restores only the newest run files. Runtime's
-// in-memory run store is bounded, so decoding older files would consume startup
-// time only for those records to be discarded immediately.
-func LoadRecentRecordedEvents(baseDir string, runLimit int) ([]core.Event, error) {
-	if runLimit <= 0 {
-		return nil, nil
-	}
-	runs, err := ScanRecordedRuns(baseDir, runLimit)
-	if err != nil {
-		return nil, err
-	}
-	return LoadRecordedEventFiles(runs), nil
-}
-
-// RecordedRun locates one recorded run's event file.
+// RecordedRun locates a journal. Sequence is local to its originating runtime.
 type RecordedRun struct {
-	// Path is the events.jsonl file of the run.
-	Path string
-	// Sequence is the run_<N> number parsed from the directory name.
-	Sequence uint64
+	Path        string
+	Sequence    uint64
+	Modified    time.Time
+	cleanupPath string
 }
 
-// ScanRecordedRuns lists the newest recorded runs without reading any file
-// content. Startup needs run ordering and sequence numbers before the heavy
-// JSON decoding happens — names alone answer both.
-//
-// sessionsRoot holds one directory per session, each with its recordings at
-// <session>/runs/<run>/events.jsonl.
+func InspectRun(path string) RecordedRun {
+	seq, _ := runNumber(filepath.Base(filepath.Dir(path)))
+	run := RecordedRun{Path: path, Sequence: seq}
+	if info, err := os.Stat(path); err == nil {
+		run.Modified = info.ModTime()
+	}
+	return run
+}
+
+func (r RecordedRun) Before(other RecordedRun) bool {
+	if !r.Modified.Equal(other.Modified) {
+		return r.Modified.Before(other.Modified)
+	}
+	if r.Sequence != other.Sequence {
+		return r.Sequence < other.Sequence
+	}
+	return r.Path < other.Path
+}
+
+// Match session and run names relative to the literal recordings root.
+func journalPaths(sessionsRoot string) ([]string, error) {
+	root, err := os.OpenRoot(sessionsRoot)
+	if os.IsNotExist(err) {
+		return nil, nil // The recorder creates the root on first use.
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	paths, err := stdfs.Glob(root.FS(), "*/"+runsSubdir+"/*/events.jsonl")
+	for i, path := range paths {
+		paths[i] = filepath.Join(sessionsRoot, filepath.FromSlash(path))
+	}
+	return paths, err
+}
+
+// ScanRecordedRuns returns recent runs oldest first. Only duplicate run
+// directories need inspection to identify historical split journals.
 func ScanRecordedRuns(sessionsRoot string, runLimit int) ([]RecordedRun, error) {
 	if strings.TrimSpace(sessionsRoot) == "" {
 		return nil, fmt.Errorf("runtime: empty event recorder base dir")
 	}
-	matches, err := filepath.Glob(filepath.Join(sessionsRoot, "*", runsSubdir, "*", "events.jsonl"))
+	matches, err := journalPaths(sessionsRoot)
 	if err != nil {
 		return nil, err
 	}
-	sortRecordedRunFiles(matches)
-	if runLimit > 0 && len(matches) > runLimit {
-		matches = matches[len(matches)-runLimit:]
+	groups := make(map[string][]RecordedRun)
+	for _, path := range matches {
+		id := filepath.Base(filepath.Dir(path))
+		groups[id] = append(groups[id], InspectRun(path))
 	}
-	runs := make([]RecordedRun, len(matches))
-	for i, path := range matches {
-		_, seq := recordedRunOrder(path)
-		runs[i] = RecordedRun{Path: path, Sequence: seq}
+	runs := make([]RecordedRun, 0, len(matches))
+	for id, journals := range groups {
+		runs = append(runs, joinCleanupJournal(id, journals)...)
+	}
+	sort.Slice(runs, func(i, j int) bool { return runs[i].Before(runs[j]) })
+	if runLimit > 0 && len(runs) > runLimit {
+		runs = runs[len(runs)-runLimit:]
 	}
 	return runs, nil
-}
-
-// LoadRecordedEventFiles parses the given recorded runs in parallel and
-// returns their events ordered by time.
-func LoadRecordedEventFiles(runs []RecordedRun) []core.Event {
-	if len(runs) == 0 {
-		return nil
-	}
-	loaded := make([][]core.Event, len(runs))
-	workers := min(runtime.GOMAXPROCS(0), len(runs))
-	var wg sync.WaitGroup
-	jobs := make(chan int)
-	for range workers {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for i := range jobs {
-				events, err := loadRecordedEventFile(runs[i].Path)
-				if err != nil {
-					logger.Log("runtime: skip recorded events %s: %v", runs[i].Path, err)
-					continue
-				}
-				loaded[i] = events
-			}
-		}()
-	}
-	for i := range runs {
-		jobs <- i
-	}
-	close(jobs)
-	wg.Wait()
-
-	var out []core.Event
-	for _, events := range loaded {
-		out = append(out, events...)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		return out[i].Time.Before(out[j].Time)
-	})
-	return out
-}
-
-func sortRecordedRunFiles(paths []string) {
-	modified := make(map[string]time.Time, len(paths))
-	for _, path := range paths {
-		if info, err := os.Stat(path); err == nil {
-			modified[path] = info.ModTime()
-		}
-	}
-	sort.Slice(paths, func(i, j int) bool {
-		if !modified[paths[i]].Equal(modified[paths[j]]) {
-			return modified[paths[i]].Before(modified[paths[j]])
-		}
-		leftBatch, leftRun := recordedRunOrder(paths[i])
-		rightBatch, rightRun := recordedRunOrder(paths[j])
-		if leftBatch != rightBatch {
-			return leftBatch < rightBatch
-		}
-		if leftRun != rightRun {
-			return leftRun < rightRun
-		}
-		return paths[i] < paths[j]
-	})
-}
-
-func recordedRunOrder(path string) (string, uint64) {
-	runDir := filepath.Base(filepath.Dir(path))
-	// <session>/runs/<run>/events.jsonl: skip the runs/ level to reach the session.
-	session := filepath.Base(filepath.Dir(filepath.Dir(filepath.Dir(path))))
-	run, _ := runNumber(runDir)
-	return session, run
 }
 
 // pruneEmptyBatches removes empty recordings directories left behind by
@@ -540,28 +488,29 @@ func pruneEmptyBatches(sessionsRoot string) {
 	}
 }
 
-func loadRecordedEventFile(path string) ([]core.Event, error) {
-	var events []core.Event
-	err := WalkRecordedEventFile(path, func(ev core.Event) { events = append(events, ev) })
-	return events, err
-}
-
 // WalkRecordedEventFile decodes one event at a time for bounded startup and
 // on-demand run recovery. It does not retain the stream's delta payloads.
 func WalkRecordedEventFile(path string, visit func(core.Event)) error {
-	_, err := walkRecordedEventFile(path, 0, visit)
+	return WalkRecordedEventFileContext(context.Background(), path, visit)
+}
+
+func WalkRecordedEventFileContext(ctx context.Context, path string, visit func(core.Event)) error {
+	_, err := walkRecordedEventFile(ctx, path, 0, visit)
 	return err
 }
 
-// RestoreRetainedEventFile skips journals that cannot fit in the retention
-// budget. Check the same size snapshot that bounds the read, even if another
-// process is still appending.
-func RestoreRetainedEventFile(path string, visit func(core.Event)) (bool, error) {
-	return walkRecordedEventFile(path, RetentionBytes, visit)
+// Restore skips journals that cannot fit in the retention
+// budget. It reports whether any event was visited, using the file size at
+// open as the read limit even when another process is still appending.
+func (r RecordedRun) Restore(visit func(core.Event)) (bool, error) {
+	return r.walk(context.Background(), RetentionBytes, visit)
 }
 
-func walkRecordedEventFile(path string, maxBytes int64, visit func(core.Event)) (bool, error) {
-	f, err := os.Open(path)
+func walkRecordedEventFile(ctx context.Context, path string, maxBytes int64, visit func(core.Event)) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return false, err
 	}
@@ -577,17 +526,23 @@ func walkRecordedEventFile(path string, maxBytes int64, visit func(core.Event)) 
 	if maxBytes > 0 && info.Size() > maxBytes {
 		return false, nil
 	}
+	stop := context.AfterFunc(ctx, func() { _ = f.Close() })
+	defer stop()
 	// Another process may still be recording. Replay the bytes visible at
 	// open; a producer appending faster than recovery must not hold startup.
 	reader := bufio.NewReaderSize(io.LimitReader(f, info.Size()), 64*1024)
+	visited := false
 	lineNo := 0
 	for {
 		line, err := reader.ReadBytes('\n')
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return visited, cancelErr
+		}
 		if err != nil && err != io.EOF {
-			return false, err
+			return visited, err
 		}
 		if len(line) == 0 && err == io.EOF {
-			return true, nil
+			return visited, nil
 		}
 		lineNo++
 		line = bytes.TrimSpace(line)
@@ -599,20 +554,27 @@ func walkRecordedEventFile(path string, maxBytes int64, visit func(core.Event)) 
 			logger.Log("runtime: recorded event %s:%d unmarshal: %v", path, lineNo, err)
 			continue
 		}
-		ev, err := rec.Event()
-		if err != nil {
-			logger.Log("runtime: recorded event %s:%d decode: %v", path, lineNo, err)
+		if rec.RunID == "" || rec.Type == "" {
+			logger.Log("runtime: recorded event %s:%d missing run ID or event type", path, lineNo)
 			continue
 		}
+		ev, err := rec.Event()
+		if err != nil {
+			return visited, fmt.Errorf("recorded event %s:%d: %w", path, lineNo, err)
+		}
 		visit(ev)
+		visited = true
 	}
 }
 
 func (r recordedEvent) Event() (core.Event, error) {
-	if (r.Version == "" || r.Version == "1.0") && r.Type == core.EventType("session_resumed") {
-		r.Type = core.EventSessionChanged
+	if r.Version != core.ProtocolVersion {
+		return core.Event{}, fmt.Errorf("unsupported runtime event version %q; expected %s", r.Version, core.ProtocolVersion)
 	}
-	payload, err := decodeRecordedPayload(r.Version, r.Type, r.Payload)
+	if r.Sequence == 0 {
+		return core.Event{}, fmt.Errorf("recorded event is missing its sequence")
+	}
+	payload, err := core.DecodeEventPayload(r.Type, r.Payload)
 	if err != nil {
 		return core.Event{}, err
 	}
@@ -627,21 +589,6 @@ func (r recordedEvent) Event() (core.Event, error) {
 		Time:      r.Time,
 		Payload:   payload,
 	}, nil
-}
-
-func decodeRecordedPayload(version string, typ core.EventType, data json.RawMessage) (any, error) {
-	if len(data) == 0 {
-		return nil, nil
-	}
-	if (version == "" || version == "1.0") && (typ == core.EventSubAgentStarted || typ == core.EventSubAgentEnded) {
-		var legacy core.ToolPayload
-		if err := json.Unmarshal(data, &legacy); err != nil {
-			return nil, err
-		}
-		color, _ := strconv.Atoi(legacy.Output)
-		return core.SubAgentPayload{ID: legacy.Args, Type: legacy.ToolName, Color: color}, nil
-	}
-	return core.DecodeEventPayload(typ, data)
 }
 
 func marshalPayload(payload any) (json.RawMessage, string) {
@@ -712,7 +659,7 @@ func PruneRecordedRuns(sessionsRoot string, maxAge time.Duration, maxBytes int64
 	if strings.TrimSpace(sessionsRoot) == "" {
 		return fmt.Errorf("runtime: empty event recorder base dir")
 	}
-	files, err := filepath.Glob(filepath.Join(sessionsRoot, "*", runsSubdir, "*", "events.jsonl"))
+	files, err := journalPaths(sessionsRoot)
 	if err != nil {
 		return err
 	}
@@ -812,8 +759,9 @@ func (r *EventRecorder) rememberErrorLocked(run *runRecording, err error) {
 }
 
 // RecordRunEvent is the Runtime recording sink. Registered runs retain their
-// first failure until EndRun. Terminal delivery waits for writes and closes.
-func (r *EventRecorder) RecordRunEvent(ev core.Event) error {
+// first failure until EndRun. Terminal delivery closes the event file. A run
+// with pending session cleanup keeps its lease until the final diagnostic.
+func (r *EventRecorder) RecordRunEvent(ev core.Event, pendingCleanup bool) error {
 	err := r.RecordError(ev)
 	if !ev.IsRunTerminal() {
 		return err
@@ -822,7 +770,7 @@ func (r *EventRecorder) RecordRunEvent(ev core.Event) error {
 	defer r.mu.Unlock()
 	if run := r.runs[ev.RunID]; run != nil {
 		_ = r.closeEventsLocked(run)
-		if run.lock != nil {
+		if !pendingCleanup && run.lock != nil {
 			r.rememberErrorLocked(run, run.lock.Close())
 			run.lock = nil
 		}

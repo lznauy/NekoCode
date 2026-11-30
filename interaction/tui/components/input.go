@@ -46,6 +46,10 @@ type InputDraft struct {
 	cursorOffset int
 }
 
+func NewTextDraft(text string) *InputDraft {
+	return &InputDraft{displayText: text, cursorOffset: utf8.RuneCountInString(text)}
+}
+
 type Input struct {
 	modeLabel       string
 	modeOneShot     bool
@@ -115,7 +119,7 @@ func (i *Input) SetWidth(width int) {
 }
 func (i *Input) Width() int { return i.width }
 
-func (i *Input) Value() string { return strings.TrimRight(i.expandedValue(), "\n\t\r ") }
+func (i *Input) Value() string { return strings.TrimRight(i.UntrimmedValue(), "\n\t\r ") }
 
 // DraftGeneration changes when a draft is replaced, cleared or submitted.
 // Ordinary edits and additional attachments retain its identity.
@@ -185,7 +189,7 @@ func (i *Input) AddImage(path string) bool {
 	for {
 		i.nextImageID++
 		marker = fmt.Sprintf("[Image #%d]", i.nextImageID)
-		if !strings.Contains(i.expandedValue(), marker) {
+		if !strings.Contains(i.UntrimmedValue(), marker) {
 			break
 		}
 	}
@@ -304,7 +308,7 @@ func (i *Input) SetSending(sending bool) {
 	i.textarea.SetPromptFunc(promptCols, func(info textarea.PromptInfo) string { return text })
 }
 
-func (i *Input) SetInteractionMode(label string, oneShot, _ bool) {
+func (i *Input) SetInteractionMode(label string, oneShot bool) {
 	i.modeLabel, i.modeOneShot = label, oneShot
 }
 
@@ -325,24 +329,6 @@ func (i *Input) modeControl(compact bool) string {
 		style = styles.YellowStyle.Bold(true)
 	}
 	return styles.SubtleStyle.Render(prefix) + style.Render(label)
-}
-
-func (i *Input) compactFooter() bool {
-	txt := "Auto"
-	if !i.follow {
-		txt = "Manual"
-	}
-	permission := "Manual"
-	if i.permissionMode == "full" {
-		permission = "FULL"
-	} else if i.permissionMode != "" && i.permissionMode != "manual" {
-		permission = i.permissionMode
-	}
-	width := 2 + lipgloss.Width(i.modeControl(false)) + len(" · Follow: "+txt+" · Perm: "+permission)
-	if i.model != "" {
-		width += lipgloss.Width(" · Effort: " + i.displayReasoningEffort() + " · Model: " + i.model)
-	}
-	return width > i.width-1
 }
 
 func (i *Input) SetFollow(follow bool) { i.follow = follow }
@@ -395,7 +381,7 @@ func (i *Input) Update(msg tea.Msg) (*Input, tea.Cmd) {
 }
 
 func (i *Input) updatePaste(content string) (*Input, tea.Cmd) {
-	remaining := max(0, charLimit-utf8.RuneCountInString(i.expandedValue()))
+	remaining := max(0, charLimit-utf8.RuneCountInString(i.UntrimmedValue()))
 	content = sanitizeInputLimit(content, remaining)
 	if content == "" {
 		return i, nil
@@ -443,7 +429,8 @@ func (i *Input) newPasteMarker(content string) string {
 	return fmt.Sprintf("[Pasted Content #%d: %d lines, %d chars]", i.nextPasteID+1, lines, utf8.RuneCountInString(content))
 }
 
-func (i *Input) expandedValue() string {
+// UntrimmedValue retains argument separators while matching command suggestions.
+func (i *Input) UntrimmedValue() string {
 	return expandDraft(i.textarea.Value(), i.pastedBlocks)
 }
 
@@ -626,7 +613,7 @@ func (i *Input) RestoreDraft(draft *InputDraft) {
 
 func (i *Input) syncDisplayCharLimit() {
 	displayLength := utf8.RuneCountInString(i.textarea.Value())
-	expandedLength := utf8.RuneCountInString(i.expandedValue())
+	expandedLength := utf8.RuneCountInString(i.UntrimmedValue())
 	hiddenLength := max(0, expandedLength-displayLength)
 	i.textarea.CharLimit = max(displayLength, charLimit-hiddenLength)
 }

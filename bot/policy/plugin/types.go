@@ -16,6 +16,7 @@ const (
 	PostCompact       = contract.PostCompact
 	SubagentStart     = contract.SubagentStart
 	SubagentStop      = contract.SubagentStop
+	FileChanged       = contract.FileChanged
 	UserSubmit        = contract.UserSubmit
 	PreModel          = contract.PreModel
 	PreToolUse        = contract.PreToolUse

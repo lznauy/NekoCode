@@ -46,7 +46,7 @@ func TestPlanDraftSurvivesClipboardImageAndNextRun(t *testing.T) {
 	defer rt.Close()
 	app := &App{ctx: t.Context(), rt: rt}
 	original := rt.CurrentSessionID()
-	if _, err := app.SetInteractionMode("plan"); err != nil {
+	if _, err := app.SetInteractionModeIfCurrent(original, "plan"); err != nil {
 		t.Fatal(err)
 	}
 	image, err := app.SaveClipboardImage("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jaz0AAAAASUVORK5CYII=")
@@ -74,5 +74,46 @@ func TestPlanDraftSurvivesClipboardImageAndNextRun(t *testing.T) {
 	}
 	if app.InteractionMode().Selected != mode.Plan {
 		t.Fatal("run cleanup removed the saved Plan preference")
+	}
+}
+
+func TestSessionControlsRequireDisplayedSession(t *testing.T) {
+	selectedMode, skill := mode.Standard, "reader"
+	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) {
+		return "", nil
+	}), controlruntime.ServiceGroups{
+		Sessions: controlruntime.SessionsServices{
+			CurrentSessionID: func() string { return "current" },
+			ListSessions:     func() []controlruntime.SessionMeta { return nil },
+			SessionMessages:  func() []controlruntime.DisplayMessage { return nil },
+		},
+		Modes: controlruntime.ModesServices{
+			Current: func() mode.ID { return selectedMode },
+			Options: func() []mode.Definition { return nil },
+			Resolve: func(string) (mode.Snapshot, error) { return mode.Snapshot{}, nil },
+			Set:     func(id mode.ID) error { selectedMode = id; return nil },
+		},
+		Skills: controlruntime.SkillsServices{
+			SelectSkill:        func(name string) error { skill = name; return nil },
+			ClearSelectedSkill: func() { skill = "" },
+		},
+	})
+	defer rt.Close()
+	app := &App{ctx: t.Context(), rt: rt}
+	if _, err := app.SetInteractionModeIfCurrent("previous", "plan"); err == nil || selectedMode != mode.Standard {
+		t.Fatalf("stale mode selection: %q, %v", selectedMode, err)
+	}
+	for _, name := range []string{"writer", ""} {
+		if err := app.SetSelectedSkillIfCurrent("previous", name); err == nil || skill != "reader" {
+			t.Fatalf("stale skill change %q: %q, %v", name, skill, err)
+		}
+	}
+	if view, err := app.SetInteractionModeIfCurrent("current", "plan"); err != nil || view.Selected != mode.Plan {
+		t.Fatalf("current mode selection: %v, %v", view, err)
+	}
+	for _, name := range []string{"writer", ""} {
+		if err := app.SetSelectedSkillIfCurrent("current", name); err != nil || skill != name {
+			t.Fatalf("current skill change %q: %q, %v", name, skill, err)
+		}
 	}
 }

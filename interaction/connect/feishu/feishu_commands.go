@@ -136,6 +136,7 @@ func (c *Connector) unpair() (string, error) {
 	if err := saveConfig(cfg); err != nil {
 		return "", err
 	}
+	c.menus.Clear()
 	return "Feishu unpaired.", nil
 }
 

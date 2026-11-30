@@ -52,6 +52,25 @@ func (t *ShellTool) ProcessSummary() string {
 	return t.registryOnce().summary(t.CurrentSessionID())
 }
 
+func (t *ShellTool) ProcessSummaryFor(actor string) string {
+	return t.registryOnce().summary(t.processOwner(actor))
+}
+
+func (t *ShellTool) processOwnerForContext(ctx context.Context) string {
+	if m, ok := workspacectx.FromContext(ctx); ok && m.PrivateFiles().Output != "" {
+		return t.processOwner(taskbridge.TaskIDFromCtx(ctx))
+	}
+	return t.CurrentSessionID()
+}
+
+func (t *ShellTool) processOwner(actor string) string {
+	owner := t.CurrentSessionID()
+	if actor != "" {
+		return owner + "\x00" + actor
+	}
+	return owner
+}
+
 func (t *ShellTool) SetSessionID(id string) {
 	t.sessionMu.Lock()
 	t.sessionID = id
@@ -121,6 +140,9 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 	if reqProfile.validationErr != nil {
 		return core.ToolOutput{}, reqProfile.validationErr
 	}
+	if m, ok := workspacectx.FromContext(ctx); ok && len(m.PrivateFiles().Directories) > 0 && (reqProfile.Mode == "host" || hasCapability(grant.Capabilities, core.CapProcessHost)) {
+		return core.ToolOutput{}, fmt.Errorf("host execution cannot enforce delegated private session-file isolation")
+	}
 	requestedCaps := reqProfile.permissionCapabilities()
 	if hasCapability(requestedCaps, core.CapProcessHost) && !hasCapability(grant.Capabilities, core.CapProcessHost) {
 		return core.ToolOutput{}, permissionRequired(
@@ -172,7 +194,7 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 	initial, err := t.registryOnce().start(ctx, startRequest{
 		outputStore: outputStore,
 		name:        optStringArg(args, "name"),
-		owner:       t.CurrentSessionID(),
+		owner:       t.processOwnerForContext(ctx),
 		actor:       taskbridge.TaskIDFromCtx(ctx),
 		command:     command,
 		testName:    protocol.GoalTestForCommand(ctx, command),

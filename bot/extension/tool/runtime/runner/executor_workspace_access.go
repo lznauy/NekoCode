@@ -1,18 +1,19 @@
 package runner
 
 import (
+	"context"
 	"fmt"
-	"nekocode/protocol"
-
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/permission"
 	"nekocode/bot/extension/tool/runtime/toolutil"
 	"nekocode/bot/extension/tool/runtime/workspace"
+	"nekocode/protocol"
+	"nekocode/util/filelock"
 )
 
-func (e *Executor) ensureWorkspaceAccess(tc core.ToolCallItem, confirmFn protocol.ConfirmFunc) (core.ToolCallItem, string, bool) {
+func (e *Executor) ensureWorkspaceAccess(ctx context.Context, tc core.ToolCallItem, confirmFn protocol.ConfirmFunc) (core.ToolCallItem, string, bool) {
 	if tc.Name == "image_understand" {
 		paths, err := toolutil.ImageUnderstandingPaths(tc.Args)
 		if err != nil {
@@ -53,7 +54,7 @@ func (e *Executor) ensureWorkspaceAccess(tc core.ToolCallItem, confirmFn protoco
 		if target.Path == "" {
 			return tc, "file path must not be empty", false
 		}
-		safe, message, allowed := e.ensureFilePathAccess(tc.Name, tc.ID, target.Path, access, confirmFn)
+		safe, message, allowed := e.ensureFilePathAccess(ctx, tc.Name, tc.ID, target.Path, access, confirmFn)
 		if !allowed {
 			return tc, message, false
 		}
@@ -62,7 +63,7 @@ func (e *Executor) ensureWorkspaceAccess(tc core.ToolCallItem, confirmFn protoco
 	return tc, "", true
 }
 
-func (e *Executor) ensureFilePathAccess(toolName, callID, path string, access workspace.Access, confirmFn protocol.ConfirmFunc) (string, string, bool) {
+func (e *Executor) ensureFilePathAccess(ctx context.Context, toolName, callID, path string, access workspace.Access, confirmFn protocol.ConfirmFunc) (string, string, bool) {
 	policy := e.permissionSnapshot()
 	var safePath string
 	var allowed bool
@@ -91,8 +92,24 @@ func (e *Executor) ensureFilePathAccess(toolName, callID, path string, access wo
 	if err != nil {
 		return "", err.Error(), false
 	}
+	if policy.store != nil && e.workspace.BindingPending(rootApproval) {
+		var restored bool
+		err := e.withWorkspaceApproval(ctx, policy, rootApproval, func() error {
+			var err error
+			restored, err = e.workspace.RetryRootBinding(rootApproval, func(root workspace.Root) (bool, error) {
+				return policy.store.HasWorkspaceRoot(root.Path, string(root.Access), root.FileOnly)
+			})
+			return err
+		})
+		if err != nil {
+			return "", err.Error(), false
+		}
+		if restored {
+			return safePath, "", true
+		}
+	}
 	if e.FullAccess() {
-		if _, err := e.workspace.CommitRootApproval(rootApproval, nil); err != nil {
+		if err := e.commitWorkspaceApproval(ctx, policy, rootApproval, false); err != nil {
 			return "", err.Error(), false
 		}
 		return safePath, "", true
@@ -133,18 +150,13 @@ func (e *Executor) ensureFilePathAccess(toolName, callID, path string, access wo
 	if !reply.Allowed {
 		return "", "workspace access denied by user; do not retry the same request — ask the user how to proceed", false
 	}
-	if err := e.commitWorkspaceApproval(policy, rootApproval, reply.Remember); err != nil {
+	if err := e.commitWorkspaceApproval(ctx, policy, rootApproval, reply.Remember); err != nil {
 		return "", err.Error(), false
 	}
 	return safePath, "", true
 }
 
-func (e *Executor) commitWorkspaceApproval(policy permissionSnapshot, approval workspace.RootApproval, remember bool) error {
-	e.fnMu.Lock()
-	defer e.fnMu.Unlock()
-	if !policy.currentLocked(e) {
-		return errApprovalContextChanged
-	}
+func (e *Executor) commitWorkspaceApproval(ctx context.Context, policy permissionSnapshot, approval workspace.RootApproval, remember bool) error {
 	var persist func(workspace.Root) error
 	if remember && policy.store == nil {
 		return fmt.Errorf("cannot save workspace approval: project permission store is unavailable")
@@ -157,8 +169,22 @@ func (e *Executor) commitWorkspaceApproval(policy permissionSnapshot, approval w
 			return nil
 		}
 	}
-	_, err := e.workspace.CommitRootApproval(approval, persist)
-	return err
+	return e.withWorkspaceApproval(ctx, policy, approval, func() error {
+		_, err := e.workspace.CommitRootApproval(approval, persist)
+		return err
+	})
+}
+
+func (e *Executor) withWorkspaceApproval(ctx context.Context, policy permissionSnapshot, approval workspace.RootApproval, commit func() error) error {
+	e.fnMu.Lock()
+	defer e.fnMu.Unlock()
+	if !policy.currentLocked(e) {
+		return errApprovalContextChanged
+	}
+	if approval.Root().Access == workspace.AccessReadWrite {
+		return filelock.WithWorkspaceWriteGrant(ctx, approval.Root().Path, commit)
+	}
+	return commit()
 }
 
 func fileToolAccess(toolName string) (workspace.Access, bool) {

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/contextmgr/internal/prefix"
 	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/provider/types"
 )
@@ -49,7 +50,7 @@ func TestHistoricalDataProjectionSeparatesAuthorityAndPreservesSources(t *testin
 	}
 	_, shape := m.projectRequest(ModelRequest{}, false)
 	head := len(m.state.ctx.BuildLayer0())
-	want := buildPrefixShape(first, head, len(first), nil)
+	want := prefix.BuildShape(first, head, len(first), nil)
 	if !reflect.DeepEqual(shape, want) {
 		t.Fatal("cache fingerprint diverged from the actual projected request")
 	}
@@ -65,8 +66,8 @@ func TestHistoricalDataChangesOnlyDataPrefix(t *testing.T) {
 	for _, update := range []func(){func() { m.state.ctx.Memory = "memory" }, func() { m.state.ctx.Archive = "summary" }} {
 		update()
 		m.BuildRequest(ModelRequest{})
-		if !reflect.DeepEqual(m.state.prefix.pending, []string{"history"}) {
-			t.Fatalf("historical data changed stable system authority: %v", m.state.prefix.pending)
+		if !reflect.DeepEqual(m.PrefixDiagnostics().ChangedParts, []string{"history"}) {
+			t.Fatalf("historical data changed stable system authority: %v", m.PrefixDiagnostics().ChangedParts)
 		}
 	}
 }

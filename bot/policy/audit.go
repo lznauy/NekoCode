@@ -52,24 +52,6 @@ func hookAuditEvent(h Hook, point HookPoint, state State, result *Result, sessio
 	case len(result.Hints) > 0:
 		event.Action = "hints"
 		event.Detail = strconv.Itoa(len(result.Hints))
-	case result.Stop != nil:
-		event.Action = "stop"
-		event.Detail = result.Stop.String()
-	case result.BlockTool != nil:
-		event.Action = "block_tool"
-		event.Detail = result.BlockTool.Reason
-	case result.RequireTool != nil:
-		event.Action = "require_tool"
-		event.Detail = result.RequireTool.Reason
-	case result.BlockFinal != nil:
-		event.Action = "block_final"
-		event.Detail = result.BlockFinal.Reason
-	case result.Hint != nil:
-		event.Action = "hint"
-		event.Detail = result.Hint.Type
-		if result.Hint.Severity != "" {
-			event.Detail += "/" + result.Hint.Severity
-		}
 	default:
 		event.Action = "continue"
 	}

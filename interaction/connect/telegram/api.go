@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"nekocode/util/fs"
 	sharedhttp "nekocode/util/http"
 )
 
@@ -176,7 +177,7 @@ func (c *apiClient) sendDocument(ctx context.Context, chatID int64, path string)
 
 // uploadAttachment posts a multipart message carrying one local file.
 func (c *apiClient) uploadAttachment(ctx context.Context, endpoint, field string, chatID int64, path, caption string) error {
-	f, err := os.Open(path)
+	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return err
 	}

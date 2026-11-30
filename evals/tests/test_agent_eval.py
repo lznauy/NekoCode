@@ -13,7 +13,7 @@ from unittest.mock import patch
 from agent_eval.catalog import ROOT, load_case, load_suite
 from agent_eval.compare import compare
 from agent_eval.runner import run_trial, model_observation
-from agent_eval.storage import read_json, tree_hash, write_json
+from agent_eval.storage import EVALUATION_CONTRACT_VERSION, read_json, tree_hash, write_json
 from agent_eval.telemetry import Telemetry
 from agent_eval.verification import verify, stop_process
 
@@ -326,8 +326,8 @@ class EvalTests(unittest.TestCase):
         directory=self.root/name
         trial=directory/'trials/one';trial.mkdir(parents=True)
         write_json(directory/'run.json',{'run_id':name,'trials':['trials/one']})
-        write_json(trial/'receipt.json',{'case_id':'snake','repeat':1,'case_fingerprint':fingerprint,'model_requested':model,'mode':'standard','interaction_policy':'deny','external_config_fingerprint':'a'*64,'environment':{},'telemetry_adapter':'test','evaluation_contract_version':3,'evaluator_fingerprint':'test','observed_model_fingerprint':'fixed-model','budgets':{'calls':10}})
-        write_json(trial/'outcome.json',{'success':success,'stop_reason':'settled' if success else 'wall_budget','verification':{'error':None,'required_passed':8 if success else 4},'cost':{'total_tokens':tokens,'model_calls':4,'input_tokens':tokens-10,'output_tokens':10,'fresh_tokens':None,'cached_tokens':None,'tool_calls':3},'elapsed_s':20,'integrity':{'calls_observed':True,'all_call_ids_present':True}})
+        write_json(trial/'receipt.json',{'case_id':'snake','repeat':1,'case_fingerprint':fingerprint,'model_requested':model,'mode':'standard','interaction_policy':'deny','external_config_fingerprint':'a'*64,'environment':{},'telemetry_adapter':'test','evaluation_contract_version':EVALUATION_CONTRACT_VERSION,'evaluator_fingerprint':'test','observed_model_fingerprint':'fixed-model','budgets':{'calls':10}})
+        write_json(trial/'outcome.json',{'success':success,'stop_reason':'settled' if success else 'wall_budget','verification':{'error':None,'required_passed':8 if success else 4},'cost':{'total_tokens':tokens,'model_calls':4,'input_tokens':tokens-10,'output_tokens':10,'fresh_tokens':None,'cached_tokens':None,'tool_started':3},'elapsed_s':20,'integrity':{'calls_observed':True,'all_call_ids_present':True}})
         return directory
 
     def test_comparison_quality_before_cost_and_case_hash_matching(self):
@@ -374,8 +374,8 @@ class EvalTests(unittest.TestCase):
         path = candidate / 'trials/one/outcome.json'
         outcome = read_json(path)
         for name, log, unknown, known in [
-            ('calls', 'logs/llm-calls.jsonl.1', 'total_tokens', 'tool_calls'),
-            ('events', 'sessions/s/runs/r/events.jsonl', 'tool_calls', 'total_tokens'),
+            ('calls', 'logs/llm-calls.jsonl.1', 'total_tokens', 'tool_started'),
+            ('events', 'sessions/s/runs/r/events.jsonl', 'tool_started', 'total_tokens'),
         ]:
             with self.subTest(source=name):
                 outcome['integrity']['telemetry_read_errors'] = {log: 'PermissionError'}
@@ -410,7 +410,7 @@ class EvalTests(unittest.TestCase):
         for run, fingerprint in [(base, 'old-source'), (candidate, 'new-source')]:
             path = run / 'trials/one/receipt.json'
             receipt = read_json(path)
-            receipt['evaluation_contract_version'] = 1
+            receipt['evaluation_contract_version'] = EVALUATION_CONTRACT_VERSION
             receipt['evaluator_fingerprint'] = fingerprint
             write_json(path, receipt)
         self.assertEqual(compare(base, candidate, self.root / 'same-contract')['counts'], {'both_success': 1})
@@ -512,7 +512,7 @@ class ToolCostTests(unittest.TestCase):
             journal.write_text('{"id":"a","type":"tool_started"}\n{"id":"b","type":"tool_blocked"}\n')
             t.refresh()
             self.assertEqual(t.cost()['tool_started'], 1)
-            self.assertEqual(t.cost()['tool_calls'], 1)
+            self.assertEqual(t.cost()['tool_started'], 1)
             self.assertEqual(t.cost()['tool_blocked'], 1)
 
 class ImageUsageCompletenessTests(unittest.TestCase):
@@ -545,6 +545,9 @@ class CoordinationAuditTests(unittest.TestCase):
         audit=coordination_audit(events,state)
         self.assertEqual(audit['all_runtime_tool_errors'],1)
         self.assertEqual(audit['task_result_read_errors'],1)
+        self.assertEqual(audit['handoff_outcomes'], dict.fromkeys(('complete','continue','blocked','decision'),0))
+        with self.assertRaisesRegex(ValueError, 'invalid review outcome'):
+            coordination_audit([], {'tasks':[{'id':'worker','review':{}}]})
         self.assertNotIn('legacy_review',audit)
         self.assertNotIn('terminal_tasks_without_structured_findings',audit)
         self.assertIsNone(coordination_audit([],None)['handoff_outcomes'])

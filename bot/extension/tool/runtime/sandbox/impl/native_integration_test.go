@@ -6,16 +6,33 @@ package impl
 import (
 	"errors"
 	"io"
+	"nekocode/bot/extension/tool/runtime/workspace"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
 	"time"
 )
+
+func TestNativeAvailabilityTracksDisableSetting(t *testing.T) {
+	if os.Getenv("NEKOCODE_DISABLE_NATIVE_SANDBOX") != "" || exec.Command("unshare", "--user", "--map-root-user", "true").Run() != nil {
+		t.Skip("user namespaces unavailable or disabled")
+	}
+	t.Setenv("NEKOCODE_DISABLE_NATIVE_SANDBOX", "1")
+	if isNativeAvailable() {
+		t.Fatal("native backend remained enabled")
+	}
+	t.Setenv("NEKOCODE_DISABLE_NATIVE_SANDBOX", "")
+	if !isNativeAvailable() {
+		t.Fatal("temporary disable setting outlived its scope")
+	}
+}
 
 func TestNativeScratchSurvivesCommandsWithoutSharingTmp(t *testing.T) {
 	if !isNativeAvailable() {
@@ -219,28 +236,19 @@ func TestRunNativeBash_WritePathCreatedUnderHome(t *testing.T) {
 
 func testNativeWritePathCreation(t *testing.T, base string) {
 	t.Helper()
-	for _, mode := range []string{"", "1"} {
-		name := "visible"
-		if mode != "" {
-			name = "hidden"
-		}
-		t.Run(name, func(t *testing.T) {
-			t.Setenv("NEKOCODE_SANDBOX_HIDE_FS", mode)
-			newDir := filepath.Join(base, name, "missing", "nested")
-			ws := t.TempDir()
-			file := filepath.Join(newDir, "file.txt")
-			command := "echo data > '" + strings.ReplaceAll(file, "'", "'\"'\"'") + "'"
-			_, err := runNativeBash(t.Context(), command, Profile{
-				Workspace: ws, WritePaths: []string{newDir},
-			}, 10*time.Second)
-			if err != nil {
-				t.Fatalf("write to non-existent WritePath failed: %v", err)
-			}
-			data, err := os.ReadFile(file)
-			if err != nil || string(data) != "data\n" {
-				t.Fatalf("host WritePath did not receive data: %q, %v", data, err)
-			}
-		})
+	newDir := filepath.Join(base, "missing", "nested")
+	ws := t.TempDir()
+	file := filepath.Join(newDir, "file.txt")
+	command := "echo data > '" + strings.ReplaceAll(file, "'", "'\"'\"'") + "'"
+	_, err := runNativeBash(t.Context(), command, Profile{
+		Workspace: ws, WritePaths: []string{newDir},
+	}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("write to non-existent WritePath failed: %v", err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || string(data) != "data\n" {
+		t.Fatalf("host WritePath did not receive data: %q, %v", data, err)
 	}
 }
 
@@ -285,5 +293,47 @@ func TestRunNativeBash_LargeOutput(t *testing.T) {
 	}
 	if len(out) > maxOutputBytes+100 {
 		t.Fatalf("output not truncated: got %d bytes", len(out))
+	}
+}
+
+func TestDelegatedNativeProfileMountsOwnOutputReadOnly(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("native namespaces unavailable")
+	}
+	project, private := t.TempDir(), t.TempDir()
+	own := filepath.Join(private, "subagents", "selected")
+	if err := os.MkdirAll(own, 0700); err != nil {
+		t.Fatal(err)
+	}
+	profile := Profile{Workspace: project, PrivateFiles: workspace.PrivateFiles{Directories: []string{private}, Output: own}}
+	out, err := Run(t.Context(), "cat /proc/self/mountinfo", profile, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mounts := map[string]string{}
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) > 5 {
+			mounts[fields[4]] = fields[5]
+		}
+	}
+	for _, dir := range []string{private, own} {
+		if !slices.Contains(strings.Split(mounts[dir], ","), "ro") {
+			t.Errorf("expected read-only task mount at %s, options %q", dir, mounts[dir])
+		}
+	}
+}
+
+func TestDelegatedShellRequiresReadIsolation(t *testing.T) {
+	available := isNativeAvailable
+	isNativeAvailable = func() bool { return false }
+	t.Cleanup(func() { isNativeAvailable = available })
+	profile := Profile{Workspace: t.TempDir(), PrivateFiles: workspace.PrivateFiles{Directories: []string{t.TempDir()}}}
+	_, runErr := Run(t.Context(), "true", profile, time.Second)
+	_, startErr := Start(t.Context(), "true", profile)
+	for _, err := range []error{runErr, startErr} {
+		if !errors.Is(err, errPrivateFilesUnavailable) || errors.As(err, new(UnavailableError)) {
+			t.Fatalf("unexpected delegated fallback: %v", err)
+		}
 	}
 }

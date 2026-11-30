@@ -2,14 +2,22 @@ package core
 
 import (
 	"context"
+	"slices"
 
 	"nekocode/bot/contextmgr"
 	"nekocode/bot/extension/tool/runtime/taskbridge"
+	"nekocode/protocol"
 )
 
 // Reuse the same metadata projection as task_list, including its attempt merge.
 // No transcript bodies or additional persisted index are needed for task refs.
 func (b *Bot) taskReferences(ctx context.Context, sessionID string) contextmgr.TaskReferences {
+	if b.role != nil && !slices.Contains(b.boundRoleTools(), "task_list") {
+		return contextmgr.TaskReferences{}
+	}
+	if b.ctxMgr != nil {
+		ctx = protocol.WithTaskRole(ctx, b.TaskRoleScope())
+	}
 	b.mu.Lock()
 	list := b.taskLister
 	b.mu.Unlock()

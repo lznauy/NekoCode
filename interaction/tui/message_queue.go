@@ -35,6 +35,7 @@ type messageQueue struct {
 	awaiting    *components.InputDraft
 	awaitingRun controlruntime.RunID
 	needsEdit   *components.InputDraft
+	confirmed   *components.InputDraft
 }
 
 // A removed draft owns its files through undo. An editor borrows the original
@@ -85,7 +86,23 @@ func (m *Model) handleQueueKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			m.Suggestions.Hide()
 			m.commandMenuBack = nil
 		case enqueue && strings.TrimSpace(m.Input.Value()) != "":
-			if !m.enqueueInputDraft() {
+			var action *components.InputDraft
+			if m.Suggestions.IsMenu() {
+				item, ok := m.Suggestions.Choice()
+				if !ok || item.Current || !item.Submit {
+					if key == "tab" {
+						m.Suggestions.Cycle(1)
+						return true, nil
+					}
+					return false, nil
+				}
+				action = components.NewTextDraft(item.Value)
+			}
+			expected := m.displayedSessionID()
+			if action != nil && m.commandMenuSession != nil {
+				expected = m.commandMenuSession
+			}
+			if !m.enqueueDraft(action, expected) {
 				return true, nil
 			}
 			m.Input.SetSending(m.state == stateProcessing)
@@ -147,10 +164,15 @@ func (m *Model) handleQueueKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 }
 
 // Move the draft and its image ownership out of the composer together.
-func (m *Model) enqueueInputDraft() bool {
+func (m *Model) enqueueDraft(command *components.InputDraft, expected *string) bool {
 	q := &m.queue
 	if owner, ok := m.Runtime.(interface{ CurrentSessionID() string }); ok {
 		current := owner.CurrentSessionID()
+		if expected != nil && current != *expected {
+			m.closeSessionPickers()
+			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: "会话已切换，消息已保留在输入框中。"})
+			return false
+		}
 		if len(q.items) == 0 && q.awaiting == nil {
 			q.session = current
 		} else if current != q.session {
@@ -158,8 +180,15 @@ func (m *Model) enqueueInputDraft() bool {
 			return false
 		}
 	}
-	q.items = append(q.items, m.Input.CaptureDraft())
-	m.Input.Reset()
+	if command == nil {
+		q.items = append(q.items, m.Input.CaptureDraft())
+		m.Input.Reset()
+	} else {
+		q.items = append(q.items, command)
+		if len(m.Input.ImageAttachments()) == 0 {
+			m.Input.Reset()
+		}
+	}
 	return true
 }
 
@@ -167,7 +196,7 @@ func (m *Model) enqueueInputDraft() bool {
 // prompt restoration and history refresh), consuming at most one queue item.
 func (m *Model) dispatchQueued() tea.Cmd {
 	q := &m.queue
-	if len(q.items) == 0 || q.managing || q.settling != "" || m.state != stateReady || m.sessionLoading || m.sessionPendingChat != nil || m.modeChanging || m.modePicker || m.sessionName != nil {
+	if m.panel != nil || len(q.items) == 0 || q.managing || q.settling != "" || m.state != stateReady || m.sessionLoading || m.modeChanging || m.modePicker || m.sessionName != nil {
 		return nil
 	}
 	if m.sessionHistoryPaging && m.sessionHistoryPage > 0 {
@@ -183,6 +212,14 @@ func (m *Model) dispatchQueued() tea.Cmd {
 	}
 	value := draft.Value()
 	images := inputImageAttachments(draft.Images())
+	if q.confirmed != draft {
+		id := q.session
+		if m.confirmCommand(value, &id, func() tea.Cmd { q.confirmed = draft; return nil }) {
+			m.panel.cancel = func() { q.managing = true; q.selected = 0 }
+			return nil
+		}
+	}
+	q.confirmed = nil
 	// Address TUI-only background commands by their captured session.
 	// Bot commands use the same session-checked run admission as chat.
 	local, cmd := m.backgroundCommand(value, &q.session)
@@ -195,7 +232,7 @@ func (m *Model) dispatchQueued() tea.Cmd {
 		}); ok {
 			out, status, err := rt.ExecuteLocalCommandIfCurrent(protocol.WithCommandStatusDisplay(context.Background()), q.session, value)
 			if err != nil {
-				m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: err.Error()})
+				m.showCommandResult(value, err.Error())
 				q.managing = true
 				q.selected = 0
 				return nil
@@ -204,7 +241,7 @@ func (m *Model) dispatchQueued() tea.Cmd {
 		}
 	}
 	if !local {
-		cmd = m.beginChat(value, images, true)
+		cmd = m.beginChat(value, images, true, &q.session)
 		if m.state != stateProcessing {
 			q.managing = true
 			q.selected = 0
@@ -467,7 +504,7 @@ func (m *Model) finishQueuedInput(ev controlruntime.Event) {
 }
 
 func (m *Model) restoreUnusedImages(draft *components.InputDraft) {
-	m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: "命令已处理，图片未发送，草稿已保留。"})
+	m.commandNotice = "命令已处理，图片草稿已保留。"
 	if !m.Input.HasContent() && !m.queue.managing {
 		m.Input.RestoreDraft(draft)
 		return

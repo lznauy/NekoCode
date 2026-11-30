@@ -24,6 +24,8 @@ func (m inboundMessage) sourceID() string {
 
 // messageFromEvent 把 gateway Dispatch 事件映射为入站消息；
 // 非消息事件（或字段缺失）返回 ok=false。
+func (m inboundMessage) menuScope() string { return m.sourceID() + "\x00" + m.authorID }
+
 func messageFromEvent(eventType string, d json.RawMessage) (inboundMessage, bool) {
 	var ev struct {
 		ID          string `json:"id"`
@@ -50,7 +52,7 @@ func messageFromEvent(eventType string, d json.RawMessage) (inboundMessage, bool
 	text := cleanContent(ev.Content, len(ev.Attachments) > len(imageURLs))
 	switch eventType {
 	case "GROUP_AT_MESSAGE_CREATE":
-		if ev.GroupOpenID == "" {
+		if ev.GroupOpenID == "" || ev.Author.MemberOpenID == "" {
 			return inboundMessage{}, false
 		}
 		return inboundMessage{

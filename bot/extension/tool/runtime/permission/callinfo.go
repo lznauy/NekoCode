@@ -10,7 +10,7 @@ import (
 // BuildCallInfo extracts the matcher-relevant fields from a tool call's args
 // into the callInfo map the engine passes to SpecifierMatcher.Match.
 //
-//   - bash / shell: {"command": args["command"]}
+//   - shell: {"command": args["command"]}
 //   - file tools: {"path" or "paths", "workspace", "home"}
 //   - web_fetch: {"domain": host extracted from args["url"]}
 //
@@ -22,9 +22,9 @@ func BuildCallInfo(toolName string, args map[string]any, workspace, home string)
 		return info
 	}
 	switch toolName {
-	case "bash", "shell":
+	case "shell":
 		if cmd, _ := args["command"].(string); cmd != "" {
-			return withTool(CallInfoForBash(cmd))
+			return withTool(CallInfoForShell(cmd))
 		}
 	case "image_understand":
 		paths, err := toolutil.ImageUnderstandingPaths(args)
@@ -48,7 +48,7 @@ func BuildCallInfo(toolName string, args map[string]any, workspace, home string)
 			return withTool(CallInfoForPath(paths[0], workspace, home))
 		}
 		return withTool(map[string]any{"paths": paths, "workspace": workspace, "home": home})
-	case "web_fetch", "webfetch", "web_extract":
+	case "web_fetch", "web_extract":
 		if u, _ := args["url"].(string); u != "" {
 			return withTool(CallInfoForDomain(hostFromURL(u)))
 		}

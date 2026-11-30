@@ -1,5 +1,5 @@
 // Package netpolicy defines exact-domain egress authorization. A nil set means
-// legacy unrestricted networking; a non-nil empty set means deny all egress.
+// unrestricted networking; a non-nil empty set means deny all egress.
 package netpolicy
 
 import (

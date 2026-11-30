@@ -1,0 +1,287 @@
+package background
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"path/filepath"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"nekocode/mode"
+	"nekocode/protocol"
+	"nekocode/runtime/api"
+	"nekocode/runtime/internal/backgroundstate"
+	"nekocode/runtime/internal/core"
+	"nekocode/runtime/internal/testsupport"
+	"nekocode/util/filelock"
+)
+
+func TestInboxWriteFailureReleasesConsistentStateToOtherWindow(t *testing.T) {
+	const sessionID, id = "session", "queued_note"
+	for _, operation := range []string{"discard", "stop"} {
+		t.Run(operation, func(t *testing.T) {
+			services := testsupport.Services(t.TempDir())
+			services.Modes.Current = func() mode.ID { return mode.Plan }
+			path := services.Sessions.BackgroundStatePath(sessionID)
+			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+				t.Fatal(err)
+			}
+			saved, err := json.Marshal(backgroundstate.Snapshot{Version: 2, Demands: []backgroundstate.Demand{{ID: id, SessionID: sessionID, Input: core.Input{Text: "pending request"}, Status: "pending"}}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err = os.WriteFile(path, saved, 0600); err != nil {
+				t.Fatal(err)
+			}
+			runner := api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+				t.Error("unstarted request was replayed")
+				return "", nil
+			})
+			other := newTestRuntime(runner, services)
+			defer other.Close()
+			var fail atomic.Bool
+			var attempts atomic.Int32
+			retried := make(chan struct{})
+			services.Sessions.BackgroundStatePath = func(string) string {
+				if fail.Load() {
+					if attempts.Add(1) == 2 {
+						close(retried)
+					}
+					return filepath.Join(path, "unwritable")
+				}
+				return path
+			}
+			first := newTestRuntime(runner, services)
+			defer first.Close()
+			// Inject the write failure only after acquisition and recovery.
+			release, err := first.background.Acquire(sessionID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fail.Store(true)
+			wantStatus := "pending"
+			if operation == "discard" {
+				err = first.DiscardBackgroundDemand(t.Context(), sessionID, id)
+			} else {
+				wantStatus = "cancelled"
+				err = first.StopBackgroundTasks(t.Context(), sessionID)
+			}
+			release()
+			if err == nil {
+				t.Fatal("expected a storage error")
+			}
+			if operation == "stop" {
+				// The stop already took effect locally. Keep its lease until the
+				// scheduler can persist that decision without replaying the turn.
+				testsupport.Await(t, retried)
+				if err := other.DiscardBackgroundDemand(t.Context(), sessionID, id); !errors.Is(err, filelock.ErrSessionActive) {
+					t.Fatalf("concurrent window acquired an uncommitted stop: %v", err)
+				}
+				fail.Store(false)
+			}
+			// A rolled-back discard can hand off even while its storage fails.
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			for {
+				release, err = other.background.Acquire(sessionID)
+				if err == nil {
+					break
+				}
+				if !errors.Is(err, filelock.ErrSessionActive) {
+					t.Fatal(err)
+				}
+				select {
+				case <-ctx.Done():
+					t.Fatal("idle scheduler retained its lease", err)
+				case <-time.After(10 * time.Millisecond):
+				}
+			}
+			defer release()
+			demands, err := other.BackgroundDemands(sessionID)
+			if err != nil || len(demands) != 1 || demands[0].ID != id || demands[0].Status != wantStatus {
+				t.Fatalf("handoff after %s: %+v, %v", operation, demands, err)
+			}
+			if operation == "discard" {
+				if err := other.DiscardBackgroundDemand(ctx, sessionID, id); err != nil {
+					t.Fatalf("other window could not discard the pending request: %v", err)
+				}
+			}
+		})
+	}
+}
+
+func TestBackgroundInboxPersistsAcceptanceAndRequiresExplicitRecovery(t *testing.T) {
+	root := t.TempDir()
+	owner := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "editor", Revision: "manual"}}
+	services := testsupport.Services(root)
+	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return owner }
+	started := make(chan struct{})
+	rt := newTestRuntime(api.RunnerFunc(func(ctx context.Context, _ string, _ api.RunHost) (string, error) {
+		close(started)
+		<-ctx.Done()
+		return "", ctx.Err()
+	}), services)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if _, err := rt.StartRun(ctx, core.Input{Text: "hold coordinator"}); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, started)
+	id, err := rt.StartRun(ctx, core.Input{Text: "durable next demand", Source: core.SourceRef{Kind: "gui_queue"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(root, "session", "background.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var saved backgroundstate.Snapshot
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Demands) != 1 || saved.Demands[0].ID != id || saved.Demands[0].Status != "queued" || saved.Demands[0].Owner != owner.Role {
+		t.Fatalf("receipt not durable: %+v", saved)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ran := make(chan struct{}, 1)
+	var foreign atomic.Bool
+	foreign.Store(true)
+	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope {
+		if foreign.Load() {
+			return protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "editor", Revision: "full"}}
+		}
+		return owner
+	}
+	recovered := newTestRuntime(api.RunnerFunc(func(_ context.Context, input string, _ api.RunHost) (string, error) {
+		if input != "durable next demand" {
+			t.Errorf("wrong demand: %q", input)
+		}
+		ran <- struct{}{}
+		return "done", nil
+	}), services)
+	defer recovered.Close()
+	inbox, err := recovered.BackgroundDemands("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(inbox) != 1 || inbox[0].Status != "pending" {
+		t.Fatalf("not recovered as pending: %+v", inbox)
+	}
+	select {
+	case <-ran:
+		t.Fatal("replayed without explicit resume")
+	default:
+	}
+	if err := recovered.ResumeBackgroundDemand(ctx, "other", id); err == nil {
+		t.Fatal("cross-session resume accepted")
+	}
+	if err := recovered.ResumeBackgroundDemand(ctx, "session", id); !errors.Is(err, protocol.ErrTaskRoleChanged) {
+		t.Fatalf("recovered under a different role: %v", err)
+	}
+	foreign.Store(false)
+	if err := recovered.ResumeBackgroundDemand(ctx, "session", id); err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, ran)
+	if err := recovered.WaitRun(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err = recovered.BackgroundDemands("session")
+	if err != nil || inbox[0].Status != "done" {
+		t.Fatalf("receipt not settled: %+v %v", inbox, err)
+	}
+	if err := recovered.ResumeBackgroundDemand(ctx, "session", id); err == nil {
+		t.Fatal("completed demand replayed")
+	}
+}
+
+func TestBackgroundInboxNeverReplaysClaimedTurn(t *testing.T) {
+	root := t.TempDir()
+	dir := filepath.Join(root, "session")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(backgroundstate.Snapshot{Version: 2, Demands: []backgroundstate.Demand{{ID: "queued_claimed", SessionID: "session", Input: core.Input{Text: "may have modified files"}, Status: "claimed"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "background.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+		t.Error("claimed turn replayed")
+		return "", nil
+	}), testsupport.Services(root))
+	defer rt.Close()
+	inbox, err := rt.BackgroundDemands("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inbox[0].Status != "interrupted" {
+		t.Fatalf("unsafe recovery: %+v", inbox)
+	}
+	if err := rt.ResumeBackgroundDemand(t.Context(), "session", inbox[0].ID); err == nil {
+		t.Fatal("claimed turn resumed")
+	}
+	if err := rt.DiscardBackgroundDemand(t.Context(), "other", inbox[0].ID); err == nil {
+		t.Fatal("cross-session discard")
+	}
+	if err := rt.DiscardBackgroundDemand(t.Context(), "session", inbox[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	inbox, err = rt.BackgroundDemands("session")
+	if err != nil || inbox[0].Status != "cancelled" {
+		t.Fatalf("discard not persisted: %+v %v", inbox, err)
+	}
+}
+
+func TestBackgroundInboxAdmissionFailureDoesNotCreateGhostReceipt(t *testing.T) {
+	root := t.TempDir()
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+		t.Error("failed acceptance executed")
+		return "", nil
+	}), testsupport.Services(root))
+	defer rt.Close()
+	b := rt.background
+	if err := b.load("session"); err != nil {
+		t.Fatal(err)
+	}
+	path := rt.background.host.Storage.StatePath("session")
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rt.background.QueueInput(t.Context(), core.Input{Text: "must not acknowledge"}); err == nil {
+		t.Fatal("storage failure ignored")
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if len(b.pending) != 0 || len(b.inputs) != 0 || len(b.demands) != 0 || len(b.demandOrder) != 0 {
+		t.Fatal("failed admission left a ghost")
+	}
+}
+
+func TestDefaultRoleCannotAdoptUnownedDemand(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	path := services.Sessions.BackgroundStatePath("session")
+	state := backgroundstate.Snapshot{Demands: []backgroundstate.Demand{{ID: "queued_unowned", SessionID: "session", Input: core.Input{Text: "saved request"}, Status: "pending"}}}
+	if err := state.Save(path); err != nil {
+		t.Fatal(err)
+	}
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+		t.Error("unexpected execution")
+		return "", nil
+	}), services)
+	defer rt.Close()
+	err := rt.background.ResumeDemand(t.Context(), "session", "queued_unowned", protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "builtin/default"}})
+	if !errors.Is(err, protocol.ErrTaskRoleChanged) {
+		t.Fatalf("resumed unowned receipt: %v", err)
+	}
+}

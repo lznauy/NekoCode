@@ -12,6 +12,7 @@ import (
 
 func stageHandoff() []types.StreamToken {
 	args := handoffArgs()
+	args["outcome"], args["next_action"] = "continue", "validate the remaining call site"
 	args["unfinished"] = []any{"continue call-site validation; stop after one reachable reproduction or report blocked"}
 	raw, _ := json.Marshal(args)
 	return []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "handoff", Name: submitResultToolName, Arguments: string(raw)}}}

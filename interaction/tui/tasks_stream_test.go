@@ -106,7 +106,7 @@ func TestPausedFirstHistoryDoesNotDuplicateLivePreview(t *testing.T) {
 		m.handleTaskMessage(taskHistoryMsg{generation: m.tasks.generation, request: d.request, id: d.id, page: page})
 		count := 0
 		for _, entry := range d.entries {
-			if entry.key == "legacy:record:5" {
+			if entry.key == "task:record:5" {
 				count++
 			}
 		}
@@ -147,7 +147,7 @@ func TestTaskStreamCoalescesAndReconcilesCommittedMessage(t *testing.T) {
 	if d.framePending || d.entries[0].item != oldItem {
 		t.Fatal("frame discarded unchanged message items")
 	}
-	liveKey := "legacy:record:5"
+	liveKey := "task:record:5"
 	var liveItem any
 	for _, entry := range d.entries {
 		if entry.key == liveKey {

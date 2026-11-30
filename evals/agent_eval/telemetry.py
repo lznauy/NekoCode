@@ -16,6 +16,7 @@ class Telemetry:
         self.session = session
         self.calls = {}
         self.read_errors = {}
+        self._invalid_logs = set()
         self._events = None
         self._files = {}
         self._bound_session = session
@@ -36,9 +37,10 @@ class Telemetry:
     def _rows(self, path, deadline=None):
         # Resume at the last complete line. Detect replacement/rotation and
         # copytruncate, including truncate-and-regrow past the old offset.
+        label = str(path.relative_to(self.root))
         try:
             if not stat.S_ISREG(path.stat().st_mode):
-                self.read_errors[str(path.relative_to(self.root))] = "NotRegularFile"
+                self.read_errors[label] = "NotRegularFile"
                 return
             with path.open('rb') as stream:
                 info = os.fstat(stream.fileno())
@@ -60,18 +62,25 @@ class Telemetry:
                     try:
                         row = json.loads(line)
                     except (ValueError, UnicodeError):
-                        continue
+                        row = None
                     if isinstance(row, dict):
                         yield row
+                    else:
+                        # The cursor consumes this row. Later successful polls
+                        # cannot establish a complete count for this trial.
+                        self._invalid_logs.add(label)
                 stream.seek(max(0, offset - 64))
                 anchor = stream.read(min(64, offset))
                 self._files[path] = (offset, anchor, identity)
-            self.read_errors.pop(str(path.relative_to(self.root)), None)
+            if label in self._invalid_logs:
+                self.read_errors[label] = "InvalidJournalRecord"
+            else:
+                self.read_errors.pop(label, None)
         except FileNotFoundError:
             # A writer can rotate a journal between glob and open.
             self._files.pop(path, None)
         except OSError as exc:
-            self.read_errors[str(path.relative_to(self.root))] = type(exc).__name__
+            self.read_errors[label] = type(exc).__name__
 
     def refresh(self, *, live=False):
         if not self.session:
@@ -79,6 +88,7 @@ class Telemetry:
         if self._bound_session != self.session:
             self.calls.clear()
             self.read_errors.clear()
+            self._invalid_logs.clear()
             self.close()
             self._files.clear()
             self._bound_session = self.session
@@ -119,7 +129,9 @@ class Telemetry:
         path = self.root / "sessions" / self.session / "background.json"
         try:
             state = json.loads(path.read_text())
-            if not isinstance(state, dict) or state.get("version") not in {1, 2} or not isinstance(state.get("tasks"), list):
+            if not isinstance(state, dict) or not isinstance(state.get("tasks"), list):
+                return None
+            if type(state.get("version")) is not int or state["version"] not in {1, 2}:
                 return None
             if any(not isinstance(t, dict) or t.get("session_id") != self.session or not isinstance(t.get("status"), str) for t in state["tasks"]):
                 return None
@@ -150,7 +162,7 @@ class Telemetry:
         if self._events is not None:
             counts = dict(self._events.execute("SELECT kind, COUNT(*) FROM events GROUP BY kind"))
         started = counts.get("tool_started", 0) if counts else None
-        return {**self.model_cost(), "tool_started": started, "tool_calls": started,
+        return {**self.model_cost(), "tool_started": started,
                 "tool_blocked": counts.get("tool_blocked", 0) if counts else None}
 
     def safe_calls(self):
@@ -265,13 +277,22 @@ def coordination_audit(events, background):
         if event.get('type') == 'tool_completed' and isinstance(payload, dict) and payload.get('is_error'):
             errors += 1
             result_errors += payload.get('tool_name') == 'task_result'
-    tasks = background.get('tasks', []) if isinstance(background, dict) else None
+    outcomes = None
+    if isinstance(background, dict):
+        outcomes = dict.fromkeys(('complete', 'continue', 'blocked', 'decision'), 0)
+        for task in background.get('tasks', []):
+            review = task.get('review')
+            if review is None:
+                continue
+            outcome = review.get('outcome') if isinstance(review, dict) else None
+            if not isinstance(outcome, str) or outcome not in outcomes:
+                raise ValueError(f"task {task.get('id')!r} has an invalid review outcome: {outcome!r}")
+            outcomes[outcome] += 1
     audit = {
-        'schema_version': 2,
+        'schema_version': 3,
         'all_runtime_tool_errors': errors if observed else None,
         'task_result_read_errors': result_errors if observed else None,
-        'handoff_outcomes': {state: sum((t.get('review') or {}).get('outcome', 'legacy') == state for t in tasks)
-                             for state in ['complete', 'continue', 'blocked', 'decision', 'legacy']} if tasks is not None else None,
+        'handoff_outcomes': outcomes,
         'limitations': ['Scheduling outcomes are worker reports, not independently verified task quality.',
                         'Runtime completed-tool errors include observed coordinator/worker events; missing/rotated journals can undercount.']}
     return audit

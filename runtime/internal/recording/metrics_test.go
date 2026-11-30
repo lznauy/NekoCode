@@ -82,7 +82,7 @@ func TestMetricsHeartbeatPersistsWithoutOtherEvents(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer r.Close()
-	ev := core.Event{RunID: "run_1", Type: core.EventMetricsUpdated, Payload: protocol.Metrics{CompletionTokens: 1}}
+	ev := core.Event{Sequence: 1, RunID: "run_1", Type: core.EventMetricsUpdated, Payload: protocol.Metrics{CompletionTokens: 1}}
 	if err := r.RecordError(ev); err != nil {
 		t.Fatal(err)
 	}

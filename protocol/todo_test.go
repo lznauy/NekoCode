@@ -46,19 +46,14 @@ func TestTodoReconciliationRejectsInvalidTransitions(t *testing.T) {
 		t.Fatal("duplicate ID accepted")
 	}
 }
-func TestLegacyTodoIdentityAndExplicitDispositions(t *testing.T) {
-	old := []TodoItem{{Content: "inspect", Status: "pending"}, {Content: "verify", Status: "pending"}}
-	next, err := ReconcileTodos(old, []TodoItem{
-		{Content: "inspect", Status: "completed", Result: "files inspected"},
-		{Content: "verify", Status: "blocked", Reason: "test environment unavailable"},
-	})
-	if err != nil || next[0].ID == "" || next[1].ID == "" {
-		t.Fatalf("legacy plan not upgraded: %+v %v", next, err)
+func TestTodoUpdatesRequireSavedIDs(t *testing.T) {
+	saved := []TodoItem{{ID: "step", Content: "inspect", Status: "pending"}}
+	if _, err := ReconcileTodos(saved, []TodoItem{{Content: "inspect", Status: "completed", Result: "checked"}}); err == nil {
+		t.Fatal("matched an update by description")
 	}
-	next[1].Status = "cancelled"
-	next[1].Reason = "user cancelled verification"
-	if _, err = ReconcileTodos(next, next); err != nil {
-		t.Fatal(err)
+	saved[0].ID = ""
+	if _, err := ReconcileTodos(saved, saved); err == nil {
+		t.Fatal("accepted a saved item without ID")
 	}
 }
 

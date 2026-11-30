@@ -40,6 +40,7 @@ func TestSkillReferencesNormalizeToolDeliveryAndSurviveRecovery(t *testing.T) {
 				}})
 			}
 			b.ctxMgr = newContext()
+			b.ctxMgr.SetRole(types.MessageActor{RoleIdentity: b.historyRole()}, nil)
 			b.ctxMgr.SetOutputStore(b.sessionOutput.store)
 			if deferred {
 				b.ctxMgr.SetSystemPrompt(strings.Repeat("x", 3600))

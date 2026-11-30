@@ -3,24 +3,64 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/google/uuid"
 	agentcore "nekocode/bot/agent"
-	"nekocode/bot/config"
-	"nekocode/bot/extension/plugin"
-	"nekocode/bot/extension/tool/runtime/permission"
+	"nekocode/bot/command"
+	"nekocode/bot/extension/a2a"
 	"nekocode/bot/provider/types"
 	"nekocode/mode"
 	"nekocode/protocol"
+	"nekocode/util/attachment"
 )
 
 func (b *Bot) Steer(ctx context.Context, msg string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	return b.getAgent().TrySteer(msg)
+	return b.getAgent().TrySteerPrepared(protocol.ExecutionFromContext(ctx).RunID, msg, nil)
+}
+
+// SteerImages receives host-supplied image metadata separately from user text.
+func (b *Bot) SteerImages(ctx context.Context, msg string, images []protocol.ImageAttachment) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if !slices.Contains(b.ToolNames(), "image_understand") {
+		return errors.New("reading images during a turn requires image_understand; attach the image to the next message")
+	}
+	imagePaths := make([]string, 0, len(images))
+	for _, image := range images {
+		imagePaths = append(imagePaths, image.Path)
+	}
+	ag := b.getAgent()
+	return ag.TrySteerPrepared(protocol.ExecutionFromContext(ctx).RunID, msg, func() error {
+		sessionID := b.sess.CurrentID()
+		dir, err := attachment.ImageDir(sessionID)
+		if err != nil {
+			return err
+		}
+		ws := b.toolbox.Workspace()
+		paths := make([]string, 0, len(images))
+		for _, image := range images {
+			if filepath.Dir(image.Path) == dir {
+				path, err := attachment.CanonicalSessionFile(sessionID, image.Path)
+				if err != nil {
+					return err
+				}
+				paths = append(paths, path)
+				continue
+			}
+			if _, _, allowed, err := ws.CheckRead(image.Path); err != nil || !allowed {
+				return fmt.Errorf("image attachment %q is unavailable in the current workspace", image.Label)
+			}
+		}
+		return ws.AllowOutputFiles(paths)
+	}, imagePaths...)
 }
 
 func (b *Bot) getAgent() *agentcore.Agent {
@@ -30,12 +70,31 @@ func (b *Bot) getAgent() *agentcore.Agent {
 }
 
 func (b *Bot) Run(ctx context.Context, input string, images []types.MessageImage, host RunHost) (string, error) {
-	if !b.operationMu.TryLock() {
-		return "", errors.New("bot: another operation is running")
+	if err := b.operations.acquire(ctx, foregroundOperation); err != nil {
+		return "", err
 	}
-	defer b.operationMu.Unlock()
-	b.flushPendingProjectReload()
+	defer b.operations.release()
 	b.ensureSessionIdentity()
+	admission := ctx
+	if ctx.Err() != nil {
+		// A cancelled submission still flushes its pre-existing journal tail,
+		// under the same writer lease as a normal foreground submission.
+		admission = context.WithoutCancel(ctx)
+	}
+	leaseCtx, releaseTurn, err := b.beginCurrentWrite(admission)
+	if err != nil {
+		return "", err
+	}
+	defer releaseTurn()
+	if ctx.Err() != nil {
+		_, tail, _ := b.ctxMgr.TranscriptTail()
+		if len(tail) > 0 {
+			return "", errors.Join(ctx.Err(), b.saveSession())
+		}
+		return "", ctx.Err()
+	}
+	ctx = leaseCtx
+	b.flushPendingProjectReload()
 	if submitter, ok := host.(protocol.BackgroundSubmitter); ok {
 		ctx = protocol.WithBackgroundSubmitter(ctx, submitter)
 	}
@@ -49,7 +108,36 @@ func (b *Bot) Run(ctx context.Context, input string, images []types.MessageImage
 	return output, err
 }
 
+func checkBackgroundRole(ctx context.Context, scope protocol.TaskRoleScope) error {
+	expected := protocol.TaskRoleFromContext(ctx)
+	if expected.Role.ID == "" {
+		return nil
+	}
+	if expected.Role != scope.Role || protocol.CoordinationFromContext(ctx).Notification && !expected.Mixed && scope.Mixed {
+		return protocol.ErrTaskRoleChanged
+	}
+	return nil
+}
+
 func (b *Bot) runAgent(ctx context.Context, input string, images []types.MessageImage, onStep func(ev protocol.StepEvent)) (string, error) {
+	if b.role != nil {
+		b.mu.Lock()
+		err := b.refreshSystemPrompt()
+		// Assembly can supply a declared builtin after construction. Check the
+		// actual registry before the model sees this role's first request.
+		if err == nil {
+			for _, name := range b.role.Tools {
+				if !strings.HasPrefix(name, "mcp__") && !b.toolbox.Registry.Has(name) {
+					err = fmt.Errorf("role %s: host has not registered tool %s", b.role.Name, name)
+					break
+				}
+			}
+		}
+		b.mu.Unlock()
+		if err != nil {
+			return "", err
+		}
+	}
 	if protocol.ExecutionFromContext(ctx).RunID == "" {
 		ctx = protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{RunID: uuid.NewString()})
 	}
@@ -65,6 +153,9 @@ func (b *Bot) runAgent(ctx context.Context, input string, images []types.Message
 	if err != nil {
 		return "", err
 	}
+	if err := b.checkRoleMode(definition.ID); err != nil {
+		return "", err
+	}
 	// Direct and delegated strategies share the agent loop. The captured policy
 	// selects direct execution or coordination-only dispatch into task workers.
 	run, err := interactionStrategy(definition.Strategy)
@@ -76,6 +167,37 @@ func (b *Bot) runAgent(ctx context.Context, input string, images []types.Message
 	ag := b.getAgent()
 	if err := ag.Executor().SetInteractionMode(snapshot); err != nil {
 		return "", err
+	}
+	if err := b.prepareRoleHistory(ctx, protocol.ExecutionFromContext(ctx).RunID); err != nil {
+		return "", err
+	}
+	actor, mixed := b.ctxMgr.RoleState()
+	defer b.ctxMgr.SetRole(types.MessageActor{RoleIdentity: actor.RoleIdentity}, nil)
+	scope := protocol.TaskRoleScope{Role: actor.RoleIdentity, Mixed: mixed}
+	if err := checkBackgroundRole(ctx, scope); err != nil {
+		return "", err
+	}
+	ctx = protocol.WithTaskRole(ctx, scope)
+	ctx = a2a.WithSendScope(ctx)
+	b.bindSessionResources()
+	if b.role != nil || mixed {
+		dir, err := attachment.ImageDir(sessionID)
+		if err != nil {
+			return "", err
+		}
+		var paths []string
+		for _, image := range images {
+			if filepath.Dir(image.Path) == dir {
+				path, err := attachment.CanonicalSessionFile(sessionID, image.Path)
+				if err != nil {
+					return "", err
+				}
+				paths = append(paths, path)
+			}
+		}
+		if err := b.toolbox.Workspace().AllowOutputFiles(paths); err != nil {
+			return "", err
+		}
 	}
 	goal := b.sess.CurrentGoal()
 	var audit *goalAudit
@@ -232,41 +354,7 @@ func (b *Bot) configureAgent(ag *agentcore.Agent) {
 		return
 	}
 	ag.Executor().SetProjectStore(b.cwd)
-	ag.Executor().SetPermissionPolicy(toPermDecl(b.cfg.Permissions), b.cwd, b.home)
-}
-
-func (b *Bot) confirmInstall(source string, candidate *plugin.Plugin, remote bool) bool {
-	reply := b.confirm(protocol.NewConfirmRequest(
-		"/plugin install",
-		map[string]any{"source": source, "summary": plugin.ConfirmSummary(candidate, remote)},
-		protocol.ConfirmKindInstall,
-	))
-	return reply.Allowed
-}
-
-func toPermDecl(config *config.PermissionsConfig) permission.PermissionsDecl {
-	if config == nil {
-		return permission.PermissionsDecl{}
-	}
-	return permission.PermissionsDecl{
-		Allow: config.Allow, Ask: config.Ask, Deny: config.Deny,
-		Sandbox: toSandboxDecl(config.Sandbox),
-	}
-}
-
-func toSandboxDecl(input map[string]config.SandboxConfig) map[string]permission.SandboxProfile {
-	if len(input) == 0 {
-		return nil
-	}
-	output := make(map[string]permission.SandboxProfile, len(input))
-	for rule, profile := range input {
-		output[rule] = permission.SandboxProfile{
-			SandboxMode: profile.SandboxMode, Network: profile.Network,
-			WritableRoots:   append([]string(nil), profile.WritableRoots...),
-			OutboundDomains: slices.Clone(profile.OutboundDomains),
-		}
-	}
-	return output
+	ag.Executor().SetPermissionPolicy(b.cfg.Permissions.Clone(), b.cwd, b.home)
 }
 
 func (b *Bot) CommandMenu(ctx context.Context, input string) (protocol.CommandMenu, bool) {
@@ -282,21 +370,45 @@ func (b *Bot) CommandMenu(ctx context.Context, input string) (protocol.CommandMe
 		}
 		return protocol.CommandMenu{Title: "Workspace refreshing", Empty: "Command choices will update when refresh completes."}, true
 	}
+	if fields := strings.Fields(input); len(fields) > 0 && strings.EqualFold(fields[0], "/a2a") {
+		ctx = protocol.WithTaskRole(ctx, b.taskRoleScopeLocked())
+	}
 	return b.cmd.Menu(ctx, input)
 }
 
 func (b *Bot) ExecuteCommand(ctx context.Context, input string, host RunHost) (protocol.CommandResult, error) {
-	if !b.operationMu.TryLock() {
-		return protocol.CommandResult{}, errors.New("bot: another operation is running")
+	if err := b.operations.acquire(ctx, foregroundOperation); err != nil {
+		return protocol.CommandResult{}, err
 	}
-	defer b.operationMu.Unlock()
+	defer b.operations.release()
 	if reader, ok := host.(protocol.BackgroundResultReader); ok {
 		ctx = protocol.WithBackgroundResultReader(ctx, reader)
 	}
 	release := b.bindHost(host)
 	defer release()
 
-	if cmd := b.cmd.Parser().Parse(input); cmd.Prefix == "/" && cmd.Name == "goal" {
+	cmd := b.cmd.Parser().Parse(input)
+	write := b.sessionWriteCommand(cmd)
+	if write {
+		admitted, release, err := b.beginCurrentWrite(ctx)
+		if err != nil {
+			return protocol.CommandResult{}, err
+		}
+		defer release()
+		ctx = admitted
+		if cmd.Prefix == command.DollarPrefix || cmd.Name == "compact" {
+			if err := b.prepareRoleHistory(ctx, ""); err != nil {
+				return protocol.CommandResult{}, err
+			}
+			if expected := protocol.TaskRoleFromContext(ctx); expected.Role.ID != "" {
+				actor, mixed := b.ctxMgr.RoleState()
+				if err := checkBackgroundRole(ctx, protocol.TaskRoleScope{Role: actor.RoleIdentity, Mixed: mixed}); err != nil {
+					return protocol.CommandResult{}, err
+				}
+			}
+		}
+	}
+	if cmd.Prefix == "/" && cmd.Name == "goal" {
 		return b.goalCommand(ctx, cmd)
 	}
 	previousMode := b.InteractionMode()
@@ -309,11 +421,22 @@ func (b *Bot) ExecuteCommand(ctx context.Context, input string, host RunHost) (p
 	// A command may already have committed a session switch. Its target's
 	// policy must not be replaced with the source policy if persistence fails.
 	sameSession := b.sess.CurrentID() == previousSessionID
-	if err := b.saveSession(); err != nil {
-		if sameSession {
-			b.storeInteractionMode(string(previousMode))
+	// Opening or listing saved conversations is a read. Publishing the restored
+	// projection here could change the saved actor without submitting a turn.
+	if write && !(cmd.Prefix == command.SlashPrefix && cmd.Name == "fork") {
+		if !sameSession {
+			_, release, err := b.beginCurrentWrite(ctx)
+			if err != nil {
+				return protocol.CommandResult{}, err
+			}
+			defer release()
 		}
-		return protocol.CommandResult{}, err
+		if err := b.saveSession(); err != nil {
+			if sameSession {
+				b.storeInteractionMode(string(previousMode))
+			}
+			return protocol.CommandResult{}, err
+		}
 	}
 
 	wantsAgent := b.cmd.TakeContinuation()
@@ -345,7 +468,18 @@ func (b *Bot) ExecuteLocalCommand(ctx context.Context, input string) (string, pr
 	// Run directly on the parser: Handler.Execute also resets command
 	// continuation state, which a during-task status command must not touch.
 	parser := b.cmd.Parser()
-	out, handled := parser.Execute(ctx, parser.Parse(input))
+	cmd := parser.Parse(input)
+	args := cmd.Args
+	if len(args) > 0 && strings.HasPrefix(args[0], "--if-match=") {
+		args = args[1:]
+	}
+	if cmd.Name == "mcp" && len(args) > 0 && (args[0] == "enable" || args[0] == "disable") {
+		if err := b.operations.acquire(ctx, foregroundOperation); err != nil {
+			return err.Error(), protocol.LocalCommandExecuted
+		}
+		defer b.operations.release()
+	}
+	out, handled := parser.Execute(ctx, cmd)
 	if !handled {
 		return "", protocol.LocalCommandNotCommand
 	}

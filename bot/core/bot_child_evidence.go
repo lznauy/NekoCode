@@ -12,6 +12,7 @@ import (
 
 // Caller holds historyMu and has authenticated the current main actor/store.
 func (b *Bot) readChildEvidence(ctx context.Context, parent string, q refbridge.Query) (refbridge.Page, error) {
+	ctx = protocol.WithTaskRole(ctx, b.TaskRoleScope())
 	source, first, last, err := session.SubagentEvidenceSource(ctx, parent, q.TaskID, q.AttemptID)
 	if cancelErr := ctx.Err(); cancelErr != nil {
 		return refbridge.Page{}, cancelErr

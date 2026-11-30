@@ -2,11 +2,13 @@ package contextrefs
 
 import (
 	"context"
+	"errors"
 	"math"
 	"strings"
 	"testing"
 
 	"nekocode/bot/extension/tool/runtime/refbridge"
+	"nekocode/bot/provider/types"
 )
 
 func TestToolValidatesQueryWithoutAcceptingCallerPathsOrScope(t *testing.T) {
@@ -34,6 +36,29 @@ func TestToolValidatesQueryWithoutAcceptingCallerPathsOrScope(t *testing.T) {
 	}
 	if _, err := New().Execute(t.Context(), map[string]any{"action": "list"}); err == nil {
 		t.Fatal("unwired reader succeeded")
+	}
+}
+
+func TestConversationInspectionCanceledDuringHistoryRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	source := refbridge.Source{
+		Record: func(ctx context.Context, _, _ int) (types.Message, bool, error) {
+			cancel()
+			return types.Message{}, false, ctx.Err()
+		},
+		Conversation: func(types.Message, int) string {
+			t.Fatal("projected an excerpt after cancel")
+			return ""
+		},
+	}
+	tool := New()
+	tool.Wire(func(ctx context.Context, q refbridge.Query) (refbridge.Page, error) {
+		return source.Read(ctx, "session", q, 1, nil)
+	})
+	out, err := tool.Execute(ctx, map[string]any{"action": "inspect", "id": "message.1"})
+	if !errors.Is(err, context.Canceled) || out.Text != "" {
+		t.Fatalf("canceled lookup returned %q, %v", out.Text, err)
 	}
 }
 

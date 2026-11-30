@@ -6,8 +6,8 @@ import {
   BackgroundDemands, ResumeBackgroundDemand, DiscardBackgroundDemand,
   BackgroundTasks, AppendBackgroundTask, CancelBackgroundTask, StopBackgroundTasks, SubmitBackgroundDemand,
   MCPAuthorizationAction,
-  ClearSelectedSkill,
   CommandMenu,
+  CommandMenuIfCurrent,
   ContextSnapshot,
   DeleteSession,
   DeleteClipboardImage,
@@ -17,8 +17,10 @@ import {
   SelectSession,
   NewSession,
   CurrentModel,
+  CurrentSessionID,
+  CurrentSessionHistory,
   InteractionMode,
-  SetInteractionMode,
+  SetInteractionModeIfCurrent,
   ReadImageBase64,
   RefreshSkillManagement,
   ResolveModelProfile,
@@ -27,17 +29,18 @@ import {
   ReplyQuestion,
   SaveConfig,
   SaveClipboardImage,
-  SendMessage,
-  SetPluginEnabled,
-  SelectSkill,
+  SendMessageIfCurrent,
+  SetSelectedSkillIfCurrent,
   SwitchModel,
 } from '../../wailsjs/go/main/App'
 import type { ConfigView, ModelConfig, ModelProfile } from '../types/config'
-import type { core, protocol, runtime } from '../../wailsjs/go/models'
-export type GUICommandMenu = Omit<protocol.CommandMenu, 'convertValues'>
+import type { api, backgroundstate, protocol } from '../../wailsjs/go/models'
+export type GUICommandMenu = Omit<protocol.CommandMenu, 'convertValues' | 'items'> & {
+  items: Omit<protocol.CommandMenuItem, 'convertValues'>[]
+}
 type GUIContextSnapshot = protocol.ContextSnapshot
-type SessionMeta = runtime.SessionMeta
-type DisplayMessage = runtime.DisplayMessage
+type SessionMeta = api.SessionMeta
+type DisplayMessage = api.DisplayMessage
 import type { SkillManagementView as SkillManagement } from '../types/skills'
 
 export function isWailsEnvironment(): boolean {
@@ -52,13 +55,8 @@ export function safeEventsOn(event: string, cb: (...args: unknown[]) => void): (
   }
 }
 
-export function safeSendMessage(msg: string, images: core.ImageAttachment[] = []): Promise<void> {
-	if (!isWailsEnvironment()) return Promise.resolve()
-	try {
-		return SendMessage(msg, images)
-	} catch (err) {
-		return Promise.reject(err)
-	}
+export async function safeSendMessage(msg: string, images: protocol.ImageAttachment[], sessionID: string, submissionID: string): Promise<void> {
+  if (isWailsEnvironment()) await SendMessageIfCurrent(msg, images, sessionID, submissionID)
 }
 
 export function safeSaveClipboardImage(dataURL: string): Promise<string> {
@@ -77,9 +75,10 @@ export function safeDeleteClipboardImage(path: string): Promise<void> {
   }
 }
 
-export function safeCommandMenu(input: string): Promise<GUICommandMenu | null> {
+export function safeCommandMenu(input: string, sessionID?: string): Promise<GUICommandMenu | null> {
   try {
-    return CommandMenu(input).then((menu: unknown) => menu as GUICommandMenu | null)
+    const request = sessionID === undefined ? CommandMenu(input) : CommandMenuIfCurrent(input, sessionID)
+    return request.then(menu => menu ? { ...menu, items: menu.items ?? [] } : null)
   } catch {
     return Promise.resolve(null)
   }
@@ -114,16 +113,12 @@ export function safeContextSnapshot(): Promise<GUIContextSnapshot | null> {
   }
 }
 
-export function safeSelectSkill(name: string): Promise<void> {
-  try {
-    return SelectSkill(name)
-  } catch {
-    return Promise.resolve()
-  }
+export async function safeSelectSkill(name: string, sessionID: string): Promise<void> {
+  await SetSelectedSkillIfCurrent(sessionID, name)
 }
 
-export async function safeClearSelectedSkill(): Promise<void> {
-  await ClearSelectedSkill()
+export async function safeClearSelectedSkill(sessionID: string): Promise<void> {
+  await SetSelectedSkillIfCurrent(sessionID, '')
 }
 
 export function safeGetConfig(): Promise<ConfigView | null> {
@@ -149,9 +144,9 @@ export function safeResolveModelProfile(model: ModelConfig): Promise<ModelProfil
   }
 }
 
-export function safeSaveConfig(cfg: ConfigView): Promise<ConfigView | null> {
+export function safeSaveConfig(cfg: ConfigView, base: ConfigView): Promise<ConfigView | null> {
   try {
-    return SaveConfig(cfg as never).then((saved) => saved as unknown as ConfigView)
+    return SaveConfig(cfg as never, base as never).then((saved) => saved as unknown as ConfigView)
   } catch {
     return Promise.resolve(null)
   }
@@ -173,14 +168,6 @@ export function safeRefreshSkillManagement(): Promise<SkillManagement | null> {
   }
 }
 
-export function safeSetPluginEnabled(name: string, enabled: boolean): Promise<SkillManagement | null> {
-  try {
-    return SetPluginEnabled(name, enabled).then((view: unknown) => view as SkillManagement)
-  } catch {
-    return Promise.resolve(null)
-  }
-}
-
 export function safeListSessions(): Promise<SessionMeta[]> {
   try {
     return ListSessions().then((list) => (Array.isArray(list) ? list : []))
@@ -197,12 +184,17 @@ export function safeNewSession(): Promise<SessionMeta | null> {
   }
 }
 
-export function safeLoadSession(id: string): Promise<DisplayMessage[] | null> {
-  try {
-    return SelectSession(id)
-  } catch {
-    return Promise.resolve(null)
-  }
+export async function safeLoadSession(id: string, initial = false): Promise<DisplayMessage[] | null> {
+  return SelectSession(id, initial)
+}
+
+export function safeCurrentSessionID(): Promise<string> {
+  return CurrentSessionID()
+}
+
+export function safeCurrentSessionHistory(): Promise<{id?: string; sequence?: number; messages?: DisplayMessage[]}> {
+  if (!isWailsEnvironment()) return Promise.resolve({})
+  return CurrentSessionHistory()
 }
 
 export function safeDeleteSession(id: string): Promise<void> {
@@ -238,9 +230,9 @@ export function safeQuit(): void {
   }
 }
 
-export function safeMCPAuthorizationAction(name: string, action: string): Promise<void> {
+export function safeMCPAuthorizationAction(name: string, action: string, revision: string): Promise<void> {
   if (!isWailsEnvironment()) return Promise.reject(new Error('请在 NekoCode 桌面应用中授权'))
-  return MCPAuthorizationAction(name, action)
+  return MCPAuthorizationAction(name, action, revision)
 }
 
 export interface GUIInteractionMode {
@@ -256,12 +248,12 @@ export async function safeInteractionMode(): Promise<GUIInteractionMode | null> 
   return InteractionMode()
 }
 
-export async function safeSetInteractionMode(id: string): Promise<GUIInteractionMode> {
+export async function safeSetInteractionMode(id: string, sessionID: string): Promise<GUIInteractionMode> {
   if (!isWailsEnvironment()) throw new Error('Interaction modes unavailable')
-  return SetInteractionMode(id)
+  return SetInteractionModeIfCurrent(sessionID, id)
 }
 
-export type BackgroundTask = runtime.BackgroundTask
+export type BackgroundTask = backgroundstate.Task
 export async function safeBackgroundTasks(): Promise<BackgroundTask[]> {
   if (!isWailsEnvironment()) return []
   return (await BackgroundTasks()) ?? []
@@ -283,7 +275,7 @@ export async function safeSubmitBackgroundDemand(sessionID: string, text: string
   return SubmitBackgroundDemand(sessionID, text)
 }
 
-export type BackgroundDemand = runtime.BackgroundDemand
+export type BackgroundDemand = backgroundstate.Demand
 export async function safeBackgroundDemands(sessionID: string): Promise<BackgroundDemand[]> {
   if (!isWailsEnvironment()) return []
   return (await BackgroundDemands(sessionID)) ?? []
@@ -297,12 +289,12 @@ export async function safeDiscardBackgroundDemand(sessionID: string, id: string)
   return DiscardBackgroundDemand(sessionID, id)
 }
 
-export type TaskSummary = runtime.SubagentSummary
-export type TaskPage = runtime.SubagentPage
-export type TaskSearchPage = runtime.TaskSearchPage
-export type TaskHistoryPage = runtime.SubagentHistoryPage
-export type TaskAttemptsPage = runtime.SubagentAttemptPage
-export type TaskOutputPage = runtime.SubagentOutputPage
+export type TaskSummary = api.SubagentSummary
+export type TaskPage = api.SubagentPage
+export type TaskSearchPage = api.TaskSearchPage
+export type TaskHistoryPage = api.SubagentHistoryPage
+export type TaskAttemptsPage = api.SubagentAttemptPage
+export type TaskOutputPage = api.SubagentOutputPage
 export async function safeListTasks(sessionID: string, all: boolean, offset=0): Promise<TaskPage> { return await ListTasks(sessionID, all, offset, 50) }
 export async function safeTaskHistory(sessionID: string,id: string,before=0): Promise<TaskHistoryPage> { return await TaskHistory(sessionID,id,before,50) }
 export async function safeTaskAttempts(sessionID: string,id: string,before=0): Promise<TaskAttemptsPage> { return await TaskAttempts(sessionID,id,before,50) }
@@ -312,7 +304,7 @@ export async function safeDeleteTask(sessionID: string,id: string): Promise<void
 export async function safeRetryTaskReview(sessionID: string,id: string): Promise<void> { return RetryTaskReview(sessionID,id) }
 export async function safeExportTaskOutputs(sessionID: string,id: string): Promise<string> { return ExportTaskOutputs(sessionID,id) }
 
-export type BackgroundUsageTotal = runtime.BackgroundUsage
+export type BackgroundUsageTotal = api.BackgroundUsage
 export async function safeBackgroundUsage(sessionID: string): Promise<BackgroundUsageTotal> {
  if (!isWailsEnvironment()) return {total_tokens:0,cache_hit_tokens:0,cache_miss_tokens:0,tool_use_count:0,duration_ms:0}
  return BackgroundUsage(sessionID)

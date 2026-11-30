@@ -3,104 +3,86 @@ package extension
 import (
 	"context"
 	"encoding/json"
-	"fmt"
-	"maps"
-	"sort"
-	"strings"
 
-	"nekocode/bot/extension/agentprofile"
+	"slices"
+	"sort"
+
 	"nekocode/bot/extension/mcp"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/builtin/capability"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/toolutil"
 	"nekocode/mode"
 )
 
-// AgentInfo exposes resolved capabilities without publishing system prompts.
+// AgentInfo describes the declared capability ceiling without publishing system prompts.
 type AgentInfo struct {
-	ID           string    `json:"id"`
-	Name         string    `json:"name"`
-	Plugin       string    `json:"plugin,omitempty"`
-	Description  string    `json:"description"`
-	RequiredRole mode.Role `json:"required_role,omitempty"`
-	Tools        []string  `json:"tools"`
-	Skills       []string  `json:"skills,omitempty"`
-	MaxSteps     int       `json:"max_steps"`
-	Model        string    `json:"model,omitempty"`
-	Isolation    string    `json:"isolation,omitempty"`
+	ID              string    `json:"id"`
+	Name            string    `json:"name"`
+	Description     string    `json:"description"`
+	RequiredRole    mode.Role `json:"required_role,omitempty"`
+	Tools           []string  `json:"tools"`
+	Skills          []string  `json:"skills,omitempty"`
+	AllowTaskSkills bool      `json:"allow_task_skills,omitempty"`
+	MaxSteps        int       `json:"max_steps"`
+	Model           string    `json:"model,omitempty"`
+	Isolation       string    `json:"isolation,omitempty"`
 }
 
-// AgentProfile resolves exact IDs first, then unique short names. Builtin short
-// names remain stable; plugin names never replace them. Ownership lives in
-// activePlugin, so closing one manager cannot unregister another's profiles.
-func (m *Manager) AgentProfile(name string) (agentprofile.Profile, error) {
+// AgentProfile resolves an exact catalog ID or an unambiguous short name.
+func (m *Manager) AgentProfile(name string) (roles.Profile, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	profiles := m.agentProfilesLocked()
-	for _, p := range profiles {
-		if p.Name == name {
-			return p, nil
-		}
+	file, err := m.roles.LookupFile(name)
+	if err != nil {
+		return roles.Profile{}, err
 	}
-	var matches []agentprofile.Profile
-	for _, p := range profiles {
-		if _, short, ok := strings.Cut(p.Name, "/"); ok && short == name {
-			matches = append(matches, p)
-		}
+	profile, err := file.Load(func(tool string) bool { return m.tools != nil && m.tools.Has(tool) })
+	if err == nil && profile.Name == roles.ExecutorID {
+		profile.Tools = m.executorToolsLocked()
 	}
-	if len(matches) == 1 {
-		return matches[0], nil
-	}
-	if len(matches) > 1 {
-		ids := make([]string, len(matches))
-		for i, p := range matches {
-			ids[i] = p.Name
-		}
-		return agentprofile.Profile{}, fmt.Errorf("ambiguous agent profile %q; use %s", name, strings.Join(ids, " or "))
-	}
-	return agentprofile.Profile{}, fmt.Errorf("unknown agent profile %q; use agent_profiles to list available profiles and load errors", name)
+	return profile, err
 }
 
-func (m *Manager) agentProfilesLocked() []agentprofile.Profile {
-	profiles := append(agentprofile.Builtins(), m.executorProfileLocked())
-	for owner, state := range m.active {
-		for _, p := range state.agents {
-			p = agentprofile.Clone(p)
-			p.Name = owner + "/" + p.Name
-			profiles = append(profiles, p)
+func (m *Manager) agentInfosLocked(ctx context.Context) []AgentInfo {
+	snapshot, _ := mode.FromContext(ctx)
+	out := make([]AgentInfo, 0, len(m.roles.Profiles))
+	for _, p := range m.roles.Profiles {
+		if (snapshot.ID == mode.SuperAgent) != (p.Name == roles.ExecutorID) || p.CheckSource(ctx) != nil {
+			continue
 		}
-	}
-	sort.Slice(profiles, func(i, j int) bool { return profiles[i].Name < profiles[j].Name })
-	return profiles
-}
-
-func (m *Manager) agentInfosLocked() []AgentInfo {
-	var out []AgentInfo
-	for _, p := range m.agentProfilesLocked() {
-		info := AgentInfo{RequiredRole: p.RequiredRole, ID: p.Name, Name: p.Name, Description: p.Description, Tools: p.Tools, Skills: p.Skills, MaxSteps: p.MaxSteps, Model: p.Model, Isolation: p.Isolation}
-		if owner, short, ok := strings.Cut(p.Name, "/"); ok {
-			info.Plugin, info.Name = owner, short
+		if p.Name == roles.ExecutorID {
+			p.Tools = m.executorToolsLocked()
+		}
+		info := AgentInfo{RequiredRole: p.RequiredRole, ID: p.Name, Name: p.DisplayName, Description: p.Description, Tools: slices.Clone(p.Tools), Skills: slices.Clone(p.Skills), AllowTaskSkills: p.Package.AllowTaskSkills, MaxSteps: p.MaxSteps, Model: p.Model, Isolation: p.Isolation}
+		onDemand := false
+		for _, ref := range p.Package.Skills {
+			info.Skills = append(info.Skills, ref.Use)
+			onDemand = onDemand || ref.Load != "always"
+		}
+		if onDemand {
+			info.Tools = append(info.Tools, "skill")
+		}
+		targets := make(map[string]bool)
+		for _, ref := range p.Package.MCP {
+			for _, method := range ref.Tools {
+				target := core.MCPRoleTargetName(p.Package.MCPServerName(ref.Use), method)
+				if !targets[target] {
+					info.Tools = append(info.Tools, target)
+					targets[target] = true
+				}
+			}
+		}
+		if len(targets) > 0 {
+			info.Tools = append(info.Tools, capability.ToolName)
 		}
 		if info.MaxSteps == 0 {
-			info.MaxSteps = agentprofile.DefaultMaxSteps
+			info.MaxSteps = roles.DefaultMaxSteps
 		}
 		out = append(out, info)
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out
-}
-
-func (m *Manager) agentErrorsLocked() map[string]string { return maps.Clone(m.agentErrors) }
-
-// Preserve plugin ordering while excluding failed activations from the skill
-// and command catalog, just as they are excluded from agents, hooks and MCP.
-func (m *Manager) activeSkillDirsLocked() []string {
-	var dirs []string
-	for _, p := range m.plugins.ListPlugins() {
-		if state, ok := m.active[p.Name]; ok {
-			dirs = append(dirs, state.plugin.SkillDirs()...)
-		}
-	}
-	return dirs
 }
 
 type agentCatalogTool struct {
@@ -110,7 +92,7 @@ type agentCatalogTool struct {
 
 func (*agentCatalogTool) Name() string { return "agent_profiles" }
 func (*agentCatalogTool) Description() string {
-	return "List available sub-agent profile IDs, descriptions, exact tool ceilings, default skills, model overrides, step limits and plugin load errors. executor is visible only to Super Agent coordinators. Standard task may choose a profile; Super Agent always uses the dedicated executor and this catalog shows only its capabilities."
+	return "List available sub-agent profile IDs, descriptions, exact tool ceilings, default skills, model overrides, step limits and role load errors. executor is visible only to Super Agent coordinators. Standard task may choose a profile; Super Agent always uses the dedicated executor and this catalog shows only its capabilities."
 }
 func (*agentCatalogTool) Parameters() []core.Parameter { return nil }
 func (t *agentCatalogTool) Execute(ctx context.Context, _ map[string]any) (core.ToolOutput, error) {
@@ -119,38 +101,27 @@ func (t *agentCatalogTool) Execute(ctx context.Context, _ map[string]any) (core.
 	}
 	t.manager.mu.Lock()
 	defer t.manager.mu.Unlock()
-	profiles := t.manager.agentInfosLocked()
-	visible := profiles[:0]
-	for _, info := range profiles {
-		if snapshot, ok := mode.FromContext(ctx); ok && snapshot.ID == mode.SuperAgent && info.ID != "executor" {
-			continue
-		}
-		p := agentprofile.Profile{Name: info.ID, RequiredRole: info.RequiredRole}
-		if p.CheckSource(ctx) == nil {
-			visible = append(visible, info)
-		}
-	}
 	data, err := json.Marshal(struct {
 		Profiles []AgentInfo       `json:"profiles"`
 		Errors   map[string]string `json:"errors,omitempty"`
-	}{visible, t.manager.agentErrorsLocked()})
+	}{t.manager.agentInfosLocked(ctx), t.manager.roles.Errors})
 	return core.ToolOutput{Text: string(data)}, err
 }
 
-func (m *Manager) executorProfileLocked() agentprofile.Profile {
+func (m *Manager) executorToolsLocked() []string {
 	names := []string{}
 	if m.tools != nil {
 		names = m.tools.DelegatableNames()
 	}
-	snapshot := m.mcp.CaptureTools()
-	for _, identity := range snapshot.Identities() {
+	identities := m.mcp.CaptureTools().Identities()
+	for _, identity := range identities {
 		names = append(names, capability.TargetName(identity.Server, identity.Tool))
 	}
-	if len(snapshot.Identities()) > 0 {
+	if len(identities) > 0 {
 		names = append(names, capability.ToolName)
 	}
 	sort.Strings(names)
-	return agentprofile.Executor(names)
+	return names
 }
 
 // CaptureDelegatedMCP binds the service inventory without retaining mutable

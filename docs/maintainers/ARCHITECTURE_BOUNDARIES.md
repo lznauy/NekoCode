@@ -33,7 +33,7 @@ A2A 适配器的会话恢复、前后台交接、Task Store 保留与失败清�
 - Provider 默认设置在客户端创建时确定。内置 OpenAI/Anthropic 客户端支持 `RequestOptions` 覆盖单次请求的 token 上限和 thinking；新的共享客户端应采用单次请求配置，不修改共享实例状态。旧的自定义 `LLM` 接口保持兼容，但未实现可选 `RequestClient` 时不能使用单次覆盖。
 - `session.Manager.Current` 返回深拷贝；`Activate` 和 `Save` 也复制传入快照。调用方修改快照不会隐式提交，需显式调用 `Save` 或 `Activate`。
 
-四个 IM 渠道共用 `connect.FileStore` 的配置版本校验。每次写入在文件锁内比较该渠道上次读取的内容，同时更新该节的 `_revision` 字段。其他渠道的更新可以独立提交，同一渠道即使重置为相同配置也会使旧快照失效。旧格式无需迁移，首次保存会生成版本。并发编辑同一渠道时，应将所有写入进程升级到支持版本校验的版本。
+四个 IM 渠道共用 `connect.FileStore` 的配置版本校验。每次写入在文件锁内比较该渠道上次读取的内容，同时更新该节的 `_revision` 字段。其他渠道的更新可以独立提交，同一渠道即使重置为相同配置也会使旧快照失效。读取已有渠道配置时会校验该节的版本标记。并发编辑同一渠道时，应将所有写入进程升级到支持版本校验的版本。
 
 ## 会话设置
 
@@ -45,7 +45,7 @@ ACP 保存连接内的会话偏好；模型、推理深度和权限的组合应�
 
 ## 会话变更与用量恢复
 
-主会话在同一把跨进程文件锁内校验快照的 `revision`、追加 transcript 并提交 manifest。其他客户端已保存或删除会话时，旧快照的保存会返回 `session.ErrSessionConflict`，调用方须重新加载后处理本地更改。`session.commit.json` 单独保存已写入的版本和消息槽引用，主 manifest 暂时缺失时可核对写入方并安全恢复未提交的 transcript。改名保留内容版本，后续保存继承最新名称。缺少版本字段的已有会话会在下一次内容提交时取得版本。所有并发写入进程均须使用支持该锁的版本。升级期间请先退出仍在写入该会话的旧客户端。
+主会话在同一把跨进程文件锁内校验快照的 `revision`、追加 transcript 并提交 manifest。其他客户端已保存或删除会话时，旧快照的保存会返回 `session.ErrSessionConflict`，调用方须重新加载后处理本地更改。`session.commit.json` 单独保存已写入的版本和消息槽引用，主 manifest 暂时缺失时可核对写入方并安全恢复未提交的 transcript。改名保留内容版本，后续保存继承最新名称。读取、改名和保存均要求 v4 manifest 带有有效 revision。版本错误或缺少 revision 时返回错误，原文件保留。
 
 恢复会话的 completion 总量是替换值，不是一次新的模型消耗。`Agent.RestoreSessionUsage` 在上下文恢复后替换总量并重置上一轮的用量基线；新建或删除当前会话时清零。模型切换引起的 Agent 重建保留会话总量，不把历史用量计入新一轮。
 
@@ -102,7 +102,7 @@ ToolCallResult.Evidence 的 schema=1 聚合当前调用至多两次物理调用�
 
 主、子代理沿既有工具结果接纳链路传入 Context。Context 在结果接纳及 Snapshot/TranscriptTail 导出、Restore 输入边界克隆执行列表，防止调用方通过快照修改权威凭证；只在该工具的权威 transcript 记录附加 ToolEvidence，并记录初次接纳时的可见正文摘要及 ready/budgeted/deferred；该摘要不是 provider 接收回执，也不随后续 deferred 恢复改写。活动消息和 session.json 不保存凭证正文，恢复时保留 transcript 元数据并从活动历史移除；provider wire 与 prefix 指纹也排除该字段。继续使用现有 transcript 水位和保存事务，没有独立事件仓库或凭证索引。旧记录缺字段不补造；旧版本重写可能丢失新附加字段。
 
-凭证已生成、保存，并开放当前执行者及父会话指定子 attempt 的 evidence 查询；按需查询及父子 evidence IDs 交接见下节。主、子代理工具完成回调携带 executor 交付时的 ToolEvidence 快照，回调前克隆执行列表，Runtime 事件总线在历史保存、观察者/订阅者交付和回放出口统一分离凭证切片，防止观察者污染其他消费者；凭证字段计入原有事件历史字节预算；只有 tool_completed 的 ToolPayload 可带可选 evidence。复用既有 ToolPayload codec 与 recording 序列化/回放，不新增事件或凭证仓库。该快照早于 Context 接纳，不含后续 visible_hash/admission，不能证明 transcript 已落盘，也不由 Runtime 的终端输出归一化重算哈希。headless 的工具结果 user 帧可带 nekocode_evidence；ACP 的 tool_call_update 通过 _meta["nekocode/evidence"] 携带。无凭证时字段省略，旧事件和旧客户端保持原结果结构；工具阻止、预览、收尾补齐不补造凭证。事件是派生观察，不能反向覆盖 transcript 或作为恢复重放工具的依据。历史保存失败仍由原有调用方返回错误，不把失败解释为工具未执行或自动重试的许可；历史及录制失败的结构化表达见下节。
+凭证已生成、保存，并开放当前执行者及父会话指定子 attempt 的 evidence 查询；按需查询及父子 evidence IDs 交接见下节。主、子代理工具完成回调携带 executor 交付时的 ToolEvidence 快照，回调前克隆执行列表，Runtime 事件总线在历史保存、观察者/订阅者交付和回放出口统一分离凭证切片，防止观察者污染其他消费者；凭证字段计入原有事件历史字节预算；只有 tool_completed 的 ToolPayload 可带可选 evidence。复用既有 ToolPayload codec 与 recording 序列化/回放，不新增事件或凭证仓库。该快照早于 Context 接纳，不含后续 visible_hash/admission，不能证明 transcript 已落盘，也不由 Runtime 的终端输出归一化重算哈希。headless 的工具结果 user 帧可带 nekocode_evidence；ACP 的 tool_call_update 通过 _meta["nekocode/evidence"] 携带。无凭证时省略该字段。工具阻止、预览、收尾补齐不补造凭证。事件是派生观察，不能反向覆盖 transcript 或作为恢复重放工具的依据。历史保存失败仍由原有调用方返回错误，不把失败解释为工具未执行或自动重试的许可；历史及录制失败的结构化表达见下节。
 
 ## 未执行调用的决策记录
 
@@ -199,11 +199,11 @@ Hook 所有者通过 `BehaviorVersion` 声明行为版本；内置 Hook 明确�
 
 ## Profile 与 Skill 配置诊断
 
-子代理在 Run 的 Profile 校验、克隆后，从 Profile 所有者获取 `ConfigurationHash()`，以 context 值传入现有 calllog 的 `profile_hash`。摘要为 `v1:` 加完整 SHA-256，包含名称、声明模型、隔离模式、工具集合、按声明顺序排列的技能和实际默认步数。工具集合排序去重，nil 与空列表等价；读取摘要不修改 Profile。它描述 Profile 的声明，不宣称包含所有运行配置。实际模型、工具 schema 与系统提示仍分别由 provider 元数据和既有 prefix 诊断覆盖，不重复保存提示词或配置正文；子代理覆盖父上下文中的 Profile 摘要。主代理没有命名 Profile，主模型、最终合成及主会话尾部压缩显式清除继承的 Profile 摘要，避免将上游子代理配置误记为自身配置。
+子代理在 Run 的 Profile 校验、克隆后，从 Profile 所有者获取 `ConfigurationHash()`，以 context 值传入现有 calllog 的 `profile_hash`。摘要为 `v1:` 加完整 SHA-256，包含名称、声明模型、隔离模式、工具集合、按声明顺序排列的技能和实际默认步数。工具集合排序去重，nil 与空列表等价；读取摘要不修改 Profile。它描述 Profile 的声明，不宣称包含所有运行配置。实际模型、工具 schema 与系统提示仍分别由 provider 元数据和既有 prefix 诊断覆盖，不重复保存提示词或配置正文；子代理覆盖父上下文中的 Profile 摘要。主模型、最终合成及主会话尾部压缩显式清除继承的子代理 Profile 摘要，避免将上游子代理配置误记为自身配置。
 
 Skill 诊断由 Context 在最终请求投影中派生，不读取 Skill 注册表或将 LoadedSkills 当作仍持有全文的证据。成功 skill 工具结果通过已有 SkillName 标记识别；手动选择、`$skill` 命令加载和子代理的请求级工作流使用内部 `skill-workflow` 来源。普通用户或工具正文中的 `<skill_content>` 标签不能生成这种来源。失败或 deferred 结果不计入；新版本接纳记录为 incomplete 时也不计入，完整预览恢复后才参与摘要。工作流保持 user 角色、来源不进入 provider wire，命令后的真实用户参数仍单独计为用户回合。
 
-现有 prefix 诊断增加 versioned `skills_hash` 与 `skill_messages`，覆盖当前请求里有明确来源的、按顺序出现的实际技能内容；新增、移除或修改会标记 `changed_parts=skills`。数量表示消息数，不是去重后的技能数。摘要不进入提示词，不回写 transcript，也不维护第二份技能状态。旧会话和缺字段会话仍可恢复；首次恢复请求只重新派生当前摘要，不根据缺失的旧技能摘要虚报变化。旧版本未标来源的手工技能消息仍作为历史保留，但不能从其文本猜测成已识别技能。
+现有 prefix 诊断增加 versioned `skills_hash` 与 `skill_messages`，覆盖当前请求里有明确来源的、按顺序出现的实际技能内容；新增、移除或修改会标记 `changed_parts=skills`。数量表示消息数，不是去重后的技能数。摘要不进入提示词，不回写 transcript，也不维护第二份技能状态。恢复使用当前版本的会话清单。技能归属来自消息元数据。
 
 技能目录的描述变更仍由系统 prefix hash 观察；尚未交付的技能正文不作为当前模型行为证据。压缩移除完整技能消息后，当前请求的技能摘要相应消失；摘要中的自然语言提及不等于模型仍持有技能全文。该诊断不保证技能语义保留、权限有效或外部辅助文件未变化。
 
@@ -225,7 +225,7 @@ bot/core 通过已有 TaskLister 取得当前父会话的任务元数据，Agent
 
 为避免每次推理扫描磁盘，现有 runState 仅复用本轮最多 16 条请求引用；新 Run 自动清空，实际 task/task_list 工具批结束后失效，下次请求重新采样，不可用结果不缓存。普通工具和最终合成复用本轮视图；同轮外部进程修改在显式 task_list 或下一轮刷新。不新增任务索引、全局缓存或持久化状态。
 
-引用只进入请求副本和相同请求的预算、prefix 计算，不写入活动消息、transcript 或 session.json，不送入历史摘要。每次 PrepareRequest 重建都带入同一份引用，因此连续压缩、恢复和模型切换后仍可重新注入。旧会话无需迁移；技能和产物的长期发现与按 ID 查询见下文。
+引用只进入请求副本和相同请求的预算、prefix 计算，不写入活动消息、transcript 或 session.json，不送入历史摘要。每次 PrepareRequest 重建都带入同一份引用，因此连续压缩、恢复和模型切换后仍可重新注入。技能和产物可按其引用 ID 查询。
 
 ## 产物引用与查询
 
@@ -243,7 +243,7 @@ ID 的摘要不是保存文件内容的版本指纹；available 只说明采样�
 
 ## 技能接纳与引用
 
-`Message.SkillDelivery` 是 schema=1 的可选本地值，记录技能名称、来源、接纳状态、正文 SHA-256 和原始 transcript 序号；不会进入 provider wire，也不参与 provider history 指纹。它表示宿主接纳事实，不是 provider 收到内容、模型理解内容或执行技能的凭据。ready 表示完整选定文本已就绪，deferred 表示等待空间，failed 表示未成功接纳，incomplete 表示空或带裁剪产物的预览不能证明完整性。历史无该字段时保持未知，不从 SkillName、LoadedSkills 或正文标签补造记录；旧字段仍可兼容既有可见内容诊断，但不生成新的历史技能引用。
+`Message.SkillDelivery` 是 schema=1 的可选本地值，记录技能名称、来源、接纳状态、正文 SHA-256 和原始 transcript 序号；不会进入 provider wire，也不参与 provider history 指纹。它表示宿主接纳事实，不是 provider 收到内容、模型理解内容或执行技能的凭据。ready 表示完整选定文本已就绪，deferred 表示等待空间，failed 表示未成功接纳，incomplete 表示空或带裁剪产物的预览不能证明完整性。历史无该字段时保持未知，不从 SkillName、LoadedSkills 或正文标签补造记录。
 
 普通 skill 工具结果在 Context 接纳边界记录 tool 来源；失败同样保留请求的技能名称，但不登记已加载或生成引用。显式选择和 `$skill` 命令由所有者传入名称，来源为 selected/command；旧的无名称选择接口仍可用，不猜测其名称。委派由 bot/core 提供与正文同序的 resolved SkillNames，子代理克隆两组值并校验长度。首次 PrepareRequest 成功后，每 attempt 为每份选定工作流记录一次 delegated 元数据，超窗未准入时不记录；不依赖 Profile 名单或标签来猜选定技能。
 

@@ -46,8 +46,8 @@ func TestRunStoreBuildsRunView(t *testing.T) {
 		Type:  core.EventToolStarted,
 		Time:  now.Add(time.Second),
 		Payload: core.ToolPayload{
-			ToolName: "edit",
-			Args:     `{"path":"README.md"}`,
+			CallID: "call-edit", ToolName: "edit",
+			Args: `{"path":"README.md"}`,
 		},
 	})
 	diff := "--- a/README.md\n+++ b/README.md\n@@\n-old\n+new"
@@ -56,8 +56,8 @@ func TestRunStoreBuildsRunView(t *testing.T) {
 		Type:  core.EventToolPreview,
 		Time:  now.Add(2 * time.Second),
 		Payload: core.ToolPayload{
-			ToolName: "edit",
-			Preview:  diff,
+			CallID: "call-edit", ToolName: "edit",
+			Preview: diff,
 		},
 	})
 	patch := "*** Begin Patch\n*** Update File: README.md\n@@\n-old\n+new\n*** End Patch"
@@ -66,7 +66,7 @@ func TestRunStoreBuildsRunView(t *testing.T) {
 		Type:  core.EventToolStarted,
 		Time:  now.Add(2400 * time.Millisecond),
 		Payload: core.ToolPayload{
-			ToolName: "apply_patch",
+			CallID: "call-apply_patch", ToolName: "apply_patch",
 		},
 	})
 	store.Record(core.Event{
@@ -74,8 +74,8 @@ func TestRunStoreBuildsRunView(t *testing.T) {
 		Type:  core.EventToolPreview,
 		Time:  now.Add(2500 * time.Millisecond),
 		Payload: core.ToolPayload{
-			ToolName: "apply_patch",
-			Preview:  patch,
+			CallID: "call-apply_patch", ToolName: "apply_patch",
+			Preview: patch,
 		},
 	})
 	review := "Findings\nSeverity: high\nMissing runtime artifact coverage."
@@ -84,8 +84,8 @@ func TestRunStoreBuildsRunView(t *testing.T) {
 		Type:  core.EventToolCompleted,
 		Time:  now.Add(2800 * time.Millisecond),
 		Payload: core.ToolPayload{
-			ToolName: "review",
-			Output:   review,
+			CallID: "call-review", ToolName: "review",
+			Output: review,
 		},
 	})
 	store.Record(core.Event{
@@ -122,7 +122,7 @@ func TestRunStoreCopiesViews(t *testing.T) {
 		RunID:   "run_1",
 		Type:    core.EventToolStarted,
 		Time:    time.Now(),
-		Payload: core.ToolPayload{ToolName: "shell"},
+		Payload: core.ToolPayload{CallID: "call-shell", ToolName: "shell"},
 	})
 	first, ok := store.Lookup("run_1")
 	if !ok {
@@ -176,7 +176,7 @@ func TestRunStoreProjectsRecoverableRunState(t *testing.T) {
 	store.Record(core.Event{RunID: "run_1", Type: core.EventTodosUpdated, Time: now, Payload: todos})
 	store.Record(core.Event{
 		RunID: "run_1", Type: core.EventSubAgentStarted, Time: now,
-		Payload: core.SubAgentPayload{ID: "sub_1", Type: "explore", Profile: "explore", Skills: []string{"check"}, Color: 2},
+		Payload: core.SubAgentPayload{ID: "sub_1", Profile: "explore", Skills: []string{"check"}, Color: 2},
 	})
 
 	view, _ := store.Lookup("run_1")
@@ -298,12 +298,12 @@ func TestCanonicalAssistantMessagesPreserveSnapshot(t *testing.T) {
 	}
 }
 
-func TestEarlySteerAndLegacyAcceptedFramesKeepOriginalInput(t *testing.T) {
+func TestEarlySteerKeepsOriginalInput(t *testing.T) {
 	store := NewRunStore(0)
 	for _, message := range []core.MessagePayload{
 		{Content: "early steer", Steering: true, Source: core.SourceRef{Kind: "tui"}},
 		{Content: "initial", Source: core.SourceRef{Kind: "api"}},
-		{Content: "legacy steer", Source: core.SourceRef{Kind: "gui"}},
+		{Content: "later steer", Steering: true, Source: core.SourceRef{Kind: "gui"}},
 	} {
 		store.Record(core.Event{RunID: "r", Type: core.EventInputAccepted, Payload: message})
 	}
@@ -314,19 +314,19 @@ func TestEarlySteerAndLegacyAcceptedFramesKeepOriginalInput(t *testing.T) {
 }
 
 func TestConcurrentToolsWithSameIDKeepOwner(t *testing.T) {
-	for _, id := range []string{"call", ""} {
-		s := NewRunStore(2)
-		record := func(kind core.EventType, owner string) {
-			s.Record(core.Event{Type: kind, RunID: "r", Payload: core.ToolPayload{CallID: id, ToolName: "read", SubAgentID: owner, Preview: "preview-" + owner, Output: "output-" + owner}})
-		}
-		record(core.EventToolStarted, "a")
-		record(core.EventToolStarted, "b")
-		record(core.EventToolPreview, "a")
-		record(core.EventToolCompleted, "a")
-		v, _ := s.Lookup("r")
-		if v.Tools[0].Output != "output-a" || v.Tools[1].Status != core.ToolRunning || v.Tools[1].Preview != "preview-b" {
-			t.Fatalf("id %q: %+v", id, v.Tools)
-		}
+	const id = "call"
+	s := NewRunStore(2)
+	record := func(kind core.EventType, owner string) {
+		s.Record(core.Event{Type: kind, RunID: "r", Payload: core.ToolPayload{CallID: id, ToolName: "read", SubAgentID: owner, Preview: "preview-" + owner, Output: "output-" + owner}})
+	}
+	record(core.EventToolStarted, "a")
+	record(core.EventToolStarted, "b")
+	s.Record(core.Event{Type: core.EventToolCompleted, RunID: "r", Payload: core.ToolPayload{ToolName: "read", SubAgentID: "b", Output: "unidentified"}})
+	record(core.EventToolPreview, "a")
+	record(core.EventToolCompleted, "a")
+	v, _ := s.Lookup("r")
+	if v.Tools[0].Output != "output-a" || v.Tools[1].Status != core.ToolRunning || v.Tools[1].Preview != "preview-b" {
+		t.Fatalf("id %q: %+v", id, v.Tools)
 	}
 }
 

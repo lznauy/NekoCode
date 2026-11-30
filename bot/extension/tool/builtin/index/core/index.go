@@ -176,16 +176,10 @@ func (m *Manager) QuerySymbol(name string) []Symbol {
 	if m.graph == nil {
 		return nil
 	}
-	symbols := m.graph.QuerySymbol(name)
+	symbols := m.graph.FindNodesByName(name)
 	out := make([]Symbol, 0, len(symbols))
 	for _, s := range symbols {
-		out = append(out, Symbol{
-			Name:    s.Name,
-			Kind:    s.Kind,
-			File:    s.File,
-			Line:    s.Line,
-			PkgPath: s.PkgPath,
-		})
+		out = append(out, symbolFromNode(s))
 	}
 	return out
 }

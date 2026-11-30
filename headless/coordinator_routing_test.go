@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -68,7 +69,7 @@ func TestQueuedInputDoesNotHideAutomaticCoordinator(t *testing.T) {
 	backend := &delayedCoordinatorBackend{held: make(chan rt.Event, 1), advance: make(chan struct{}), queued: make(chan struct{})}
 	h := newHarnessWithBackend(t, func(ctx context.Context, input string, host rt.RunHost) (string, error) {
 		if protocol.CoordinationFromContext(ctx).Notification {
-			host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "review-approval"})
+			host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "review-approval"})
 			return "reviewed", ctx.Err()
 		}
 		if input == "next" {
@@ -271,6 +272,74 @@ func TestEOFDrainsAcceptedTurnBeforeStartEvent(t *testing.T) {
 	close(release)
 	close(backend.advance)
 	if result := h.until(t, "result"); result["result"] != "done" {
+		t.Fatal(result)
+	}
+	h.finish(t)
+}
+
+func TestIdleConnectionDoesNotCancelAnotherSourcesRun(t *testing.T) {
+	for _, method := range []string{"interrupt", "shutdown"} {
+		t.Run(method, func(t *testing.T) {
+			release := make(chan struct{})
+			started := make(chan struct{})
+			var backend *rt.Runtime
+			h := newHarnessWithBackend(t, func(ctx context.Context, _ string, _ rt.RunHost) (string, error) {
+				close(started)
+				select {
+				case <-release:
+					return "finished", nil
+				case <-ctx.Done():
+					return "", ctx.Err()
+				}
+			}, Options{}, rt.ServiceGroups{}, func(r *rt.Runtime) Backend { backend = r; return r })
+			rpc(t, h, "server.info", nil)
+			id, err := backend.StartRun(t.Context(), rt.Input{Source: rt.SourceRef{Kind: "connector", ID: "another-client"}, Text: "other input"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			<-started
+			if result := rpc(t, h, method, map[string]any{"mode": "cancel"}); result["subtype"] == "error" {
+				t.Fatal(result)
+			}
+			close(release)
+			if err := backend.WaitRun(t.Context(), id); err != nil {
+				t.Fatal(err)
+			}
+			if snapshot, ok := backend.LookupRun(id); !ok || snapshot.Status != rt.RunDone {
+				t.Fatalf("another client's run ended as %s", snapshot.Status)
+			}
+			h.finish(t)
+		})
+	}
+}
+
+func TestInterruptWithoutCurrentRunCanRetryAfterInit(t *testing.T) {
+	backend := &delayedCoordinatorBackend{held: make(chan rt.Event, 1), advance: make(chan struct{}), delayAll: true}
+	h := newHarnessWithBackend(t, func(ctx context.Context, _ string, _ rt.RunHost) (string, error) {
+		<-ctx.Done()
+		return "", ctx.Err()
+	}, Options{}, rt.ServiceGroups{}, func(runtime *rt.Runtime) Backend {
+		backend.Runtime = runtime
+		return struct{ Backend }{backend}
+	})
+	h.send(t, user("first", "first"))
+	select {
+	case <-backend.held:
+	case <-time.After(time.Second):
+		t.Fatal("runtime did not start")
+	}
+	response := rpc(t, h, "interrupt", nil)
+	message, _ := response["error"].(string)
+	if response["subtype"] != "error" || !strings.Contains(message, "system/init") {
+		t.Fatalf("expected instructions for retry, got %+v", response)
+	}
+	close(backend.advance)
+	for h.until(t, "system")["subtype"] != "init" {
+	}
+	if response := rpc(t, h, "interrupt", nil); response["subtype"] != "success" {
+		t.Fatal(response)
+	}
+	if result := h.until(t, "result"); result["stop_reason"] != "cancelled" {
 		t.Fatal(result)
 	}
 	h.finish(t)

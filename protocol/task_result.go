@@ -1,5 +1,9 @@
 package protocol
 
+import "errors"
+
+const MaxResultPage = 2000
+
 type ResultQuery struct {
 	ID, AttemptID, Ref string
 	Offset, Limit      int
@@ -19,6 +23,28 @@ type ResultPage struct {
 	NextOffset    int    `json:"next_offset"`
 	Total         int    `json:"total"`
 	HasMore       bool   `json:"has_more"`
+}
+
+// ValidRange checks the requested offset and page size in Unicode code points.
+func (q ResultQuery) ValidRange() bool {
+	return q.Offset >= 0 && q.Limit >= 1 && q.Limit <= MaxResultPage
+}
+
+// Paginate fills the content and offsets of a page for an already selected attempt.
+func (q ResultQuery) Paginate(content string, page ResultPage) (ResultPage, error) {
+	if !q.ValidRange() {
+		return ResultPage{}, errors.New("invalid result pagination")
+	}
+	text := []rune(content)
+	if q.Offset > len(text) {
+		return ResultPage{}, errors.New("result offset exceeds total")
+	}
+	page.Offset = q.Offset
+	page.Total = len(text)
+	page.NextOffset = q.Offset + min(q.Limit, page.Total-q.Offset)
+	page.HasMore = page.NextOffset < page.Total
+	page.Content = string(text[q.Offset:page.NextOffset])
+	return page, nil
 }
 
 // ResultNotReadyError distinguishes active work from a failed result read.

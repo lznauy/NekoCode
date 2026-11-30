@@ -75,7 +75,7 @@ func ApprovalText(p controlruntime.ApprovalView) string {
 		fmt.Fprintf(&b, "\n%s: %s", detail.Label, detail.Value)
 	}
 	var parts []string
-	for _, option := range approvalOptions(p) {
+	for _, option := range p.Approval.DecisionOptions() {
 		command := "/reject"
 		if option.Allowed {
 			command = "/approve"

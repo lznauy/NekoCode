@@ -4,9 +4,11 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"nekocode/util/fs"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -36,11 +38,10 @@ func (s *server) newSession(ctx context.Context, params json.RawMessage) (any, *
 	previousID := s.backend.CurrentSessionID()
 	session, err := s.backend.NewSession()
 	if err != nil {
-		return nil, backendError("create session", err)
+		return nil, s.sessionChangeFailure(previousID, "create session", err)
 	}
 	if rpcErr := s.finishSessionSetup(ctx, session.ID, request); rpcErr != nil {
-		s.rollbackSession(previousID)
-		return nil, rpcErr
+		return nil, s.rollbackSession(previousID, rpcErr)
 	}
 	return map[string]any{"sessionId": session.ID, "configOptions": s.configOptions()}, nil
 }
@@ -58,21 +59,43 @@ func (s *server) loadSession(ctx context.Context, params json.RawMessage) (any, 
 	if !s.findWorkspaceSession(request.SessionID) {
 		return nil, rpcError(-32602, "unknown session %q", request.SessionID)
 	}
-	previousID := s.backend.CurrentSessionID()
-	if err := s.backend.ResumeSession(request.SessionID); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, backendError("load session", err)
 	}
-	if rpcErr := s.finishSessionSetup(ctx, request.SessionID, request); rpcErr != nil {
-		s.rollbackSession(previousID)
-		return nil, rpcErr
+	previousID, previousMCP := s.backend.CurrentSessionID(), s.activeMCPSession
+	priorSpecs, hadSpecs := s.sessionMCPConfigs[request.SessionID]
+	if err := s.backend.ResumeSession(request.SessionID); err != nil {
+		return nil, s.sessionChangeFailure(previousID, "load session", err)
 	}
-	for index, item := range s.backend.SessionMessages() {
-		for _, update := range historyUpdates(ctx, index, item) {
-			if err := s.notifySession(request.SessionID, update); err != nil {
-				return nil, backendError("replay session", err)
-			}
-			if err := ctx.Err(); err != nil {
-				return nil, backendError("load session", err)
+	if rpcErr := s.finishSessionSetup(ctx, request.SessionID, request); rpcErr != nil {
+		return nil, s.rollbackSession(previousID, rpcErr)
+	}
+	if err := s.replaySession(ctx, request.SessionID); err != nil {
+		if hadSpecs {
+			s.sessionMCPConfigs[request.SessionID] = priorSpecs
+		} else {
+			delete(s.sessionMCPConfigs, request.SessionID)
+		}
+		restoreErr := s.restoreSessionBinding(ctx, previousID, previousMCP, true)
+		return nil, backendError("replay session", errors.Join(err, restoreErr))
+	}
+	return map[string]any{"configOptions": s.configOptions()}, nil
+}
+
+func (s *server) replaySession(ctx context.Context, sessionID string) error {
+	messages := s.backend.SessionMessages
+	if replay, ok := s.backend.(interface {
+		ReplayMessages() []controlruntime.DisplayMessage
+	}); ok {
+		messages = replay.ReplayMessages
+	}
+	for index, item := range messages() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		for _, update := range historyUpdates(ctx, item, index) {
+			if err := s.notifySession(ctx, sessionID, update); err != nil {
+				return err
 			}
 		}
 	}
@@ -80,55 +103,54 @@ func (s *server) loadSession(ctx context.Context, params json.RawMessage) (any, 
 	// after a client (re)connects to an existing session, so the usage
 	// indicator is populated before the next turn.
 	if update := usageUpdate(s.backend.Metrics()); update != nil {
-		if err := s.notifySession(request.SessionID, update); err != nil {
-			return nil, backendError("replay session", err)
+		if err := s.notifySession(ctx, sessionID, update); err != nil {
+			return err
 		}
 	}
-	return map[string]any{"configOptions": s.configOptions()}, nil
+	return ctx.Err()
 }
 
 // historyUpdates projects one persisted display message onto ACP session
 // updates: reasoning, tool blocks, text content and images are replayed so a
 // loaded session matches what the live stream would have delivered.
-func historyUpdates(ctx context.Context, index int, item controlruntime.DisplayMessage) []map[string]any {
-	messageID := fmt.Sprintf("history-%d", index)
+func historyUpdates(ctx context.Context, item controlruntime.DisplayMessage, messageIndex int) []map[string]any {
 	var updates []map[string]any
-	chunk := func(kind string, content map[string]any) map[string]any {
-		return map[string]any{"sessionUpdate": kind, "messageId": messageID, "content": content}
-	}
 	switch item.Role {
 	case "user":
 		if item.Content != "" {
-			updates = append(updates, chunk("user_message_chunk", map[string]any{"type": "text", "text": item.Content}))
+			updates = append(updates, textChunk("user_message_chunk", item.Content))
 		}
 	case "assistant":
 		if item.Reasoning != "" {
-			updates = append(updates, chunk("agent_thought_chunk", map[string]any{"type": "text", "text": item.Reasoning}))
+			updates = append(updates, textChunk("agent_thought_chunk", item.Reasoning))
 		}
 		for blockIndex, block := range item.Blocks {
-			callID := fmt.Sprintf("%s-tool-%d", messageID, blockIndex)
+			if block.Summary {
+				updates = append(updates, textChunk("agent_message_chunk", block.ToolName+": "+block.Content))
+				continue
+			}
+			if block.CallID == "" {
+				updates = append(updates, textChunk("agent_message_chunk", fmt.Sprintf("Recorded tool %q is missing its call ID.", block.ToolName)))
+				continue
+			}
+			// A fresh session/load replays a separate presentation. Its IDs cannot
+			// collide with later live calls even when the provider reuses its ID.
+			id := fmt.Sprintf("history:%d:%d", messageIndex, blockIndex)
 			status := "completed"
 			if block.IsError {
 				status = "failed"
 			}
-			updates = append(updates, map[string]any{
-				"sessionUpdate": "tool_call",
-				"toolCallId":    callID,
-				"title":         block.ToolName,
-				"kind":          toolKind(block.ToolName),
-				"status":        status,
-				"rawInput":      rawValue(block.Args),
-			})
+			updates = append(updates, toolCall(id, block.ToolName, block.Args, status))
 			if block.Content != "" {
-				updates = append(updates, toolUpdateByID(callID, status, block.Content))
+				updates = append(updates, toolUpdateByID(id, status, block.Content))
 			}
 		}
 		if item.Content != "" {
-			updates = append(updates, chunk("agent_message_chunk", map[string]any{"type": "text", "text": item.Content}))
+			updates = append(updates, textChunk("agent_message_chunk", item.Content))
 		}
 		for _, ref := range item.Images {
 			if content := imageContent(ctx, ref); content != nil {
-				updates = append(updates, chunk("agent_message_chunk", content))
+				updates = append(updates, map[string]any{"sessionUpdate": "agent_message_chunk", "content": content})
 			}
 		}
 	}
@@ -182,17 +204,21 @@ func (s *server) deleteSession(ctx context.Context, params json.RawMessage) (any
 	if !s.findWorkspaceSession(request.SessionID) {
 		return nil, rpcError(-32602, "unknown session %q", request.SessionID)
 	}
-	if err := s.backend.DeleteSession(request.SessionID); err != nil {
-		return nil, backendError("delete session", err)
-	}
-	if s.backend.CurrentSessionID() == "" {
-		if err := s.backend.ReplaceMCPServers(ctx, mcpSource, nil); err != nil {
-			return nil, backendError("clear session MCP servers", err)
-		}
-		s.activeMCPSession = ""
+	deleteErr := s.backend.DeleteSession(request.SessionID)
+	if deleteErr != nil && !sessionMutationCommitted(deleteErr) {
+		return nil, backendError("delete session", deleteErr)
 	}
 	delete(s.sessionConfigs, request.SessionID)
 	delete(s.sessionMCPConfigs, request.SessionID)
+	if s.activeMCPSession == request.SessionID || s.backend.CurrentSessionID() == "" {
+		if err := s.backend.ReplaceMCPServers(ctx, mcpSource, nil); err != nil {
+			return nil, backendError("clear session MCP servers", errors.Join(deleteErr, err))
+		}
+		s.activeMCPSession = ""
+	}
+	if deleteErr != nil {
+		return nil, backendError("delete session", deleteErr)
+	}
 	return struct{}{}, nil
 }
 
@@ -239,7 +265,7 @@ func validateMCPServers(servers []mcpServerRef) *wireError {
 	for index, server := range servers {
 		switch server.Type {
 		case "", "stdio":
-			if server.Name == "" || server.Command == "" {
+			if strings.TrimSpace(server.Name) == "" || strings.TrimSpace(server.Command) == "" {
 				return rpcError(-32602, "mcpServers[%d]: stdio server requires name and command", index)
 			}
 		case "http", "sse":
@@ -251,11 +277,32 @@ func validateMCPServers(servers []mcpServerRef) *wireError {
 			return rpcError(-32602, "mcpServers[%d]: duplicate server name %q", index, server.Name)
 		}
 		seen[server.Name] = struct{}{}
+		if strings.ContainsRune(server.Command, 0) {
+			return rpcError(-32602, "mcpServers[%d]: invalid command", index)
+		}
 		totalBytes += len(server.Name) + len(server.Command)
 		for _, arg := range server.Args {
+			if strings.ContainsRune(arg, 0) {
+				return rpcError(-32602, "mcpServers[%d]: invalid command argument", index)
+			}
 			totalBytes += len(arg)
 		}
+		envNames := make(map[string]bool, len(server.Env))
 		for _, variable := range server.Env {
+			if variable.Name == "" || strings.ContainsAny(variable.Name, "=\x00") {
+				return rpcError(-32602, "mcpServers[%d]: invalid environment variable name", index)
+			}
+			if strings.ContainsRune(variable.Value, 0) {
+				return rpcError(-32602, "mcpServers[%d]: invalid environment variable value", index)
+			}
+			key := variable.Name
+			if runtime.GOOS == "windows" {
+				key = strings.ToLower(key)
+			}
+			if envNames[key] {
+				return rpcError(-32602, "mcpServers[%d]: duplicate environment variable %q", index, variable.Name)
+			}
+			envNames[key] = true
 			totalBytes += len(variable.Name) + len(variable.Value)
 		}
 		if totalBytes > maxMCPConfigBytes {
@@ -303,14 +350,79 @@ func (s *server) finishSessionSetup(ctx context.Context, sessionID string, reque
 	return s.applyMCPServers(ctx, sessionID, request)
 }
 
-func (s *server) rollbackSession(previousID string) {
+// A failed load can replace the servers even when reloading the same session.
+func (s *server) restoreSessionBinding(ctx context.Context, previous, owner string, serversReplaced bool) error {
+	err := s.restoreSession(previous)
+	if s.backend.CurrentSessionID() != previous {
+		owner = ""
+	}
+	if !serversReplaced && s.activeMCPSession == owner {
+		return err
+	}
+	restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 20*time.Second)
+	defer cancel()
+	if mcpErr := s.replaceSessionMCP(restoreCtx, owner); mcpErr != nil {
+		s.activeMCPSession = "" // Retry the binding on the next prompt.
+		return errors.Join(err, fmt.Errorf("restore session MCP servers: %w", mcpErr))
+	}
+	return err
+}
+
+func (s *server) activateSessionMCP(ctx context.Context, sessionID string) error {
+	if s.activeMCPSession == sessionID {
+		return nil
+	}
+	return s.replaceSessionMCP(ctx, sessionID)
+}
+
+func (s *server) replaceSessionMCP(ctx context.Context, sessionID string) error {
+	if err := s.backend.ReplaceMCPServers(ctx, mcpSource, cloneMCPServerSpecs(s.sessionMCPConfigs[sessionID])); err != nil {
+		return err
+	}
+	s.activeMCPSession = sessionID
+	return nil
+}
+
+func sessionMutationCommitted(err error) bool {
+	var committed interface{ MutationCommitted() bool }
+	return errors.As(err, &committed) && committed.MutationCommitted()
+}
+
+func (s *server) sessionChangeFailure(previousID, action string, err error) *wireError {
+	failure := backendError(action, err)
+	if sessionMutationCommitted(err) {
+		return s.rollbackSession(previousID, failure)
+	}
+	return failure
+}
+
+func (s *server) rollbackSession(previousID string, failure *wireError) *wireError {
+	if err := s.restoreSession(previousID); err != nil {
+		return rpcError(failure.Code, "%s; %v", failure.Message, err)
+	}
+	return failure
+}
+
+func (s *server) restoreSession(previousID string) error {
 	if previousID == "" {
-		return
+		if current := s.backend.CurrentSessionID(); current != "" {
+			return fmt.Errorf("active session is %q", current)
+		}
+		return nil
 	}
-	if err := s.backend.ResumeSession(previousID); err != nil {
-		return
+	var restoreErr error
+	if s.backend.CurrentSessionID() != previousID {
+		if err := s.backend.ResumeSession(previousID); err != nil {
+			restoreErr = fmt.Errorf("restore previous session %q: %w", previousID, err)
+			if s.backend.CurrentSessionID() != previousID {
+				return restoreErr
+			}
+		}
 	}
-	_ = s.applySessionConfig(previousID)
+	if err := s.applySessionConfig(previousID); err != nil {
+		return errors.Join(restoreErr, fmt.Errorf("restore settings for previous session %q: %w", previousID, err))
+	}
+	return restoreErr
 }
 
 func cloneMCPServerSpecs(servers []controlruntime.MCPServerSpec) []controlruntime.MCPServerSpec {

@@ -53,17 +53,15 @@ var sandboxStagingBase = sync.OnceValue(func() string {
 // concurrent runs that share it.
 func defaultStagingRoot() string { return sandboxStagingBase() }
 
-// isNativeAvailable reports whether the current system can run the native
-// Linux-namespaced sandbox. It requires Linux and working user namespaces.
-// The probe forks a helper process, so the result is cached: it cannot
-// change during the lifetime of this process.
-var isNativeAvailable = sync.OnceValue(func() bool {
-	if os.Getenv("NEKOCODE_DISABLE_NATIVE_SANDBOX") != "" {
-		return false
-	}
+// Cache the host capability probe independently of the current backend setting.
+var userNamespacesAvailable = sync.OnceValue(func() bool {
 	cmd := exec.Command("unshare", "--user", "--map-root-user", "true")
 	return cmd.Run() == nil
 })
+
+var isNativeAvailable = func() bool {
+	return os.Getenv("NEKOCODE_DISABLE_NATIVE_SANDBOX") == "" && userNamespacesAvailable()
+}
 
 // nativeLaunch holds everything the shared preparation phase produces for
 // launching the sandboxed child. cleanup releases the per-run staging dir;
@@ -110,6 +108,13 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 		return nil, err
 	}
 	profile.ReadPaths = readPaths
+	// Create the host mountpoints even before the first attachment is saved.
+	// A running command must not acquire visibility when the host later creates it.
+	for _, dir := range profile.PrivateFiles.Directories {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			return nil, fmt.Errorf("prepare private session storage: %w", err)
+		}
+	}
 
 	// The parent creates the staging mountpoint and the caller cleans it up
 	// after the child exits. Using a unique dir avoids collisions between
@@ -423,47 +428,33 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 	//    then stack on top of this read-only tree. Binds are best-effort:
 	//    mountpoint roots of other filesystems (e.g. /boot/efi) refuse to
 	//    bind under a user namespace, and hiding those is fine.
-	//
-	//    NEKOCODE_SANDBOX_HIDE_FS=1 restores the legacy behavior (only a
-	//    fixed set of system dirs is bound; everything else stays hidden).
-	if os.Getenv("NEKOCODE_SANDBOX_HIDE_FS") != "" {
-		for _, src := range []string{"/usr", "/bin", "/lib", "/lib64", "/lib32", "/etc", "/nix/store"} {
-			if _, err := os.Stat(src); err != nil {
-				continue
-			}
-			if err := bindHostPath(root, src, true); err != nil {
-				return err
-			}
+	entries, err := os.ReadDir("/")
+	if err != nil {
+		return fmt.Errorf("list host root: %w", err)
+	}
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
 		}
-	} else {
-		entries, err := os.ReadDir("/")
-		if err != nil {
-			return fmt.Errorf("list host root: %w", err)
+		switch entry.Name() {
+		// Handled by dedicated overlays below.
+		case "proc", "sys", "dev", "run", "tmp":
+			continue
 		}
-		for _, entry := range entries {
-			if !entry.IsDir() {
-				continue
-			}
-			switch entry.Name() {
-			// Handled by dedicated overlays below.
-			case "proc", "sys", "dev", "run", "tmp":
-				continue
-			}
-			// Non-recursive: nested mounts (docker overlays, bind farms)
-			// stay hidden, which is fine for read visibility.
-			_ = bindHostPath(root, "/"+entry.Name(), true)
+		// Non-recursive: nested mounts (docker overlays, bind farms)
+		// stay hidden, which is fine for read visibility.
+		_ = bindHostPath(root, "/"+entry.Name(), true)
+	}
+	// Top-level binds are non-recursive, so nested mountpoints (e.g.
+	// /nix/store on NixOS) stay hidden behind them. Re-bind the
+	// critical ones explicitly: the shell (/bin/sh is a symlink into
+	// /nix/store) and TLS certs depend on them.
+	for _, src := range []string{"/usr", "/bin", "/lib", "/lib64", "/lib32", "/etc", "/nix/store"} {
+		if _, err := os.Stat(src); err != nil {
+			continue
 		}
-		// Top-level binds are non-recursive, so nested mountpoints (e.g.
-		// /nix/store on NixOS) stay hidden behind them. Re-bind the
-		// critical ones explicitly: the shell (/bin/sh is a symlink into
-		// /nix/store) and TLS certs depend on them.
-		for _, src := range []string{"/usr", "/bin", "/lib", "/lib64", "/lib32", "/etc", "/nix/store"} {
-			if _, err := os.Stat(src); err != nil {
-				continue
-			}
-			if err := bindHostPath(root, src, true); err != nil {
-				return err
-			}
+		if err := bindHostPath(root, src, true); err != nil {
+			return err
 		}
 	}
 
@@ -503,7 +494,13 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 	// resolve to the real project directory. read-only mode keeps the
 	// workspace visible but prevents writes unless the caller separately
 	// authorized a specific WritePath.
-	if err := bindHostPathStrict(root, profile.Workspace, profile.Mode == ModeReadOnly); err != nil {
+	bindProject := bindHostPath
+	bindWorkspace := bindHostPathStrict
+	if len(profile.PrivateFiles.Directories) != 0 {
+		bindProject = bindCanonicalDirectory
+		bindWorkspace = bindCanonicalDirectory
+	}
+	if err := bindWorkspace(root, profile.Workspace, profile.Mode == ModeReadOnly); err != nil {
 		return err
 	}
 
@@ -512,7 +509,7 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 	// beyond the workspace. The caller is responsible for authorization;
 	// the sandbox only handles mount mechanics.
 	for _, wp := range profile.WritePaths {
-		if err := bindHostPath(root, wp, false); err != nil {
+		if err := bindProject(root, wp, false); err != nil {
 			return err
 		}
 	}
@@ -527,11 +524,19 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 	// extra authorized workspace roots that must be visible (but not
 	// writable) inside the sandbox.
 	for _, rp := range profile.ReadPaths {
-		if err := bindHostPath(root, rp, true); err != nil {
+		if rp == profile.PrivateFiles.Output {
+			continue
+		} // Reopened after masking private storage.
+		if err := bindProject(root, rp, true); err != nil {
 			return err
 		}
 	}
 
+	if len(profile.PrivateFiles.Directories) != 0 {
+		if err := maskPrivateFiles(root, profile); err != nil {
+			return fmt.Errorf("isolate private session storage: %w", err)
+		}
+	}
 	if profile.EgressSocket != "" {
 		socket := filepath.Join(root, "tmp", ".nekocode-egress.sock")
 		f, err := os.OpenFile(socket, os.O_CREATE|os.O_RDWR, 0600)
@@ -584,6 +589,12 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 		return superviseRestrictedCommand(profile, command, env)
 	}
 
+	if len(profile.PrivateFiles.Directories) != 0 {
+		if err := dropNamespacePrivileges(); err != nil {
+			return err
+		}
+	}
+
 	shells := []string{"/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/sh"}
 	var lastErr error
 	for _, shell := range shells {
@@ -603,6 +614,52 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 		return fmt.Errorf("exec shell: %w", lastErr)
 	}
 	return fmt.Errorf("no usable shell found (tried %v)", shells)
+}
+
+// Apply private masks after all authorized workspace mounts. Pin the only
+// readable subtree without following symlinks, then seal the empty mounts.
+func maskPrivateFiles(root string, profile Profile) error {
+	const flags = unix.MS_NODEV | unix.MS_NOSUID | unix.MS_NOEXEC
+	for _, dir := range profile.PrivateFiles.Directories {
+		dst := filepath.Join(root, dir)
+		if err := os.MkdirAll(dst, 0700); err != nil {
+			return err
+		}
+		if err := unix.Mount("tmpfs", dst, "tmpfs", flags, "mode=0700,size=1m"); err != nil {
+			return err
+		}
+	}
+	output := profile.PrivateFiles.Output
+	if err := bindCanonicalDirectory(root, output, true); err != nil {
+		return err
+	}
+	for _, dir := range profile.PrivateFiles.Directories {
+		if err := unix.Mount("", filepath.Join(root, dir), "", unix.MS_REMOUNT|unix.MS_RDONLY|flags, ""); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// Bind the exact approved path. A workspace root replaced by a symlink
+// cannot acquire an alias for hidden session files outside the private mounts.
+func bindCanonicalDirectory(root, path string, readOnly bool) error {
+	fd, err := unix.Openat2(unix.AT_FDCWD, path, &unix.OpenHow{Flags: unix.O_PATH | unix.O_DIRECTORY | unix.O_CLOEXEC, Resolve: unix.RESOLVE_NO_SYMLINKS})
+	if err != nil {
+		return fmt.Errorf("open delegated directory: %w", err)
+	}
+	defer unix.Close(fd)
+	dst := filepath.Join(root, path)
+	if err := os.MkdirAll(dst, 0700); err != nil {
+		return err
+	}
+	if err := unix.Mount(fmt.Sprintf("/proc/self/fd/%d", fd), dst, "", unix.MS_BIND, ""); err != nil {
+		return err
+	}
+	if readOnly {
+		return unix.Mount("", dst, "", unix.MS_REMOUNT|unix.MS_BIND|unix.MS_RDONLY, "")
+	}
+	return nil
 }
 
 func mountPinnedScratch(root string, profile Profile) error {

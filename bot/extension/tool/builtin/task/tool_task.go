@@ -39,7 +39,7 @@ func (t *TaskTool) Wire(run taskbridge.TaskRunner) {
 
 func (t *TaskTool) Name() string { return "task" }
 func (t *TaskTool) Description() string {
-	return "Delegate independent, multi-step work to a sub-agent with its own conversation. Give the task a short title; the prompt is detailed instructions, not its display name. Choose a capability profile, then compose task-scoped skills: coder may modify the workspace; explore is strictly read-only. Custom plugin profiles are also accepted. Skills define workflow only and cannot expand the profile's tools. Include the goal, owned paths, constraints, and expected evidence. For concurrent implementation, assign the entry point and wiring alongside components. The parent resumes after the whole batch returns. Synchronous attempts periodically yield for coordinator review; a partial result carries the task ID for resume. Resolve any outstanding dependency before repeating a wait. A worker waiting for a sibling occupies a slot while that sibling may still be queued. Stable interfaces allow independent work now; checks that need a sibling’s output can run in a later batch. Follow the active work mode when choosing delegation or direct execution, and verify returned claims before relying on them. Sub-agents cannot delegate further tasks: when parallel fan-out is needed, invoke multiple task tools directly from the parent agent instead of asking one sub-agent to dispatch child tasks."
+	return "Delegate independent, multi-step work to a sub-agent with its own conversation. Give the task a short title; the prompt is detailed instructions, not its display name. Choose a role from agent_profiles. Skills define workflow only and cannot expand the profile's tools. Include the goal, owned paths, constraints, and expected evidence. For concurrent implementation, assign the entry point and wiring alongside components. The parent resumes after the whole batch returns. Synchronous attempts periodically yield for coordinator review; a partial result carries the task ID for resume. Resolve any outstanding dependency before repeating a wait. A worker waiting for a sibling occupies a slot while that sibling may still be queued. Stable interfaces allow independent work now; checks that need a sibling’s output can run in a later batch. Follow the active work mode when choosing delegation or direct execution, and verify returned claims before relying on them. Sub-agents cannot delegate further tasks: when parallel fan-out is needed, invoke multiple task tools directly from the parent agent instead of asking one sub-agent to dispatch child tasks."
 }
 
 func (t *TaskTool) Parameters() []core.Parameter {
@@ -49,9 +49,9 @@ func (t *TaskTool) Parameters() []core.Parameter {
 		{Name: "title", Type: "string", Description: "Short task display name, at most 80 characters. Do not copy the full prompt."},
 		{Name: "resume_id", Type: "string", Description: "Continue a saved subagent in the current parent session using the full task_list items[].id or the returned [Subagent ID]. Never use latest_attempt.id: it identifies an execution attempt, not a subagent. Omit profile and skills to reuse the saved capability profile and skills. Never resume a task that is still running."},
 		{Name: "profile", Type: "string",
-			Description: "Required for new tasks; omit when resume_id is supplied to inherit the saved profile. Capability profile. Built-ins: coder (workspace write) and explore (strict read-only). Use agent_profiles to discover custom profiles; prefer their fully qualified plugin/name IDs."},
+			Description: "Required for new tasks; omit when resume_id is supplied to inherit the saved profile. Use a role ID from agent_profiles. A unique short name also works."},
 		{Name: "skills", Type: "array", Required: false,
-			Description: "Task-scoped skill names. Skills cannot grant tools outside the selected profile.",
+			Description: "Task-scoped skill names accepted by the selected role. Skills cannot grant tools.",
 			Items:       &core.Schema{Type: "string"}},
 		{Name: "prompt", Type: "string", Required: true,
 			Description: "Self-contained task description with exact file paths and expected output."},
@@ -138,7 +138,7 @@ func (t *TaskTool) execute(ctx context.Context, args map[string]any, readOnly bo
 	if _, supplied := args["profile"]; supplied || resumeID == "" {
 		profile, err = toolutil.RequireStringArg(args, "profile")
 		if err != nil {
-			return core.ToolOutput{}, fmt.Errorf("missing profile parameter — built-ins: coder, explore")
+			return core.ToolOutput{}, fmt.Errorf("missing profile parameter; use agent_profiles to list roles")
 		}
 	}
 

@@ -26,6 +26,15 @@ func WorkspaceApprovalLabel(target string) string {
 // ToolBrief returns a short human-readable summary of a tool call's
 // arguments, suitable for rendering next to the tool name.
 func ToolBrief(toolName, rawArgs string) string {
+	if toolName == "todo_write" {
+		var args struct {
+			Todos []json.RawMessage `json:"todos"`
+		}
+		if err := json.Unmarshal([]byte(rawArgs), &args); err == nil && len(args.Todos) > 0 {
+			return fmt.Sprintf("%d items", len(args.Todos))
+		}
+		return ""
+	}
 	args := parseToolArgs(rawArgs)
 	switch toolName {
 	case "read":
@@ -39,7 +48,7 @@ func ToolBrief(toolName, rawArgs string) string {
 	case "write", "list", "tree", "edit":
 		return args["path"]
 	case "shell":
-		return cleanShellCommand(args["command"])
+		return args["command"]
 	case "process":
 		return processBrief(args)
 	case "glob":
@@ -55,8 +64,6 @@ func ToolBrief(toolName, rawArgs string) string {
 			q = args["url"]
 		}
 		return text.TruncateByRune(q, 60)
-	case "todo_write":
-		return todosBrief(args["todos"])
 	case "task", "task_batch":
 		profile := args["profile"]
 		if profile == "" {
@@ -112,23 +119,6 @@ func cleanShellCommand(command string) string {
 	return replacer.Replace(command)
 }
 
-func todosBrief(raw string) string {
-	if raw == "" {
-		return ""
-	}
-	var items []struct {
-		Content string `json:"content"`
-		Status  string `json:"status"`
-	}
-	if err := json.Unmarshal([]byte(raw), &items); err != nil {
-		return ""
-	}
-	if len(items) == 0 {
-		return ""
-	}
-	return fmt.Sprintf("%d items", len(items))
-}
-
 // parseToolArgs parses tool arguments encoded either as a JSON object or as
 // comma-separated key=value pairs.
 func parseToolArgs(s string) map[string]string {
@@ -150,7 +140,11 @@ func parseToolArgs(s string) map[string]string {
 	for _, pair := range text.SplitPairs(s) {
 		kv := strings.SplitN(pair, "=", 2)
 		if len(kv) == 2 {
-			m[strings.TrimSpace(kv[0])] = strings.TrimSpace(kv[1])
+			key, value := strings.TrimSpace(kv[0]), strings.TrimSpace(kv[1])
+			if key == "command" {
+				value = cleanShellCommand(value)
+			}
+			m[key] = value
 		}
 	}
 	return m

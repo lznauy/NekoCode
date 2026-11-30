@@ -73,7 +73,7 @@ func (e *Executor) rememberApprovedRules(policy permissionSnapshot, rules []perm
 		session = append(session, rule)
 	}
 	if len(persistent) > 0 && policy.store != nil && policy.workspace != "" {
-		if err := policy.store.RememberRules(policy.workspace, persistent); err != nil {
+		if err := policy.store.ForWorkspace(policy.workspace).RememberRules(persistent); err != nil {
 			return err
 		}
 	}

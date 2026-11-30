@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"flag"
+	"io"
 	"strings"
 	"testing"
 )
@@ -122,6 +124,7 @@ func TestBootstrapConnectorsStartsPersistedConfiguration(t *testing.T) {
 func TestBootstrapConnectorsConfiguresWeCom(t *testing.T) {
 	rt := &bootstrapRuntime{}
 	statuses, err := bootstrapConnectors(context.Background(), rt.Connect, env(map[string]string{
+		"NEKOCODE_CONNECTORS":       "wecom",
 		"NEKOCODE_WECOM_BOT_ID":     " bot-id ",
 		"NEKOCODE_WECOM_BOT_SECRET": " secret ",
 	}))
@@ -140,12 +143,16 @@ func TestBootstrapConnectorsConfiguresWeCom(t *testing.T) {
 func TestBootstrapConnectorsRejectsInvalidConfiguration(t *testing.T) {
 	for _, values := range []map[string]string{
 		{"NEKOCODE_CONNECTORS": "slack"},
+		{"NEKOCODE_TELEGRAM_BOT_TOKEN": "synthetic"},
 		{"NEKOCODE_CONNECTORS": "feishu", "NEKOCODE_FEISHU_APP_ID": "cli_app"},
 		{"NEKOCODE_CONNECTORS": "qqbot", "NEKOCODE_QQBOT_SANDBOX": "maybe"},
 	} {
 		rt := &bootstrapRuntime{}
 		if _, err := bootstrapConnectors(context.Background(), rt.Connect, env(values)); err == nil {
-			t.Fatalf("bootstrapConnectors(%v) succeeded", values)
+			t.Fatalf("invalid connector selection succeeded")
+		}
+		if len(rt.calls) != 0 {
+			t.Fatal("started connector with invalid selection")
 		}
 	}
 }
@@ -158,6 +165,17 @@ func assertBootstrapCalls(t *testing.T, got, want []bootstrapCall) {
 	for i := range want {
 		if got[i].name != want[i].name || strings.Join(got[i].args, "\x00") != strings.Join(want[i].args, "\x00") {
 			t.Fatalf("call[%d] = %#v, want %#v", i, got[i], want[i])
+		}
+	}
+}
+
+func TestDaemonExplicitRoleMustSelectOneFile(t *testing.T) {
+	for _, bad := range [][]string{{"-role="}, {"-role", "   "}, {"-role", "a.yaml", "-role", "b.yaml"}} {
+		flags := flag.NewFlagSet("daemon", flag.ContinueOnError)
+		flags.SetOutput(io.Discard)
+		bindRoleFlag(flags)
+		if err := flags.Parse(bad); err == nil {
+			t.Errorf("accepted %q", bad)
 		}
 	}
 }

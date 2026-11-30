@@ -147,7 +147,7 @@ func joinContents(msgs []types.Message) string {
 }
 
 // Regression: compact used to install its per-invocation event wrapper back
-// into compressor.summarizer. With an injected (non-model) summarizer, every
+// into compressor.Summarizer. With an injected (non-model) summarizer, every
 // later compaction then wrapped the previous wrapper again and replayed its
 // stale CompactionStarted event, so the observer received more Started events
 // than there were compactions.

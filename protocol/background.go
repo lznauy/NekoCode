@@ -16,7 +16,7 @@ type BackgroundWork struct {
 	Isolation, SchedulingNote string
 	// batch groups ordinary complete/continue handoffs until their stage settles.
 	// Errors, blocked/decision outcomes and interaction waits bypass batching.
-	// Legacy reports retain conservative coverage-based delivery. Empty is immediate.
+	// Empty policy is immediate.
 	ReviewPolicy string
 	After        []string
 	Prompt       string
@@ -102,7 +102,7 @@ type BackgroundResult struct {
 }
 
 // BackgroundResultReader reads committed reports within the current parent session.
-// Only legacy or absent tasks permit fallback to child-session results; active
+// Tasks outside the scheduler may have child-session results. Active
 // work and failed canonical commits return distinct errors.
 var ErrBackgroundResultNotFound = errors.New("background result not found")
 

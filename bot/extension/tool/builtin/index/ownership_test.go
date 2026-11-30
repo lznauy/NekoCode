@@ -8,8 +8,11 @@ import (
 
 func TestIndexRejectsCrossProjectReuseAndCloses(t *testing.T) {
 	tool := NewIndexTool()
-	first := workspace.WithManager(t.Context(), workspace.New(t.TempDir(), nil))
-	second := workspace.WithManager(t.Context(), workspace.New(t.TempDir(), nil))
+	firstDir, secondDir := t.TempDir(), t.TempDir()
+	writeFile(t, firstDir, "go.mod", "module first\n")
+	writeFile(t, secondDir, "go.mod", "module second\n")
+	first := workspace.WithManager(t.Context(), workspace.New(firstDir, nil))
+	second := workspace.WithManager(t.Context(), workspace.New(secondDir, nil))
 	if _, err := tool.ensureInit(first); err != nil {
 		t.Fatal(err)
 	}

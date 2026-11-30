@@ -4,7 +4,7 @@ package core
 import (
 	"context"
 	"fmt"
-	utilfs "nekocode/util/fs"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -16,8 +16,10 @@ import (
 	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/contextmgr/memory"
+	"nekocode/bot/core/internal/delegation"
 	"nekocode/bot/decision"
 	"nekocode/bot/extension"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/builtin/catalog"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/permission"
@@ -29,10 +31,12 @@ import (
 	"nekocode/bot/project"
 	"nekocode/bot/prompt"
 	"nekocode/bot/provider"
+	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
 	"nekocode/logger"
 	"nekocode/protocol"
 	"nekocode/util/attachment"
+	utilfs "nekocode/util/fs"
 )
 
 // RunHost is the synchronous boundary used by one bot run. Runtime and other
@@ -56,6 +60,10 @@ type RunHost interface {
 }
 
 type Bot struct {
+	imageStoreLease      *os.File
+	role                 *roles.Profile
+	roleBinding          atomic.Pointer[extension.RoleBinding]
+	roleBindingErr       error
 	goalRunning          atomic.Bool
 	backgroundLeases     atomic.Int32
 	projectReloadPending atomic.Bool
@@ -74,18 +82,21 @@ type Bot struct {
 	ext                  *extension.Manager
 	sessionOutput        struct {
 		id    string
+		mixed bool
+		dir   string
 		store *toolcore.OutputStore
 	}
-	sess            *session.Manager
-	checkpoints     *checkpoint.Manager
-	mcpAuthNotifier func(message string)
-	mu              sync.Mutex
-	historyMu       sync.RWMutex // Binds history reads to one session across context and disk.
-	projectReloadMu sync.Mutex
-	reloadView      *extension.Snapshot // Previous complete view while extensions reload.
-	hostMu          sync.RWMutex
-	operationMu     sync.Mutex // A Bot owns one mutable agent and callback scope.
-	runHost         RunHost
+	sess                      *session.Manager
+	checkpoints               *checkpoint.Manager
+	deferredCheckpointSession string // guarded by historyMu
+	mcpAuthNotifier           func(server, message string)
+	mu                        sync.Mutex
+	historyMu                 sync.RWMutex // Binds history reads to one session across context and disk.
+	projectReloadMu           sync.Mutex
+	reloadView                *extension.Snapshot // Previous complete view while extensions reload.
+	hostMu                    sync.RWMutex
+	operations                operationGate // One mutable agent and callback scope.
+	runHost                   RunHost
 	// Lock-free snapshot for menu/status reads that already hold b.mu.
 	interactionMode       atomic.Pointer[string]
 	permissionMode        atomic.Int32
@@ -99,34 +110,68 @@ type Bot struct {
 // New assembles the standard bot and loads its persisted configuration,
 // memory, and current session.
 func New() (*Bot, error) {
+	return NewWithRole("")
+}
+
+func NewWithRole(rolePath string) (*Bot, error) {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return nil, fmt.Errorf("bot: resolve working directory: %w", err)
 	}
-	return NewAt(cwd)
+	return newAt(cwd, rolePath)
 }
 
 // NewAt constructs an instance pinned to a project without changing process cwd.
 func NewAt(cwd string) (*Bot, error) {
+	return newAt(cwd, "")
+}
+
+func newAt(cwd, rolePath string) (*Bot, error) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return nil, fmt.Errorf("bot: resolve working directory: %w", err)
 	}
 	b := &Bot{cwd: abs}
+	if rolePath != "" {
+		profile, err := roles.LoadMain(abs, rolePath, nil)
+		if err != nil {
+			return nil, fmt.Errorf("load role %s: %w", rolePath, err)
+		}
+		b.role = &profile
+	}
 	if b.home, err = utilfs.UserHomeDir(); err != nil {
 		return nil, fmt.Errorf("bot: resolve home directory: %w", err)
 	}
 	if err := b.initConfig(); err != nil {
 		return nil, err
 	}
+	if b.role != nil {
+		if _, err := delegation.ResolveModel(b.cfg, b.cfg.ActiveModelConfig(), b.role.Model); err != nil {
+			return nil, err
+		}
+	}
 	if err := b.initCtxMgr(); err != nil {
 		return nil, err
 	}
 	b.initSession()
-	if err := attachment.ReconcileSessionImages(b.sess.Exists); err != nil {
-		logger.Log("attachment: reconcile session image storage: %v", err)
+	b.imageStoreLease, err = attachment.OpenImageStore(func() {
+		if err := attachment.ReconcileSessionImages(b.sess.Exists); err != nil {
+			logger.Log("attachment: reconcile session image storage: %v", err)
+		}
+	})
+	if err != nil {
+		b.Close()
+		return nil, fmt.Errorf("open session image storage: %w", err)
 	}
 	b.rebuildRuntime()
+	if b.role != nil {
+		if err := b.refreshSystemPrompt(); err != nil {
+			b.Close()
+			return nil, err
+		}
+	}
+	b.ctxMgr.SetRole(types.MessageActor{RoleIdentity: b.historyRole()}, nil)
+	b.bindSessionResources()
 	return b, nil
 }
 
@@ -138,9 +183,14 @@ func (b *Bot) Close() error {
 	defer b.projectReloadMu.Unlock()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.imageStoreLease != nil {
+		defer b.imageStoreLease.Close()
+		b.imageStoreLease = nil
+	}
 	if b.policy != nil {
 		b.policy.EndSession(context.Background())
 	}
+	b.roleBinding.Swap(nil).Close()
 	if b.ext != nil {
 		b.ext.Close()
 	}
@@ -151,24 +201,30 @@ func (b *Bot) Close() error {
 }
 
 func (b *Bot) initConfig() error {
-	cfg, err := config.Load()
+	proj, err := project.New(b.cwd)
+	if err != nil {
+		return fmt.Errorf("bot: resolve project: %w", err)
+	}
+	requireMCP := b.role == nil || b.role.Package.UsesMCPSource("user")
+	cfg, files, err := config.LoadWithProjectMCP(proj.MCPPath(), requireMCP)
 	if err != nil {
 		return fmt.Errorf("bot: load config: %w", err)
 	}
 	b.cfg = cfg
-	b.project, err = project.New(b.cwd)
-	if err != nil {
-		return fmt.Errorf("bot: resolve project: %w", err)
-	}
+	b.project = proj
 	b.promptBuilder = prompt.New(b.cwd)
 	b.promptBuilder.SetEnvironmentProvider(func() prompt.Environment {
 		env := b.environment()
-		if b.ext != nil {
+		if b.role != nil {
+			if bound := b.roleBinding.Load(); bound != nil && bound.MCP != nil {
+				env.MCPCapabilities = bound.MCP.ListCapabilities()
+			}
+		} else if b.ext != nil {
 			env.MCPCapabilities = b.ext.MCPCapabilitySummary()
 		}
 		return env
 	})
-	b.reloadProject()
+	b.reloadProjectWithMCP(&files)
 	return nil
 }
 
@@ -188,15 +244,43 @@ func jevSettings(cfg *config.JevConfig) decision.JevSettings {
 	}
 }
 
+// Role returns a detached snapshot of the process role.
+func (b *Bot) Role() *roles.Profile {
+	if b.role == nil {
+		return nil
+	}
+	value := roles.Clone(*b.role)
+	if bound := b.roleBinding.Load(); bound != nil {
+		value = roles.Clone(bound.Profile)
+	}
+	return &value
+}
+
+func (b *Bot) staticPrompt() string {
+	base := b.promptBuilder.BuildStatic()
+	if b.role == nil {
+		return base
+	}
+	return base + "\n\n[Active role: " + b.role.DisplayName + " (" + b.role.Name + ")]\n" + b.role.SystemPrompt
+}
+
+// refreshSystemPrompt resolves the active role against the current generation
+// of skills. Drop old workflow instructions if a required skill is unavailable.
+// The caller owns b.mu or is still constructing the Bot.
+func (b *Bot) refreshSystemPrompt() error {
+	b.ctxMgr.SetSystemPrompt(b.staticPrompt())
+	return b.roleBindingErr
+}
+
 func (b *Bot) initCtxMgr() error {
-	systemPrompt := b.promptBuilder.BuildStatic()
+	systemPrompt := b.staticPrompt()
 	memFile, err := memory.Load(memory.DefaultPath())
 	if err != nil {
 		return fmt.Errorf("bot: load memory: %w", err)
 	}
 	b.ctxMgr = ctxmgr.New(ctxmgr.Config{
 		SystemPrompt:       systemPrompt,
-		ContextWindow:      b.cfg.EffectiveContextWindow(),
+		ContextWindow:      b.activeRunModel().EffectiveContextWindow(),
 		AutoCompactPercent: b.cfg.EffectiveAutoCompactPercent(),
 		Memory:             memFile,
 		RuntimePrompt:      b.promptBuilder.BuildEnvironment,
@@ -226,6 +310,7 @@ func (b *Bot) rebuildRuntime() {
 	if b.policy != nil {
 		b.policy.EndSession(context.Background())
 	}
+	b.roleBinding.Swap(nil).Close()
 	if b.ext != nil {
 		b.ext.Close()
 	}
@@ -240,7 +325,6 @@ func (b *Bot) rebuildRuntime() {
 	b.initToolRegistry()
 	b.initPolicy()
 
-	b.toolbox.Workspace().Configure(b.cwd, b.configuredWorkspaceRoots())
 	b.initExtensions()
 	b.initAgent()
 	// Full configuration rebuilds revoke full access; model-only rebuilds
@@ -256,7 +340,7 @@ func (b *Bot) rebuildRuntime() {
 	b.initCommands()
 }
 
-func (b *Bot) configuredWorkspaceRoots() []workspace.Root {
+func (b *Bot) configuredWorkspaceRoots(persisted []permission.WorkspaceRoot) []workspace.Root {
 	var roots []workspace.Root
 	if b.cfg != nil {
 		for _, r := range b.cfg.Workspaces {
@@ -267,21 +351,31 @@ func (b *Bot) configuredWorkspaceRoots() []workspace.Root {
 			roots = append(roots, workspace.Root{Path: r.Path, Access: access})
 		}
 	}
-	for _, r := range permission.NewStore(b.cwd).WorkspaceRoots() {
+	return appendStoredWorkspaceRoots(roots, persisted)
+}
+
+func appendStoredWorkspaceRoots(roots []workspace.Root, persisted []permission.WorkspaceRoot) []workspace.Root {
+	for _, r := range persisted {
 		roots = append(roots, workspace.Root{Path: r.Path, Access: workspace.Access(r.Access), Canonical: true, FileOnly: r.FileOnly != nil && *r.FileOnly})
 	}
 	return roots
 }
 
 func (b *Bot) initToolRegistry() {
+	persisted, err := permission.NewStore(b.cwd).WorkspaceRoots()
+	roots := b.configuredWorkspaceRoots(persisted)
+	if err != nil {
+		slog.Warn("Cannot restore saved workspace permissions", "project", b.cwd, "error", err)
+	}
 	if b.toolbox == nil {
 		b.toolbox = catalog.NewToolboxWithConfig(catalog.ToolboxConfig{
-			Workspace:      workspace.New(b.cwd, b.configuredWorkspaceRoots()),
+			Workspace:      workspace.New(b.cwd, roots),
 			ImageGenModels: b.cfg.ImageGenModels, ImageUnderstandModels: b.cfg.ImageUnderstandModels,
 		})
 		b.toolbox.WireReferences(b.readContextReferences)
 		return
 	}
+	b.toolbox.Workspace().Configure(b.cwd, roots)
 	b.toolbox.RebuildRegistryWithConfig(catalog.ToolboxConfig{
 		ImageGenModels: b.cfg.ImageGenModels, ImageUnderstandModels: b.cfg.ImageUnderstandModels,
 	})
@@ -296,6 +390,15 @@ func (b *Bot) RegisterExtraTools(tools ...toolcore.Tool) {
 		b.initToolRegistry()
 	}
 	b.toolbox.SetExtraTools(tools...)
+	// A host can add tools after constructing a new Bot. Bind its final
+	// catalog before the first manual skill is appended to the conversation.
+	if b.ctxMgr != nil {
+		_, end, _ := b.ctxMgr.TranscriptPosition()
+		if end == 0 && b.ctxMgr.Len() == 0 {
+			b.ctxMgr.SetRole(types.MessageActor{RoleIdentity: b.historyRole()}, nil)
+			b.bindSessionResources()
+		}
+	}
 }
 
 func (b *Bot) initPolicy() {
@@ -310,14 +413,26 @@ func effectiveModelWindow(m config.ModelConfig) int {
 	return m.EffectiveContextWindow()
 }
 
+// An unset compaction model follows the model running this conversation.
+func compactionModelConfig(cfg *config.Config, active config.ModelConfig) config.ModelConfig {
+	if cfg.CompactionModel == "" {
+		return active
+	}
+	return cfg.ResolveModel(cfg.CompactionModel)
+}
+
 func (b *Bot) initAgent() {
-	am := b.cfg.ActiveModelConfig()
+	am := b.activeRunModel()
+	steps := 0
+	if b.role != nil {
+		steps = b.role.MaxSteps
+	}
 	llmClient := provider.New(provider.Config{
 		APIKey: am.APIKey, BaseURL: am.BaseURL, Model: am.Model, Protocol: am.Protocol,
 		Reasoning: resolvedReasoning(am), Vision: am.EffectiveVision(), MaxTokens: am.MaxOutputTokens(32768),
 	})
 
-	fm := b.cfg.ResolveModel(b.cfg.CompactionModel)
+	fm := compactionModelConfig(b.cfg, am)
 	// The compaction client never receives native image input: summaries are
 	// text-only and the compaction model may not be multimodal, so Vision stays
 	// false and image-bearing history is stripped at its wire boundary.
@@ -328,12 +443,13 @@ func (b *Bot) initAgent() {
 		Reasoning: compactionReasoning, MaxTokens: fm.MaxOutputTokens(2000),
 	})
 	b.ctxMgr.ConfigureModel(ctxmgr.ModelContext{
-		Window: b.cfg.EffectiveContextWindow(), AutoCompactPercent: b.cfg.EffectiveAutoCompactPercent(),
+		Window: effectiveModelWindow(am), AutoCompactPercent: b.cfg.EffectiveAutoCompactPercent(),
 		CompactionModel: compactionModel, Reasoning: resolvedReasoning(am), Vision: am.EffectiveVision(),
 		CompactionWindow: effectiveModelWindow(fm),
 	})
 
 	b.ag = agent.New(context.Background(), agent.Config{
+		MaxSteps:               steps,
 		MaxConcurrentSubagents: b.cfg.EffectiveMaxConcurrentSubagents(),
 		Context:                b.ctxMgr,
 		Model:                  llmClient,
@@ -343,6 +459,7 @@ func (b *Bot) initAgent() {
 		SessionID:              b.sess.CurrentID,
 		TaskReferences:         b.taskReferences,
 		PersistTodos:           b.saveSession,
+		BeforeToolDispatch:     b.saveSession,
 		Output: agent.Output{
 			Text:      b.stream,
 			Reason:    b.reasoning,
@@ -362,6 +479,9 @@ func (b *Bot) initAgent() {
 			},
 		},
 	})
+	if b.role != nil {
+		b.ag.Executor().RestrictToRole(b.boundRoleTools())
+	}
 	ask, todos := b.ag.ToolInteraction()
 	b.toolbox.WireInteraction(ask, todos)
 	b.configureAgent(b.ag)
@@ -453,7 +573,7 @@ func (b *Bot) bindPermissionSessionLocked() {
 		b.permissionAuthorities = make(map[string]*runner.Executor)
 	}
 	authority := b.permissionAuthorities[id]
-	current := permission.Mode(b.permissionMode.Load())
+	current := b.permissionModeForSessionLocked(id)
 	if authority == nil {
 		// Promoting an unsaved draft must keep its selected approval mode/source.
 		if b.permissionAuthority != nil && b.permissionSessionID == "" && id != "" {
@@ -464,11 +584,6 @@ func (b *Bot) bindPermissionSessionLocked() {
 			authority.SetPermissionMode(current)
 		}
 		b.permissionAuthorities[id] = authority
-	} else if b.permissionSessionID != id {
-		current = authority.PermissionMode()
-	}
-	if current == permission.ModeAuto && !b.jevAvailable.Load() {
-		current = permission.ModeManual
 	}
 	authority.SetPermissionMode(current)
 	b.permissionAuthority = authority
@@ -477,6 +592,17 @@ func (b *Bot) bindPermissionSessionLocked() {
 	if b.ag != nil {
 		b.ag.Executor().SetPermissionMode(current)
 	}
+}
+
+func (b *Bot) permissionModeForSessionLocked(id string) permission.Mode {
+	current := permission.Mode(b.permissionMode.Load())
+	if authority := b.permissionAuthorities[id]; authority != nil && b.permissionSessionID != id {
+		current = authority.PermissionMode()
+	}
+	if current == permission.ModeAuto && !b.jevAvailable.Load() {
+		return permission.ModeManual
+	}
+	return current
 }
 
 // forgetPermissionSession revokes deleted-session workers and releases their
@@ -518,6 +644,7 @@ func (b *Bot) initCommands() {
 	deps := command.Deps{
 		CtxMgr:             b.ctxMgr,
 		GetInteractionMode: b.InteractionMode,
+		InteractionModes:   b.InteractionModes,
 		SetInteractionMode: b.setInteractionMode,
 		SetFullAccess:      b.SetFullAccess,
 		GetFullAccess:      b.FullAccess,
@@ -525,8 +652,16 @@ func (b *Bot) initCommands() {
 		GetBashAuto:        b.BashAuto,
 		CanBashAuto:        b.CanBashAuto,
 		ToolRegistry:       b.toolbox.Registry,
-		GetConfigFn:        b.model,
-		ListModelsFn:       b.cfg.AllModelNames,
+		ToolDescriptors:    func() []toolcore.Descriptor { b.mu.Lock(); defer b.mu.Unlock(); return b.visibleToolDescriptors() },
+		GetConfigFn:        b.CurrentModel,
+		ListModelsFn: func() []string {
+			models, _ := b.SelectableModels()
+			names := make([]string, len(models))
+			for i, model := range models {
+				names[i] = model.Name
+			}
+			return names
+		},
 		SwitchModel:        b.SwitchModel,
 		SetReasoningEffort: b.SetReasoningEffort,
 		ResetConversation:  b.resetConversation,
@@ -537,7 +672,8 @@ func (b *Bot) initCommands() {
 	} else {
 		b.cmd.RegisterAll(deps)
 	}
-	b.ext.RegisterCommands(b.cmd, b.confirmInstall)
+	b.ext.RegisterCommands(b.cmd)
+	registerHooksCommand(b.cmd.Parser(), b.policy)
 	b.registerSessionCommands(b.cmd.Parser())
 	b.registerWorkspaceCommands(b.cmd.Parser())
 	b.registerWorktreeCommands(b.cmd.Parser())

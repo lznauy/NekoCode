@@ -9,8 +9,31 @@ import (
 	"nekocode/runtime/internal/core"
 )
 
+func TestScanAndPruneUseLiteralRecordingRoot(t *testing.T) {
+	base := t.TempDir()
+	root, neighbor := filepath.Join(base, "sessions[12]"), filepath.Join(base, "sessions1")
+	stale := time.Now().Add(-48 * time.Hour)
+	writeBatch(t, root, "own", 20, stale)
+	writeBatch(t, neighbor, "other", 20, stale)
+	own := filepath.Join(root, "own", runsSubdir, "run_1", "events.jsonl")
+	other := filepath.Join(neighbor, "other", runsSubdir, "run_1", "events.jsonl")
+	runs, err := ScanRecordedRuns(root, 0)
+	if err != nil || len(runs) != 1 || runs[0].Path != own {
+		t.Errorf("scan escaped literal root: %+v, %v", runs, err)
+	}
+	if err := PruneRecordedRuns(root, 24*time.Hour, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(own); !os.IsNotExist(err) {
+		t.Errorf("own stale journal still present: %v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("neighbor's journal changed: %v", err)
+	}
+}
+
 func coreEvent(runID string) core.Event {
-	return core.Event{RunID: core.RunID(runID), Type: core.EventRunStarted}
+	return core.Event{Sequence: 1, RunID: core.RunID(runID), Type: core.EventRunStarted}
 }
 
 // writeBatch creates a batch directory containing one run event file and
@@ -140,7 +163,7 @@ func TestContextObservationIsNotRecorded(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer rec.Close()
-	if err := rec.RecordError(core.Event{RunID: "run_1", Type: core.EventContextUpdated}); err != nil {
+	if err := rec.RecordError(core.Event{Sequence: 1, RunID: "run_1", Type: core.EventContextUpdated}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(rec.RunDir("run_1")); !os.IsNotExist(err) {

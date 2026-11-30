@@ -96,7 +96,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 					if workerCalls.Add(1)%2 == 1 {
 						delta = map[string]any{"tool_calls": []any{
 							tool(0, "capability", map[string]any{"action": "call", "server": "demo", "tool": "lookup", "args": map[string]any{}}),
-							tool(1, "image_understand", map[string]any{"path": path, "prompt": "Describe fixture"}),
+							tool(1, "image_understand", map[string]any{"path": path, "prompt": "Describe fixture", "model": "vision"}),
 							tool(2, "task_submit", map[string]any{"prompt": "recursive"}),
 						}}
 						finish = "tool_calls"
@@ -109,7 +109,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 						if !strings.Contains(content, want) || !strings.Contains(content, "MEDIA_EXECUTOR_PROOF") || !strings.Contains(content, "disabled by sub-agent profile") {
 							t.Errorf("worker outcomes missing expected MCP/media/profile evidence: %s", content)
 						}
-						delta = map[string]any{"tool_calls": []any{tool(0, "nekocode_submit_result", map[string]any{"summary": "executor verified", "evidence": []string{"MCP and media tool results"}, "files": []string{}, "verification": "Actual tool invocations", "unfinished": []string{}, "risks": []string{}})}}
+						delta = map[string]any{"tool_calls": []any{tool(0, "nekocode_submit_result", map[string]any{"outcome": "complete", "summary": "executor verified", "evidence": []string{"MCP and media tool results"}, "files": []string{}, "verification": "Actual tool invocations", "unfinished": []string{}, "risks": []string{}})}}
 						finish = "tool_calls"
 					}
 				} else {

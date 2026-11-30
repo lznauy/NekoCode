@@ -65,17 +65,21 @@ func (c *Connector) Start(ctx context.Context) error {
 	if c.base.IsRunning() && c.api.matchesConfig(cfg) {
 		return nil
 	}
-	runCtx, generation := c.base.Start(ctx)
 	client := newFeishuClient(cfg.AppID, cfg.AppSecret)
+	runCtx, generation, err := c.base.StartDispatch(ctx, eventSink{c: c, client: client})
+	if err != nil {
+		c.api = nil
+		return err
+	}
 	c.api = client
 
 	c.base.PublishStatus("running", "")
 	go c.wsLoop(runCtx, client, generation)
-	go c.eventLoop(runCtx, client)
 	return nil
 }
 
 func (c *Connector) Stop() error {
+	c.menus.Clear()
 	c.apiMu.Lock()
 	c.api = nil
 	defer c.apiMu.Unlock()
@@ -186,27 +190,7 @@ func (c *Connector) handleMessage(ctx context.Context, client *feishuClient, ev 
 		return
 	}
 
-	// Image messages: download after the pairing gate (no fetches for
-	// strangers) and reference the file via the marker convention shared
-	// with the runtime's attachment envelope.
-	var images []controlruntime.ImageAttachment
-	accepted := false
-	defer func() {
-		if !accepted {
-			connect.ReleaseImages(images)
-		}
-	}()
-	if msgType == "image" {
-		path, label, err := saveImage(ctx, client, ev)
-		if err != nil {
-			_ = client.sendText(ctx, chatID, "图片下载失败，请重试。")
-			return
-		}
-		text = label
-		images = append(images, controlruntime.ImageAttachment{Label: label, Path: path, Release: connect.TemporaryImageRelease(path)})
-	}
-
-	menuResult := c.menus.HandleText(ctx, c.rt, openID, text)
+	menuResult := c.menus.HandleText(ctx, c.rt, chatID+"\x00"+openID, text)
 	if menuResult.Handled {
 		c.sendMenuResult(ctx, client, chatID, openID, menuResult)
 		return
@@ -220,20 +204,39 @@ func (c *Connector) handleMessage(ctx context.Context, client *feishuClient, ev 
 	}
 	// During-task-safe commands (e.g. /permission, /context) run without a
 	// run lifecycle — including while a run is in progress.
-	if out, status := c.rt.ExecuteLocalCommand(ctx, text); status == controlruntime.LocalCommandExecuted {
+	out, start, err := menuResult.PrepareInput(ctx, c.rt, text)
+	if err != nil {
+		_ = client.sendText(ctx, chatID, "Error: "+err.Error())
+		return
+	}
+	if start == nil {
 		if strings.TrimSpace(out) != "" {
 			_ = client.sendText(ctx, chatID, out)
 		}
 		return
 	}
-	_, err = c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
+	// Image messages: download after the pairing gate (no fetches for
+	// strangers) and reference the file via the marker convention shared
+	// with the runtime's attachment envelope.
+	var images []controlruntime.ImageAttachment
+	if msgType == "image" {
+		path, label, err := saveImage(ctx, client, ev)
+		if err != nil {
+			_ = client.sendText(ctx, chatID, "图片下载失败，请重试。")
+			return
+		}
+		text = label
+		images = append(images, connect.DownloadedImage(label, path))
+	}
+
+	_, err = start(controlruntime.Input{
 		Source: controlruntime.SourceRef{Kind: "feishu", ID: chatID},
 		Sender: controlruntime.SenderRef{ID: openID},
 		Text:   text,
 		Images: images,
 	})
-	accepted = err == nil
 	if err != nil {
+		connect.ReleaseImages(images)
 		_ = client.sendText(ctx, chatID, "Error: "+err.Error())
 	}
 }
@@ -254,12 +257,6 @@ func saveImage(ctx context.Context, client *feishuClient, ev *larkim.P2MessageRe
 		return "", "", err
 	}
 	return path, fmt.Sprintf("[Image #%s]", messageID), nil
-}
-
-// eventLoop delivers runtime events to the paired owner's chat through the
-// connect protocol layer.
-func (c *Connector) eventLoop(ctx context.Context, client *feishuClient) {
-	_ = connect.Dispatch(ctx, c.rt, eventSink{c: c, client: client})
 }
 
 // messageSender is the outbound subset of feishuClient the event sink uses;
@@ -388,7 +385,11 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 		if err != nil || ev.Event.Operator == nil || !cfg.isAllowed(ev.Event.Operator.OpenID) {
 			return toastResponse("error", "只有已配对的用户才能使用命令菜单"), nil
 		}
-		result := c.menus.Select(ctx, c.rt, ev.Event.Operator.OpenID, token)
+		if ev.Event.Context == nil || ev.Event.Context.OpenChatID == "" {
+			return toastResponse("info", "菜单已失效，请在原会话重新打开。"), nil
+		}
+		chatID := ev.Event.Context.OpenChatID
+		result := c.menus.Select(ctx, c.rt, chatID+"\x00"+ev.Event.Operator.OpenID, token)
 		if result.Prompt != nil {
 			resp := toastResponse("success", "已选择")
 			resp.Card = &larkcallback.Card{Type: "raw", Data: commandMenuCard(result.Prompt)}
@@ -402,7 +403,11 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 		if result.Command != "" {
 			// Menu submissions of during-task-safe commands take the local
 			// path too — otherwise they fail with busy during a run.
-			if out, status := c.rt.ExecuteLocalCommand(ctx, result.Command); status == controlruntime.LocalCommandExecuted {
+			out, local, err := result.Submit(ctx, c.rt, controlruntime.Input{
+				Source: controlruntime.SourceRef{Kind: "feishu", ID: chatID},
+				Sender: controlruntime.SenderRef{ID: ev.Event.Operator.OpenID},
+			})
+			if local {
 				content := strings.TrimSpace(out)
 				if content == "" {
 					content = "已执行: " + result.Command
@@ -411,10 +416,6 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 				resp.Card = &larkcallback.Card{Type: "raw", Data: commandMenuResultCard(content)}
 				return resp, nil
 			}
-			_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
-				Source: controlruntime.SourceRef{Kind: "feishu"},
-				Sender: controlruntime.SenderRef{ID: ev.Event.Operator.OpenID}, Text: result.Command,
-			})
 			if err != nil {
 				return toastResponse("error", "命令提交失败: "+err.Error()), nil
 			}
@@ -422,7 +423,7 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 			resp.Card = &larkcallback.Card{Type: "raw", Data: commandMenuResultCard("已提交: " + result.Command)}
 			return resp, nil
 		}
-		return toastResponse("success", "命令已提交"), nil
+		return toastResponse("info", "菜单已失效"), nil
 	}
 	approvalID, decision, err := decodeCardActionValue(ev.Event.Action.Value)
 	if err != nil {
@@ -473,16 +474,16 @@ func (c *Connector) sendMenuResult(ctx context.Context, client messageSender, ch
 	if result.Command == "" {
 		return
 	}
-	if out, status := c.rt.ExecuteLocalCommand(ctx, result.Command); status == controlruntime.LocalCommandExecuted {
+	out, local, err := result.Submit(ctx, c.rt, controlruntime.Input{
+		Source: controlruntime.SourceRef{Kind: "feishu", ID: chatID},
+		Sender: controlruntime.SenderRef{ID: openID},
+	})
+	if local {
 		if strings.TrimSpace(out) != "" {
 			_ = client.sendText(ctx, chatID, out)
 		}
 		return
 	}
-	_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
-		Source: controlruntime.SourceRef{Kind: "feishu", ID: chatID},
-		Sender: controlruntime.SenderRef{ID: openID}, Text: result.Command,
-	})
 	if err != nil {
 		_ = client.sendText(ctx, chatID, "Error: "+err.Error())
 	}

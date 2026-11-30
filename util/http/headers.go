@@ -38,6 +38,9 @@ func NormalizeHeaders(headers map[string]string) (map[string]string, error) {
 		if strings.ContainsAny(canonical, "\r\n\x00") || strings.ContainsAny(value, "\r\n\x00") {
 			return nil, fmt.Errorf("header %q contains newline or NUL", canonical)
 		}
+		if _, found := normalized[canonical]; found {
+			return nil, fmt.Errorf("duplicate header %q", canonical)
+		}
 		normalized[canonical] = strings.TrimSpace(value)
 	}
 	return normalized, nil

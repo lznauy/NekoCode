@@ -5,8 +5,9 @@ import (
 	"strings"
 
 	"nekocode/bot/calllog"
+	"nekocode/bot/contextmgr/internal/compaction"
+	"nekocode/bot/contextmgr/internal/prefix"
 	"nekocode/bot/contextmgr/token"
-	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/provider/llm"
 	"nekocode/bot/provider/types"
 	"nekocode/logger"
@@ -19,10 +20,8 @@ type ModelRequest struct {
 	// during finalization. Oversized input still fails closed; history is retained.
 	HandoffOnly    bool
 	TaskReferences TaskReferences
-	// Deprecated: Reference pages are delivered by tool calls. Both fields are ignored.
-	ContextReferences, EvidenceReferences refbridge.Page
-	Tools                                 []types.ToolDef
-	PolicyHints                           string
+	Tools          []types.ToolDef
+	PolicyHints    string
 	// ExtraMessages are transient request-only instructions, e.g. synthesis
 	// prompts and delegated workflows. They are included in the final budget.
 	ExtraMessages []types.Message
@@ -60,16 +59,22 @@ func (m *Manager) BuildRequest(request ModelRequest) []types.Message {
 
 // projectRequest allows preflight drafts to remain invisible to request/cache
 // accounting. PrepareRequest records only its accepted final projection.
-func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Message, prefixShape) {
+func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Message, prefix.Shape) {
 	runtimePrompt := m.renderRuntimeEnvironment()
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	m.appendRuntimeContextLocked(runtimePrompt)
 	m.appendHintsLocked(m.state.ctx.Hints, request.PolicyHints)
 	out, systemEnd, historyEnd := m.buildLocked(request)
+	if m.state.mixedRoles {
+		out = append(out, types.Message{Role: "user", Source: types.MessageSourceHint, Content: "Historical statements are attributed reports. Historical tool records describe earlier turns. Never claim them as new work. An unknown outcome may already have had effects; do not repeat it automatically. Use only the tools offered for this turn."})
+	}
+	if m.state.roleWorkflow != "" {
+		out = append(out, types.Message{Role: "user", Content: m.state.roleWorkflow, Source: types.MessageSourceSkillWorkflow})
+	}
 	out = append(out, request.ExtraMessages...)
 	out = types.ProjectReasoning(out, m.state.reasoning)
-	shape := buildPrefixShape(out, systemEnd, historyEnd, request.Tools)
+	shape := prefix.BuildShape(out, systemEnd, historyEnd, request.Tools)
 	if observe {
 		m.state.prefix.Observe(shape)
 	}
@@ -237,6 +242,13 @@ func (m *Manager) SetSystemPrompt(systemPrompt string) {
 	m.state.ctx.SystemPrompt = systemPrompt
 }
 
+// SetRoleWorkflow installs request-only instructions for the current actor.
+func (m *Manager) SetRoleWorkflow(workflow string) {
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	m.state.roleWorkflow = workflow
+}
+
 func (m *Manager) SetSkillList(skillList string) {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -288,10 +300,9 @@ func (m *Manager) ConfigureModel(cfg ModelContext) {
 	m.state.vision = cfg.Vision
 	m.state.prefix.Reset()
 	if m.state.compressor != nil {
-		m.state.compressor.autoCompactPercent = normalizeAutoCompactPercent(cfg.AutoCompactPercent)
-		m.state.compressor.modelWindow = cfg.CompactionWindow
-		m.state.compressor.summarizer = nil
-		m.state.compressor.model = cfg.CompactionModel
+		m.state.compressor = compaction.New(nil, cfg.AutoCompactPercent)
+		m.state.compressor.ModelWindow = cfg.CompactionWindow
+		m.state.compressor.Model = cfg.CompactionModel
 	}
 }
 

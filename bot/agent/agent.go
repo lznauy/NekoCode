@@ -6,7 +6,9 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"nekocode/bot/agent/internal/kernel"
@@ -17,7 +19,6 @@ import (
 	"nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/permission"
-	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/extension/tool/runtime/runner"
 	aggov "nekocode/bot/policy"
 	"nekocode/bot/provider/llm"
@@ -29,6 +30,9 @@ import (
 
 // Config contains the dependencies and optional behavior of an Agent.
 type Config struct {
+	// BeforeToolDispatch persists the model's call intent before side effects.
+	BeforeToolDispatch     func() error
+	MaxSteps               int
 	MaxConcurrentSubagents int
 	// PersistTodos saves the current snapshot while plan updates are serialized.
 	// The callback must not mutate todo state.
@@ -43,8 +47,6 @@ type Config struct {
 	SessionID    func() string
 	// TaskReferences supplies request-only values scoped to the current parent session.
 	TaskReferences func(context.Context, string) ctxmgr.TaskReferences
-	// Deprecated: Reference lookups are served by context_refs and evidence. This callback is ignored.
-	ContextReferences func(context.Context, string, string) refbridge.Page
 }
 
 // Output contains optional streaming callbacks.
@@ -67,20 +69,24 @@ type Interaction struct {
 }
 
 type agentDeps struct {
-	persistTodos   func() error
-	ctxMgr         *ctxmgr.Manager
-	llmClient      llm.Client
-	toolRegistry   *tools.Registry
-	toolExecutor   *runner.Executor
-	checkpoints    *checkpoint.Manager
-	sessionID      func() string
-	taskReferences func(context.Context, string) ctxmgr.TaskReferences
-	subSlotMgr     *slotManager
-	gov            *aggov.Policy
+	beforeToolDispatch func() error
+	persistTodos       func() error
+	ctxMgr             *ctxmgr.Manager
+	llmClient          llm.Client
+	toolRegistry       *tools.Registry
+	toolExecutor       *runner.Executor
+	checkpoints        *checkpoint.Manager
+	sessionID          func() string
+	taskReferences     func(context.Context, string) ctxmgr.TaskReferences
+	subSlotMgr         *slotManager
+	gov                *aggov.Policy
 }
 
 type Agent struct {
-	runMu sync.Mutex
+	maxSteps    int
+	runMu       sync.Mutex
+	steerMu     sync.Mutex
+	steeringRun string
 	// Lifecycle.
 	life *kernel.Lifecycle
 
@@ -110,23 +116,28 @@ type Agent struct {
 }
 
 func New(ctx context.Context, cfg Config) *Agent {
+	if cfg.MaxSteps <= 0 {
+		cfg.MaxSteps = maxAgentSteps
+	}
 	a := &Agent{
-		life: kernel.NewLifecycle(ctx, steeringChBuffer),
+		maxSteps: cfg.MaxSteps,
+		life:     kernel.NewLifecycle(ctx, steeringChBuffer),
 		deps: agentDeps{
-			ctxMgr:         cfg.Context,
-			persistTodos:   cfg.PersistTodos,
-			llmClient:      cfg.Model,
-			toolRegistry:   cfg.Tools,
-			toolExecutor:   runner.NewExecutor(cfg.Tools),
-			checkpoints:    cfg.Checkpoints,
-			sessionID:      cfg.SessionID,
-			taskReferences: cfg.TaskReferences,
-			subSlotMgr:     newSlotManager(cfg.MaxConcurrentSubagents),
+			ctxMgr:             cfg.Context,
+			persistTodos:       cfg.PersistTodos,
+			beforeToolDispatch: cfg.BeforeToolDispatch,
+			llmClient:          cfg.Model,
+			toolRegistry:       cfg.Tools,
+			toolExecutor:       runner.NewExecutor(cfg.Tools),
+			checkpoints:        cfg.Checkpoints,
+			sessionID:          cfg.SessionID,
+			taskReferences:     cfg.TaskReferences,
+			subSlotMgr:         newSlotManager(cfg.MaxConcurrentSubagents),
 		},
 		gate: kernel.NewGate(defaultMaxRetries),
 	}
 	a.deps.gov = cfg.Policy
-	toolpolicy.ObservePermissions(a.deps.toolExecutor, cfg.Policy, "main")
+	toolpolicy.ObserveExecutor(a.deps.toolExecutor, cfg.Policy, "main")
 	a.deps.toolExecutor.SetMaxConcurrentTasks(cfg.MaxConcurrentSubagents)
 	a.deps.toolExecutor.ExecutionState().Checkpoints = cfg.Checkpoints
 	a.setOutput(cfg.Output)
@@ -184,20 +195,44 @@ func (a *Agent) getCtx() context.Context {
 	return calllog.WithSession(protocol.WithExecutionIdentity(a.life.Context(), a.run.identity), a.sessionID())
 }
 
-// Steer retains the original fire-and-forget API for downstream callers.
-// Runtime-facing code should use TrySteer so queue pressure is observable.
-func (a *Agent) Steer(msg string) { _ = a.TrySteer(msg) }
-
 func (a *Agent) TrySteer(msg string) error {
-	logger.Log("Steer: msg=%q", msg)
-	select {
-	case a.life.Steering() <- msg:
-	default:
+	return a.TrySteerPrepared("", msg, nil)
+}
+
+// TrySteerPrepared reserves queue capacity before granting access to inputs.
+// Preparation completes before the run can observe the steering message.
+func (a *Agent) TrySteerPrepared(runID, msg string, prepare func() error, toolImagePaths ...string) error {
+	a.steerMu.Lock()
+	defer a.steerMu.Unlock()
+	if len(toolImagePaths) != 0 && prepare == nil {
+		return fmt.Errorf("image steering requires attachment validation")
+	}
+	if a.steeringRun == "" || (runID != "" && runID != a.steeringRun) || (prepare != nil && runID == "") {
+		return fmt.Errorf("the requested model turn is not accepting input; submit a new message")
+	}
+	queue := a.life.Steering()
+	if len(queue) == cap(queue) {
 		return fmt.Errorf("steering queue is full; wait for the agent to process an earlier message")
 	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return err
+		}
+	}
+	logger.Log("Steer: msg=%q", msg)
+	queue <- kernel.SteeringMessage{Text: msg, ToolImagePaths: slices.Clone(toolImagePaths)}
 	a.life.ReplaceContext()
 	logger.Log("Steer: context replaced")
 	return nil
+}
+
+func (a *Agent) setSteeringRun(id string) {
+	a.steerMu.Lock()
+	if id != "" {
+		a.life.StartSteering()
+	}
+	a.steeringRun = id
+	a.steerMu.Unlock()
 }
 
 func (a *Agent) Abort() {
@@ -237,20 +272,19 @@ func (a *Agent) applyTurnHints(hints []aggov.Hint) {
 }
 
 func (a *Agent) drainSteering() error {
+	var err error
 	for {
 		select {
 		case msg := <-a.life.Steering():
 			if a.deps.checkpoints != nil {
-				if err := a.deps.checkpoints.RotateMessage(msg); err != nil {
-					return fmt.Errorf("checkpoint steering boundary: %w", err)
+				if checkpointErr := a.deps.checkpoints.RotateMessage(msg.Text); checkpointErr != nil {
+					err = errors.Join(err, fmt.Errorf("checkpoint steering boundary: %w", checkpointErr))
 				}
 			}
-			a.deps.ctxMgr.Add("user", msg, "user")
-			if err := a.capturePreservedFiles(msg); err != nil {
-				return err
-			}
+			a.deps.ctxMgr.AddSteering(msg.Text, msg.ToolImagePaths)
+			err = errors.Join(err, a.capturePreservedFiles(msg.Text))
 		default:
-			return nil
+			return err
 		}
 	}
 }

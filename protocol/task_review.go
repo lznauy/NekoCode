@@ -1,5 +1,7 @@
 package protocol
 
+import "slices"
+
 // TaskReview is worker-reported evidence, not a host-certified verdict. The
 // canonical full report remains in the task attempt; this is its structured
 // handoff for coordination. It never grants execution or file permissions.
@@ -15,8 +17,7 @@ type TaskReview struct {
 // TaskReport is the worker-owned handoff shared by execution and coordination.
 type TaskReport struct {
 	// Outcome and NextAction describe scheduling needs, never task-specific quality.
-	// Empty outcome is the legacy completion contract.
-	Outcome    string `json:"outcome,omitempty"`
+	Outcome    string `json:"outcome"`
 	NextAction string `json:"next_action,omitempty"`
 
 	Summary          string            `json:"summary"`
@@ -38,4 +39,22 @@ type TaskReviewCheck struct {
 	Entrypoint  string   `json:"entrypoint"`
 	Scope       string   `json:"scope"`
 	Limitations []string `json:"limitations"`
+}
+
+func (review *TaskReview) Clone() *TaskReview {
+	if review == nil {
+		return nil
+	}
+	copy := *review
+	copy.Evidence = slices.Clone(review.Evidence)
+	copy.EvidenceIDs = slices.Clone(review.EvidenceIDs)
+	copy.Files = slices.Clone(review.Files)
+	copy.Unfinished = slices.Clone(review.Unfinished)
+	copy.VerificationGaps = slices.Clone(review.VerificationGaps)
+	copy.Risks = slices.Clone(review.Risks)
+	copy.Checks = slices.Clone(review.Checks)
+	for i := range copy.Checks {
+		copy.Checks[i].Limitations = slices.Clone(copy.Checks[i].Limitations)
+	}
+	return &copy
 }

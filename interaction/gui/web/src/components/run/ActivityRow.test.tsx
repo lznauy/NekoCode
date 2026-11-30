@@ -18,7 +18,7 @@ describe('ActivityRow', () => {
 
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByText('oldString was not found')).toBeInTheDocument()
     expect(screen.queryByRole('table')).toBeNull()
@@ -36,7 +36,7 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByRole('table')).toBeInTheDocument()
     expect(screen.getByText('changed')).toBeInTheDocument()
@@ -55,12 +55,12 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
     const button = screen.getByRole('button')
     await userEvent.click(button)
 
     expect(toggleStep).toHaveBeenCalledTimes(1)
-    expect(toggleStep).toHaveBeenCalledWith('bash-1')
+    expect(toggleStep).toHaveBeenCalledWith('message', step)
     expect(button).toHaveAttribute('aria-expanded', 'true')
     expect(screen.getByText('完成')).toBeInTheDocument()
   })
@@ -77,7 +77,7 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByText('阻止')).toBeInTheDocument()
     expect(screen.queryByText('错误')).toBeNull()
@@ -96,7 +96,7 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByText('MCP · nixos')).toBeInTheDocument()
     expect(screen.getByText('search')).toBeInTheDocument()
@@ -116,7 +116,7 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByText('[/tmp/file.go#TAG] Written (4 chars)')).toBeInTheDocument()
     expect(screen.queryByRole('table')).toBeNull()
@@ -134,7 +134,7 @@ describe('ActivityRow', () => {
     }
     const toggleStep = vi.fn()
 
-    render(<ActivityRow step={step} toggleStep={toggleStep} />)
+    render(<ActivityRow messageId="message" step={step} toggleStep={toggleStep} />)
 
     expect(screen.getByRole('table')).toBeInTheDocument()
     expect(screen.getByText('old')).toBeInTheDocument()

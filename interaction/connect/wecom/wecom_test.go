@@ -214,7 +214,7 @@ func TestStartRetriesFailedEventSubscription(t *testing.T) {
 
 type routedRuntime struct{ statusRecorder }
 
-func (r *routedRuntime) StartRun(_ context.Context, input controlruntime.Input) (controlruntime.RunID, error) {
+func (r *routedRuntime) StartConnectorRun(_ context.Context, _ string, input controlruntime.Input) (controlruntime.RunID, error) {
 	return controlruntime.RunID(input.Text), nil
 }
 
@@ -229,7 +229,10 @@ func TestRoutedGroupTurnsDeliverBothResults(t *testing.T) {
 	var wg sync.WaitGroup
 	for _, id := range []string{"run_a", "queued_b", "empty"} {
 		wg.Go(func() {
-			if err := c.startRunRouted(t.Context(), "group", controlruntime.Input{Text: id}); err != nil {
+			err := c.routeRun(t.Context(), "group", func() (controlruntime.RunID, error) {
+				return c.rt.StartConnectorRun(t.Context(), "session", controlruntime.Input{Text: id})
+			})
+			if err != nil {
 				t.Error(err)
 			}
 		})
@@ -269,7 +272,9 @@ func (r *cancelledQueueRuntime) LookupRun(controlruntime.RunID) (controlruntime.
 func TestNeverStartedQueuedTurnReleasesRoute(t *testing.T) {
 	rt := &cancelledQueueRuntime{settled: make(chan struct{}), checked: make(chan struct{})}
 	c := New(rt)
-	if err := c.startRunRouted(t.Context(), "group", controlruntime.Input{Text: "queued_test"}); err != nil {
+	if err := c.routeRun(t.Context(), "group", func() (controlruntime.RunID, error) {
+		return c.rt.StartConnectorRun(t.Context(), "session", controlruntime.Input{Text: "queued_test"})
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if c.routeFor("queued_test", nil) != "group" {

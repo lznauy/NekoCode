@@ -30,7 +30,10 @@ func TestMetricsCoalescingRetainsNewestTimestamp(t *testing.T) {
 			if err := r.Close(); err != nil {
 				t.Fatal(err)
 			}
-			events := LoadRecordedEventFiles([]RecordedRun{{Path: path}})
+			events, err := loadRecordedEventFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(events) == 0 {
 				t.Fatal("no recorded events")
 			}

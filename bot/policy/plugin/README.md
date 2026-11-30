@@ -1,8 +1,8 @@
 # Hook 插件协议
 
-插件 hook 使用 `contract` 中的 v1 事件和结果类型。JS 与命令的协议一致，旧字段通过兼容适配保留。
+插件 hook 使用 `contract` 中的 v1 事件和结果类型。JS 与命令的协议一致。JS 可返回结果对象、null 或 undefined。
 
-从创建插件、安装到调试的步骤见 [Hook 使用与开发指南](../../../docs/developers/HOOK_GUIDE.md)。
+在 Go 宿主中加载、注册和调试的步骤见 [Hook 使用与开发指南](../../../docs/developers/HOOK_GUIDE.md)。
 
 ## 配置
 
@@ -27,14 +27,14 @@
 - `mode: guard` 在错误、panic、超时或非法返回时拒绝当前动作。默认 PreToolUse、Stop 为 guard，其他事件为 observer。显式 observer 不允许返回控制决定。
 - guard 仅可配置在 UserPromptSubmit、PreModel、PreToolUse、Stop。观察事件只能返回提示、诊断或状态更新。
 - 一个条目的多个 actions 按顺序执行，合并全部提示与状态更新；遇到错误终止该条目并丢弃其未提交状态。已发生的外部命令副作用不能回滚。
-- 命令的 `output_format` 可指定 `text` 或 `json`。未声明配置 `version` 时默认 text，保留旧 JSON 文本和截断提示；显式 `version: 1` 默认 json，非空 stdout 必须是合法结果对象。可在 v1 命令上指定 `output_format: "text"` 保留文本输出，不再猜测首字符。
-- JS 脚本在加载时编译并保留快照，每次运行创建独立 VM；修改脚本后通过插件 reload 生效。
+- 配置必须声明 `"version": 1`。命令默认使用 JSON 结果对象，需要把标准输出作为提示时可指定 `"output_format": "text"`。
+- JS 脚本在加载时编译并保留快照，每次运行创建独立 VM；修改脚本后由宿主重新加载并注册后生效。
 - `timeout` 单位为毫秒，默认 5000，最大 60000。单条目累计预算最多 60 秒，单事件总评估预算为 30 秒；父 run 取消优先。
-- 未知字段、事件、类型，无效正则、JS 语法、文件路径、重复 ID 和超时范围在加载时拒绝。插件不会部分激活；CLI 和 GUI 展示加载错误。
+- 未知字段、事件、类型，无效正则、JS 语法、文件路径、重复 ID 和超时范围在加载时拒绝。加载函数向宿主返回错误。
 
 ## 事件
 
-内部共有 16 个触发点，配置支持 17 个事件名，其中 PostToolUseFailure 是 PostToolUse 的失败过滤视图：
+内部共有 17 个触发点，配置支持 18 个事件名，其中 PostToolUseFailure 是 PostToolUse 的失败过滤视图：
 
 | 配置事件 | 触发时机 |
 |---|---|
@@ -47,6 +47,7 @@
 | PostToolUse | 单个未被阻断的工具执行后，包含成功和失败 |
 | PostToolUseFailure | 工具调用返回错误，或观察到已知的非零进程退出码。事件的 `error` 仅表示工具调用错误，进程状态与退出码见 `process` |
 | PostToolBatch | 工具批次处理后，batch 包含成功、失败和阻断结果 |
+| FileChanged | 内置 write/edit 实际创建文件或改动内容后；args.path 是解析后的路径，args.call_id 是工具调用 ID，actor_id 区分主 Agent 与子 Agent |
 | PermissionRequest | 执行器实际调用审批回调前；仅观察，不能授权或阻断 |
 | PermissionDenied | 用户或权限规则明确拒绝时；仅观察，source 区分 user/rule |
 | Stop | 模型准备以文本结束本轮运行时，包括最终兜底合成及固定回退文本 |
@@ -81,11 +82,11 @@
 
 每个结果最多一个控制决定。所有匹配条目顺序评估，统一汇总，控制优先级为 stop > reject > continue，同级合并原因，提示按注册顺序全部保留。拒绝事实独立累积：stop 与任意 reject 并存时，结束原因为 policy_blocked，不能保存当前回答；该状态在多动作和多 hook 的嵌套合并中保留。多个 stop 同时出现时，policy_blocked、interrupted、format_error 的优先级高于 completed。状态只在完整结果通过校验后提交；条目间各自提交，整个事件不是外部事务。
 
-兼容字段 `hint`、`stop`、`block_tool`、`block_final`、`require_tool` 仍可使用，但不能与 decision 混用。旧 post-tool require_tool/block_final 转为提示。旧命令文本输出（包括 JSON 文本）、JS 字符串返回继续作为提示。命令是否解析结构化结果由 output_format/配置版本决定，与输出首字符无关。legacy BlockTool.Tool 的适用范围在动作合并前统一过滤，增加提示动作不会扩大门禁范围。
+结构化结果使用 `decision`、`hints` 和 `state_patch`。返回未知字段会报告错误。
 
 命令 stdout、stderr 分别有 4096 字节采集上限，结构化结果超限按失败处理，文本结果保留截断提示；JS 返回结果也限制为 4096 字节。Unix 使用独立进程组并在取消或退出时清理子进程；其他平台目前只保证取消直接进程。命令执行依赖 `sh`。
 
-Go 回调使用 `Run(context.Context, State) (*Result, error)`；旧 `On(State) *Result` 仍兼容。Go 回调是可信进程内代码，必须主动响应 context，无法被强制安全抢占。引擎不会用遗留 goroutine 模拟超时；JS 与命令由各适配器实现可中断执行。回调不能重入同一引擎的评估或 ResetRun。
+Go 回调使用 `Run(context.Context, State) (*Result, error)`。Go 回调是可信进程内代码，必须主动响应 context，无法被强制安全抢占。引擎不会用遗留 goroutine 模拟超时；JS 与命令由各适配器实现可中断执行。回调不能重入同一引擎的评估或 ResetRun。
 
 审计记录每次执行的 hook（包括没有返回结果的回调）、run/actor 身份、耗时、状态是否提交、状态项数与字节数；热替换或会话变化导致的旧回调记录为 discarded。内存中始终仅保留最近 64 条。默认触发描述只记录参数数量，避免把命令和文件内容写入日志；DescribeTrigger 可显式提供业务描述。
 

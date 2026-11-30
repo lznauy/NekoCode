@@ -16,52 +16,15 @@ import (
 	"nekocode/bot/session"
 )
 
-func TestResolveSubagentModel(t *testing.T) {
-	parent := config.ModelConfig{Name: "main", Model: "gpt-5", ReasoningEffort: "high", ContextWindow: 100000}
-	other := config.ModelConfig{Name: "worker", Model: "other", ContextWindow: 64000}
-	cfg := config.Config{Providers: []config.ProviderConfig{{Name: "test", Models: []config.ModelDefinition{
-		{Name: parent.Name, Model: parent.Model, ReasoningEffort: parent.ReasoningEffort, ContextWindow: parent.ContextWindow},
-		{Name: other.Name, Model: other.Model, ContextWindow: other.ContextWindow},
-	}}}}
-	parent.Name = "test/main"
-	other.Name = "test/worker"
-	cfg.Active, cfg.CompactionModel = parent.Name, other.Name
-	for _, tc := range []struct {
-		name string
-		want config.ModelConfig
-	}{{"", parent}, {"test/worker", other}, {"test/main", parent}} {
-		got, err := resolveSubagentModel(&cfg, parent, tc.name)
-		if err != nil || got.Name != tc.want.Name || effectiveModelWindow(got) != tc.want.ContextWindow {
-			t.Fatalf("%+v %v", got, err)
-		}
-	}
-	if _, err := resolveSubagentModel(&cfg, parent, "gpt-5"); err == nil {
-		t.Fatal("raw provider model name accepted")
-	}
-}
-
 func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv("HOME", filepath.Join(root, "home"))
-	dir := filepath.Join(root, ".nekocode", "plugins", "workers")
-	for _, sub := range []string{".claude-plugin", "agents"} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0700); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write := func(path, body string) {
-		t.Helper()
-		if err := os.WriteFile(path, []byte(body), 0600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	write(filepath.Join(dir, ".claude-plugin", "plugin.json"), `{"name":"workers","agents":["agents/fast.md","agents/deep.md","agents/bad.md"]}`)
 	profile := func(name, model string) string {
-		return "---\nname: " + name + "\nbase: explore\ntools: []\nmodel: " + model + "\n---\nFinish the requested inspection."
+		return "schema_version: 2\nid: " + name + "\ntools: []\nmodel: " + model + "\ninstructions: Finish the requested inspection."
 	}
 	for name, model := range map[string]string{"fast": "fast", "deep": "deep", "bad": "missing"} {
-		write(filepath.Join(dir, "agents", name+".md"), profile(name, "openai/"+model))
+		writeRoleFixture(t, filepath.Join(root, ".nekocode", "roles", name, "role.yaml"), profile(name, "openai/"+model))
 	}
 	var mu sync.Mutex
 	counts := map[string]int{}
@@ -96,7 +59,7 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 		if req.Model == "gpt-5" && req.ReasoningEffort != "high" {
 			t.Errorf("selected model reasoning lost: %q", req.ReasoningEffort)
 		}
-		args, _ := json.Marshal(map[string]any{"summary": "done with " + req.Model, "evidence": []string{"local model fixture"}, "files": []string{}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}})
+		args, _ := json.Marshal(map[string]any{"outcome": "complete", "summary": "done with " + req.Model, "evidence": []string{"local model fixture"}, "files": []string{}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}})
 		delta := map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "finish", "type": "function", "function": map[string]any{"name": "nekocode_submit_result", "arguments": string(args)}}}}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []any{map[string]any{"index": 0, "delta": delta}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}} {
@@ -148,7 +111,7 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 	}
 	found := false
 	for _, p := range listed.Profiles {
-		if p.ID == "workers/fast" && p.Model == "openai/fast" {
+		if p.ID == "project/fast" && p.Model == "openai/fast" {
 			found = true
 		}
 	}
@@ -162,6 +125,9 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 			args["resume_id"] = id
 		} else {
 			args["profile"] = name
+			if name == "explore" {
+				args["skills"] = []string{"check", "check"}
+			}
 		}
 		out, err := task.Execute(taskbridge.WithTaskID(t.Context(), id), args)
 		if err != nil || !strings.Contains(out.Text, "done with") {
@@ -175,18 +141,26 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 			defer wg.Done()
 			p := name
 			if name != "explore" {
-				p = "workers/" + name
+				p = "project/" + name
 			}
 			run(name, p, false)
 		}()
 	}
 	wg.Wait()
-	// Resume adopts the current trusted profile, not an old model/window from history.
-	write(filepath.Join(dir, "agents", "fast.md"), profile("fast", "openai/deep"))
-	b.ext.Reload()
+	run("explore", "", true)
+	meta, err := session.ReadSubagentMetadata(b.sess.CurrentID(), "explore")
+	if err != nil || meta.Profile != "builtin/explore" || len(meta.Skills) != 1 || meta.Skills[0] != "check" || meta.RunCount != 2 {
+		t.Fatalf("resumed exploration: %+v, %v", meta, err)
+	}
 	run("fast", "", true)
+	// A changed role package has a new execution scope; resume must reject it.
+	writeRoleFixture(t, filepath.Join(root, ".nekocode", "roles", "fast", "role.yaml"), profile("fast", "openai/deep"))
+	b.ext.Reload()
+	if _, err := task.Execute(taskbridge.WithTaskID(t.Context(), "fast"), map[string]any{"resume_id": "fast", "prompt": "continue"}); err == nil || !strings.Contains(err.Error(), "scope changed") {
+		t.Fatalf("resume after role change: %v", err)
+	}
 	usage := b.ctxMgr.Report()
-	if usage.SubCount != 4 || usage.SubTokens != 440 || usage.SubCacheHit != 0 || usage.SubCacheMiss != 0 {
+	if usage.SubCount != 5 || usage.SubTokens != 550 || usage.SubCacheHit != 0 || usage.SubCacheMiss != 0 {
 		t.Fatalf("subagent usage without cache details: count=%d tokens=%d hit=%d miss=%d", usage.SubCount, usage.SubTokens, usage.SubCacheHit, usage.SubCacheMiss)
 	}
 	child, err := session.OpenSubagent(b.sess.CurrentID(), "fast", root, true)
@@ -197,10 +171,10 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 	if err := child.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if snap.ContextWindow != 96000 || snap.Subagent.CurrentAttempt().ContextWindow != 96000 {
-		t.Fatalf("resume retained old window: %+v", snap.Subagent.CurrentAttempt())
+	if snap.ContextWindow != 64000 || snap.Subagent.CurrentAttempt().ContextWindow != 64000 {
+		t.Fatalf("resume changed role window: %+v", snap.Subagent.CurrentAttempt())
 	}
-	_, err = task.Execute(taskbridge.WithTaskID(t.Context(), "bad"), map[string]any{"profile": "workers/bad", "prompt": "inspect"})
+	_, err = task.Execute(taskbridge.WithTaskID(t.Context(), "bad"), map[string]any{"profile": "project/bad", "prompt": "inspect"})
 	if err == nil || !strings.Contains(err.Error(), "unknown subagent model") {
 		t.Fatalf("unknown model: %v", err)
 	}
@@ -209,7 +183,7 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 	}
 	mu.Lock()
 	defer mu.Unlock()
-	if counts["main"] != 1 || counts["fast"] != 1 || counts["gpt-5"] != 2 || counts["flash"] != 0 {
+	if counts["main"] != 2 || counts["fast"] != 2 || counts["gpt-5"] != 1 || counts["flash"] != 0 {
 		t.Fatalf("wrong model routing: %v", counts)
 	}
 }

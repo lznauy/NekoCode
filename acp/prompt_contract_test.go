@@ -85,12 +85,25 @@ func (w permissionFrames) request(t *testing.T) message {
 	}
 }
 
+func permissionCallID(t *testing.T, req message) string {
+	t.Helper()
+	var params struct {
+		ToolCall struct {
+			ID string `json:"toolCallId"`
+		} `json:"toolCall"`
+	}
+	if err := json.Unmarshal(req.Params, &params); err != nil || params.ToolCall.ID == "" {
+		t.Fatalf("permission missing its projected ID: %s", req.Params)
+	}
+	return params.ToolCall.ID
+}
+
 func TestExpiredWorkerPermissionAllowsNextApprovalAndTurnSettlement(t *testing.T) {
 	expire := make(chan struct{})
 	replies := make(chan rt.ConfirmReply, 2)
 	backend := newPromptContractBackend(func(_ context.Context, _ string, host rt.RunHost) (string, error) {
-		replies <- host.Confirm(rt.ConfirmRequest{CallID: "expired", ToolName: "read", Done: expire})
-		replies <- host.Confirm(rt.ConfirmRequest{CallID: "current", ToolName: "write"})
+		replies <- host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), CallID: "expired", ToolName: "read", Done: expire})
+		replies <- host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("write"), CallID: "current", ToolName: "write"})
 		return "done", nil
 	})
 	defer backend.Close()
@@ -106,7 +119,7 @@ func TestExpiredWorkerPermissionAllowsNextApprovalAndTurnSettlement(t *testing.T
 	old := wire.request(t)
 	close(expire)
 	current := wire.request(t)
-	if bytes.Equal(old.ID, current.ID) || !bytes.Contains(current.Params, []byte(`"toolCallId":"current"`)) {
+	if bytes.Equal(old.ID, current.ID) || permissionCallID(t, old) == permissionCallID(t, current) {
 		t.Fatalf("unexpected permission request: %s", current.Params)
 	}
 	// The expired RPC must retire even while the next permission stays open.
@@ -144,7 +157,7 @@ func TestExpiredWorkerPermissionAllowsNextApprovalAndTurnSettlement(t *testing.T
 type pendingPermissionBackend struct{ fakeBackend }
 
 func (b *pendingPermissionBackend) StartRun(context.Context, rt.Input) (rt.RunID, error) {
-	b.events <- rt.Event{RunID: "run-1", Type: rt.EventApprovalRequested, Payload: rt.ApprovalView{ID: "pending", ToolName: "read"}}
+	b.events <- rt.Event{RunID: "run-1", Type: rt.EventApprovalRequested, Payload: rt.ApprovalView{ID: "pending", CallID: "call-read", ToolName: "read", Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeOnce}).WithDecisionOptions("read")}}
 	return "run-1", nil
 }
 
@@ -185,5 +198,77 @@ func TestPromptDisposesUnansweredPermissionOnExit(t *testing.T) {
 			}
 			s.conn.resolve(message{ID: req.ID, Result: json.RawMessage(`{"outcome":{"outcome":"selected","optionId":"allow_always"}}`)})
 		})
+	}
+}
+
+func TestPromptKeepsChildToolIDsSeparateAndWarnsOnUncorrelatedEvents(t *testing.T) {
+	backend := newPromptContractBackend(func(_ context.Context, _ string, h rt.RunHost) (string, error) {
+		step := func(action protocol.StepAction, owner, id, out string) {
+			h.Step(protocol.StepEvent{Action: action, SubAgentID: owner, CallID: id, ToolName: "read", Output: out})
+		}
+		step(protocol.StepActionToolStart, "left", "one", "")
+		step(protocol.StepActionToolStart, "right", "two", "")
+		step(protocol.StepActionExecuteTool, "right", "one", "wrong-owner-output")
+		step(protocol.StepActionExecuteTool, "left", "", "missing-id-output")
+		step(protocol.StepActionExecuteTool, "right", "two", "right-result")
+		step(protocol.StepActionExecuteTool, "left", "one", "left-result")
+		step(protocol.StepActionToolStart, "right", "one", "")
+		step(protocol.StepActionToolStart, "left", "one", "")
+		step(protocol.StepActionExecuteTool, "right", "one", "parallel right")
+		step(protocol.StepActionExecuteTool, "left", "one", "new batch left")
+		return "done", nil
+	})
+	defer backend.Close()
+	var wire bytes.Buffer
+	s := &server{backend: backend, cwd: "/workspace", active: make(map[string]*activeTurn), conn: newConnection(&wire)}
+	_, err := s.prompt(t.Context(), json.RawMessage(`{"sessionId":"session-1","prompt":[{"type":"text","text":"go"}]}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	out := wire.String()
+	for _, want := range []string{"no active invocation", "missing its tool call ID", "right-result", "left-result"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("missing %q in %s", want, out)
+		}
+	}
+	for _, bad := range []string{"wrong-owner-output", "missing-id-output"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("uncorrelated %q in %s", bad, out)
+		}
+	}
+	starts := map[string]bool{}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		var entry struct {
+			Params struct {
+				Update struct {
+					SessionUpdate string `json:"sessionUpdate"`
+					ToolCallID    string `json:"toolCallId"`
+				} `json:"update"`
+			} `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(line), &entry); err != nil {
+			t.Fatal(err)
+		}
+		u := entry.Params.Update
+		switch u.SessionUpdate {
+		case "tool_call":
+			if _, used := starts[u.ToolCallID]; used || u.ToolCallID == "" {
+				t.Fatalf("nonunique invocation: %+v", u)
+			}
+			starts[u.ToolCallID] = true
+		case "tool_call_update":
+			if !starts[u.ToolCallID] {
+				t.Fatalf("misrouted completion: %+v", u)
+			}
+			starts[u.ToolCallID] = false
+		}
+	}
+	if len(starts) != 4 {
+		t.Fatalf("wrong invocation count: %v", starts)
+	}
+	for id, open := range starts {
+		if open {
+			t.Errorf("unclosed invocation %s", id)
+		}
 	}
 }

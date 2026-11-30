@@ -1,8 +1,8 @@
 import { useEffect, useState } from 'react'
 import { cn } from '../../lib/classnames'
 import type { Msg } from '../../types/events'
-import type { runtime } from '../../../wailsjs/go/models'
-type SessionMeta = runtime.SessionMeta
+import type { api } from '../../../wailsjs/go/models'
+type SessionMeta = api.SessionMeta
 import { NewSessionButton } from './NewSessionButton'
 import { SessionItem } from './SessionItem'
 
@@ -42,6 +42,7 @@ export function SessionSidebar({
         <button
           type="button"
           onClick={() => setCollapsed(false)}
+          aria-label="展开会话列表"
           data-tooltip="展开会话列表"
           className="tooltip-anchor rounded-md p-1.5 text-text-3 transition-all hover:bg-surface-3 hover:text-text active:scale-95"
         >
@@ -60,6 +61,7 @@ export function SessionSidebar({
           <button
             type="button"
             onClick={() => setCollapsed(true)}
+            aria-label="收起会话列表"
             data-tooltip="收起会话列表"
             className="tooltip-anchor rounded-md p-1.5 text-text-3 transition-all hover:bg-surface-3 hover:text-text active:scale-95"
           >

@@ -24,7 +24,7 @@ func TestQuestionBrokerAnswerUnblocksRequest(t *testing.T) {
 	result := make(chan protocol.QuestionReply, 1)
 	go func() {
 		req := protocol.QuestionRequest{
-			Questions: []protocol.QuestionItem{{Question: "Continue?"}},
+			Questions: []protocol.QuestionItem{{Question: "Continue?", Custom: true}},
 		}
 		result <- broker.Request(req)
 	}()
@@ -90,5 +90,26 @@ func TestQuestionBrokerAnswerAfterToolCancellation(t *testing.T) {
 	events := bus.History(core.EventFilter{Types: []core.EventType{core.EventQuestionResolved}})
 	if len(events) != 1 || events[0].Payload.(core.QuestionView).Status != core.QuestionRejected {
 		t.Fatalf("expected one rejected question, got %+v", events)
+	}
+}
+
+func TestInvalidAnswerLeavesQuestionPendingForRetry(t *testing.T) {
+	bus := eventbus.NewEventBus()
+	b := NewQuestionBroker(bus, core.SourceRef{}, nil)
+	wait := b.Register(protocol.QuestionRequest{Questions: []protocol.QuestionItem{{
+		Question: "Continue?", Options: []protocol.QuestionOption{{Label: "yes"}, {Label: "no"}},
+	}}})
+	id := b.Pending()[0].ID
+	if err := b.Answer(id, protocol.QuestionReply{Answers: [][]string{{"yes", "no"}}}); err == nil {
+		t.Fatal("invalid single-choice response accepted")
+	}
+	if len(b.Pending()) != 1 || len(bus.History(core.EventFilter{Types: []core.EventType{core.EventQuestionResolved}})) != 0 {
+		t.Fatal("invalid reply resolved the question")
+	}
+	if err := b.Answer(id, protocol.QuestionReply{Answers: [][]string{{"yes"}}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := wait(); got.Rejected || got.Answers[0][0] != "yes" {
+		t.Fatalf("unexpected reply: %+v", got)
 	}
 }

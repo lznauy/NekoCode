@@ -171,7 +171,7 @@ func shellUnitCovered(unit shellApprovalUnit, command string, rules []Rule) (int
 		if len(unit.structures) > 0 {
 			continue
 		}
-		if r.Specifier == "" || BashRuleMatches(r.Specifier, CallInfoForBash(unit.command), MatchAllSubcommands) {
+		if r.Specifier == "" || ShellRuleMatches(r.Specifier, CallInfoForShell(unit.command), MatchAllSubcommands) {
 			return i, true
 		}
 	}

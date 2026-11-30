@@ -3,6 +3,7 @@ package skill
 import (
 	"context"
 	"fmt"
+
 	"nekocode/bot/extension/tool/runtime/core"
 )
 
@@ -48,10 +49,19 @@ func (t *skillTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 		return core.ToolOutput{}, err
 	}
 
-	content := FormatForContext(sk)
-	if len(content) > core.MaxOutputBytes {
-		return core.ToolOutput{}, fmt.Errorf("skill %q was not loaded: complete instructions exceed the %d-byte tool output budget; shorten the skill before retrying", name, core.MaxOutputBytes)
+	content, err := FormatForTool(sk)
+	if err != nil {
+		return core.ToolOutput{}, err
 	}
 	// Context delivery records loaded state; Execute can still be deferred.
 	return core.ToolOutput{Text: content}, nil
+}
+
+// FormatForTool returns the complete workflow a model can load on demand.
+func FormatForTool(sk *Skill) (string, error) {
+	content := FormatForContext(sk)
+	if len(content) > core.MaxOutputBytes {
+		return "", fmt.Errorf("skill %q exceeds the %d-byte tool output budget; shorten its instructions or resource list", sk.Name, core.MaxOutputBytes)
+	}
+	return content, nil
 }

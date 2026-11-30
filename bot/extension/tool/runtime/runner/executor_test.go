@@ -133,7 +133,7 @@ func TestImageGenOutputDirectoryUsesNarrowWorkspaceApproval(t *testing.T) {
 	requested := filepath.Join(outside, "generated")
 	var approval protocol.ConfirmRequest
 	call := core.ToolCallItem{Name: "image_gen", Args: map[string]any{"output_dir": requested}}
-	got, message, ok := e.ensureWorkspaceAccess(call, func(request protocol.ConfirmRequest) protocol.ConfirmReply {
+	got, message, ok := e.ensureWorkspaceAccess(t.Context(), call, func(request protocol.ConfirmRequest) protocol.ConfirmReply {
 		approval = request
 		return protocol.AllowOnce()
 	})
@@ -440,6 +440,7 @@ func (t *permissionTool) Execute(context.Context, map[string]any) (core.ToolOutp
 	if len(req.Capabilities) == 0 {
 		req = core.PermissionRequest{
 			Reason:       "needs network",
+			Scope:        "project",
 			Capabilities: []string{core.CapNetOutbound},
 			Details: map[string]any{
 				"workspace": "/repo",
@@ -471,17 +472,18 @@ func TestExecutorUsesPersistedGrant(t *testing.T) {
 	tool := &permissionTool{fakeTool: fakeTool{name: "shell", mode: core.ModeSequential}}
 	store := permission.NewStore(filepath.Join(t.TempDir(), "permissions.json"))
 	req := core.PermissionRequest{
+		Scope:        "project",
 		Capabilities: []string{core.CapNetOutbound},
 		Details: map[string]any{
 			"workspace": "/repo",
 		},
 	}
-	if err := store.Allow("bash", req); err != nil {
+	if err := store.Allow("shell", req); err != nil {
 		t.Fatalf("AllowProject: %v", err)
 	}
 	e := newTestExecutor(fakeRegistry{"shell": tool})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply {
 		t.Fatal("confirm should not be called when a persisted grant matches")
 		return protocol.Deny()
@@ -506,7 +508,7 @@ func TestExecutorPermissionAllowOnceDoesNotPersistGrant(t *testing.T) {
 	store := permission.NewStore(filepath.Join(t.TempDir(), "permissions.json"))
 	e := newTestExecutor(fakeRegistry{"shell": tool})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply {
 		return protocol.AllowOnce()
 	})
@@ -522,7 +524,7 @@ func TestExecutorPermissionAllowOnceDoesNotPersistGrant(t *testing.T) {
 			"workspace": "/repo",
 		},
 	}
-	if _, ok := store.Match("bash", req); ok {
+	if store.Decide("shell", req).Allow {
 		t.Fatal("allow-once should not persist grant")
 	}
 }
@@ -551,7 +553,7 @@ func TestExecutorPreApprovedEscalationOnceDoesNotPersistGrant(t *testing.T) {
 		},
 	}
 	// Disk store must NOT carry the one-time grant.
-	if _, ok := store.Match("bash", req); ok {
+	if store.Decide("shell", req).Allow {
 		t.Fatal("one-time pre-approved escalation must NOT persist grant to disk")
 	}
 }
@@ -594,7 +596,7 @@ func TestExecutorPreApprovedEscalationRememberPersistsGrant(t *testing.T) {
 			"workspace": "/repo",
 		},
 	}
-	if _, ok := store.Match("shell", req); !ok {
+	if !store.Decide("shell", req).Allow {
 		t.Fatal("remembered pre-approved escalation should persist grant")
 	}
 }
@@ -605,7 +607,7 @@ func TestExecutorRecognizesWrappedPermissionError(t *testing.T) {
 		wrapError: true,
 	}
 	e := newTestExecutor(fakeRegistry{"shell": tool})
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply {
 		return protocol.AllowOnce()
 	})
@@ -624,7 +626,7 @@ func TestExecutorPermissionRememberPersistsGrant(t *testing.T) {
 	store := permission.NewStore(filepath.Join(t.TempDir(), "permissions.json"))
 	e := newTestExecutor(fakeRegistry{"shell": tool})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply {
 		return protocol.AllowRemembered()
 	})
@@ -640,7 +642,7 @@ func TestExecutorPermissionRememberPersistsGrant(t *testing.T) {
 			"workspace": "/repo",
 		},
 	}
-	if _, ok := store.Match("shell", req); !ok {
+	if !store.Decide("shell", req).Allow {
 		t.Fatal("remembered permission should persist grant")
 	}
 }
@@ -654,7 +656,7 @@ func TestExecutorPermissionErrorDoesNotTellShellToDeclareCapabilities(t *testing
 		},
 	}
 	e := newTestExecutor(fakeRegistry{"shell": tool})
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 
 	got := e.ExecuteBatch(context.Background(), []core.ToolCallItem{{ID: "1", Name: "shell", Args: map[string]any{"command": "npm run dev"}}})[0]
 
@@ -680,7 +682,7 @@ func TestExecutorPermissionErrorExplainsMissingApprovalForDeclaredCapabilities(t
 		},
 	}
 	e := newTestExecutor(fakeRegistry{"shell": tool})
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, "/repo", "/home/user")
 
 	got := e.ExecuteBatch(context.Background(), []core.ToolCallItem{{
 		ID:   "1",
@@ -797,7 +799,7 @@ func (t *stickyEscalationTool) ExecuteWithPermission(context.Context, map[string
 // every retry, even when the grant had already been issued and a session/disk
 // grant matched. The fix pre-checks grant coverage and skips the basic prompt
 // — but ONLY when the engine fell through to its default effect (no explicit
-// rule matched). Explicit ask rules (rm *, declared Bash(), ...) always prompt.
+// rule matched). Explicit ask rules (rm *, declared shell(), ...) always prompt.
 //
 // This test uses a command with NO matching builtin rule ("go get x") so the
 // engine returns the default EffectAsk with dec.Rule.Tool == "" — the branch
@@ -816,10 +818,11 @@ func TestExecutor_SkipsBasicPromptWhenGrantMatches(t *testing.T) {
 	// Pre-populate the store with a project grant covering net.outbound
 	// scoped to /repo (matches the store's project root).
 	req := core.PermissionRequest{
+		Scope:        "project",
 		Capabilities: []string{core.CapNetOutbound},
 		Details:      map[string]any{"workspace": "/repo"},
 	}
-	if err := store.Allow("bash", req); err != nil {
+	if err := store.Allow("shell", req); err != nil {
 		t.Fatalf("seed grant: %v", err)
 	}
 
@@ -862,10 +865,11 @@ func TestExecutor_AskRuleStillPromptsDespiteGrant(t *testing.T) {
 	e.SetPermissionStore(store)
 	// rm * has a builtin ask rule; combine with a net.outbound grant.
 	req := core.PermissionRequest{
+		Scope:        "project",
 		Capabilities: []string{core.CapNetOutbound},
 		Details:      map[string]any{"workspace": "/repo"},
 	}
-	if err := store.Allow("bash", req); err != nil {
+	if err := store.Allow("shell", req); err != nil {
 		t.Fatalf("seed grant: %v", err)
 	}
 	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
@@ -1097,7 +1101,7 @@ func TestApplySandboxProfileToShellRun(t *testing.T) {
 	e := newTestExecutor(fakeRegistry{})
 	e.SetPermissionPolicy(permission.PermissionsDecl{
 		Sandbox: map[string]permission.SandboxProfile{
-			"Bash(npm run dev)": {
+			"shell(npm run dev)": {
 				SandboxMode:   "workspace-write",
 				Network:       true,
 				WritableRoots: []string{"/home/user/.npm"},

@@ -31,22 +31,20 @@ import (
 func guardHook() policy.Hook {
 	return policy.Hook{
 		Name: "guard", Point: policy.PreToolUse,
-		On: func(s policy.State) *policy.Result {
+		Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			tool := s.Facts().Tool
 			args := tool.Args
 			if path, _ := args["path"].(string); strings.Contains(path, ".env") {
-				return &policy.Result{BlockTool: &policy.BlockTool{
-					Tool:   tool.Name,
+				return &policy.Result{Decision: &policy.Decision{Action: policy.Reject,
 					Reason: ".env files may contain secrets and must not be read or modified",
-				}}
+				}}, nil
 			}
 			if cmd, _ := args["command"].(string); strings.Contains(cmd, "rm -rf /") {
-				return &policy.Result{BlockTool: &policy.BlockTool{
-					Tool:   tool.Name,
+				return &policy.Result{Decision: &policy.Decision{Action: policy.Reject,
 					Reason: "destructive command blocked by policy",
-				}}
+				}}, nil
 			}
-			return nil
+			return nil, nil
 		},
 	}
 }

@@ -2,6 +2,7 @@ package feishu
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
@@ -21,21 +22,25 @@ const (
 )
 
 func commandMenuCard(prompt *connect.MenuPrompt) map[string]any {
-	buttons := make([]any, 0, len(prompt.Choices))
-	for _, choice := range prompt.Choices {
-		buttons = append(buttons, map[string]any{
-			"tag": "button", "text": map[string]any{"tag": "plain_text", "content": menuChoiceButtonText(choice)},
-			"type": "default", "value": map[string]interface{}{valueKeyCommand: choice.Token},
-		})
+	elements := []any{map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": menuCardBody(prompt)}}}
+	rows := [][]connect.MenuChoice{prompt.Choices}
+	if slices.ContainsFunc(prompt.Choices, func(c connect.MenuChoice) bool { return c.Group != "" }) {
+		rows = prompt.Rows()
 	}
-	body := menuCardBody(prompt)
+	for _, row := range rows {
+		buttons := make([]any, 0, len(row))
+		for _, choice := range row {
+			buttons = append(buttons, map[string]any{
+				"tag": "button", "text": map[string]any{"tag": "plain_text", "content": menuChoiceButtonText(choice)},
+				"type": "default", "value": map[string]interface{}{valueKeyCommand: choice.Token},
+			})
+		}
+		elements = append(elements, map[string]any{"tag": "action", "actions": buttons})
+	}
 	return map[string]any{
-		"config": map[string]any{"wide_screen_mode": true},
-		"header": map[string]any{"template": "blue", "title": map[string]any{"tag": "plain_text", "content": prompt.Title}},
-		"elements": []any{
-			map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": body}},
-			map[string]any{"tag": "action", "actions": buttons},
-		},
+		"config":   map[string]any{"wide_screen_mode": true},
+		"header":   map[string]any{"template": "blue", "title": map[string]any{"tag": "plain_text", "content": prompt.Title}},
+		"elements": elements,
 	}
 }
 

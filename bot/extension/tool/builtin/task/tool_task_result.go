@@ -123,7 +123,7 @@ func (t *ResultTool) Execute(ctx context.Context, args map[string]any) (core.Too
 		if err != nil {
 			return core.ToolOutput{}, err
 		}
-		if q.Offset < 0 || q.Limit < 1 || q.Limit > taskbridge.MaxResultPage {
+		if !q.ValidRange() {
 			return core.ToolOutput{}, fmt.Errorf("invalid result pagination: offset must be >= 0 and limit must be 1–%d; use next_call verbatim", taskbridge.MaxResultPage)
 		}
 		if q.Offset > 0 && q.Ref == "" {

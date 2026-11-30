@@ -26,34 +26,40 @@ type skillState struct {
 // Deps bundles services needed by registration and lifecycle operations.
 type Deps struct {
 	CtxMgr             *ctxmgr.Manager
-	SetPlanMode        func(bool) // Legacy single-run integrations.
 	GetInteractionMode func() mode.ID
+	InteractionModes   func() []mode.Definition
 	SetInteractionMode func(mode.ID) error
 	SetFullAccess      func(bool)
 	GetFullAccess      func() bool
 	SetBashAuto        func(bool)
 	GetBashAuto        func() bool
 	CanBashAuto        func() bool
+	ToolDescriptors    func() []core.Descriptor
 	ToolRegistry       *tools.Registry
 	GetConfigFn        func() config.ModelConfig
 	ListModelsFn       func() []string
 	SwitchModel        func(string) error
 	SetReasoningEffort func(string) error
 	ResetConversation  func() (string, error)
-	Rewind             func(turn string) (string, error)
+	Rewind             func(ctx context.Context, turn string) (string, error)
 }
 
 // registerAll wires built-in and dynamic slash commands.
 func registerAll(p *Parser, deps Deps, st *skillState) {
 	RegisterDefaults(p, deps)
 
+	modes := deps.InteractionModes
+	if modes == nil {
+		modes = mode.Definitions
+	}
 	p.RegisterInfo("mode", "Select the session work mode", func(ctx context.Context, cmd *Command) (string, bool) {
 		if deps.SetInteractionMode == nil {
 			return "Interaction modes are unavailable.", true
 		}
 		if len(cmd.Args) != 1 {
-			ids := make([]string, 0, len(mode.Definitions()))
-			for _, d := range mode.Definitions() {
+			options := modes()
+			ids := make([]string, 0, len(options))
+			for _, d := range options {
 				ids = append(ids, string(d.ID))
 			}
 			return "Usage: /mode <" + strings.Join(ids, "|") + ">", true
@@ -72,7 +78,7 @@ func registerAll(p *Parser, deps Deps, st *skillState) {
 			current = deps.GetInteractionMode()
 		}
 		items := []protocol.CommandMenuItem{}
-		for _, d := range mode.Definitions() {
+		for _, d := range modes() {
 			items = append(items, protocol.CommandMenuItem{Key: string(d.ID), Value: "/mode " + string(d.ID), Label: d.Label, Description: d.Description, Current: current == d.ID, Submit: true})
 		}
 		return protocol.CommandMenu{Title: "Work mode", Items: items}, true
@@ -82,17 +88,11 @@ func registerAll(p *Parser, deps Deps, st *skillState) {
 		if len(cmd.Args) == 0 {
 			return "Usage: /plan <task>", true
 		}
-		if deps.SetPlanMode != nil {
-			deps.SetPlanMode(true)
-			deps.CtxMgr.SetRuntimePolicy(planModePrompt())
-		}
 		st.WantsAgent = true
 		return "", false
 	})
 
 }
-
-func planModePrompt() string { d, _ := mode.Resolve(mode.Plan); return d.Prompt }
 
 // ForceCompact compacts context now. When force is true, it bypasses the
 // automatic token-budget threshold used by normal lifecycle calls.
@@ -187,15 +187,7 @@ func formatContextReport(r ctxmgr.ContextReport) string {
 	}
 	archive := "none (no compaction yet)"
 	if r.HasArchive {
-		switch {
-		case r.ArchiveUnavailable:
-			// Not a summary: say so rather than dressing up the placeholder.
-			archive = "summary unavailable"
-		default:
-			archive = fmt.Sprintf("~%s tokens", text.FormatTokens(r.Archive))
-			// Sessions saved before the counter existed have an archive but no
-			// count; claiming "compacted 0×" would contradict the archive itself.
-		}
+		archive = fmt.Sprintf("~%s tokens", text.FormatTokens(r.Archive))
 		if r.CompactCount > 0 {
 			archive += fmt.Sprintf(" · compacted %d×", r.CompactCount)
 		}

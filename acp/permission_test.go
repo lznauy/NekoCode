@@ -20,7 +20,7 @@ func TestPermissionMapping(t *testing.T) {
 	var forged permissionResponse
 	forged.Outcome.Outcome = "selected"
 	forged.Outcome.OptionID = "allow_always"
-	if decision := permissionDecision(forged, true, false); decision.Allowed || decision.Remember {
+	if decision := permissionDecision(forged, true, nil); decision.Allowed || decision.Remember || !decision.Cancelled {
 		t.Fatalf("unadvertised persistent decision accepted: %#v", decision)
 	}
 }
@@ -64,16 +64,20 @@ func TestPermissionDecisionDistinguishesRPCFailure(t *testing.T) {
 		{name: "failed RPC", cancelled: true},
 		{name: "failed RPC with stale allow", outcome: "selected", option: "allow_once", cancelled: true},
 		{name: "explicit rejection", outcome: "selected", option: "reject_once", valid: true},
-		{name: "dismissed dialog", outcome: "cancelled", valid: true},
+		{name: "dismissed dialog", outcome: "cancelled", valid: true, cancelled: true},
 		{name: "allow once", outcome: "selected", option: "allow_once", valid: true, allowed: true},
 		{name: "allow project", outcome: "selected", option: "allow_always", valid: true, allowAlways: true, allowed: true, remember: true},
-		{name: "unadvertised project allow", outcome: "selected", option: "allow_always", valid: true},
+		{name: "unadvertised project allow", outcome: "selected", option: "allow_always", valid: true, cancelled: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var response permissionResponse
 			response.Outcome.Outcome = tc.outcome
 			response.Outcome.OptionID = tc.option
-			decision := permissionDecision(response, tc.valid, tc.allowAlways)
+			offered := map[string]controlruntime.ApprovalDecision{"allow_once": {Allowed: true}, "reject_once": {}}
+			if tc.allowAlways {
+				offered["allow_always"] = controlruntime.ApprovalDecision{Allowed: true, Remember: true}
+			}
+			decision := permissionDecision(response, tc.valid, offered)
 			if decision.Allowed != tc.allowed || decision.Remember != tc.remember || decision.Cancelled != tc.cancelled {
 				t.Fatalf("decision=%+v; want allowed=%v remember=%v cancelled=%v", decision, tc.allowed, tc.remember, tc.cancelled)
 			}

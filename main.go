@@ -44,8 +44,8 @@ func (a *App) DomReady(ctx context.Context) {
 	a.impl.DomReady(ctx)
 }
 
-func (a *App) SendMessage(input string, images []controlruntime.ImageAttachment) error {
-	return a.impl.SendMessage(input, images)
+func (a *App) SendMessageIfCurrent(input string, images []controlruntime.ImageAttachment, sessionID, submissionID string) error {
+	return a.impl.SendMessageIfCurrent(input, images, sessionID, submissionID)
 }
 
 func (a *App) SaveClipboardImage(dataURL string) (string, error) {
@@ -58,6 +58,10 @@ func (a *App) DeleteClipboardImage(path string) error {
 
 func (a *App) CommandMenu(input string) *controlruntime.CommandMenu {
 	return a.impl.CommandMenu(input)
+}
+
+func (a *App) CommandMenuIfCurrent(input, sessionID string) *controlruntime.CommandMenu {
+	return a.impl.CommandMenuIfCurrent(input, sessionID)
 }
 
 func (a *App) Abort() error {
@@ -84,6 +88,10 @@ func (a *App) ClearSelectedSkill() error {
 	return a.impl.ClearSelectedSkill()
 }
 
+func (a *App) SetSelectedSkillIfCurrent(sessionID, name string) error {
+	return a.impl.SetSelectedSkillIfCurrent(sessionID, name)
+}
+
 func (a *App) GetConfig() controlruntime.ConfigView {
 	return a.impl.GetConfig()
 }
@@ -92,12 +100,12 @@ func (a *App) ResolveModelProfile(model controlruntime.ModelSpec) controlruntime
 	return a.impl.ResolveModelProfile(model)
 }
 
-func (a *App) SaveConfig(cfg controlruntime.ConfigView) (controlruntime.ConfigView, error) {
-	return a.impl.SaveConfig(cfg)
+func (a *App) SaveConfig(draft, base controlruntime.ConfigView) (controlruntime.ConfigView, error) {
+	return a.impl.SaveConfig(draft, base)
 }
 
-func (a *App) MCPAuthorizationAction(name, action string) error {
-	return a.impl.MCPAuthorizationAction(name, action)
+func (a *App) MCPAuthorizationAction(name, action, revision string) error {
+	return a.impl.MCPAuthorizationAction(name, action, revision)
 }
 
 func (a *App) GetSkillManagement() controlruntime.SkillManagementView {
@@ -108,24 +116,20 @@ func (a *App) RefreshSkillManagement() (controlruntime.SkillManagementView, erro
 	return a.impl.RefreshSkillManagement()
 }
 
-func (a *App) SetPluginEnabled(name string, enabled bool) (controlruntime.SkillManagementView, error) {
-	return a.impl.SetPluginEnabled(name, enabled)
-}
-
 func (a *App) ListSessions() []controlruntime.SessionMeta {
 	return a.impl.ListSessions()
 }
+
+func (a *App) CurrentSessionID() string { return a.impl.CurrentSessionID() }
+
+func (a *App) CurrentSessionHistory() (map[string]any, error) { return a.impl.CurrentSessionHistory() }
 
 func (a *App) NewSession() (controlruntime.SessionMeta, error) {
 	return a.impl.NewSession()
 }
 
-func (a *App) LoadSession(id string) ([]controlruntime.DisplayMessage, error) {
-	return a.impl.LoadSession(id)
-}
-
-func (a *App) SelectSession(id string) ([]controlruntime.DisplayMessage, error) {
-	return a.impl.SelectSession(id)
+func (a *App) SelectSession(id string, initial bool) ([]controlruntime.DisplayMessage, error) {
+	return a.impl.SelectSession(id, initial)
 }
 
 func (a *App) DeleteSession(id string) error {

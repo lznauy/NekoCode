@@ -1,18 +1,33 @@
 package headless
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"nekocode/protocol"
+	rt "nekocode/runtime"
 	"nekocode/util/modelbudget"
 )
+
+func errorFields(err error) map[string]any {
+	fields := map[string]any{"error": err.Error()}
+	var sessionErr *protocol.SessionError
+	var runtimeErr *rt.ProtocolError
+	switch {
+	case errors.As(err, &sessionErr):
+		fields["error_code"] = sessionErr.Code
+	case errors.As(err, &runtimeErr):
+		fields["error_code"] = runtimeErr.Code
+	}
+	return fields
+}
 
 func (s *server) respond(id string, body any, err error) error {
 	response := map[string]any{"subtype": "success", "request_id": id, "response": body}
 	if err != nil {
-		response = map[string]any{"subtype": "error", "request_id": id, "error": err.Error()}
+		response = errorFields(err)
+		response["subtype"], response["request_id"] = "error", id
 	}
 	envelope := map[string]any{"type": "control_response", "response": response}
 	data, marshalErr := json.Marshal(envelope)
@@ -49,15 +64,11 @@ func (s *server) control(ctx context.Context, f frame) error {
 				return s.respond(f.RequestID, nil, fmt.Errorf("unsupported protocol_version; expected %s", ProtocolVersion))
 			}
 		}
-		for key, value := range fields {
+		for key := range fields {
 			switch key {
-			case "hooks", "sdkMcpServers", "agents", "systemPrompt", "appendSystemPrompt", "jsonSchema", "skills", "promptSuggestions":
-				var compact bytes.Buffer
-				_ = json.Compact(&compact, value)
-				v := compact.String()
-				if v != "null" && v != "{}" && v != "[]" && v != "false" && v != `""` {
-					return s.respond(f.RequestID, nil, fmt.Errorf("initialize option %s is unsupported", key))
-				}
+			case "subtype", "protocol_version", "parallel_step_sharing", "model_call_budget", "external_token_limit":
+			default:
+				return s.respond(f.RequestID, nil, fmt.Errorf("unsupported initialize option %q", key))
 			}
 		}
 		shareSteps := false
@@ -90,7 +101,7 @@ func (s *server) control(ctx context.Context, f frame) error {
 		return s.respond(f.RequestID, map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.capabilities(), "server": s.metadata(ctx)}, nil)
 	case "interrupt":
 		cancelled := []string{}
-		result, err := s.backend.CancelRunWithResult(ctx, "")
+		result, err := s.cancelCurrentTurn(ctx, request.CancelQueued)
 		if err != nil {
 			return s.respond(f.RequestID, nil, err)
 		}

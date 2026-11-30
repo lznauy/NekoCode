@@ -36,7 +36,7 @@ func TestSubmitUsesDedicatedExecutorWithoutProfileSelection(t *testing.T) {
 	called := 0
 	tool.Wire(func(_ context.Context, spec taskbridge.TaskSpec) (*taskbridge.TaskResult, error) {
 		called++
-		if spec.Profile != "executor" {
+		if spec.Profile != "builtin/executor" {
 			t.Errorf("wrong worker: %s", spec.Profile)
 		}
 		return &taskbridge.TaskResult{ID: "task", Status: taskbridge.TaskStatusAccepted}, nil
@@ -69,7 +69,7 @@ func TestSubmitReadOnlyUsesSameExecutor(t *testing.T) {
 	ctx := protocol.WithBackgroundSubmitter(mode.WithSnapshot(t.Context(), definition.Snapshot), submitTestHost{})
 	tool := NewSubmitTool()
 	tool.Wire(func(_ context.Context, spec taskbridge.TaskSpec) (*taskbridge.TaskResult, error) {
-		if spec.Profile != "executor" || !spec.ReadOnly {
+		if spec.Profile != "builtin/executor" || !spec.ReadOnly {
 			t.Fatalf("wrong constraint: %+v", spec)
 		}
 		return &taskbridge.TaskResult{Status: taskbridge.TaskStatusAccepted}, nil

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"nekocode/util/http"
@@ -19,19 +18,9 @@ type Config struct {
 	MaxDelay    time.Duration
 }
 
-// When the legacy provider package is linked its exported variable remains
-// the source of defaults. Standalone harness users need no provider factory.
-var legacyDefault atomic.Pointer[Config]
-
 func Default() Config {
-	if cfg := legacyDefault.Load(); cfg != nil {
-		return *cfg
-	}
 	return Config{MaxAttempts: 4, BaseDelay: 500 * time.Millisecond, MaxDelay: 8 * time.Second}
 }
-
-// BindLegacyDefault is called once by the provider package at initialization.
-func BindLegacyDefault(cfg *Config) { legacyDefault.Store(cfg) }
 
 func isRetryableStatus(code int) bool {
 	switch code {

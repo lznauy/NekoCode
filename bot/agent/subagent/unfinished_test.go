@@ -10,7 +10,7 @@ import (
 func TestUnfinishedHandoffIsPartialIncludingBudgetFinalization(t *testing.T) {
 	for _, limit := range []int{0, 1} {
 		t.Run(map[int]string{0: "ordinary submission", 1: "budget finalization"}[limit], func(t *testing.T) {
-			completion := []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "handoff", Name: submitResultToolName, Arguments: `{"summary":"investigation handed off","evidence":[],"files":[],"verification":"remaining tests blocked","unfinished":["run remaining regression"],"risks":[]}`}}}
+			completion := []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "handoff", Name: submitResultToolName, Arguments: `{"outcome":"continue","next_action":"run remaining regression","summary":"investigation handed off","evidence":[],"files":[],"verification":"remaining tests blocked","unfinished":["run remaining regression"],"risks":[]}`}}}
 			scripts := [][]types.StreamToken{completion}
 			if limit != 0 {
 				scripts = append([][]types.StreamToken{{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "inspect", Name: "inspect", Arguments: `{}`}}}}, scripts...)

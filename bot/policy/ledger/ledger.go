@@ -185,12 +185,6 @@ func (l *Ledger) WasRead(path string) bool {
 	return ok
 }
 
-// HasModifications reports whether the snapshot contains any modified files.
-// Deprecated: inspect ModifiedFiles directly when consuming a snapshot.
-func (s Snapshot) HasModifications() bool {
-	return len(s.ModifiedFiles) > 0
-}
-
 func (s Snapshot) Summary() string {
 	return fmt.Sprintf("%d modified, %d tool errors, %d blocked tools",
 		len(s.ModifiedFiles), len(s.ToolErrors), len(s.BlockedTools))

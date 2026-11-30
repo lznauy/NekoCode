@@ -46,7 +46,7 @@ func TestStoreProcessLockPreservesConcurrentUpdates(t *testing.T) {
 				}
 			}
 			p := f.Projects[root]
-			p.Grants = append(p.Grants, Grant{Effect: "allow", Tool: id, Capabilities: []string{core.CapProcessHost}})
+			p.Grants = append(p.Grants, Grant{Effect: "allow", Workspace: root, Tool: id, Capabilities: []string{core.CapProcessHost}})
 			f.Projects[root] = p
 			return true
 		})

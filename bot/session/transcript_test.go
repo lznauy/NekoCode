@@ -1,6 +1,7 @@
 package session
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"os"
@@ -11,6 +12,63 @@ import (
 	"nekocode/bot/policy/ledger"
 	"nekocode/bot/provider/types"
 )
+
+func TestRejectedManifestAndMessageSlotLeaveSessionIntact(t *testing.T) {
+	for _, damage := range []string{"unknown field", "missing messages", "corrupt messages", "wrong message count"} {
+		t.Run(damage, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			m := New(t.TempDir())
+			s := m.Current()
+			s.Messages = []types.Message{{Role: "user", Content: "original"}}
+			s.Transcript = append([]types.Message(nil), s.Messages...)
+			if err := m.Save(s); err != nil {
+				t.Fatal(err)
+			}
+			d := filepath.Join(dir(), s.ID)
+			path := filepath.Join(d, "session.json")
+			manifest, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch damage {
+			case "unknown field":
+				manifest = append([]byte(`{"unsupported":true,`), manifest[1:]...)
+				err = os.WriteFile(path, manifest, 0600)
+			case "wrong message count":
+				manifest = bytes.Replace(manifest, []byte(`"count": 1`), []byte(`"count": 99`), 1)
+				err = os.WriteFile(path, manifest, 0600)
+			case "missing messages":
+				err = os.Remove(messagesPath(d, 0))
+			case "corrupt messages":
+				err = os.WriteFile(messagesPath(d, 0), []byte("damaged"), 0600)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			history := mustReadTranscript(t, d)
+			if _, err := m.Load(s.ID); err == nil {
+				t.Fatal("loaded damaged session")
+			}
+			if err := m.Rename(s.ID, "renamed"); err == nil {
+				t.Error("renamed damaged session")
+			}
+			// A transcript-only event leaves the active message slot unchanged.
+			s.Transcript = append(s.Transcript, types.Message{Role: "user", Content: "not committed"})
+			s.PromptTokens++
+			if err := m.Save(s); err == nil {
+				t.Error("saved damaged session")
+			}
+			s.Messages = append(s.Messages, types.Message{Role: "user", Content: "new context"})
+			if err := m.Save(s); err == nil {
+				t.Error("replaced damaged slot while saving new context")
+			}
+			got, err := os.ReadFile(path)
+			if err != nil || !bytes.Equal(got, manifest) || !bytes.Equal(history, mustReadTranscript(t, d)) {
+				t.Fatalf("failed operation changed the manifest or transcript: %v", err)
+			}
+		})
+	}
+}
 
 func TestSnapshotSeparatesTranscriptFromActiveContext(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -37,103 +95,49 @@ func TestSnapshotSeparatesTranscriptFromActiveContext(t *testing.T) {
 	}
 }
 
-// v1 sessions are no longer loadable: the reader only understands the split
-// v2 format, and the error must point at the migration tool.
-func TestLoadRejectsLegacyFormat(t *testing.T) {
+func TestUnsupportedSessionIsNotListedOrResumed(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	manager := New("/tmp/work")
-	snapshot := manager.Current()
-	snapshot.Messages = []types.Message{{Role: "user", Content: "v1 history"}}
-	snapshot.Transcript = append([]types.Message(nil), snapshot.Messages...)
-	if err := manager.Save(snapshot); err != nil {
-		t.Fatal(err)
+	draft := New("/tmp/work").Current()
+	draft.FormatVersion--
+	if err := draft.saveAt(dir()); err == nil || !strings.Contains(err.Error(), "unsupported session format") {
+		t.Fatalf("save unsupported draft: %v", err)
 	}
-	// Rewrite the file as self-contained v1: inline messages and strip v2 fields.
-	path := filepath.Join(dir(), snapshot.ID, "session.json")
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var header snapshotHeader
-	if err := json.Unmarshal(data, &header); err != nil {
-		t.Fatal(err)
-	}
-	messages, err := readMessages(filepath.Dir(path), header)
-	if err != nil {
-		t.Fatal(err)
-	}
-	messageData, err := json.Marshal(messages)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		t.Fatal(err)
-	}
-	fields["messages"] = messageData
-	delete(fields, "format_version")
-	delete(fields, "transcript_seq")
-	data, err = json.MarshalIndent(fields, "", "  ")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	_, err = load(snapshot.ID)
-	if err == nil || !strings.Contains(err.Error(), "session-migrate") {
-		t.Fatalf("v1 session should be rejected with a migration hint: %v", err)
+	for _, data := range []string{
+		`{"id":"old","messages":[]}`,
+		`{"id":"old","format_version":1,"messages":[]}`,
+		`{"id":"old","format_version":2,"messages":[]}`,
+		`{"id":"old","format_version":3,"messages":[]}`,
+		`{"id":"old","format_version":99,"messages":[]}`,
+	} {
+		folder := filepath.Join(dir(), "old")
+		if err := os.MkdirAll(folder, 0700); err != nil {
+			t.Fatal(err)
+		}
+		path := filepath.Join(folder, "session.json")
+		if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// A previous build may already have cached this entry in the picker.
+		cached, err := json.Marshal(listProjection{Version: listProjectionVersion - 1, SourceSize: info.Size(), SourceTime: info.ModTime().UnixNano(), Meta: Meta{ID: "old"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(folder, "list-meta.json"), cached, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if got := list(); len(got) != 0 {
+			t.Fatalf("unsupported session in picker: %+v", got)
+		}
+		if _, err := load("old"); err == nil || !strings.Contains(err.Error(), "unsupported session format") {
+			t.Fatalf("load unsupported session: %v", err)
+		}
 	}
 }
 
-func TestLoadV2AndMigrateOnNextSave(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	manager := New("/tmp/work")
-	snapshot := manager.Current()
-	snapshot.Messages = []types.Message{{Role: "user", Content: "v2 context"}}
-	snapshot.Transcript = append([]types.Message(nil), snapshot.Messages...)
-	if err := manager.Save(snapshot); err != nil {
-		t.Fatal(err)
-	}
-	backup, err := manager.BackupCurrent("v2-fixture")
-	if err != nil {
-		t.Fatal(err)
-	}
-	v2Data, err := os.ReadFile(backup)
-	if err != nil {
-		t.Fatal(err)
-	}
-	path := filepath.Join(dir(), snapshot.ID, "session.json")
-	if err := os.WriteFile(path, v2Data, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	loaded, err := manager.Load(snapshot.ID)
-	if err != nil || len(loaded.Messages) != 1 || loaded.Messages[0].Content != "v2 context" {
-		t.Fatalf("v2 load = %+v err=%v", loaded, err)
-	}
-	if err := manager.Save(loaded); err != nil {
-		t.Fatal(err)
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var header snapshotHeader
-	if err := json.Unmarshal(data, &header); err != nil {
-		t.Fatal(err)
-	}
-	if header.FormatVersion != currentSnapshotVersion {
-		t.Fatalf("next save did not migrate v2: version %d", header.FormatVersion)
-	}
-	reloaded, err := manager.Load(snapshot.ID)
-	if err != nil || len(reloaded.Messages) != 1 || reloaded.Messages[0].Content != "v2 context" {
-		t.Fatalf("migrated load = %+v err=%v", reloaded, err)
-	}
-}
-
-// The transcript is the source of truth in v2: a session that claims persisted
-// messages but lost its transcript.jsonl is corrupt, not silently rebuildable
-// from the post-compaction Messages.
 func TestLoadRejectsMissingTranscriptWithWatermark(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	manager := New("/tmp/work")
@@ -172,18 +176,34 @@ func TestBackupCurrentPreservesPreCompactionSnapshot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if string(data) == "" || !strings.Contains(backup, "pre-compact-") || !strings.Contains(backup, "-compact-1.session.json") {
-		t.Fatalf("invalid backup %q", backup)
-	}
-	var backupSnapshot struct {
-		FormatVersion int             `json:"format_version"`
-		Messages      []types.Message `json:"messages"`
-	}
-	if err := json.Unmarshal(data, &backupSnapshot); err != nil {
+	var header snapshotHeader
+	if err := json.Unmarshal(data, &header); err != nil {
 		t.Fatal(err)
 	}
-	if backupSnapshot.FormatVersion != 2 || len(backupSnapshot.Messages) != 1 || backupSnapshot.Messages[0].Content != "before" {
-		t.Fatalf("backup is not self-contained: %+v", backupSnapshot)
+	for _, content := range []string{"later", "latest"} {
+		snapshot.Messages[0].Content = content
+		if err := manager.Save(snapshot); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ref := header.Messages
+	liveDir := filepath.Join(dir(), snapshot.ID)
+	for _, file := range []string{"session.json", filepath.Base(messagesPath(liveDir, ref.Slot))} {
+		content, err := os.ReadFile(filepath.Join(filepath.Dir(backup), file))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := writeAtomic(filepath.Join(liveDir, file), content, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, err := manager.Load(snapshot.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	messages := restored.Messages
+	if len(messages) != 1 || messages[0].Content != "before" || len(restored.Transcript) != 1 || restored.Transcript[0].Content != "before" {
+		t.Fatalf("backup context = %+v, transcript = %+v", messages, restored.Transcript)
 	}
 	second, err := manager.BackupCurrent("compact-1")
 	if err != nil || second == backup {

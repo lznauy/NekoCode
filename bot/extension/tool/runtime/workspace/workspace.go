@@ -32,6 +32,9 @@ type Root struct {
 // isolated by session and never shared across Bot instances.
 type Manager struct {
 	mu               sync.RWMutex
+	private          PrivateFiles
+	beforeGrant      func(string) error
+	pendingBindings  map[RootApproval]bool
 	primary          string
 	configured       []Root
 	sessions         map[string][]Root
@@ -63,6 +66,7 @@ func (m *Manager) Configure(primary string, extra []Root) {
 		m.configured = nil
 		m.sessions = make(map[string][]Root)
 		m.approvalRevision++
+		m.pendingBindings = nil
 		m.mu.Unlock()
 		return
 	}
@@ -77,6 +81,7 @@ func (m *Manager) Configure(primary string, extra []Root) {
 	m.mu.Lock()
 	if m.primary != root.Path || !slices.Equal(m.configured, configured) {
 		m.approvalRevision++
+		m.pendingBindings = nil
 	}
 	if m.primary != root.Path {
 		m.sessions = make(map[string][]Root)
@@ -110,6 +115,7 @@ func (m *Manager) SetSession(id string) {
 	if m.sessionID != id {
 		m.sessionRevision++
 		m.approvalRevision++
+		m.pendingBindings = nil
 	}
 	m.sessionID = id
 	m.mu.Unlock()
@@ -125,6 +131,7 @@ func (m *Manager) DropSession(id string) {
 		m.sessionID = ""
 		m.sessionRevision++
 		m.approvalRevision++
+		m.pendingBindings = nil
 	}
 	m.mu.Unlock()
 }
@@ -132,6 +139,9 @@ func (m *Manager) DropSession(id string) {
 func (m *Manager) AddSessionRoot(path string, access Access) (Root, error) {
 	root, err := normalizeRoot(Root{Path: m.anchor(path), Access: access})
 	if err != nil {
+		return Root{}, err
+	}
+	if err := m.private.Check(root.Path, access); err != nil {
 		return Root{}, err
 	}
 	m.mu.Lock()
@@ -169,6 +179,9 @@ func (m *Manager) CheckReadLexical(path string) (string, Root, bool, error) {
 		return "", Root{}, false, fmt.Errorf("path resolution failed: %w", err)
 	}
 	clean := filepath.Clean(abs)
+	if err := m.private.Check(clean, AccessReadOnly); err != nil {
+		return clean, Root{}, false, err
+	}
 	for _, root := range m.Snapshot() {
 		if rootAllows(root, AccessReadOnly) && root.contains(clean) {
 			return clean, root, true, nil
@@ -190,6 +203,9 @@ func (m *Manager) check(path string, need Access, directory bool) (string, Root,
 	resolved, err := m.Resolve(path)
 	if err != nil {
 		return "", Root{}, false, err
+	}
+	if err := m.private.Check(resolved, need); err != nil {
+		return resolved, Root{}, false, err
 	}
 	if need == AccessReadWrite {
 		if err := authority.CheckWritable(resolved); err != nil {

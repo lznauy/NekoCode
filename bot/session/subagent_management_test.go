@@ -27,7 +27,7 @@ func TestDeleteSubagentRejectsActiveAndKeepsSiblingOutputs(t *testing.T) {
 		t.Fatal("deleted a live task")
 	}
 	child.Close()
-	outputs, _ := ToolOutputDir("parent")
+	outputs, _ := RoleOutputDir("parent", types.RoleIdentity{})
 	own, sibling := filepath.Join(outputs, "subagents", "child", "a"), filepath.Join(outputs, "subagents", "sibling", "a")
 	for _, path := range []string{own, sibling} {
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
@@ -58,7 +58,7 @@ func TestDeleteSubagentRejectsActiveAndKeepsSiblingOutputs(t *testing.T) {
 }
 func TestSearchAndExportTaskOutputsAcrossPageBoundary(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	outputs, _ := ToolOutputDir("parent")
+	outputs, _ := RoleOutputDir("parent", types.RoleIdentity{})
 	path := filepath.Join(outputs, "subagents", "child", "output.txt")
 	content := strings.Repeat("x", SubagentOutputBytes-3) + "needle" + strings.Repeat(" tail", 20000)
 	seedToolArtifact(t, path, content)
@@ -95,6 +95,33 @@ func TestSearchTaskOutputsPaginationAndCancellation(t *testing.T) {
 	cancel()
 	if _, err := SearchSubagentOutputs(ctx, "parent", "child", "hit", 0, 20); err == nil {
 		t.Fatal("cancelled search succeeded")
+	}
+}
+
+func TestSearchPreviewPreservesMultibyteCharacters(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const query = "needle"
+	content := strings.Repeat("甲", 40) + query + strings.Repeat("乙", 90)
+	seedObservedSubagent(t, []types.Message{{Role: "tool", Content: content}})
+	page, err := SearchSubagentOutputs(t.Context(), "parent", "child", query, 0, 20)
+	if err != nil || len(page.Hits) != 1 {
+		t.Fatalf("search = %+v, %v", page, err)
+	}
+	preview := page.Hits[0].Preview
+	if !strings.Contains(preview, query) || !strings.Contains(content, preview) {
+		t.Fatalf("preview no longer matches original output: %q", preview)
+	}
+}
+
+func TestSearchAndExportBeforeFirstChildMessage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	seedObservedSubagent(t, nil)
+	if _, err := SearchSubagentOutputs(t.Context(), "parent", "child", "query", 0, 10); err != nil {
+		t.Fatalf("search before first message: %v", err)
+	}
+	var out bytes.Buffer
+	if err := ExportSubagentOutputs(t.Context(), "parent", "child", &out); err != nil || out.Len() != 0 {
+		t.Fatalf("empty export = %q, %v", out.String(), err)
 	}
 }
 

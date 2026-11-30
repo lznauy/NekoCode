@@ -23,8 +23,11 @@ func (i *Indexer) LoadOrBuild(cwd string) (*graphpkg.Graph, error) {
 	if err != nil {
 		return nil, err
 	}
+	if version == "" {
+		return i.indexAllLocked(cwd) // New database or an interrupted build.
+	}
 	if version != indexFormatVersion {
-		return i.indexAllLocked(cwd)
+		return nil, fmt.Errorf("unsupported graph format %q; run /index rebuild", version)
 	}
 	g, err := i.db.LoadGraph()
 	if err != nil {

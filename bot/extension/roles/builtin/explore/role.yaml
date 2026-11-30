@@ -1,0 +1,24 @@
+schema_version: 2
+id: explore
+description: 只读检索代码和文件，定位实现位置。
+instructions: Inspect the workspace using read-only tools and report findings with file references.
+run_as:
+  delegated:
+    allow_task_skills: true
+tools:
+  - builtin/read
+  - builtin/grep
+  - builtin/glob
+  - builtin/list
+  - builtin/tree
+  - builtin/diff
+  - builtin/web_search
+  - builtin/web_fetch
+  - builtin/web_extract
+  - builtin/context_refs
+  - builtin/evidence
+  - builtin/index
+  - builtin/lsp_definition
+  - builtin/lsp_references
+  - builtin/lsp_hover
+  - builtin/lsp_diagnostics

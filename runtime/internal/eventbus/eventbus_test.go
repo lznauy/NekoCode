@@ -334,7 +334,7 @@ func TestEventBusSubscribeReplayIncludesHistoryAndLiveEvents(t *testing.T) {
 
 func TestEventBusImportHistoryAdvancesEventID(t *testing.T) {
 	bus := NewEventBus()
-	bus.ImportHistory([]core.Event{{ID: "evt_41", RunID: "run_1", Type: core.EventRunStarted}})
+	bus.ImportHistory([]core.Event{{ID: "evt_41", Sequence: 41, RunID: "run_1", Type: core.EventRunStarted}}, 0)
 	ev := bus.Publish(core.Event{RunID: "run_1", Type: core.EventRunDone})
 	if ev.ID != "evt_42" {
 		t.Fatalf("event id after import = %q, want evt_42", ev.ID)
@@ -358,7 +358,7 @@ func TestEventBusImportHistoryDropsCompactionDeltas(t *testing.T) {
 		Payload: protocol.CompactionEvent{ID: "compact", Status: protocol.CompactionCompleted, Summary: "full"},
 	})
 
-	bus.ImportHistory(events)
+	bus.ImportHistory(events, 0)
 	history := bus.History(core.EventFilter{})
 	if len(history) != 2 || history[0].Type != core.EventRunStarted {
 		t.Fatalf("imported history retained transient deltas or lost boundary events: %+v", history)

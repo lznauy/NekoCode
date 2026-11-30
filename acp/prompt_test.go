@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
+	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	controlruntime "nekocode/runtime"
 )
@@ -128,5 +131,76 @@ func TestPromptOnlyCommitsImagesAfterAdmission(t *testing.T) {
 		if _, err := os.Stat(fake.input.Images[0].Path); err != nil {
 			t.Fatalf("admitted image: %v", err)
 		}
+	}
+}
+
+type unavailablePromptBackend struct {
+	fakeBackend
+	failure  string
+	mcpNames []string
+}
+
+func (b *unavailablePromptBackend) Events(ctx context.Context, f controlruntime.EventFilter) (<-chan controlruntime.Event, error) {
+	if b.failure == "subscription" {
+		return nil, errors.New("subscription unavailable")
+	}
+	if b.failure == "nil stream" {
+		return nil, nil
+	}
+	return b.fakeBackend.Events(ctx, f)
+}
+
+func (b *unavailablePromptBackend) ReplaceMCPServers(_ context.Context, _ string, specs []controlruntime.MCPServerSpec) error {
+	b.mcpNames = nil
+	for _, spec := range specs {
+		b.mcpNames = append(b.mcpNames, spec.Name)
+	}
+	return nil
+}
+
+func (b *unavailablePromptBackend) StartRun(ctx context.Context, input controlruntime.Input) (controlruntime.RunID, error) {
+	if b.failure == "busy" {
+		return "", errors.New("runtime busy")
+	}
+	if b.failure == "cancelled" {
+		return "", context.Canceled
+	}
+	return b.fakeBackend.StartRun(ctx, input)
+}
+
+func TestUnadmittedPromptPreservesActiveSession(t *testing.T) {
+	for _, failure := range []string{"invalid prompt", "subscription", "nil stream", "busy", "cancelled", "expired deadline"} {
+		t.Run(failure, func(t *testing.T) {
+			b := &unavailablePromptBackend{fakeBackend: fakeBackend{current: "original", sessions: []controlruntime.SessionMeta{{ID: "other", CWD: "/workspace"}}}, failure: failure, mcpNames: []string{"original-server"}}
+			s := &server{backend: b, cwd: "/workspace", active: make(map[string]*activeTurn), conn: newConnection(&bytes.Buffer{}), activeMCPSession: "original",
+				sessionConfigs:    map[string]sessionConfig{"other": {FullAccess: true}},
+				sessionMCPConfigs: map[string][]controlruntime.MCPServerSpec{"original": {{Name: "original-server"}}, "other": {{Name: "other-server"}}},
+			}
+			params := json.RawMessage(`{"sessionId":"other","prompt":[{"type":"text","text":"hello"}]}`)
+			if failure == "invalid prompt" {
+				params = json.RawMessage(`{"sessionId":"other","prompt":[]}`)
+			}
+			timeout := time.Second
+			if failure == "expired deadline" {
+				timeout = 0
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), timeout)
+			defer cancel()
+			result, rpcErr := s.prompt(ctx, params)
+			if failure == "cancelled" {
+				if rpcErr != nil || result.(map[string]any)["stopReason"] != "cancelled" {
+					t.Fatal(result, rpcErr)
+				}
+			} else if failure == "expired deadline" {
+				if rpcErr == nil || !strings.Contains(rpcErr.Message, context.DeadlineExceeded.Error()) {
+					t.Fatalf("expected prompt deadline error, got result=%v error=%v", result, rpcErr)
+				}
+			} else if rpcErr == nil || ctx.Err() != nil {
+				t.Errorf("admission failure was not reported promptly: %+v", rpcErr)
+			}
+			if b.current != "original" || b.fullAccess || s.activeMCPSession != "original" || !slices.Equal(b.mcpNames, []string{"original-server"}) || b.input.Text != "" {
+				t.Fatalf("rejected prompt changed state: session=%q fullAccess=%v servers=%v run=%q", b.current, b.fullAccess, b.mcpNames, b.input.Text)
+			}
+		})
 	}
 }

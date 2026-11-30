@@ -13,6 +13,12 @@
 
 ---
 
+## 离线目录
+
+`nekocode-headless role list --json` 输出 `roles` 和按来源或包 ID 索引的 `errors`。每个包提供 `id`、`source`、`description`、`main`、`delegated` 和可选的委托来源限制 `required_role`。宿主只应向用户提供支持相应入口的角色。
+
+`nekocode-headless model list --json` 读取配置，返回 `models` 和默认配置名 `active`。这两个命令均可用 `nekocode-tui` 调用，执行期间无需打开会话。
+
 ## 一次性脚本入口
 
 无需实现双向协议即可运行一个任务：
@@ -26,7 +32,7 @@ nekocode-headless exec --resume SESSION_ID "继续检查"
 
 `nekocode-tui` 支持相同参数。参数中没有任务，或任务为 `-` 时，读取 stdin 到 EOF；已有参数任务时不等待 stdin 关闭。`exec` 接受一个完整任务参数，包含空格时需加引号；以 `-` 开头的任务可写成 `exec -- "-任务"`。
 
-默认文本模式只输出最终答案并补末尾换行；`--output-format json` 输出一个 JSON 对象，沿用下文 `result` 帧中的 `result`、`is_error`、`subtype`、`session_id`、`run_id`、`stop_reason` 等字段。工具输出、思考和流式预览不会进入 stdout。失败时文本 stdout 为空，诊断写 stderr。JSON 模式任务终止后尽可能返回错误对象；参数、输入、Schema 或运行时初始化错误，以及不可写的输出管道，不保证有 JSON 对象。
+默认文本模式输出最终答案并补末尾换行。对于直接处理的斜杠命令（例如 `-p "/hooks active"`），输出命令的回复；`--output-format json` 输出一个 JSON 对象，沿用下文 `result` 帧中的 `result`、`is_error`、`subtype`、`session_id`、`run_id`、`stop_reason` 等字段。工具输出、思考和流式预览不会进入 stdout。失败时文本 stdout 为空，诊断写 stderr。JSON 模式任务终止后尽可能返回错误对象；参数、输入、Schema 或运行时初始化错误，以及不可写的输出管道，不保证有 JSON 对象。
 
 `--output-schema PATH` 使用 JSON Schema 校验**最终答案**，而不是结果封装。使用本地 Schema 提示模型，然后本地校验；不使用供应商原生强约束、不自动重试。成功时 JSON 结果增加 `structured_output`（保留数字精度），文本模式输出原始 JSON 答案。禁止 Markdown 代码围栏、额外文本及多个 JSON 值。最终答案 JSON 解析失败、包含额外 JSON 值或尾随内容、以及 Schema 校验失败时，JSON `result.subtype` 均为 `error_output_validation`，退出码为 `1`；运行取消优先报告 `error_cancelled` 和退出码 `130`。启动前的 Schema 文件或编译错误仍为退出码 `2`，不会启动运行或输出结果对象。校验失败不会撤销工具执行或文件改动。
 
@@ -59,6 +65,12 @@ go build -o nekocode-headless ./cmd/headless
 ./nekocode-headless
 ```
 
+使用指定角色启动双向长连接：
+
+```bash
+./nekocode-headless --role examples/subagent-demo/reviewer/role.yaml
+```
+
 原有 TUI 二进制也支持 headless 模式：
 
 ```bash
@@ -73,7 +85,7 @@ nekocode-tui --headless
 
 # 开启增量预览（stream_event）与显式格式参数
 nekocode-tui -p --input-format stream-json --output-format stream-json \
-  --include-partial-messages --verbose
+  --include-partial-messages
 
 # 恢复已有会话
 nekocode-tui --headless --resume SESSION_ID
@@ -83,13 +95,13 @@ nekocode-tui --headless --resume SESSION_ID
 
 | 参数 | 含义 |
 |------|------|
-| `--headless` / `--stream-json` | 同时选择 stream-json 输入与输出（不能与 prompt 参数同用） |
+| `--headless` | 同时选择 stream-json 输入与输出（不能与 prompt 参数同用） |
 | `-p` / `--print [PROMPT]` | 单次 prompt；省略值时从 stdin 读一段文本 |
 | `--input-format text\|stream-json` | 输入格式，默认 `text` |
 | `--output-format stream-json` | 输出格式，headless 模式**必须**为 `stream-json` |
 | `--resume SESSION_ID` | 在开始读取消息前恢复会话 |
+| `--new-if-missing` | 配合流式 `--resume`，仅在确认目标不存在时创建新会话 |
 | `--include-partial-messages` | 额外输出合成的 `stream_event` 增量块 |
-| `--verbose` | 兼容常见启动外形，当前不改变输出 |
 
 说明：
 
@@ -150,6 +162,12 @@ for line in proc.stdout:                       # 每行一个 JSON 帧
 ```
 
 ---
+
+## 恢复确认
+
+流式恢复成功后，服务端在处理输入前发送 `system/session_bound`，其中 `session_id` 标识已绑定会话。若显式启用 `--new-if-missing` 并创建了新会话，确认帧还包含原 ID `replaced_session_id` 和 `reason: "session_not_found"`。宿主应先核对确认帧，再提交用户输入。
+
+启动恢复的 `system/error` 与控制请求的错误响应通过 `error_code` 区分 `session_not_found`、`session_incompatible`、`session_corrupt` 和 `session_unavailable`。只有在会话存储可访问且目标目录确实缺失时，宿主才可替换绑定。其他失败保留原绑定，向用户显示 `error`。
 
 ## 消息流
 
@@ -253,6 +271,7 @@ for line in proc.stdout:                       # 每行一个 JSON 帧
 {"type":"control_request","request_id":"stop-1","request":{"subtype":"interrupt","cancel_queued":true}}
 ```
 
+- 中断仅作用于当前连接负责的轮次。若自定义后端未提供 `CurrentRun()`，输入已提交但还未收到 `system/init` 时，普通中断会返回可重试的错误。
 - 成功 ACK 中的 `queued_message_uuids` / `cancelled_message_uuids` 分别表示仍在队列与已被取消的输入。
 - `cancel_queued:true` 会丢弃尚未启动的排队输入（不产生 `result`）；当前运行随后产出自己的
   `result`（`subtype` 为 `error_cancelled`）。
@@ -315,6 +334,7 @@ type Backend interface {
     StartRun(context.Context, rt.Input) (rt.RunID, error)
     WaitRun(context.Context, rt.RunID) error
     CancelRun(context.Context, rt.RunID) error
+    CancelRunWithResult(context.Context, rt.RunID) (rt.RunCancellation, error)
     DecideApproval(context.Context, string, rt.ApprovalDecision) error
     AnswerQuestion(context.Context, string, rt.QuestionReply) error
     Events(context.Context, rt.EventFilter) (<-chan rt.Event, error) // 必须遵守 Reliable
@@ -355,7 +375,7 @@ system prompt / JSON Schema / prompt suggestions（带非空值时 `initialize` 
 `sessions.list`、`session.history`、`session.new/resume/delete`、`extensions.list`、
 `workspace.checkpoints/rewind`、`run.steer` 和 `shutdown`。
 嵌入式后端的能力声明按实际服务区分：`ModelCatalog` 控制模型列表，
-`Sessions` 控制会话只读查询，`SessionCreate/SessionResume/SessionDelete` 分别控制写操作。
+`Sessions` 控制会话列表，`SessionHistory` 控制分页历史，`SessionCreate/SessionResume/SessionDelete` 分别控制写操作。
 检查点查询使用 `Checkpoints()`，与 `Rewind()` 分别声明能力，不依赖命令菜单。
 标准 runtime 自动填充这些标志。
 

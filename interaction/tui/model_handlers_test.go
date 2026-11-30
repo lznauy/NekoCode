@@ -253,7 +253,7 @@ func (b *commandFakeBot) CommandMenu(_ context.Context, input string) (controlru
 }
 
 func TestEnterCompletesSelectedCommandBeforeSubmitting(t *testing.T) {
-	bot := &commandFakeBot{commands: []string{"/help", "/status"}}
+	bot := &commandFakeBot{commands: []string{"/plan", "/status"}}
 	m, err := NewModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
@@ -273,24 +273,120 @@ func TestEnterCompletesSelectedCommandBeforeSubmitting(t *testing.T) {
 	if cmd != nil {
 		t.Fatal("accepting a suggestion should not start the processing tick")
 	}
-	if got := m.Input.Value(); got != "/help" {
-		t.Fatalf("input value = %q, want selected /help command", got)
+	if got := m.Input.Value(); got != "/plan" {
+		t.Fatalf("input value = %q, want selected /plan command", got)
 	}
 	if m.Suggestions.Visible() {
 		t.Fatal("suggestions should close after accepting a command")
 	}
 
 	m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: 'v', Text: "verbose"}))
-	if got := m.Input.Value(); got != "/help verbose" {
-		t.Fatalf("input value after typing an argument = %q, want %q", got, "/help verbose")
+	if got := m.Input.Value(); got != "/plan verbose" {
+		t.Fatalf("input value after typing an argument = %q, want %q", got, "/plan verbose")
 	}
 
 	cmd = m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	if got := bot.submittedInputs(); len(got) != 1 || got[0] != "/help verbose" {
+	if got := bot.submittedInputs(); len(got) != 1 || got[0] != "/plan verbose" {
 		t.Fatalf("submitted inputs = %#v, want completed command with arguments", got)
 	}
 	if cmd == nil {
 		t.Fatal("second enter should start the processing tick")
+	}
+}
+
+func TestExactCommandSuggestionSubmitsOnFirstEnter(t *testing.T) {
+	bot := &commandFakeBot{commands: []string{"/plan-more", "/plan"}}
+	m, err := NewModel(bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, r := range "/plan" {
+		m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: r, Text: string(r)}))
+	}
+	if !m.Suggestions.MatchesInput("/plan") {
+		t.Fatal("typed command should be visible and highlighted ahead of longer matches")
+	}
+	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: tea.KeySpace, Text: " "}))
+	if m.Suggestions.Visible() {
+		t.Fatal("typing an argument separator should dismiss command suggestions")
+	}
+	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: tea.KeyBackspace}))
+	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	if got := bot.submittedInputs(); len(got) != 1 || got[0] != "/plan" {
+		t.Fatalf("submitted %v, want exactly /plan", got)
+	}
+}
+
+func TestA2AInlineActionKeysSubmitSelectedCommand(t *testing.T) {
+	bot := &commandFakeBot{commands: []string{"/a2a"}, menus: map[string]controlruntime.CommandMenu{
+		"/a2a": {Items: []controlruntime.CommandMenuItem{{
+			Label: "reviewer", Tag: "已启用", Value: "/a2a check reviewer", Submit: true,
+			Actions: []controlruntime.CommandMenuAction{{Label: "检查", Value: "/a2a check reviewer"}, {Label: "停用", Value: "/a2a disable reviewer"}},
+		}}},
+	}}
+	m, err := NewModel(bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Input.SetValue("/a2a")
+	m.refreshSuggestions()
+	for _, key := range []rune{tea.KeyEnter, tea.KeyRight, tea.KeyEnter} {
+		m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: key}))
+	}
+	if got := bot.submittedInputs(); len(got) != 1 || got[0] != "/a2a disable reviewer" {
+		t.Fatalf("selected commands: %v", got)
+	}
+}
+
+type a2aToggleMenuFakeBot struct {
+	commandFakeBot
+	enabled bool
+}
+
+func (b *a2aToggleMenuFakeBot) CommandMenu(_ context.Context, input string) (controlruntime.CommandMenu, bool) {
+	if input != "/a2a" {
+		return controlruntime.CommandMenu{}, false
+	}
+	status, toggle := "已停用", "启用"
+	command := "/a2a enable reviewer"
+	if b.enabled {
+		status, toggle, command = "已启用", "停用", "/a2a disable reviewer"
+	}
+	return controlruntime.CommandMenu{Title: "A2A", Items: []controlruntime.CommandMenuItem{{
+		Label: "reviewer", Tag: status, Value: command, Submit: true,
+		Actions: []controlruntime.CommandMenuAction{{Label: toggle, Value: command, RefreshMenu: "/a2a"}},
+	}}}, true
+}
+
+func (b *a2aToggleMenuFakeBot) ExecuteLocalCommand(_ context.Context, input string) (string, controlruntime.LocalCommandResult) {
+	if input == "/a2a disable reviewer" {
+		b.enabled = false
+		return "", controlruntime.LocalCommandExecuted
+	}
+	if input == "/a2a enable reviewer" {
+		b.enabled = true
+		return "", controlruntime.LocalCommandExecuted
+	}
+	return "", controlruntime.LocalCommandNotCommand
+}
+
+func TestA2AToggleRefreshesMenuWithoutClosingIt(t *testing.T) {
+	bot := &a2aToggleMenuFakeBot{enabled: true}
+	m, err := NewModel(bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Input.SetValue("/a2a")
+	m.refreshSuggestions()
+	m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+	if !m.Suggestions.IsMenu() || bot.enabled || len(bot.submittedInputs()) != 0 {
+		t.Fatalf("toggle closed menu or started a run: menu=%v enabled=%v runs=%v", m.Suggestions.IsMenu(), bot.enabled, bot.submittedInputs())
+	}
+	view := ansi.Strip(m.Suggestions.View(80))
+	if !strings.Contains(view, "已停用") || !strings.Contains(view, "启用") {
+		t.Fatalf("menu did not refresh its state: %s", view)
 	}
 }
 
@@ -311,6 +407,10 @@ func TestEnterOpensCommandMenuAndSubmitsLeafChoice(t *testing.T) {
 		t.Fatalf("NewModel: %v", err)
 	}
 	m.Input.SetValue("/model")
+	m.refreshSuggestions()
+	if !m.Suggestions.MatchesInput("/model") {
+		t.Fatal("fully typed /model lost its suggestion")
+	}
 
 	if cmd := m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter})); cmd != nil {
 		t.Fatal("opening a command menu started a run")
@@ -575,13 +675,8 @@ func TestSessionDeleteFailureIsShownAndMenuReopens(t *testing.T) {
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: 'd', Text: "d"}))
 	m.handleConfirmKey(tea.KeyPressMsg(tea.Key{Code: 'y', Text: "y"}))
 
-	items := m.Messages.Items()
-	if len(items) != 1 {
-		t.Fatalf("message count = %d, want deletion error", len(items))
-	}
-	errItem, ok := items[0].(*message.ErrorMessageItem)
-	if !ok || !strings.Contains(ansi.Strip(errItem.Render(80)), "session is locked") {
-		t.Fatalf("deletion error not rendered: %#v", items[0])
+	if m.Messages.Len() != 0 || m.panel == nil || !strings.Contains(m.panel.content, "session is locked") {
+		t.Fatal("missing panel error")
 	}
 	if !m.Suggestions.IsMenu() {
 		t.Fatal("session menu should reopen after deletion failure")
@@ -606,11 +701,10 @@ func TestCommittedSessionDeleteCleanupFailureIsShownAsWarning(t *testing.T) {
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: 'd', Text: "d"}))
 	m.handleConfirmKey(tea.KeyPressMsg(tea.Key{Code: 'y', Text: "y"}))
 
-	items := m.Messages.Items()
-	if len(items) != 1 {
-		t.Fatalf("message count = %d, want cleanup warning", len(items))
+	if m.Messages.Len() != 0 || m.panel == nil {
+		t.Fatal("missing cleanup warning in panel")
 	}
-	rendered := ansi.Strip(items[0].Render(100))
+	rendered := m.panel.content
 	if !strings.Contains(rendered, "已删除") || !strings.Contains(rendered, "清理") || strings.Contains(rendered, "删除会话 session_1 失败") {
 		t.Fatalf("committed deletion rendered as failure: %q", rendered)
 	}

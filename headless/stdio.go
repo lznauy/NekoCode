@@ -15,6 +15,20 @@ import (
 // ParseArgs recognizes the headless mode without consuming TUI/ACP arguments.
 func ParseArgs(args []string) (Options, bool, error) {
 	options := Options{InputFormat: "text"}
+	// A leading role applies to any frontend, including "exec" below.
+	if len(args) > 0 {
+		if key, value, inline := strings.Cut(args[0], "="); key == "--role" {
+			args = args[1:]
+			if !inline && len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+				value = args[0]
+				args = args[1:]
+			}
+			if value == "" {
+				return options, false, errors.New("--role requires a role ID or file path")
+			}
+			options.RolePath = value
+		}
+	}
 	selected := len(args) > 0 && args[0] == "exec"
 	execMode := selected
 	if execMode {
@@ -23,33 +37,46 @@ func ParseArgs(args []string) (Options, bool, error) {
 	for _, arg := range args {
 		key, _, _ := strings.Cut(arg, "=")
 		switch key {
-		case "--headless", "--stream-json", "-p", "--print", "--input-format", "--output-format", "--output-schema":
+		case "--headless", "--stream-json", "--verbose", "-p", "--print", "--input-format", "--output-format", "--output-schema":
 			selected = true
 		}
 	}
 	if !selected {
+		if options.RolePath != "" && len(args) > 0 {
+			return options, false, errors.New("unexpected argument after --role")
+		}
+		for _, arg := range args {
+			if key, _, _ := strings.Cut(arg, "="); key == "--role" {
+				return options, false, errors.New("expected --role <id-or-path>")
+			}
+		}
 		return options, false, nil
 	}
 	output, streamMode, printMode, promptSet, partial := "", false, execMode, false, false
+	inputFormatSet := false
 	for i := 0; i < len(args); i++ {
 		key, value, inline := strings.Cut(args[i], "=")
 		switch key {
-		case "--headless", "--stream-json":
+		case "--headless":
 			if inline {
 				return options, true, fmt.Errorf("%s takes no value", key)
 			}
 			streamMode = true
 		case "-p", "--print":
 			printMode = true
-			if inline {
-				options.Prompt = value
-				promptSet = true
-			} else if i+1 < len(args) && (!strings.HasPrefix(args[i+1], "-") || args[i+1] == "-") {
+			if !inline {
+				if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") && args[i+1] != "-" {
+					continue
+				}
 				i++
-				options.Prompt = args[i]
-				promptSet = true
+				value = args[i]
 			}
-		case "--input-format", "--output-format", "--resume", "--output-schema":
+			if promptSet {
+				return options, true, errors.New("expected only one prompt")
+			}
+			options.Prompt = value
+			promptSet = true
+		case "--role", "--input-format", "--output-format", "--resume", "--output-schema":
 			if !inline {
 				if i+1 == len(args) || strings.HasPrefix(args[i+1], "-") {
 					return options, true, fmt.Errorf("%s requires a value", key)
@@ -61,8 +88,14 @@ func ParseArgs(args []string) (Options, bool, error) {
 				return options, true, fmt.Errorf("%s requires a value", key)
 			}
 			switch key {
+			case "--role":
+				if options.RolePath != "" {
+					return options, true, errors.New("duplicate --role")
+				}
+				options.RolePath = value
 			case "--input-format":
 				options.InputFormat = value
+				inputFormatSet = true
 			case "--output-format":
 				output = value
 			case "--resume":
@@ -70,14 +103,17 @@ func ParseArgs(args []string) (Options, bool, error) {
 			case "--output-schema":
 				options.OutputSchema = value
 			}
-		case "--verbose", "--include-partial-messages":
+		case "--new-if-missing":
+			if inline {
+				return options, true, errors.New("--new-if-missing takes no value")
+			}
+			options.NewIfMissing = true
+		case "--include-partial-messages":
 			if inline {
 				return options, true, fmt.Errorf("%s takes no value", key)
 			}
-			if key == "--include-partial-messages" {
-				options.IncludePartialMessages = true
-				partial = true
-			}
+			options.IncludePartialMessages = true
+			partial = true
 		case "--":
 			if !execMode || promptSet || i+2 != len(args) {
 				return options, true, errors.New("exec expects one quoted prompt after --")
@@ -97,8 +133,11 @@ func ParseArgs(args []string) (Options, bool, error) {
 		return options, true, errors.New("input format must be text or stream-json")
 	}
 	if streamMode {
+		if inputFormatSet && options.InputFormat != "stream-json" {
+			return options, true, errors.New("--headless requires stream-json input")
+		}
 		if output != "" && output != "stream-json" {
-			return options, true, errors.New("--headless/--stream-json requires stream-json output")
+			return options, true, errors.New("--headless requires stream-json output")
 		}
 		output = "stream-json"
 		options.InputFormat = "stream-json"
@@ -129,6 +168,9 @@ func ParseArgs(args []string) (Options, bool, error) {
 	} else if promptSet && strings.TrimSpace(options.Prompt) == "" {
 		return options, true, errors.New("empty prompt")
 	}
+	if options.NewIfMissing && (options.Resume == "" || output != "stream-json") {
+		return options, true, errors.New("--new-if-missing requires --resume and stream-json output")
+	}
 	options.OutputFormat = output
 	return options, true, nil
 }
@@ -145,7 +187,7 @@ func RunStdio(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
-	backend, err := standard.New()
+	backend, err := standard.NewWithRole(options.RolePath)
 	if err != nil {
 		return err
 	}
@@ -168,6 +210,9 @@ func serveStdio(ctx context.Context, backend Backend, cwd string, options Option
 		stop := context.AfterFunc(ctx, func() { _ = in.Close() })
 		data, err := io.ReadAll(io.LimitReader(in, maxFrameSize+1))
 		stop()
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
 			return err
 		}

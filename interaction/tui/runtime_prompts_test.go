@@ -2,7 +2,12 @@ package tui
 
 import (
 	tea "charm.land/bubbletea/v2"
+	"context"
+	"errors"
+	"github.com/charmbracelet/x/ansi"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -209,5 +214,88 @@ func TestForegroundTerminalPreservesWorkerApprovalSelection(t *testing.T) {
 	m.resolveRuntimePrompt("worker-approval", true)
 	if m.state != stateReady {
 		t.Fatal("approval restored finished foreground run")
+	}
+}
+
+type retryPromptRuntime struct {
+	statusFakeBot
+	fail     bool
+	question controlruntime.QuestionReply
+	approval controlruntime.ApprovalDecision
+}
+
+func (r *retryPromptRuntime) AnswerQuestion(_ context.Context, _ string, reply controlruntime.QuestionReply) error {
+	if r.fail {
+		return errors.New("submission failed")
+	}
+	r.question = reply
+	return nil
+}
+
+func (r *retryPromptRuntime) DecideApproval(_ context.Context, _ string, decision controlruntime.ApprovalDecision) error {
+	if r.fail {
+		return errors.New("submission failed")
+	}
+	r.approval = decision
+	return nil
+}
+
+func TestFailedRuntimePromptCanRetryWithoutLosingDraftOrQueue(t *testing.T) {
+	for _, kind := range []string{"answer", "reject", "approval"} {
+		t.Run(kind, func(t *testing.T) {
+			rt := &retryPromptRuntime{fail: true}
+			m, err := NewModel(rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			submit := func() { m.handleConfirmKey(tea.KeyPressMsg{Code: tea.KeyEnter}) }
+			if kind == "approval" {
+				m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventApprovalRequested, Payload: controlruntime.ApprovalView{ID: "first", ToolName: "tool", Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeOnce}).WithDecisionOptions("tool")}})
+			} else {
+				m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventQuestionRequested, Payload: controlruntime.QuestionView{ID: "first", Questions: []controlruntime.QuestionItem{{Question: "Why?", Custom: true}}}})
+				m.QuestionBar.Type("original answer")
+				key := tea.KeyEnter
+				if kind == "reject" {
+					key = tea.KeyEscape
+				}
+				submit = func() { m.handleQuestionKey(tea.KeyPressMsg{Code: key}) }
+			}
+			m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventApprovalRequested, Payload: controlruntime.ApprovalView{ID: "next", ToolName: "next tool"}})
+			submit()
+			if len(m.runtimePrompts) != 2 {
+				t.Fatal("failed submission dismissed the active request")
+			}
+			if items := m.Messages.Items(); len(items) == 0 || !strings.Contains(ansi.Strip(items[len(items)-1].Render(100)), "submission failed") {
+				t.Fatal("no error shown for failed submission")
+			}
+			rt.fail = false
+			submit()
+			if len(m.runtimePrompts) != 1 || !strings.Contains(m.ConfirmBar.View(80, 24), "next tool") {
+				t.Fatal("successful retry did not advance the queue")
+			}
+			if kind == "approval" && !rt.approval.Allowed {
+				t.Fatal("retry lost the selected approval")
+			}
+			if kind == "answer" && !reflect.DeepEqual(rt.question.Answers, [][]string{{"original answer"}}) || kind == "reject" && !rt.question.Rejected {
+				t.Fatal("retry lost the original response")
+			}
+		})
+	}
+}
+
+func TestTerminalEventRetiresOnlyPromptsOwnedByFinishedRun(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.state = stateProcessing
+	for _, id := range []controlruntime.RunID{"foreground", "background"} {
+		m.handleRuntimeEvent(controlruntime.Event{RunID: id, Type: controlruntime.EventQuestionRequested, Payload: controlruntime.QuestionView{
+			ID: string(id), SubAgentID: "worker", Questions: []controlruntime.QuestionItem{{Question: string(id), Custom: true}},
+		}})
+	}
+	m.handleRuntimeEvent(controlruntime.Event{RunID: "foreground", Type: controlruntime.EventRunCancelled, Payload: controlruntime.RunResult{}})
+	if !m.runtimePromptActive || len(m.runtimePrompts) != 1 || m.runtimePrompts[0].question.ID != "background" {
+		t.Fatalf("foreground terminal left wrong prompts: %+v", m.runtimePrompts)
 	}
 }

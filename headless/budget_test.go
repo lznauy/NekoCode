@@ -27,7 +27,7 @@ func TestInitializeBudgetValidationAndPropagation(t *testing.T) {
 			t.Fatal(f)
 		}
 	}
-	for _, invalid := range []map[string]any{{"external_token_limit": 100}, {"external_token_limit": nil, "model_call_budget": 100}, {"external_token_limit": -2, "model_call_budget": 100}, {"parallel_step_sharing": true}, {"parallel_step_sharing": "true", "model_call_budget": 100}} {
+	for _, invalid := range []map[string]any{{"hooks": nil}, {"unknown": false}, {"external_token_limit": 100}, {"external_token_limit": nil, "model_call_budget": 100}, {"external_token_limit": -2, "model_call_budget": 100}, {"parallel_step_sharing": true}, {"parallel_step_sharing": "true", "model_call_budget": 100}} {
 		if f := rpc(t, h, "initialize", invalid); f["subtype"] != "error" {
 			t.Fatal(f)
 		}

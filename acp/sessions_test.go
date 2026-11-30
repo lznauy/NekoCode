@@ -12,7 +12,10 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/provider/types"
+	"nekocode/bot/session"
 	controlruntime "nekocode/runtime"
+	"nekocode/runtime/standard"
 )
 
 func TestSessionLifecycle(t *testing.T) {
@@ -219,19 +222,20 @@ func TestLoadSessionReportsUsage(t *testing.T) {
 }
 
 func TestHistoryUpdatesReplayFullHistory(t *testing.T) {
+	const index = 7
 	imagePath := filepath.Join(t.TempDir(), "chart.png")
 	if err := os.WriteFile(imagePath, []byte("fakepng"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	updates := historyUpdates(t.Context(), 3, controlruntime.DisplayMessage{
+	updates := historyUpdates(t.Context(), controlruntime.DisplayMessage{
 		Role:      "assistant",
 		Content:   "done",
 		Reasoning: "thinking",
 		Blocks: []controlruntime.DisplayBlock{
-			{ToolName: "shell", Args: `{"command":"ls"}`, Content: "listing", IsError: true},
+			{CallID: "provider-call", ToolName: "shell", Args: `{"command":"ls"}`, Content: "listing", IsError: true},
 		},
 		Images: []controlruntime.ImageRef{{Path: imagePath, URL: "https://example.com/chart.png"}},
-	})
+	}, index)
 	kinds := make([]string, 0, len(updates))
 	for _, update := range updates {
 		kinds = append(kinds, update["sessionUpdate"].(string))
@@ -248,10 +252,10 @@ func TestHistoryUpdatesReplayFullHistory(t *testing.T) {
 			t.Fatalf("kinds[%d] = %q, want %q", i, kinds[i], want[i])
 		}
 	}
-	if updates[1]["status"] != "failed" || updates[1]["toolCallId"] != "history-3-tool-0" {
+	if updates[1]["status"] != "failed" || updates[1]["toolCallId"] == "" {
 		t.Fatalf("replayed tool_call = %#v", updates[1])
 	}
-	if updates[2]["status"] != "failed" || updates[2]["toolCallId"] != "history-3-tool-0" {
+	if updates[2]["status"] != "failed" || updates[2]["toolCallId"] != updates[1]["toolCallId"] {
 		t.Fatalf("replayed tool_call_update = %#v", updates[2])
 	}
 	image := updates[4]["content"].(map[string]any)
@@ -259,18 +263,18 @@ func TestHistoryUpdatesReplayFullHistory(t *testing.T) {
 		t.Fatalf("replayed image = %#v", image)
 	}
 
-	user := historyUpdates(t.Context(), 0, controlruntime.DisplayMessage{Role: "user", Content: "hello"})
+	user := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "user", Content: "hello"}, index)
 	if len(user) != 1 || user[0]["sessionUpdate"] != "user_message_chunk" {
 		t.Fatalf("user replay = %#v", user)
 	}
 
 	var dropped []map[string]any
-	dropped = historyUpdates(t.Context(), 1, controlruntime.DisplayMessage{Role: "system", Content: "note"})
-	dropped = append(dropped, historyUpdates(t.Context(), 1, controlruntime.DisplayMessage{Role: "user", Content: ""})...)
-	dropped = append(dropped, historyUpdates(t.Context(), 1, controlruntime.DisplayMessage{
+	dropped = historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "system", Content: "note"}, index)
+	dropped = append(dropped, historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "user", Content: ""}, index)...)
+	dropped = append(dropped, historyUpdates(t.Context(), controlruntime.DisplayMessage{
 		Role:   "assistant",
 		Images: []controlruntime.ImageRef{{Path: filepath.Join(t.TempDir(), "missing.png")}},
-	})...)
+	}, index)...)
 	if len(dropped) != 0 {
 		t.Fatalf("expected no updates for empty/system history, got %#v", dropped)
 	}
@@ -299,5 +303,278 @@ func TestReplayImageRespectsSizeAndContext(t *testing.T) {
 	cancel()
 	if got := imageContent(ctx, ref); got != nil {
 		t.Fatal("cancelled image replay continued")
+	}
+}
+
+func TestHistoryReportsIncompleteToolBlocksAndKeepsTaskSummariesAsText(t *testing.T) {
+	const index = 7
+	blocks := []controlruntime.DisplayBlock{{Summary: true, ToolName: "子任务", Content: "完成 2"}, {ToolName: "edit", Content: "missing"}, {CallID: "call", ToolName: "edit", Content: "first"}, {CallID: "call", ToolName: "edit", Content: "second"}}
+	updates := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index)
+	if len(updates) != 6 || updates[2]["toolCallId"] == updates[4]["toolCallId"] || updates[2]["toolCallId"] != updates[3]["toolCallId"] || updates[4]["toolCallId"] != updates[5]["toolCallId"] {
+		t.Fatalf("reused provider ID conflated separate invocations: %+v", updates)
+	}
+	next := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index+1)
+	if next[2]["toolCallId"] == updates[2]["toolCallId"] {
+		t.Fatal("replay IDs must be unique across messages")
+	}
+	for i, want := range map[int]string{0: "完成 2", 1: "missing its call ID"} {
+		v := updates[i]
+		if v["sessionUpdate"] != "agent_message_chunk" || v["toolCallId"] != nil || !strings.Contains(v["content"].(map[string]any)["text"].(string), want) {
+			t.Fatalf("update %d: %+v", i, v)
+		}
+	}
+}
+
+func TestLoadReplaysPreamblesAndToolResultsInTranscriptOrder(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := session.New(cwd)
+	snapshot := store.Current()
+	snapshot.ContextRole = types.RoleIdentity{ID: "builtin/default", Revision: "fixture"}
+	actor := types.MessageActor{RoleIdentity: snapshot.ContextRole, RunID: "r"}
+	for i := 1; i <= 2; i++ {
+		id := fmt.Sprintf("call%d", i)
+		snapshot.Transcript = append(snapshot.Transcript,
+			types.Message{Role: "assistant", Actor: actor, Content: fmt.Sprintf("preamble%d", i), ToolCalls: []types.ToolCall{{ID: id, Function: types.FunctionCall{Name: "shell", Arguments: "{}"}}}},
+			types.Message{Role: "tool", Actor: actor, ToolCallID: id, Content: fmt.Sprintf("result%d", i)})
+	}
+	snapshot.Transcript = append(snapshot.Transcript, types.Message{Role: "assistant", Actor: actor, Content: "final answer"})
+	snapshot.Messages = types.CloneMessages(snapshot.Transcript)
+	if err := store.Save(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	backend, err := standard.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+	var wire bytes.Buffer
+	s := &server{backend: backend, cwd: cwd, active: make(map[string]*activeTurn), conn: newConnection(&wire)}
+	params, _ := json.Marshal(map[string]any{"sessionId": snapshot.ID, "cwd": cwd})
+	if _, failure := s.loadSession(t.Context(), params); failure != nil {
+		t.Fatal(failure)
+	}
+	var steps []string
+	decoder := json.NewDecoder(&wire)
+	for {
+		var n struct {
+			Params struct {
+				Update struct {
+					Kind      string `json:"sessionUpdate"`
+					Content   json.RawMessage
+					RawOutput string
+				}
+			}
+		}
+		if err := decoder.Decode(&n); err == io.EOF {
+			break
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		u := n.Params.Update
+		switch u.Kind {
+		case "agent_message_chunk":
+			var c struct{ Text string }
+			if err := json.Unmarshal(u.Content, &c); err != nil {
+				t.Fatal(err)
+			}
+			steps = append(steps, c.Text)
+		case "tool_call_update":
+			steps = append(steps, u.RawOutput)
+		case "tool_call":
+			steps = append(steps, "call")
+		}
+	}
+	if got := strings.Join(steps, "|"); got != "preamble1|call|result1|preamble2|call|result2|final answer" {
+		t.Fatalf("replay order: %q", got)
+	}
+}
+
+type committedSessionFailure struct{ error }
+
+func (committedSessionFailure) MutationCommitted() bool { return true }
+
+type committedDeleteBackend struct{ fakeBackend }
+
+func (b *committedDeleteBackend) DeleteSession(id string) error {
+	b.sessions = nil
+	b.current = ""
+	return committedSessionFailure{errors.New("checkpoint cleanup failed")}
+}
+
+func TestCommittedDeletionReleasesACPSessionResources(t *testing.T) {
+	for _, cleanupFails := range []bool{false, true} {
+		backend := &committedDeleteBackend{}
+		backend.sessions = []controlruntime.SessionMeta{{ID: "previous", CWD: "/workspace"}}
+		backend.current = "previous"
+		if cleanupFails {
+			backend.replaceMCPErr = errors.New("MCP cleanup failed")
+		}
+		s := &server{backend: backend, cwd: "/workspace", activeMCPSession: "previous",
+			sessionConfigs:    map[string]sessionConfig{"previous": {}},
+			sessionMCPConfigs: map[string][]controlruntime.MCPServerSpec{"previous": {{Name: "example"}}},
+		}
+		_, failure := s.deleteSession(t.Context(), json.RawMessage(`{"sessionId":"previous"}`))
+		if failure == nil || !strings.Contains(failure.Message, "checkpoint cleanup failed") {
+			t.Fatalf("lost delete error: %+v", failure)
+		}
+		if len(s.sessionConfigs) != 0 || len(s.sessionMCPConfigs) != 0 {
+			t.Fatal("deleted session still owns adapter configuration")
+		}
+		if cleanupFails {
+			if !strings.Contains(failure.Message, "MCP cleanup failed") {
+				t.Fatalf("lost MCP cleanup failure: %+v", failure)
+			}
+		} else if backend.mcpCleared != 1 || s.activeMCPSession != "" {
+			t.Fatal("deleted session still owns active MCP servers")
+		}
+	}
+}
+
+func TestMalformedMCPRejectedBeforeSessionSetup(t *testing.T) {
+	for _, serverSpec := range []mcpServerRef{
+		{Command: "lookup", Env: []mcpEnvVar{{Name: "TEAM", Value: "one"}, {Name: "TEAM", Value: "two"}}},
+		{Command: "lookup", Env: []mcpEnvVar{{Name: "A=B", Value: "one"}}},
+		{Command: "lookup", Env: []mcpEnvVar{{Name: "TEAM", Value: "one\x00two"}}},
+		{Command: "look\x00up"},
+		{Command: "lookup", Args: []string{"a\x00b"}},
+	} {
+		backend := &fakeBackend{current: "original"}
+		s := &server{backend: backend, cwd: "/workspace", allowClientMCP: true}
+		serverSpec.Name = "lookup"
+		body, err := json.Marshal(sessionRequest{CWD: s.cwd, MCPServers: []mcpServerRef{serverSpec}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, failure := s.newSession(t.Context(), body); failure == nil || failure.Code != -32602 || backend.current != "original" || len(backend.mcpAdded) != 0 {
+			t.Fatalf("malformed configuration %+v changed session setup: error=%v current=%s added=%v", serverSpec, failure, backend.current, backend.mcpAdded)
+		}
+	}
+}
+
+type rollbackBackend struct{ fakeBackend }
+
+func (b *rollbackBackend) ApplySessionSettings(settings controlruntime.SessionSettings) error {
+	if b.current == "old" {
+		return errors.New("original settings unavailable")
+	}
+	return b.fakeBackend.ApplySessionSettings(settings)
+}
+
+func TestSetupReportsBothFailureAndRollbackOutcome(t *testing.T) {
+	for _, resumeFails := range []bool{true, false} {
+		backend := &rollbackBackend{fakeBackend: fakeBackend{current: "old", replaceMCPErr: errors.New("MCP unavailable")}}
+		want := "original settings unavailable"
+		if resumeFails {
+			backend.resumeErr = errors.New("original history unavailable")
+			want = backend.resumeErr.Error()
+		}
+		s := &server{backend: backend, cwd: "/workspace"}
+		_, failure := s.newSession(t.Context(), json.RawMessage(`{"cwd":"/workspace"}`))
+		if failure == nil || !strings.Contains(failure.Message, "MCP unavailable") || !strings.Contains(failure.Message, want) {
+			t.Errorf("incomplete setup error: %+v", failure)
+		}
+		if _, exists := s.sessionConfigs["session-1"]; exists {
+			t.Error("unsuccessful new session kept a configuration entry")
+		}
+	}
+}
+
+type committedRollbackBackend struct{ fakeBackend }
+
+func (b *committedRollbackBackend) ResumeSession(id string) error {
+	b.current = id
+	return committedSessionFailure{errors.New("session restored with cleanup error")}
+}
+
+func TestRollbackRestoresSettingsAfterCommittedResumeError(t *testing.T) {
+	b := &committedRollbackBackend{fakeBackend: fakeBackend{current: "old", replaceMCPErr: errors.New("MCP unavailable")}}
+	s := &server{backend: b, cwd: "/workspace", defaultConfig: sessionConfig{FullAccess: true}, sessionConfigs: map[string]sessionConfig{"old": {FullAccess: false}}}
+	_, failure := s.newSession(t.Context(), json.RawMessage(`{"cwd":"/workspace"}`))
+	if failure == nil || !strings.Contains(failure.Message, "cleanup error") || !strings.Contains(failure.Message, "MCP unavailable") || b.fullAccess || b.current != "old" {
+		t.Fatalf("restored session has wrong settings or diagnostics: session=%q fullAccess=%v error=%+v", b.current, b.fullAccess, failure)
+	}
+}
+
+type failedActivationBackend struct{ fakeBackend }
+
+func (b *failedActivationBackend) ResumeSession(id string) error {
+	b.current = id
+	if id == "target" {
+		return committedSessionFailure{errors.New("checkpoint recovery failed")}
+	}
+	return nil
+}
+
+func TestFailedSessionActivationRestoresSelection(t *testing.T) {
+	for _, method := range []string{"load", "prompt"} {
+		t.Run(method, func(t *testing.T) {
+			b := &failedActivationBackend{fakeBackend: fakeBackend{current: "old", sessions: []controlruntime.SessionMeta{{ID: "target", CWD: "/workspace"}}}}
+			s := &server{backend: b, cwd: "/workspace", active: make(map[string]*activeTurn)}
+			var failure *wireError
+			if method == "load" {
+				_, failure = s.loadSession(t.Context(), json.RawMessage(`{"cwd":"/workspace","sessionId":"target"}`))
+			} else {
+				_, failure = s.prompt(t.Context(), json.RawMessage(`{"sessionId":"target","prompt":[{"type":"text","text":"hello"}]}`))
+			}
+			if failure == nil || !strings.Contains(failure.Message, "checkpoint recovery failed") || b.current != "old" {
+				t.Fatalf("failed activation left session %q: %+v", b.current, failure)
+			}
+		})
+	}
+}
+
+type replayFailureBackend struct {
+	unavailablePromptBackend
+	messages []controlruntime.DisplayMessage
+}
+
+func (b *replayFailureBackend) SessionMessages() []controlruntime.DisplayMessage { return b.messages }
+
+type cancelReplayWriter struct{ cancel context.CancelFunc }
+
+func (w cancelReplayWriter) Write(p []byte) (int, error) {
+	w.cancel()
+	return len(p), nil
+}
+
+func TestLoadReplayFailureRestoresSessionAndMCP(t *testing.T) {
+	for _, target := range []string{"original", "other"} {
+		for _, failure := range []string{"history write", "usage write", "cancel during usage"} {
+			t.Run(target+"/"+failure, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				b := &replayFailureBackend{}
+				b.current = "original"
+				b.sessions = []controlruntime.SessionMeta{{ID: target, CWD: "/workspace"}}
+				b.mcpNames = []string{"original-server"}
+				var w io.Writer = errorWriter{}
+				if failure == "history write" {
+					b.messages = []controlruntime.DisplayMessage{{Role: "user", Content: "hello"}}
+				} else {
+					b.metrics = controlruntime.MetricsSnapshot{ContextTokens: 12, ContextBudget: 128}
+					if failure == "cancel during usage" {
+						w = cancelReplayWriter{cancel}
+					}
+				}
+				s := &server{backend: b, cwd: "/workspace", allowClientMCP: true, activeMCPSession: "original", conn: newConnection(w),
+					sessionConfigs:    map[string]sessionConfig{"other": {FullAccess: true}},
+					sessionMCPConfigs: map[string][]controlruntime.MCPServerSpec{"original": {{Name: "original-server"}}, "other": {{Name: "other-server"}}},
+				}
+				params, err := json.Marshal(sessionRequest{SessionID: target, CWD: s.cwd, MCPServers: []mcpServerRef{{Name: "replacement", Command: "test"}}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, rpcErr := s.loadSession(ctx, params)
+				if rpcErr == nil || b.current != "original" || b.fullAccess || s.activeMCPSession != "original" ||
+					len(b.mcpNames) != 1 || b.mcpNames[0] != "original-server" || s.sessionMCPConfigs[target][0].Name != target+"-server" {
+					t.Fatalf("failed replay changed state: err=%v current=%s full=%t owner=%s installed=%v saved=%v", rpcErr, b.current, b.fullAccess, s.activeMCPSession, b.mcpNames, s.sessionMCPConfigs[target])
+				}
+			})
+		}
 	}
 }

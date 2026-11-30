@@ -32,7 +32,7 @@ func TestSkillAdmissionDistinguishesReadyFailedDeferredAndIncomplete(t *testing.
 	if snap.Messages[0].SkillDelivery.ContentHash != types.SkillContentHash("complete instructions") || snap.Messages[1].SkillDelivery.ContentHash != "" || !reflect.DeepEqual(loaded, []string{"ok"}) {
 		t.Fatalf("incorrect admitted content/loaded state: %+v %v", snap.Messages, loaded)
 	}
-	if _, n := skillDeliveryDigest(snap.Messages); n != 1 {
+	if historyDiagnostics(snap.Messages...).SkillMessages != 1 {
 		t.Fatal("partial or failed skills entered delivery diagnostic")
 	}
 }
@@ -125,12 +125,46 @@ func TestSkillAdmissionMetadataDoesNotChangeProviderPrefix(t *testing.T) {
 	first := types.Message{Role: "tool", Content: "same instructions", ToolCallID: "skill", SkillName: "review"}
 	second := first
 	second.SkillDelivery = skillAdmission("review", "tool", first.Content, 42)
-	if !reflect.DeepEqual(digestMessages([]types.Message{first}), digestMessages([]types.Message{second})) {
+	if historyDiagnostics(first).HistoryHash != historyDiagnostics(second).HistoryHash {
 		t.Fatal("local metadata changed provider-visible history hash")
 	}
 	legacy := New(Config{})
 	legacy.Restore(ManagerSnapshot{Messages: []types.Message{first}, Transcript: []types.Message{first}})
 	if legacy.Snapshot().Messages[0].SkillDelivery.Schema != 0 {
 		t.Fatal("legacy skill name was promoted into an admission")
+	}
+}
+
+func TestSkillDiagnosticsStayDerivedAcrossRestoreAndRequestChanges(t *testing.T) {
+	m := New(Config{ContextWindow: 64000})
+	request := ModelRequest{ExtraMessages: []types.Message{{Role: "user", Content: "secret-workflow", Source: types.MessageSourceSkillWorkflow}}}
+	if _, err := m.PrepareRequest(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	first := m.PrefixDiagnostics()
+	if first.SkillMessages != 1 || first.SkillsHash == "" || strings.Contains(first.SkillsHash, "secret-workflow") {
+		t.Fatalf("bad skill diagnostics: %+v", first)
+	}
+	restored := New(Config{ContextWindow: 64000})
+	restored.Restore(m.Snapshot())
+	if _, err := restored.PrepareRequest(t.Context(), request); err != nil {
+		t.Fatal(err)
+	}
+	if restored.PrefixDiagnostics().SkillsHash != first.SkillsHash {
+		t.Fatal("same request hash changed across restore")
+	}
+	if _, err := m.PrepareRequest(t.Context(), ModelRequest{}); err != nil {
+		t.Fatal(err)
+	}
+	last := m.PrefixDiagnostics()
+	if last.SkillMessages != 0 || last.SkillsHash == first.SkillsHash {
+		t.Fatal("removed workflow retained diagnostics")
+	}
+	found := false
+	for _, part := range last.ChangedParts {
+		found = found || part == "skills"
+	}
+	if !found {
+		t.Fatal("skill delivery change not classified")
 	}
 }

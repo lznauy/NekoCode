@@ -4,7 +4,7 @@
 
 Skill 是按需加载的工作流程。它告诉模型在某类任务中按什么步骤处理、需要哪些证据以及如何交付，不会单独创建一个执行者或增加工具权限。
 
-本文创建 `change-review`，用于根据明确范围阅读代码并报告问题。需要独立子任务时，配合 [自定义 Agent](AGENT_GUIDE.md)；需要分发时，打包成 [Plugin](PLUGIN_GUIDE.md)。
+本文创建 `change-review`，用于根据明确范围阅读代码并报告问题。可独立分发该技能目录，也可将它放进[角色包](AGENT_GUIDE.md)，交给主 Agent 或子 Agent 使用。
 
 ## 一、创建一个项目技能
 
@@ -63,13 +63,13 @@ $change-review 审查 bot/policy/contract/result.go 的结果合并逻辑，只�
 
 ## 三、同名技能与覆盖顺序
 
-同名技能按以下顺序选择，第一份完整定义生效：
+默认会话中的同名技能按以下顺序选择，第一份完整定义生效：
 
 ```text
-项目技能 → 用户技能 → 已激活插件技能 → 内置技能
+项目技能 → 用户技能 → 内置技能
 ```
 
-同名定义不会合并。比如项目中有 `change-review`，插件里也有同名技能，本项目使用项目版本。插件 Agent 的 `skills: [change-review]` 同样按当前宿主的技能目录解析，不保证总是使用插件自带文件。
+角色包按声明的来源加载。例如 `use: user/change-review` 使用用户目录里的定义，即使项目有同名技能也一样。角色自带的技能使用 `self/change-review`。
 
 重用内置名称可能覆盖原有流程。给团队技能取有辨识度的名称，并在跨项目分享前检查名称冲突。
 
@@ -108,17 +108,15 @@ change-review/
 
 ## 六、配合自定义 Agent
 
-安装并启用 `review-agents/reviewer` 后，可以让主 Agent 委托它，同时附带技能。对应的 `task` 参数示意为：
+要让项目角色 `reviewer` 每次都使用本例的项目技能，在其 v2 `role.yaml` 中加入：
 
-```json
-{
-  "profile": "review-agents/reviewer",
-  "skills": ["change-review"],
-  "prompt": "只读审查 bot/policy/contract/result.go，报告具体位置和依据。"
-}
+```yaml
+skills:
+  - use: project/change-review
+    load: always
 ```
 
-这段 JSON 是模型工具参数，不是斜杠命令。默认技能也可写进 Agent 的 `skills` 数组，详见 [Agent 指南](AGENT_GUIDE.md)。
+从项目目录运行 `nekocode-tui role inspect project/reviewer --as delegated` 检查绑定。随后可在默认 Standard 对话中要求“委托 project/reviewer 审查指定文件”。只想让角色按需读取正文时，用 `load: on_demand`。见[角色指南](AGENT_GUIDE.md)。
 
 技能要求的验证必须与执行者能力相符。示例审查员没有 Shell，不能因为技能提到测试就宣称运行了测试。
 
@@ -135,4 +133,4 @@ change-review/
 
 验证时选一段范围明确的代码，检查模型是否遵循交付要求并如实说明验证情况。文件能加载只说明格式和发现链路可用，不证明模型一定遵循每一步。
 
-个人使用可直接复制技能目录；团队分发可把同一个目录放进插件的 `skills/`，通过 manifest 声明，见 [Plugin 指南](PLUGIN_GUIDE.md)。技能源码及解析实现见 [Skill 加载器](../../bot/extension/skill/load.go)。
+个人使用可直接复制技能目录。随角色分发时，把该目录放在角色包内的 `skills/` 下，并在角色清单中引用 `self/<id>`。见 [Skill 加载器](../../bot/extension/skill/load.go)。

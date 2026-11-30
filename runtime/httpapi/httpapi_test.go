@@ -575,6 +575,12 @@ func TestServerControls(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/approvals/apr_1", bytes.NewBufferString(`{"allowed":true,"allow_with_permission":true}`))
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest || rt.approved != "" {
+		t.Fatalf("obsolete approval field accepted, status = %d", rec.Code)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/approvals/apr_1", bytes.NewBufferString(`{"allowed":true}`))
+	rec = httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("approval status = %d", rec.Code)
 	}

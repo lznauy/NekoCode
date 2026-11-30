@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"log"
+	"nekocode/bot/core"
 	"nekocode/bot/modelcatalog"
 	utilfs "nekocode/util/fs"
 	"net"
@@ -25,7 +26,11 @@ func main() {
 	cors := flag.String("cors", os.Getenv("NEKOCODE_DAEMON_CORS"), "optional allowed CORS origins for browser dashboards (comma separated, * for any)")
 	enableA2A := flag.Bool("a2a", false, "enable the optional A2A Agent Card and protocol endpoints")
 	a2aURL := flag.String("a2a-url", "", "public A2A base URL (requires -a2a; default: first local access URL plus /a2a)")
+	rolePath := bindRoleFlag(flag.CommandLine)
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatalf("unexpected daemon argument %q", flag.Arg(0))
+	}
 	if _, err := utilfs.UserHomeDir(); err != nil {
 		log.Fatal(err)
 	}
@@ -33,7 +38,11 @@ func main() {
 	defer cancelCatalog()
 	modelcatalog.RefreshInBackground(catalogCtx)
 
-	rt, err := standard.New()
+	bot, err := core.NewWithRole(*rolePath)
+	if err != nil {
+		log.Fatalf("initialize role: %v", err)
+	}
+	rt, err := standard.WithBot(bot)
 	if err != nil {
 		log.Fatalf("initialize runtime: %v", err)
 	}
@@ -54,7 +63,7 @@ func main() {
 	host, _, _ := net.SplitHostPort(*addr)
 	_, port, _ := net.SplitHostPort(listener.Addr().String())
 	boundAddr := net.JoinHostPort(host, port)
-	handler, err := newDaemonHandler(rt, boundAddr, httpapi.Options{Token: *token, AllowOrigin: *cors}, *enableA2A, *a2aURL)
+	handler, err := newDaemonHandler(rt, boundAddr, httpapi.Options{Token: *token, AllowOrigin: *cors}, *enableA2A, *a2aURL, bot.Role())
 	if err != nil {
 		_ = rt.Close()
 		_ = listener.Close()
@@ -87,4 +96,21 @@ func main() {
 	if err := rt.Close(); err != nil {
 		log.Printf("runtime shutdown error: %v", err)
 	}
+}
+
+// bindRoleFlag distinguishes an omitted role (standard agent) from a requested
+// role with an empty path, which must never start the default agent.
+func bindRoleFlag(flags *flag.FlagSet) *string {
+	var path string
+	flags.Func("role", "NekoCode role ID or manifest path", func(value string) error {
+		if strings.TrimSpace(value) == "" {
+			return errors.New("role requires a file path")
+		}
+		if path != "" {
+			return errors.New("role specified more than once")
+		}
+		path = value
+		return nil
+	})
+	return &path
 }

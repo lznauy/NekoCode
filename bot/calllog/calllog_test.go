@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/extension/agentprofile"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 	utilhttp "nekocode/util/http"
@@ -178,7 +178,7 @@ func TestNewRecordSnapshotsPolicyConfiguration(t *testing.T) {
 }
 
 func TestProfileDiagnosticUsesOwnerHashOnly(t *testing.T) {
-	profile := agentprofile.Profile{Name: "profile-secret-sentinel", Tools: []string{"read"}}
+	profile := roles.Profile{Name: "profile-secret-sentinel", Tools: []string{"read"}}
 	hash := profile.ConfigurationHash()
 	record := NewRecord(protocol.WithProfileConfiguration(t.Context(), hash), "subagent", "session", time.Now())
 	data, err := json.Marshal(record)

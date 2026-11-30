@@ -17,9 +17,9 @@ const features = [
   },
   {
     icon: "🔌",
-    title: "Plugin / MCP / Skill",
+    title: "Role / MCP / Skill",
     description:
-      "GitHub 一键安装插件，JSON-RPC 2.0 MCP 服务器接入，YAML 技能包一键加载。",
+      "一份 role.yaml 为主 Agent 和子 Agent 选择内置工具、Skill 和 MCP 方法。",
   },
   {
     icon: "💾",

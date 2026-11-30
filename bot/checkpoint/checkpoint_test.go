@@ -2,6 +2,7 @@ package checkpoint
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"nekocode/util/filelock"
 )
 
 func TestChangeKindKeepsManifestJSONCompatible(t *testing.T) {
@@ -235,7 +238,7 @@ func TestHistoryRejectsManifestWithoutValidAuthentication(t *testing.T) {
 	}
 }
 
-func TestActivateMigratesStrictlyValidLegacyManifest(t *testing.T) {
+func TestUnsignedCheckpointRequiresCurrentManifest(t *testing.T) {
 	root := t.TempDir()
 	work := t.TempDir()
 	path := filepath.Join(work, "legacy.txt")
@@ -266,22 +269,15 @@ func TestActivateMigratesStrictlyValidLegacyManifest(t *testing.T) {
 
 	m := New(root)
 	m.Activate("session", []string{"1"}, 1)
-	history, err := m.History("session")
-	if err != nil || len(history) != 1 {
-		t.Fatalf("legacy history = %+v err=%v", history, err)
+	if _, err := m.History("session"); err == nil || !strings.Contains(err.Error(), "unsupported manifest version") {
+		t.Fatalf("old checkpoint accepted: %v", err)
 	}
-	migrated, err := m.readManifest(turnDir)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := m.Rewind("session", "1"); err == nil {
+		t.Fatal("rewound an unsigned checkpoint")
 	}
-	if migrated.Version != 2 || migrated.MAC == "" || !validContentDigest(migrated.Entries[0].Digest) {
-		t.Fatalf("legacy manifest was not authenticated: %+v", migrated)
-	}
-	if _, err := m.Rewind("session", "1"); err != nil {
-		t.Fatal(err)
-	}
-	if restored, err := os.ReadFile(path); err != nil || string(restored) != "before" {
-		t.Fatalf("legacy rewind = %q err=%v", restored, err)
+	after, err := os.ReadFile(filepath.Join(turnDir, manifestName))
+	if err != nil || string(after) != string(data) {
+		t.Fatal("old checkpoint was modified", err)
 	}
 }
 
@@ -574,56 +570,7 @@ func TestRewindSnapshotDigestFailureLeavesEveryFileUnchanged(t *testing.T) {
 }
 
 func TestActivateRecoversInterruptedRewindJournal(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(t.TempDir(), "file.txt")
-	if err := os.WriteFile(path, []byte("before"), 0o640); err != nil {
-		t.Fatal(err)
-	}
-	m := New(root)
-	m.Activate("session", nil, 0)
-	turn, err := m.BeginMessage("session", "change")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Capture(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("after"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Finalize(path); err != nil {
-		t.Fatal(err)
-	}
-	if err := m.Finish("session"); err != nil {
-		t.Fatal(err)
-	}
-
-	stageDir, err := os.MkdirTemp(filepath.Join(root, "session"), ".rewind-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	rollbackDir := filepath.Join(stageDir, rewindRollbackDir)
-	if err := secureDir(rollbackDir); err != nil {
-		t.Fatal(err)
-	}
-	rollbackName := snapshotName(path)
-	if err := writePrivateFile(filepath.Join(rollbackDir, rollbackName), []byte("after")); err != nil {
-		t.Fatal(err)
-	}
-	journal := rewindJournal{
-		ID: filepath.Base(stageDir), Session: "session", Phase: "staged", Target: turn, Turns: []string{turn},
-		Files:   []rewindRollback{{Path: path, Exists: true, Snapshot: rollbackName, Digest: contentDigest([]byte("after")), Mode: 0o600}},
-		Changes: []RollbackChange{{Path: path, Action: RollbackRestoredFile}},
-	}
-	if err := m.writeRewindJournal(stageDir, journal); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Rename(m.turnDir("session", turn), filepath.Join(stageDir, turn)); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(path, []byte("before"), 0o640); err != nil {
-		t.Fatal(err)
-	}
+	root, path, turn := stageInterruptedRewind(t)
 
 	reloaded := New(root)
 	reloaded.Activate("session", []string{turn}, 1)
@@ -806,7 +753,7 @@ func TestChangedFileStates(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := New(t.TempDir())
-			if _, err := m.Begin("session"); err != nil {
+			if _, err := m.BeginMessage("session", "Update the workspace"); err != nil {
 				t.Fatal(err)
 			}
 			path := filepath.Join(t.TempDir(), "file")
@@ -845,7 +792,7 @@ func TestChangedFileStates(t *testing.T) {
 
 func TestChangedRetainsSnapshotErrorsForDifferentSize(t *testing.T) {
 	m := New(t.TempDir())
-	if _, err := m.Begin("session"); err != nil {
+	if _, err := m.BeginMessage("session", "Update the workspace"); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(t.TempDir(), "file")
@@ -876,7 +823,7 @@ func TestChangedRetainsSnapshotErrorsForDifferentSize(t *testing.T) {
 
 func BenchmarkChangedLargeUnmodifiedFile(b *testing.B) {
 	m := New(b.TempDir())
-	if _, err := m.Begin("session"); err != nil {
+	if _, err := m.BeginMessage("session", "Update the workspace"); err != nil {
 		b.Fatal(err)
 	}
 	path := filepath.Join(b.TempDir(), "file")
@@ -941,5 +888,216 @@ func TestRestartPreservesTurnMissingFromSessionIndex(t *testing.T) {
 	data, err := os.ReadFile(path)
 	if err != nil || string(data) != "original" {
 		t.Fatalf("rewound file=%q err=%v", data, err)
+	}
+}
+
+func stageInterruptedRewind(t *testing.T) (string, string, string) {
+	t.Helper()
+	root := t.TempDir()
+	path := filepath.Join(t.TempDir(), "file.txt")
+	if err := os.WriteFile(path, []byte("before"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	m := New(root)
+	m.Activate("session", nil, 0)
+	turn, err := m.BeginMessage("session", "change")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Capture(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("after"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finalize(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finish("session"); err != nil {
+		t.Fatal(err)
+	}
+
+	stageDir, err := os.MkdirTemp(filepath.Join(root, "session"), ".rewind-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rollbackDir := filepath.Join(stageDir, rewindRollbackDir)
+	if err := secureDir(rollbackDir); err != nil {
+		t.Fatal(err)
+	}
+	rollbackName := snapshotName(path)
+	if err := writePrivateFile(filepath.Join(rollbackDir, rollbackName), []byte("after")); err != nil {
+		t.Fatal(err)
+	}
+	journal := rewindJournal{
+		ID: filepath.Base(stageDir), Session: "session", Phase: "staged", Target: turn, Turns: []string{turn},
+		Files:   []rewindRollback{{Path: path, Exists: true, Snapshot: rollbackName, Digest: contentDigest([]byte("after")), Mode: 0o600}},
+		Changes: []RollbackChange{{Path: path, Action: RollbackRestoredFile}},
+	}
+	if err := m.writeRewindJournal(stageDir, journal); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(m.turnDir("session", turn), filepath.Join(stageDir, turn)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("before"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+
+	return root, path, turn
+}
+
+func TestReloadClearsRewindAcknowledgedByAnotherWindow(t *testing.T) {
+	root := t.TempDir()
+	first := New(root)
+	turn, err := first.BeginMessage("session", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Finish("session"); err != nil {
+		t.Fatal(err)
+	}
+	result, err := first.Rewind("session", turn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := New(root)
+	if err := second.ActivateForWrite("session", nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := second.AcknowledgeRecovered("session", result.RewindID); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.ActivateForWrite("session", nil, 1); err != nil {
+		t.Fatal(err)
+	}
+	if pending := first.Recovered("session"); len(pending) != 0 {
+		t.Fatalf("already acknowledged rewind still pending: %+v", pending)
+	}
+}
+
+func TestVisibleHistoryRetainsTemporarilyStagedTurns(t *testing.T) {
+	root, _, turn := stageInterruptedRewind(t)
+	reader := New(root)
+	reader.ActivateView("session", []string{turn}, 1)
+	if history, err := reader.VisibleHistory("session"); err != nil || len(history) != 0 {
+		t.Fatalf("history during staging = %v, %v", history, err)
+	}
+
+	writer := New(root)
+	if err := writer.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	history, err := reader.VisibleHistory("session")
+	if err != nil || len(history) != 1 || history[0].Turn != turn {
+		t.Fatalf("history after recovery = %v, %v", history, err)
+	}
+}
+
+func TestRecoverInterruptedRewindWithBracketedDataDirectory(t *testing.T) {
+	root, path, turn := stageInterruptedRewind(t)
+	bracketed := filepath.Join(t.TempDir(), "Local [Work]")
+	if err := os.Rename(root, bracketed); err != nil {
+		t.Fatal(err)
+	}
+	m := New(bracketed)
+	paths, err := m.RecoveryPaths("session")
+	if err != nil || !reflect.DeepEqual(paths, []string{path}) {
+		t.Errorf("recovery paths = %v, %v", paths, err)
+	}
+	if err := m.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "after" {
+		t.Fatalf("interrupted rewind left workspace at %q, %v", data, err)
+	}
+}
+
+func TestRecoverInterruptedRewindKeepsLaterEdits(t *testing.T) {
+	root, path, turn := stageInterruptedRewind(t)
+	if err := os.WriteFile(path, []byte("later edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	m := New(root)
+	if err := m.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "later edit" {
+		t.Fatalf("workspace=%q err=%v", data, err)
+	}
+	if got := m.Index("session"); !reflect.DeepEqual(got, []string{turn}) {
+		t.Fatal(got)
+	}
+}
+
+func TestLateInterruptedRewindReservesRecoveryTargets(t *testing.T) {
+	root, file, turn := stageInterruptedRewind(t)
+	matches, err := filepath.Glob(filepath.Join(root, "session", ".rewind-*"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("staged rewind: %v %v", matches, err)
+	}
+	stage := matches[0]
+	// Recreate the moment at which the second window opened, with no interrupted rewind yet.
+	hidden := filepath.Join(t.TempDir(), "journal")
+	if err := os.Rename(stage, hidden); err != nil {
+		t.Fatal(err)
+	}
+	m := New(root)
+	anchor := m.turnDir("session", turn)
+	if err := os.Rename(filepath.Join(hidden, turn), anchor); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.ActivateForWrite("session", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	// Window A subsequently reaches the staged phase and exits before saving its session.
+	if err := os.Rename(anchor, filepath.Join(hidden, turn)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(hidden, stage); err != nil {
+		t.Fatal(err)
+	}
+	// A different workspace writer now owns the old target, outside B's current project.
+	store := filepath.Join(t.TempDir(), "sessions", "s", "background.json")
+	lease, err := filelock.WorkspaceWriter(store, file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	reserve := func(targets []string) (func(), error) {
+		v, err := filelock.WorkspaceWriter(store, targets...)
+		if err != nil {
+			return nil, err
+		}
+		return v.Close, nil
+	}
+	_, err = m.RewindWithWriter("session", turn, reserve)
+	if !errors.Is(err, filelock.ErrWorkspaceBusy) {
+		t.Fatalf("expected busy, got %v", err)
+	}
+	data, err := os.ReadFile(file)
+	if err != nil || string(data) != "before" {
+		t.Fatalf("rejected recovery overwrote the file: %q %v", data, err)
+	}
+	if _, err = os.Stat(stage); err != nil {
+		t.Fatalf("rejected recovery consumed journal: %v", err)
+	}
+	lease.Close()
+	var admitted []string
+	_, err = m.RewindWithWriter("session", turn, func(targets []string) (func(), error) {
+		release, err := reserve(targets)
+		if err == nil {
+			data, readErr := os.ReadFile(file)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			admitted = append(admitted, string(data))
+		}
+		return release, err
+	})
+	if err != nil || !reflect.DeepEqual(admitted, []string{"before", "after"}) {
+		t.Fatalf("recovery followed by requested rewind: files at admission %v, err %v", admitted, err)
 	}
 }

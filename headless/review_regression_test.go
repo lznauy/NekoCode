@@ -92,7 +92,7 @@ func TestReviewToolInputPreservesLargeInteger(t *testing.T) {
 
 func TestReviewUnchangedLargeIntegerApproval(t *testing.T) {
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
-		if host.Confirm(rt.ConfirmRequest{ToolName: "read", Args: map[string]any{"id": int64(9007199254740993)}}).Allowed {
+		if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), ToolName: "read", Args: map[string]any{"id": int64(9007199254740993)}}).Allowed {
 			return "allowed", nil
 		}
 		return "denied", nil
@@ -191,7 +191,7 @@ func TestReviewSubagentPermissionUsesScopedWireID(t *testing.T) {
 			host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "same", SubAgentID: id, ToolName: "read"})
 		}
 		for _, id := range []string{"sub-a", "sub-b"} {
-			if !host.Confirm(rt.ConfirmRequest{ToolName: "read", CallID: "same", SubAgentID: id}).Allowed {
+			if !host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), ToolName: "read", CallID: "same", SubAgentID: id}).Allowed {
 				return "denied", nil
 			}
 			host.Step(protocol.StepEvent{Action: protocol.StepActionExecuteTool, CallID: "same", SubAgentID: id, Output: "ok"})
@@ -415,7 +415,7 @@ func TestApprovalEchoComparesOnlyToolInput(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
 				args := map[string]any{"id": int64(9007199254740993), "_id": "public", "_preview": "diff"}
-				if host.Confirm(rt.ConfirmRequest{ToolName: "read", Args: args}).Allowed {
+				if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), ToolName: "read", Args: args}).Allowed {
 					return "allowed", nil
 				}
 				return "denied", nil

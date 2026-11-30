@@ -414,6 +414,26 @@ func TestConfig_ModelsJSONRoundTrip(t *testing.T) {
 	}
 }
 
+func TestSaveRequiresCanonicalPermissionTool(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Permissions = &PermissionsConfig{Ask: []string{"shell(date)"}}
+	if err := Save(*cfg); err != nil {
+		t.Fatal(err)
+	}
+	cfg.Permissions.Ask[0] = "Bash(date)"
+	if err := Save(*cfg); err == nil || !strings.Contains(err.Error(), "permissions.ask") || !strings.Contains(err.Error(), "use shell") {
+		t.Fatalf("save with unsupported tool name: %v", err)
+	}
+	stored, err := Load()
+	if err != nil || stored.Permissions == nil || len(stored.Permissions.Ask) != 1 || stored.Permissions.Ask[0] != "shell(date)" {
+		t.Fatalf("failed save changed permission rules: %+v, %v", stored, err)
+	}
+}
+
 func TestOutboundDomainsValidateAndClone(t *testing.T) {
 	cfg := Config{Active: "openai/test", Providers: []ProviderConfig{{Name: "openai", APIKey: "fixture", Models: []ModelDefinition{{Name: "test", Model: "test"}}}}, Permissions: &PermissionsConfig{Sandbox: map[string]SandboxConfig{"shell": {OutboundDomains: []string{"EXAMPLE.COM."}}, "shell(false)": {OutboundDomains: []string{}}}}}
 	if err := Validate(&cfg); err != nil {

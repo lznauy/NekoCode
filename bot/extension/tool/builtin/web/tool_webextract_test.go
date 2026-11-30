@@ -82,7 +82,7 @@ func TestWebExtractPreservesImageOnlySectionFromReaderHTML(t *testing.T) {
 	if len(stub.requested()) != 0 {
 		t.Fatalf("unexpected fallback: %v", stub.requested())
 	}
-	got, err = tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "prompt": "平台总体架构"})
+	got, err = tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "keywords": "平台总体架构"})
 	if err != nil || !strings.Contains(got.Text, "## 平台总体架构") || !strings.Contains(got.Text, "architecture.png") {
 		t.Fatalf("targeted section failed: %q %v", got.Text, err)
 	}
@@ -95,7 +95,7 @@ func TestWebExtractReaderFailureDisclosesFallback(t *testing.T) {
 	if err != nil || !strings.Contains(got.Text, "Fallback body") || !strings.Contains(got.Text, "completeness") {
 		t.Fatalf("fallback not disclosed: %q %v", got.Text, err)
 	}
-	got, err = tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "prompt": "Fallback", "maxChars": 256})
+	got, err = tool.Execute(context.Background(), map[string]any{"url": testTargetURL, "keywords": "Fallback", "maxChars": 256})
 	if err != nil || !strings.Contains(got.Text, "completeness") || len([]rune(got.Text)) > 256 {
 		t.Fatalf("hint or budget removed fallback notice: %q %v", got.Text, err)
 	}

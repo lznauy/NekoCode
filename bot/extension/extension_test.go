@@ -4,9 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -17,7 +15,7 @@ import (
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/extension/mcp"
 	"nekocode/bot/extension/tool"
-	"nekocode/bot/policy"
+	"nekocode/util/secrets"
 )
 
 func TestSessionMCPReplacementDoesNotBlockSnapshot(t *testing.T) {
@@ -31,7 +29,7 @@ func TestSessionMCPReplacementDoesNotBlockSnapshot(t *testing.T) {
 	}))
 	defer server.Close()
 
-	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(), Policy: policy.New()})
+	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New()})
 	defer manager.Close()
 	ctx, cancel := context.WithCancel(context.Background())
 	result := make(chan error, 1)
@@ -71,176 +69,19 @@ func TestMCPLoginCommandDoesNotWaitForDiscovery(t *testing.T) {
 	}))
 	defer server.Close()
 	defer close(release)
-	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(), Policy: policy.New()})
+	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New()})
 	defer manager.Close()
 	if err := manager.mcp.AddBackground("config:docs", "docs", mcp.ServerConfig{URL: server.URL}); err != nil {
 		t.Fatal(err)
 	}
 	commands := command.New(command.Deps{})
-	manager.RegisterCommands(commands, nil)
+	manager.RegisterCommands(commands)
 	done := make(chan struct{})
 	go func() { commands.Execute(context.Background(), "/mcp-login docs", nil); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(time.Second):
 		t.Error("login command blocked on discovery")
-	}
-}
-
-func TestManagerOwnsPluginSkillLifecycle(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("HOME", filepath.Join(root, "home"))
-
-	pluginDir := filepath.Join(root, ".nekocode", "plugins", "demo")
-	if err := os.MkdirAll(filepath.Join(pluginDir, ".claude-plugin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(pluginDir, "skills", "demo"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(pluginDir, ".claude-plugin", "plugin.json"),
-		[]byte(`{"name":"demo plugin","skills":["skills/demo"]}`),
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(pluginDir, "skills", "demo", "SKILL.md"),
-		[]byte("---\nname: demo-skill\ndescription: demo\n---\nDemo body.\n"),
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	registry := tools.New()
-	contextManager := ctxmgr.New(ctxmgr.Config{})
-	manager := New(Config{
-		Context: contextManager, Tools: registry,
-		Policy: policy.New(), ContextWindow: 32_000,
-	})
-	manager.Load()
-	defer manager.Close()
-	commands := command.New(command.Deps{
-		CtxMgr: contextManager, ToolRegistry: registry,
-		GetConfigFn: func() config.ModelConfig { return config.ModelConfig{} },
-	})
-	manager.RegisterCommands(commands, nil)
-	menu, ok := commands.Menu(context.Background(), "/plugin")
-	if !ok || menu.Title != "Plugin action" || len(menu.Items) != 7 {
-		t.Fatalf("plugin action menu = %+v, %v", menu, ok)
-	}
-	menu, ok = commands.Menu(context.Background(), "/plugin disable")
-	if !ok || len(menu.Items) != 1 || menu.Items[0].Value != "/plugin disable demo plugin" {
-		t.Fatalf("plugin choice menu = %+v, %v", menu, ok)
-	}
-	if result, handled := commands.Execute(context.Background(), menu.Items[0].Value, contextManager); !handled || !strings.Contains(result, `Disabled plugin "demo plugin"`) {
-		t.Fatalf("spaced plugin command = %q, %v", result, handled)
-	}
-	if result, handled := commands.Execute(context.Background(), "/plugin enable demo plugin", contextManager); !handled || !strings.Contains(result, `Enabled plugin "demo plugin"`) {
-		t.Fatalf("spaced plugin re-enable = %q, %v", result, handled)
-	}
-
-	if got := manager.Snapshot(); len(got.Plugins) != 1 {
-		t.Fatalf("plugins = %d, want 1", len(got.Plugins))
-	}
-	if _, ok := manager.Skill("demo-skill"); !ok {
-		t.Fatal("plugin skill was not exposed through the extension entry point")
-	}
-	if !slices.Contains(commands.Names(), "$demo-skill") {
-		t.Fatal("plugin skill command was not registered")
-	}
-	if !registry.Has("skill") {
-		t.Fatal("skill tool was not registered")
-	}
-
-	if err := manager.SetPluginEnabled("demo plugin", false); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := manager.Skill("demo-skill"); ok {
-		t.Fatal("disabled plugin skill is still exposed")
-	}
-	if slices.Contains(commands.Names(), "$demo-skill") {
-		t.Fatal("disabled plugin skill command remained registered")
-	}
-
-	if err := manager.SetPluginEnabled("demo plugin", true); err != nil {
-		t.Fatal(err)
-	}
-	if _, ok := manager.Skill("demo-skill"); !ok {
-		t.Fatal("re-enabled plugin skill was not restored")
-	}
-	if !slices.Contains(commands.Names(), "$demo-skill") {
-		t.Fatal("re-enabled plugin skill command was not restored")
-	}
-
-	if err := os.RemoveAll(pluginDir); err != nil {
-		t.Fatal(err)
-	}
-	manager.Reload()
-	if got := manager.Snapshot(); len(got.Plugins) != 0 {
-		t.Fatalf("reload retained a removed plugin: %+v", got.Plugins)
-	}
-	if _, ok := manager.Skill("demo-skill"); ok {
-		t.Fatal("reload retained a removed plugin skill")
-	}
-	if slices.Contains(commands.Names(), "$demo-skill") {
-		t.Fatal("reload retained a removed plugin skill command")
-	}
-}
-
-// A published management snapshot must not alias plugin state that
-// Enable/Disable mutate in place; otherwise viewmodel reads race with
-// /plugin toggles.
-func TestSnapshotPluginsDoNotAliasEnabledState(t *testing.T) {
-	root := t.TempDir()
-	t.Setenv("HOME", filepath.Join(root, "home"))
-	pluginDir := filepath.Join(root, ".nekocode", "plugins", "demo")
-	if err := os.MkdirAll(filepath.Join(pluginDir, ".claude-plugin"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(
-		filepath.Join(pluginDir, ".claude-plugin", "plugin.json"),
-		[]byte(`{"name":"demo"}`),
-		0o644,
-	); err != nil {
-		t.Fatal(err)
-	}
-	manager := New(Config{ProjectRoot: root})
-	manager.Load()
-	defer manager.Close()
-
-	before := manager.Snapshot()
-	if len(before.Plugins) != 1 || !before.Plugins[0].Enabled {
-		t.Fatalf("unexpected initial plugins: %+v", before.Plugins)
-	}
-	if err := manager.SetPluginEnabled("demo", false); err != nil {
-		t.Fatal(err)
-	}
-	if !before.Plugins[0].Enabled {
-		t.Fatal("published snapshot aliased live Enabled state")
-	}
-	after := manager.Snapshot()
-	if len(after.Plugins) != 1 || after.Plugins[0].Enabled {
-		t.Fatalf("fresh snapshot did not observe disabled plugin: %+v", after.Plugins)
-	}
-}
-
-func TestInstallReturnsFailure(t *testing.T) {
-	root := t.TempDir()
-	t.Chdir(root)
-	t.Setenv("HOME", filepath.Join(root, "home"))
-
-	manager := New(Config{
-		Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(),
-		Policy: policy.New(), ContextWindow: 32_000,
-	})
-	defer manager.Close()
-
-	result := manager.installPlugin(context.Background(), []string{"./missing-plugin", "--yes"}, nil)
-	if !strings.Contains(result, "Install failed") {
-		t.Fatalf("result = %q", result)
 	}
 }
 
@@ -251,7 +92,7 @@ func TestSessionMCPServerNameCollision(t *testing.T) {
 
 	manager := New(Config{
 		Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(),
-		Policy: policy.New(), ContextWindow: 32_000,
+		ContextWindow: 32_000,
 	})
 	defer manager.Close()
 
@@ -263,13 +104,16 @@ func TestSessionMCPServerNameCollision(t *testing.T) {
 
 	// A session-supplied server with the same name must be skipped instead
 	// of failing session setup.
-	headers := map[string]string{"X-Tenant": "original"}
+	headers := map[string]string{"X-Tenant": "original", "X-API-Key": "session-only-mcp-credential"}
 	if err := manager.ReplaceSessionMCPServers(context.Background(), "acp", map[string]mcp.ServerConfig{
 		"github": {URL: "https://example.invalid/mcp", Headers: headers},
 	}); err != nil {
 		t.Fatalf("session setup failed on name collision: %v", err)
 	}
 	headers["X-Tenant"] = "changed"
+	if secrets.Redact(headers["X-API-Key"]) != secrets.Replacement {
+		t.Fatal("an accepted transport definition left its API key visible")
+	}
 	if manager.sessionConfigs["acp"]["github"].Headers["X-Tenant"] != "original" {
 		t.Fatal("stored session override shares headers with caller")
 	}
@@ -301,15 +145,25 @@ func TestMCPStatusCommand(t *testing.T) {
 	contextManager := ctxmgr.New(ctxmgr.Config{})
 	manager := New(Config{
 		Context: contextManager, Tools: registry,
-		Policy: policy.New(), ContextWindow: 32_000,
+		ContextWindow: 32_000,
 	})
 	defer manager.Close()
 	commands := command.New(command.Deps{
 		CtxMgr: contextManager, ToolRegistry: registry,
 		GetConfigFn: func() config.ModelConfig { return config.ModelConfig{} },
 	})
-	manager.RegisterCommands(commands, nil)
+	manager.RegisterCommands(commands)
 
+	// An inline toggle must complete through ExecuteLocalCommand. A run would
+	// dismiss the picker before the new configuration can be displayed.
+	for input, local := range map[string]bool{
+		"/a2a enable demo --if-match=abc": true, "/a2a disable demo --if-match=abc": true,
+		"/a2a check demo": false, "/a2a reload": false,
+	} {
+		if registered, actual := commands.CommandAvailability(input); !registered || actual != local {
+			t.Fatalf("%s: registered=%v local=%v; want local=%v", input, registered, actual, local)
+		}
+	}
 	if isCommand, duringTask := commands.CommandAvailability("/mcp"); !isCommand || !duringTask {
 		t.Fatalf("/mcp availability = %v, %v; want command, during-task", isCommand, duringTask)
 	}
@@ -336,10 +190,6 @@ func TestMCPStatusCommand(t *testing.T) {
 		t.Fatalf("/mcp output missing server details: %q", out)
 	}
 
-	// Owner labels cover plugin and session owners too.
-	if got := mcpOwnerLabel("plugin:notes:fs"); got != "插件 notes" {
-		t.Fatalf("plugin owner label = %q", got)
-	}
 	if got := mcpOwnerLabel("session:acp:docs"); got != "会话 acp" {
 		t.Fatalf("session owner label = %q", got)
 	}
@@ -350,7 +200,7 @@ func TestMCPAuthorizationCommandsJoinServerName(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
 	}))
-	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(), Policy: policy.New()})
+	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New()})
 	defer manager.Close()
 	if err := manager.AddMCPServerBackground("docs server", mcp.ServerConfig{URL: server.URL}); err != nil {
 		server.Close()
@@ -359,7 +209,7 @@ func TestMCPAuthorizationCommandsJoinServerName(t *testing.T) {
 	server.Close()
 
 	commands := command.New(command.Deps{})
-	manager.RegisterCommands(commands, nil)
+	manager.RegisterCommands(commands)
 	for _, tc := range []struct {
 		action string
 		want   string
@@ -385,7 +235,7 @@ func TestMCPErrorActionsDependOnTransport(t *testing.T) {
 	remoteURL := server.URL
 	server.Close()
 
-	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New(), Policy: policy.New()})
+	manager := New(Config{Context: ctxmgr.New(ctxmgr.Config{}), Tools: tools.New()})
 	defer manager.Close()
 	if err := manager.AddMCPServerBackground("local command", mcp.ServerConfig{Command: "/nonexistent"}); err != nil {
 		t.Fatal(err)

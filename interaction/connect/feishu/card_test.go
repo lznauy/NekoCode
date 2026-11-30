@@ -3,6 +3,7 @@ package feishu
 import (
 	"context"
 	"fmt"
+	"nekocode/protocol"
 	"strings"
 	"testing"
 
@@ -28,6 +29,7 @@ func buttonDecision(t *testing.T, btn any) (id, decision string) {
 
 func TestApprovalCardThreeButtons(t *testing.T) {
 	card := approvalCard(controlruntime.ApprovalView{
+		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("shell"),
 		ID:       "ap_1",
 		ToolName: "shell",
 		Args:     map[string]any{"command": "go test ./..."},
@@ -59,7 +61,7 @@ func TestApprovalCardOnceScopeHidesPermanentOption(t *testing.T) {
 	card := approvalCard(controlruntime.ApprovalView{
 		ID:       "ap_2",
 		ToolName: "shell",
-		Approval: &controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce},
+		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce}).WithDecisionOptions("shell"),
 	})
 	buttons := cardButtons(card)
 	if len(buttons) != 2 {
@@ -100,9 +102,9 @@ func TestResolvedCardVerdicts(t *testing.T) {
 func TestApprovalSummaryVariants(t *testing.T) {
 	withCmd := approvalSummary(controlruntime.ApprovalView{ToolName: "shell", Args: map[string]any{
 		"command": "ls",
-	}, Approval: &controlruntime.ApprovalContext{
+	}, Approval: (&controlruntime.ApprovalContext{
 		Capabilities: []string{"net.outbound"}, Scope: controlruntime.ApprovalScopeOnce,
-	}})
+	}).WithDecisionOptions("shell")})
 	if !containsAll(withCmd, "shell", "ls", "出站网络", "仅当前调用") {
 		t.Fatalf("command summary = %q", withCmd)
 	}
@@ -311,4 +313,40 @@ func containsAll(s string, subs ...string) bool {
 		}
 	}
 	return true
+}
+
+type actionMenuRuntime struct {
+	stubRuntime
+	submitted controlruntime.Input
+}
+
+func (*actionMenuRuntime) CommandMenuIfCurrent(context.Context, string, string) (protocol.CommandMenu, bool) {
+	return protocol.CommandMenu{Items: []protocol.CommandMenuItem{{Label: "work", Actions: []protocol.CommandMenuAction{{Label: "停用", Value: "/a2a disable work"}}}}}, true
+}
+func (*actionMenuRuntime) CurrentSessionID() string { return "session" }
+func (*actionMenuRuntime) ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error) {
+	return "", controlruntime.LocalCommandNotCommand, nil
+}
+func (r *actionMenuRuntime) StartConnectorRun(_ context.Context, _ string, input controlruntime.Input) (controlruntime.RunID, error) {
+	r.submitted = input
+	return "run", nil
+}
+
+func TestCommandCardUsesOpeningChatAndSender(t *testing.T) {
+	rt := &actionMenuRuntime{}
+	c := pairedConnector(t, rt)
+	prompt := c.menus.HandleText(t.Context(), rt, "oc_1\x00ou_owner", "/a2a").Prompt
+	ev := cardEvent(map[string]any{valueKeyCommand: prompt.Choices[0].Token}, "ou_owner")
+	for _, chat := range []string{"", "oc_other", "oc_1"} {
+		ev.Event.Context = &larkcallback.Context{OpenChatID: chat}
+		if _, err := c.handleCardAction(t.Context(), ev); err != nil {
+			t.Fatal(err)
+		}
+		if chat != "oc_1" && rt.submitted.Text != "" {
+			t.Fatalf("unexpected command in %s", chat)
+		}
+	}
+	if rt.submitted.Text != "/a2a disable work" || rt.submitted.Source.ID != "oc_1" || rt.submitted.Sender.ID != "ou_owner" {
+		t.Fatalf("submitted %+v", rt.submitted)
+	}
 }

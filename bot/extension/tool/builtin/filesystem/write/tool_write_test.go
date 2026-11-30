@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"nekocode/bot/extension/tool/builtin/filesystem/testutil"
+	"nekocode/util/secrets"
 )
 
 func TestWriteTool(t *testing.T) {
@@ -24,6 +25,22 @@ func TestWriteTool(t *testing.T) {
 	data, _ := os.ReadFile(p)
 	if string(data) != "hello" {
 		t.Errorf("content = %q, want %q", string(data), "hello")
+	}
+}
+
+func TestWritePreviewProtectsRotatedMultilineCredential(t *testing.T) {
+	const old = "synthetic-write-first\ncredential-line"
+	const next = "synthetic-write-second\nother-line"
+	secrets.Register(old, next)
+	root := testutil.SetupTemp(t)
+	path := filepath.Join(root, "settings.txt")
+	if err := os.WriteFile(path, []byte(old+"\nlabel\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	out := new(WriteTool).PreviewContext(testutil.Context(root), map[string]any{"path": path, "content": next + "\nlabel\n"})
+	if strings.Contains(out, "synthetic-write") || strings.Contains(out, "credential-line") || strings.Contains(out, "other-line") ||
+		!strings.Contains(out, "-1:"+secrets.Replacement) || !strings.Contains(out, "+1:"+secrets.Replacement) || !strings.Contains(out, " 3:label") {
+		t.Fatal("expected credential rotation with original line numbers and no credential text")
 	}
 }
 

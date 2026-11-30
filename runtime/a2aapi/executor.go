@@ -527,13 +527,16 @@ func (e *executor) resolvePending(ctx context.Context, pending *pendingInteracti
 	}
 	switch pending.kind {
 	case pendingApproval:
-		allowed, ok := approvalDecision(message, text)
-		if !ok {
-			return errors.New("reply with allow or deny")
+		allowed, err := approvalDecision(message, text)
+		if err != nil {
+			return err
 		}
 		return e.rt.DecideApproval(ctx, pending.id, controlruntime.ApprovalDecision{Allowed: allowed})
 	case pendingQuestion:
-		reply := questionReply(message, text, pending.questions)
+		reply, err := questionReply(message, text, pending.questions)
+		if err != nil {
+			return err
+		}
 		return e.rt.AnswerQuestion(ctx, pending.id, reply)
 	default:
 		return errors.New("unknown pending interaction")

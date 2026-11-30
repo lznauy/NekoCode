@@ -164,23 +164,10 @@ func (p *ProcessingItem) AddToolBlock(b block.ContentBlock) {
 	p.invalidate()
 }
 
-func (p *ProcessingItem) AddToolOutput(toolName, output string, isError bool, callID ...string) {
-	p.finishToolBlock("", toolName, output, isError, callID...)
-}
-
-// UpdateToolPreview sets the preview content on the first matching tool block (in creation order).
-func (p *ProcessingItem) UpdateToolPreview(toolName, preview string, callID ...string) {
-	id := ""
-	if len(callID) > 0 {
-		id = callID[0]
-	}
-	p.UpdateToolPreviewForCall(id, "", toolName, preview, "")
-}
-
-func (p *ProcessingItem) UpdateToolPreviewForCall(callID, subID, toolName, preview string, decision protocol.ToolDecision) {
+func (p *ProcessingItem) UpdateToolPreviewForCall(callID, subID, preview string, decision protocol.ToolDecision) {
 	for i := 0; i < len(p.blocks); i++ {
 		b := &p.blocks[i]
-		if b.Type == block.BlockTool && b.ToolName == toolName && !b.Done && b.SubID == subID && matchesCallID(b, []string{callID}) {
+		if b.Type == block.BlockTool && !b.Done && b.SubID == subID && callID != "" && b.CallID == callID {
 			b.SetPreview(preview, decision)
 			p.invalidate()
 			return
@@ -238,17 +225,10 @@ func (p *ProcessingItem) RemoveSubAgent(id string) {
 	p.invalidateLight()
 }
 
-// AddSubToolOutput sets the output on the last matching sub-agent tool block.
-func (p *ProcessingItem) AddSubToolOutput(subID, toolName, output string, isError bool, callID ...string) {
-	p.finishToolBlock(subID, toolName, output, isError, callID...)
-}
-
-// finishToolBlock finds the first matching tool block (in creation order) and marks it done.
-// If subID is non-empty, it also filters by SubID.
-func (p *ProcessingItem) finishToolBlock(subID, toolName, output string, isError bool, callID ...string) {
+func (p *ProcessingItem) FinishToolCall(callID, subID, output string, isError bool) {
 	for i := 0; i < len(p.blocks); i++ {
 		b := &p.blocks[i]
-		if b.Type != block.BlockTool || b.ToolName != toolName || b.Done || !matchesCallID(b, callID) {
+		if b.Type != block.BlockTool || b.Done || callID == "" || b.CallID != callID {
 			continue
 		}
 		if b.SubID != subID {
@@ -262,8 +242,4 @@ func (p *ProcessingItem) finishToolBlock(subID, toolName, output string, isError
 		p.invalidate()
 		return
 	}
-}
-
-func matchesCallID(b *block.ContentBlock, callID []string) bool {
-	return len(callID) == 0 || callID[0] == "" || b.CallID == callID[0]
 }

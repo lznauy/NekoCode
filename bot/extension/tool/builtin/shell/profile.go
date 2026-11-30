@@ -41,6 +41,7 @@ func (t *ShellTool) PermissionPlan(args map[string]any, workspace string) *core.
 		Reason:       fmt.Sprintf("shell command requests sandbox profile: %s", strings.Join(capabilities, ", ")),
 		Capabilities: capabilities,
 		Scope:        scope,
+		WritePaths:   append([]string(nil), request.WritableRoots...),
 		Details: map[string]any{
 			"workspace": workspace,
 			"sandbox":   "native",
@@ -48,9 +49,6 @@ func (t *ShellTool) PermissionPlan(args map[string]any, workspace string) *core.
 	}
 	if request.OutboundDomains != nil {
 		permission.Details["outbound_domains"] = request.OutboundDomains
-	}
-	if len(request.WritableRoots) > 0 {
-		permission.Details["writePaths"] = append([]string(nil), request.WritableRoots...)
 	}
 	return permission
 }
@@ -105,6 +103,19 @@ func applyWorkspaceRoots(ctx context.Context, profile *sandbox.Profile, cwd stri
 	if !ok {
 		manager = workspace.New(cwd, nil)
 	}
+	profile.PrivateFiles = manager.PrivateFiles()
+	if profile.PrivateFiles.Output != "" {
+		for i, root := range profile.WritePaths {
+			canonical, err := manager.Resolve(root)
+			if err != nil {
+				return err
+			}
+			if err := profile.PrivateFiles.Check(canonical, workspace.AccessReadWrite); err != nil {
+				return err
+			}
+			profile.WritePaths[i] = canonical
+		}
+	}
 	if resolved, err := filepath.EvalSymlinks(cwd); err == nil {
 		cwd = resolved
 	}
@@ -145,13 +156,11 @@ func permissionRequired(reason string, caps []string, scope string, workspace st
 		Reason:       reason,
 		Capabilities: uniqueStrings(caps),
 		Scope:        scope,
+		WritePaths:   append([]string(nil), writePaths...),
 		Details: map[string]any{
 			"workspace": workspace,
 			"sandbox":   "native",
 		},
-	}
-	if len(writePaths) > 0 {
-		req.Details["writePaths"] = strings.Join(writePaths, ", ")
 	}
 	return core.RequiredPermissionError{Request: req}
 }

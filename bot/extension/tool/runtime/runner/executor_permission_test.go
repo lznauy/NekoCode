@@ -206,10 +206,10 @@ func TestPermEngine_DeclaredDenyOverridesBuiltinAllow(t *testing.T) {
 	e := newTestExecutor(fakeRegistry{
 		"shell": fakeToolForPerm{name: "shell"},
 	})
-	// User declares: deny Bash(git push *). Builtin has no git-push rule, so
+	// User declares: deny shell(git push *). Builtin has no git-push rule, so
 	// without the deny it would fall to default (ask). The deny must block it.
 	e.SetPermissionPolicy(permission.PermissionsDecl{
-		Deny: []string{"Bash(git push *)"},
+		Deny: []string{"shell(git push *)"},
 	}, "/repo", "/home/user")
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply { return protocol.AllowOnce() })
 
@@ -223,12 +223,12 @@ func TestPermEngine_DeclaredDenyOverridesBuiltinAllow(t *testing.T) {
 
 func TestPermEngine_RememberedAllowSkipsFuturePrompt(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	e := newTestExecutor(fakeRegistry{
 		"shell": fakeToolForPerm{name: "shell"},
 	})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{}, dir, "/home/user")
 
 	var mu sync.Mutex
 	askCount := 0
@@ -268,12 +268,12 @@ func TestPermEngine_RememberedAllowSkipsFuturePrompt(t *testing.T) {
 
 func TestPermEngine_RememberedCompoundBashSkipsFuturePrompt(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	e := newTestExecutor(fakeRegistry{
 		"shell": fakeToolForPerm{name: "shell"},
 	})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{}, dir, "/home/user")
 
 	askCount := 0
 	e.SetConfirmFn(func(req protocol.ConfirmRequest) protocol.ConfirmReply {
@@ -296,12 +296,12 @@ func TestPermEngine_RememberedCompoundBashSkipsFuturePrompt(t *testing.T) {
 
 func TestPermEngine_RememberedDynamicBashStaysExact(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	e := newTestExecutor(fakeRegistry{
 		"shell": fakeToolForPerm{name: "shell"},
 	})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{}, dir, "/home/user")
 
 	askCount := 0
 	e.SetConfirmFn(func(req protocol.ConfirmRequest) protocol.ConfirmReply {
@@ -321,12 +321,12 @@ func TestPermEngine_RememberedDynamicBashStaysExact(t *testing.T) {
 	}
 }
 
-func TestPermEngine_BroadAllowCannotApproveDynamicBash(t *testing.T) {
+func TestPermEngine_BroadAllowCannotApproveDynamicShell(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	e := newTestExecutor(fakeRegistry{"shell": fakeToolForPerm{name: "shell"}})
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"Bash(*)"}}, "/repo", "/home/user")
+	e.SetPermissionPolicy(permission.PermissionsDecl{Allow: []string{"shell(*)"}}, dir, "/home/user")
 
 	askCount := 0
 	e.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply {
@@ -345,18 +345,18 @@ func TestPermEngine_BroadAllowCannotApproveDynamicBash(t *testing.T) {
 
 func TestCapabilityGrantDoesNotSuppressDynamicShellApproval(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	request := core.PermissionRequest{
 		Capabilities: []string{core.CapNetOutbound},
 		Scope:        "project",
-		Details:      map[string]any{"workspace": "/repo"},
+		Details:      map[string]any{"workspace": dir},
 	}
 	if err := store.Allow("shell", request); err != nil {
 		t.Fatalf("allow capability: %v", err)
 	}
 	e := newTestExecutor(fakeRegistry{"shell": fakeToolForPerm{name: "shell"}})
+	e.SetPermissionPolicy(permission.PermissionsDecl{}, dir, "/home/user")
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
 
 	decision := e.permissionDecisionForRule(permission.Decision{
 		Effect: permission.EffectAsk,
@@ -372,17 +372,17 @@ func TestCapabilityGrantDoesNotSuppressDynamicShellApproval(t *testing.T) {
 
 func TestPermEngine_UnrememberedSubcommandInCompoundAsks(t *testing.T) {
 	dir := t.TempDir()
-	store := permission.NewStore(dir + "/perms.json")
+	store := permission.NewStore(dir)
 	for _, spec := range []string{"echo *", "date", "uname *"} {
-		if err := store.RememberRule("/repo", permission.Rule{Tool: "bash", Specifier: spec, Effect: permission.EffectAllow}); err != nil {
+		if err := store.RememberRule(permission.Rule{Tool: "shell", Specifier: spec, Effect: permission.EffectAllow}); err != nil {
 			t.Fatalf("RememberRule(%q): %v", spec, err)
 		}
 	}
 	e := newTestExecutor(fakeRegistry{
 		"shell": fakeToolForPerm{name: "shell"},
 	})
+	e.SetPermissionPolicy(permission.PermissionsDecl{}, dir, "/home/user")
 	e.SetPermissionStore(store)
-	e.SetPermissionPolicy(permission.PermissionsDecl{}, "/repo", "/home/user")
 
 	asked := false
 	e.SetConfirmFn(func(req protocol.ConfirmRequest) protocol.ConfirmReply {
@@ -396,5 +396,48 @@ func TestPermEngine_UnrememberedSubcommandInCompoundAsks(t *testing.T) {
 	})
 	if !asked {
 		t.Fatal("compound shell command with unremembered go/head/git subcommands should ask")
+	}
+}
+
+func TestIsolatedExecutorUsesCheckoutRulesAndParentRestrictions(t *testing.T) {
+	project, checkout := t.TempDir(), t.TempDir()
+	parent, child := newPermTestExecutor(t), newPermTestExecutor(t)
+	parent.SetProjectStore(project)
+	parent.SetPermissionPolicy(permission.PermissionsDecl{Deny: []string{"shell(denied-report)"}}, project, t.TempDir())
+	if err := parent.permStore.RememberRule(permission.Rule{Tool: "shell", Specifier: "parent-report", Effect: permission.EffectAllow}); err != nil {
+		t.Fatal(err)
+	}
+	parent.ConfigureChildPermissions(child)
+	child.SetWorkspace(checkout, t.TempDir())
+	child.workspace.Configure(checkout, nil)
+	run := func(e *Executor, command string) string {
+		t.Helper()
+		return e.ExecuteBatch(t.Context(), []core.ToolCallItem{{ID: "call", Name: "shell", Args: map[string]any{"command": command}}})[0].Error
+	}
+	prompts := 0
+	child.SetConfirmFn(func(req protocol.ConfirmRequest) protocol.ConfirmReply {
+		prompts++
+		if req.Approval.RememberWorkspace != checkout {
+			t.Fatalf("approval displayed workspace %q, want %q", req.Approval.RememberWorkspace, checkout)
+		}
+		return protocol.AllowRemembered()
+	})
+	if err := run(child, "ls"); err != "" || prompts != 0 {
+		t.Fatalf("built-in inspection in checkout: %q, prompts = %d", err, prompts)
+	}
+	if err := run(child, "denied-report"); err == "" || prompts != 0 {
+		t.Fatalf("inherited deny: %q, prompts = %d", err, prompts)
+	}
+	for _, command := range []string{"parent-report", "checkout-report", "checkout-report"} {
+		if err := run(child, command); err != "" {
+			t.Fatalf("%s in checkout: %s", command, err)
+		}
+	}
+	if prompts != 2 {
+		t.Fatalf("checkout must request its own two approvals: %d", prompts)
+	}
+	parent.SetConfirmFn(nil)
+	if err := run(parent, "checkout-report"); err == "" {
+		t.Fatal("checkout approval applied to the parent")
 	}
 }

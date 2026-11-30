@@ -67,7 +67,7 @@ func TestGrepPreservesNoMatchAndCancellation(t *testing.T) {
 
 func TestGrepRejectsInjectedContextOptions(t *testing.T) {
 	td := testutil.SetupTemp(t)
-	for _, value := range []string{"--pre=echo", "--pre-glob=*", "-A1 --pre=echo", "-1", "-C-1", "-A", "1 2"} {
+	for _, value := range []string{"2", "-A 1", "--pre=echo", "--pre-glob=*", "-A1 --pre=echo", "-1", "-C-1", "-A", "1 2"} {
 		t.Run(value, func(t *testing.T) {
 			_, err := (&GrepTool{}).Execute(testutil.Context(td), map[string]any{"pattern": "func", "path": td, "context_lines": value})
 			if err == nil || !strings.Contains(err.Error(), "context_lines") {
@@ -76,15 +76,6 @@ func TestGrepRejectsInjectedContextOptions(t *testing.T) {
 		})
 	}
 }
-func TestGrepAcceptsContextOptions(t *testing.T) {
-	td := testutil.SetupTemp(t)
-	for _, value := range []string{"0", "2", "-A1", "-B2", "-C3", "-A 1 -B 2"} {
-		if _, err := (&GrepTool{}).Execute(testutil.Context(td), map[string]any{"pattern": "func", "path": td, "context_lines": value}); err != nil {
-			t.Errorf("%q: %v", value, err)
-		}
-	}
-}
-
 func TestGrepKeepsNoMatchDiagnostic(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX command fixture")

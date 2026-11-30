@@ -1,6 +1,7 @@
 package session
 
 import (
+	"nekocode/bot/provider/types"
 	"os"
 	"path/filepath"
 	"testing"
@@ -20,7 +21,7 @@ func TestDeleteSubagentRejectsOutputDirectorySymlink(t *testing.T) {
 	if err := os.WriteFile(sentinel, []byte("keep"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	outputs, _ := ToolOutputDir("parent")
+	outputs, _ := RoleOutputDir("parent", types.RoleIdentity{})
 	if err := os.MkdirAll(outputs, 0700); err != nil {
 		t.Fatal(err)
 	}

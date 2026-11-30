@@ -19,6 +19,16 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 	if err := protectAuthority(profile); err != nil {
 		return "", err
 	}
+	if len(profile.PrivateFiles.Directories) != 0 {
+		if !isNativeAvailable() {
+			return "", errPrivateFilesUnavailable
+		}
+		result, err := runNativeBash(ctx, command, profile, timeout)
+		if _, ok := err.(UnavailableError); ok {
+			return "", fmt.Errorf("%w: %v", errPrivateFilesUnavailable, err)
+		}
+		return result, err
+	}
 	// Validate the workspace up front so callers always get a clear
 	// "workspace is required" error rather than a confusing backend-specific
 	// failure (or an UnavailableError from a doomed landlock attempt).
@@ -72,6 +82,16 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 func Start(ctx context.Context, command string, profile Profile) (*Process, error) {
 	if err := protectAuthority(profile); err != nil {
 		return nil, err
+	}
+	if len(profile.PrivateFiles.Directories) != 0 {
+		if !isNativeAvailable() {
+			return nil, errPrivateFilesUnavailable
+		}
+		result, err := startNativeBash(ctx, command, profile)
+		if _, ok := err.(UnavailableError); ok {
+			return nil, fmt.Errorf("%w: %v", errPrivateFilesUnavailable, err)
+		}
+		return result, err
 	}
 	if profile.OutboundDomains != nil {
 		if !isNativeAvailable() {

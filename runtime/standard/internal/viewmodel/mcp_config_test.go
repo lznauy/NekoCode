@@ -23,7 +23,14 @@ func TestJevConfigRoundTrip(t *testing.T) {
 	thresh := 0.4
 	enabled := false
 	input := config.Config{Jev: &config.JevConfig{APIKey: "key", BaseURL: "https://example.com", Model: "jev-test", KeepThreshold: &thresh, Enabled: &enabled}}
-	if got := ToConfig(Config(input)); !reflect.DeepEqual(input.Jev, got.Jev) {
+	view := Config(input)
+	got := ToConfig(view)
+	if !reflect.DeepEqual(input.Jev, got.Jev) {
 		t.Fatalf("Jev configuration lost: %+v", got.Jev)
+	}
+	*view.Jev.KeepThreshold = 0
+	*view.Jev.Enabled = true
+	if *input.Jev.KeepThreshold != 0.4 || *input.Jev.Enabled || *got.Jev.KeepThreshold != 0.4 || *got.Jev.Enabled {
+		t.Fatal("editing the Jev view changed another configuration snapshot")
 	}
 }

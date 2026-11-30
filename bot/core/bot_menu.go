@@ -15,6 +15,7 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 		if len(cmd.Args) == 0 {
 			return protocol.CommandMenu{Title: "Manage worktrees", Items: []protocol.CommandMenuItem{
 				{Value: "/worktree list", Label: "list", Description: "List retained worktrees", Submit: true},
+				{Value: "/worktree list --all", Label: "list --all", Description: "Inspect retained worktrees across sessions", Submit: true},
 				{Value: "/worktree diff", Label: "diff", Description: "Show task changes"},
 				{Value: "/worktree apply", Label: "apply", Description: "Apply task changes"},
 				{Value: "/worktree remove", Label: "remove", Description: "Remove a retained worktree"},
@@ -60,9 +61,9 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
-		active := b.cfg.Active
-		items := make([]protocol.CommandMenuItem, 0, len(b.cfg.AllModels()))
-		for _, model := range b.cfg.AllModels() {
+		models, active := b.selectableModelsLocked()
+		items := make([]protocol.CommandMenuItem, 0, len(models))
+		for _, model := range models {
 			items = append(items, protocol.CommandMenuItem{
 				Value: "/model " + model.Name, Label: model.Name,
 				Description: model.Provider + " / " + model.Model,
@@ -93,7 +94,7 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
-		model := b.cfg.ActiveModelConfig()
+		model := b.activeRunModel()
 		current := model.ReasoningEffort
 		capability := config.ReasoningCapabilityFor(model)
 		levels := capability.Values()

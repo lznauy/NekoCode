@@ -9,19 +9,12 @@ import (
 func handoffOutcomeSchema() types.Property {
 	return types.Property{Type: "string", Enum: []string{"complete", "continue", "blocked", "decision"}, Description: "Scheduling, not quality. complete requires unfinished=[]. continue=more scoped work; blocked=missing prerequisite; decision=coordinator choice. Requires unfinished and next_action. Blocked/decision bypass batching."}
 }
-func optionalHandoffOutcome(args map[string]any) (string, string, error) {
-	outcome := ""
-	next := ""
-	if raw, ok := args["outcome"]; ok {
-		var valid bool
-		outcome, valid = raw.(string)
-		if !valid {
-			return "", "", fmt.Errorf("outcome must be a string")
-		}
-		if outcome == "" {
-			return "", "", fmt.Errorf("explicit outcome cannot be empty")
-		}
+func parseHandoffOutcome(args map[string]any) (string, string, error) {
+	outcome, ok := args["outcome"].(string)
+	if !ok || outcome == "" {
+		return "", "", fmt.Errorf("outcome must be a nonempty string")
 	}
+	next := ""
 	if raw, ok := args["next_action"]; ok {
 		var valid bool
 		next, valid = raw.(string)

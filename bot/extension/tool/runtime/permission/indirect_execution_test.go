@@ -17,7 +17,7 @@ func TestIndirectExecutionRetainsHardDeny(t *testing.T) {
 		`find . -exec xargs sudo -i \;`, `xargs find . -exec sudo -i \;`,
 	} {
 		t.Run(command, func(t *testing.T) {
-			d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk)
+			d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk)
 			if d.Effect != EffectDeny {
 				t.Fatalf("effect=%s rule=%q signals=%v", d.Effect, d.Rule.Specifier, d.Assessment.Signals)
 			}
@@ -29,7 +29,7 @@ func TestIndirectExecutionCannotReusePrefixGrant(t *testing.T) {
 	for _, command := range []string{`ls | xargs echo`, `find . -exec echo {} \;`, `find . -execdir echo {} +`} {
 		e := NewEngine(DefaultMatchers())
 		e.SetRules(append(append([]Rule{}, builtinRules...), Rule{Tool: "shell", Specifier: "*", Effect: EffectAllow, Source: "user"}))
-		d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk)
+		d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk)
 		if d.Effect != EffectAsk || len(d.Assessment.Signals) == 0 {
 			t.Errorf("%q: effect=%s signals=%v", command, d.Effect, d.Assessment.Signals)
 		}
@@ -44,12 +44,12 @@ func TestFindDataIsNotAnExecutedCommand(t *testing.T) {
 	for _, command := range []string{`find . -name sudo -print`, `find . -name '-exec' -print`, `echo 'xargs sudo -i'`, `find . -path "$PATTERN" -print`} {
 		e := NewEngine(DefaultMatchers())
 		e.SetRules(builtinRules)
-		d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk)
+		d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk)
 		if d.Effect == EffectDeny || len(d.Assessment.Signals) != 0 {
 			t.Errorf("%q falsely classified: %+v", command, d)
 		}
 	}
-	if BashRuleMatches("sudo *", CallInfoForBash(`xargs sudo -i`), MatchAllSubcommands) {
+	if ShellRuleMatches("sudo *", CallInfoForShell(`xargs sudo -i`), MatchAllSubcommands) {
 		t.Fatal("indirect command projection broadened allow")
 	}
 }
@@ -67,10 +67,10 @@ func TestUnsupportedIndirectExecutionCannotBeApproved(t *testing.T) {
 				t.Fatal("unsupported indirect command reached auto judge")
 				return true, true
 			})
-			if d := e.Evaluate("shell", CallInfoForBash(command), EffectAllow); d.Effect != EffectDeny {
+			if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAllow); d.Effect != EffectDeny {
 				t.Fatalf("unsupported syntax bypassed hard boundary: %+v", d)
 			}
-			if _, denied := e.DenyRule("shell", CallInfoForBash(command)); !denied {
+			if _, denied := e.DenyRule("shell", CallInfoForShell(command)); !denied {
 				t.Fatal("preview and execution boundaries disagree")
 			}
 		})

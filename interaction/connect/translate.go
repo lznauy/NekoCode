@@ -2,7 +2,6 @@ package connect
 
 import (
 	"fmt"
-	"nekocode/protocol"
 	"strings"
 
 	controlruntime "nekocode/runtime"
@@ -132,7 +131,7 @@ func Translate(ev controlruntime.Event) []Intent {
 // shared by inline keyboards, feishu cards, and slash-command help.
 func ApprovalActions(p controlruntime.ApprovalView) []Action {
 	var actions []Action
-	for _, option := range approvalOptions(p) {
+	for _, option := range p.Approval.DecisionOptions() {
 		id := ActionReject
 		if option.Allowed {
 			id = ActionOnce
@@ -226,12 +225,4 @@ func IsResolvedErr(err error) bool {
 	return strings.Contains(msg, "not pending") ||
 		strings.Contains(msg, "already resolved") ||
 		strings.Contains(msg, "not found")
-}
-
-func approvalOptions(p controlruntime.ApprovalView) []protocol.ApprovalOption {
-	approval := p.Approval
-	if approval == nil {
-		approval = &controlruntime.ApprovalContext{}
-	}
-	return approval.DecisionOptions(p.ToolName)
 }

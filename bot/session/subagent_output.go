@@ -34,33 +34,44 @@ func SubagentToolOutput(parentID, id string, sequence int, offset int64) (Subage
 	if msg.Role != "tool" || msg.ToolOutput.Path == "" {
 		return SubagentOutputPage{}, fmt.Errorf("tool result has no stored output")
 	}
-	base, err := ToolOutputDir(parentID)
+	meta, err := readTaskAttempts(filepath.Join(dir(), parentID, "subagents"), parentID, id)
 	if err != nil {
 		return SubagentOutputPage{}, err
 	}
-	expected := filepath.Join(base, "subagents", id)
-	if filepath.Dir(msg.ToolOutput.Path) != expected {
+	var expected string
+	for _, attempt := range meta.Attempts {
+		if sequence >= attempt.TranscriptStart && sequence <= attempt.TranscriptEnd {
+			base, err := RoleOutputDir(parentID, attempt.Delegator.RoleIdentity)
+			if err != nil {
+				return SubagentOutputPage{}, err
+			}
+			expected = filepath.Join(base, "subagents", id)
+			break
+		}
+	}
+	if expected == "" || filepath.Dir(msg.ToolOutput.Path) != expected {
 		return SubagentOutputPage{}, fmt.Errorf("tool output does not belong to this subagent")
 	}
-	baseReal, err := filepath.EvalSymlinks(base)
+	root, err := os.OpenRoot(filepath.Join(dir(), parentID))
 	if err != nil {
 		return SubagentOutputPage{}, err
 	}
-	actualDir, err := filepath.EvalSymlinks(expected)
+	defer root.Close()
+	relative, err := filepath.Rel(root.Name(), msg.ToolOutput.Path)
 	if err != nil {
 		return SubagentOutputPage{}, err
 	}
-	if actualDir != filepath.Join(baseReal, "subagents", id) {
-		return SubagentOutputPage{}, fmt.Errorf("tool output directory escapes this subagent")
+	if err := taskManagementDirectory(root, filepath.Dir(relative), false); err != nil {
+		return SubagentOutputPage{}, err
 	}
-	info, err := os.Lstat(msg.ToolOutput.Path)
+	info, err := root.Lstat(relative)
 	if err != nil {
 		return SubagentOutputPage{}, err
 	}
 	if !info.Mode().IsRegular() {
 		return SubagentOutputPage{}, fmt.Errorf("tool output is not a regular file")
 	}
-	f, err := os.Open(msg.ToolOutput.Path)
+	f, err := root.Open(relative)
 	if err != nil {
 		return SubagentOutputPage{}, err
 	}

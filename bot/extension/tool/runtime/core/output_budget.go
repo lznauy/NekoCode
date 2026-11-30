@@ -108,6 +108,8 @@ func (s *OutputStore) PreserveOutput(content string) (string, error) {
 // ToolOutput carries returned text and an independent artifact reference.
 // Text never contains a framework-generated artifact header.
 type ToolOutput struct {
+	// ChangedPath is the resolved path of a file created or changed by this invocation.
+	ChangedPath string `json:"-"`
 	// ReadID is a local delivery receipt, never a provider or persisted field.
 	ReadID   string             `json:"-"`
 	Process  ProcessObservation `json:"process,omitzero"`
@@ -157,7 +159,8 @@ func (s *OutputStore) CheckArtifact(artifact protocol.ToolOutputArtifact) error 
 		return err
 	}
 	info, err := os.Lstat(artifact.Path)
-	if err != nil || filepath.Dir(artifact.Path) != dir || !info.Mode().IsRegular() {
+	ownerDir := filepath.Dir(artifact.Path)
+	if err != nil || ownerDir != dir || !info.Mode().IsRegular() {
 		return fmt.Errorf("tool output artifact does not belong to this actor or is unavailable")
 	}
 	return nil

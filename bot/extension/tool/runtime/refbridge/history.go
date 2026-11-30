@@ -11,9 +11,12 @@ import (
 // Source supplies actor-owned durable history and the current skill registry.
 // It retains no transcript, index, actor registry or mutable query state.
 type Source struct {
-	Page   func(context.Context, int, int, int, int) (SourcePage, error)
-	Record func(context.Context, int, int) (types.Message, bool, error)
-	Skill  func(string) (string, bool)
+	Conversation func(types.Message, int) string
+	// Visible controls recovery of actor-private artifacts, skills and receipts.
+	Visible func(types.Message) bool
+	Page    func(context.Context, int, int, int, int) (SourcePage, error)
+	Record  func(context.Context, int, int) (types.Message, bool, error)
+	Skill   func(string) (string, bool)
 }
 
 // referencePage merges a stable transcript tail with its acknowledged durable prefix.

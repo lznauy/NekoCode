@@ -27,9 +27,9 @@ func coordinatorWithTodos(t *testing.T, pendingWorkers int) *Agent {
 	t.Cleanup(func() { a.life.SetRunContext(nil) })
 	a.deps.ctxMgr.SelectTodoGroup("demand")
 	a.deps.ctxMgr.SetTodos([]protocol.TodoItem{
-		{Content: "inspect", Status: "completed"},
-		{Content: "fix", Status: "pending"},
-		{Content: "verify", Status: "pending"},
+		{ID: "inspect", Content: "inspect", Status: "completed"},
+		{ID: "fix", Content: "fix", Status: "pending"},
+		{ID: "verify", Content: "verify", Status: "pending"},
 	})
 	return a
 }
@@ -98,7 +98,7 @@ func TestCoordinatorLoopContinuesAfterPrematureSummary(t *testing.T) {
 	a := coordinatorWithTodos(t, 0)
 	model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
 		{{Content: "Only inspection is done."}},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "update", Name: "todo_write", Arguments: `{"todos":[{"content":"inspect","status":"completed"},{"content":"fix","status":"completed","result":"fix verified"},{"content":"verify","status":"completed","result":"tests passed"}]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "update", Name: "todo_write", Arguments: `{"todos":[{"id":"inspect","content":"inspect","status":"completed"},{"id":"fix","content":"fix","status":"completed","result":"fix verified"},{"id":"verify","content":"verify","status":"completed","result":"tests passed"}]}`}}},
 		{{Content: "All planned work and validation are complete."}},
 	}}
 	a.deps.llmClient = model
@@ -139,12 +139,19 @@ func TestChecklistContinuesInEveryModeWithoutSubagents(t *testing.T) {
 			model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
 				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "plan", Name: "todo_write", Arguments: `{"todos":[{"content":"compare alternatives","status":"in_progress"},{"content":"deliver recommendation","status":"pending"}]}`}}},
 				{{Content: "Only the first step is done."}},
-				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "finish", Name: "todo_write", Arguments: `{"todos":[{"content":"compare alternatives","status":"completed","result":"compared reliability and implementation cost"},{"content":"deliver recommendation","status":"completed","result":"recommend the minimal shared checklist"}]}`}}},
+				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "finish", Name: "todo_write", Arguments: `{"todos":[{"id":"%s","content":"compare alternatives","status":"completed","result":"compared reliability and implementation cost"},{"id":"%s","content":"deliver recommendation","status":"completed","result":"recommend the minimal shared checklist"}]}`}}},
 				{{Content: "Here is the comparison and recommendation."}},
 			}}
 			a.deps.llmClient = model
 			tool := &todo.TodoWriteTool{}
-			tool.SetApplyFn(a.updateTodos)
+			tool.SetApplyFn(func(update protocol.TodoUpdate) (protocol.TodoPlan, error) {
+				plan, err := a.updateTodos(update)
+				if err == nil && model.calls == 1 {
+					finish := model.scripts[2][0].ToolCallDelta
+					finish.Arguments = fmt.Sprintf(finish.Arguments, plan.Items[0].ID, plan.Items[1].ID)
+				}
+				return plan, err
+			})
 			a.deps.toolRegistry.RegisterWithOptions(tool, tools.RegistrationOptions{CoordinatorAllowed: true, PlanAllowed: true})
 			result := a.RunContext(mode.WithSnapshot(t.Context(), definition.Snapshot), "Compare the approaches and recommend one.", nil, nil)
 			if result.Error != nil || model.calls != 4 || result.FinalOutput != "Here is the comparison and recommendation." {
@@ -224,7 +231,7 @@ func TestResumedPlanUsesCurrentBackgroundActivity(t *testing.T) {
 func TestResumingSavedPlanCannotEndAfterTextOnlyResponse(t *testing.T) {
 	a := newTestAgent()
 	a.deps.ctxMgr.SelectTodoGroup("saved")
-	a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{Content: "verify", Status: "pending"}})
+	a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{ID: "verify", Content: "verify", Status: "pending"}})
 	a.deps.llmClient = &evidenceSequenceLLM{scripts: [][]types.StreamToken{
 		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "resume", Name: "todo_write", Arguments: `{"plan_id":"saved"}`}}},
 		{{Content: "I will continue."}},

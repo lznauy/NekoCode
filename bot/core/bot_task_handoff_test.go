@@ -5,7 +5,7 @@ import (
 	"fmt"
 	"nekocode/bot/config"
 	"nekocode/bot/contextmgr"
-	"nekocode/bot/extension/agentprofile"
+
 	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"nekocode/bot/session"
 	"nekocode/bot/worktree"
@@ -20,61 +20,6 @@ import (
 	"sync/atomic"
 	"testing"
 )
-
-func TestHandoffPinsPriorAttemptWithoutImportingHistory(t *testing.T) {
-	t.Setenv("HOME", t.TempDir())
-	child, err := session.OpenSubagent("parent", "source", "/project", false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = child.SetToolCeiling([]string{"read", "shell"}); err != nil {
-		t.Fatal(err)
-	}
-	if err = child.Begin("executor", "investigate original issue", nil); err != nil {
-		t.Fatal(err)
-	}
-	if _, _, _, err = captureTaskHandoff(t.Context(), "parent", "source"); err == nil {
-		t.Fatal("active source forked")
-	}
-	result := "counterevidence: cleanup retry works. " + strings.Repeat("evidence ", 500)
-	if err = child.Checkpoint(contextmgr.ManagerSnapshot{}, "completed", result); err != nil {
-		t.Fatal(err)
-	}
-	if err = child.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_, pinned, handoff, err := captureTaskHandoff(t.Context(), "parent", "source")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !pinned.HasMore || len([]rune(pinned.Content)) != 1500 || !strings.Contains(handoff, "counterevidence") || !strings.Contains(handoff, "OLD workspace/version") {
-		t.Fatalf("bad bounded handoff: %+v", pinned)
-	}
-	child, err = session.OpenSubagent("parent", "source", "/project", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = child.Begin("executor", "second attempt", nil); err != nil {
-		t.Fatal(err)
-	}
-	if err = child.Checkpoint(contextmgr.ManagerSnapshot{}, "completed", "different result"); err != nil {
-		t.Fatal(err)
-	}
-	if err = child.Close(); err != nil {
-		t.Fatal(err)
-	}
-	_, _, nextHandoff, err := captureTaskHandoff(t.Context(), "parent", "source")
-	if err != nil || !strings.Contains(nextHandoff, `"previous_goal":"second attempt"`) {
-		t.Fatalf("handoff paired new result with stale goal: %s, %v", nextHandoff, err)
-	}
-	page, err := session.ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: pinned.Ref, Limit: 50})
-	if err != nil || !strings.HasPrefix(page.Content, "counterevidence") {
-		t.Fatalf("handoff drifted to later attempt: %+v, %v", page, err)
-	}
-	if _, _, _, err = captureTaskHandoff(t.Context(), "other-parent", "source"); err == nil {
-		t.Fatal("foreign session evidence exposed")
-	}
-}
 
 func TestForkUsesCurrentParentSnapshotAndKeepsSourceWorkspace(t *testing.T) {
 	root := t.TempDir()
@@ -117,7 +62,7 @@ func TestForkUsesCurrentParentSnapshotAndKeepsSourceWorkspace(t *testing.T) {
 		func() error { return child.SetWorkspaceKind("head") },
 		func() error { return child.SetWorkspaceBaseline(old.Base, old.SourceHead) },
 		func() error { return child.SetToolCeiling([]string{"read", "shell"}) },
-		func() error { return child.Begin("executor", "original investigation", nil) },
+		func() error { return child.Begin("builtin/executor", "original investigation", nil) },
 		func() error {
 			return child.Checkpoint(contextmgr.ManagerSnapshot{}, "completed", "source finding: retry works")
 		},
@@ -163,7 +108,7 @@ func TestForkUsesCurrentParentSnapshotAndKeepsSourceWorkspace(t *testing.T) {
 		if data, err := os.ReadFile(path); err != nil || string(data) != "fixed" {
 			t.Errorf("worker saw stale parent code: %q, %v", data, err)
 		}
-		args, _ := json.Marshal(map[string]any{"summary": "fixture handoff checked", "evidence": []string{"source evidence and new snapshot"}, "files": []string{}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}})
+		args, _ := json.Marshal(map[string]any{"outcome": "complete", "summary": "fixture handoff checked", "evidence": []string{"source evidence and new snapshot"}, "files": []string{}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}})
 		delta := map[string]any{"tool_calls": []any{map[string]any{"index": 0, "id": "finish", "type": "function", "function": map[string]any{"name": "nekocode_submit_result", "arguments": string(args)}}}}
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []any{map[string]any{"index": 0, "delta": delta}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "tool_calls"}} {
@@ -187,7 +132,7 @@ func TestForkUsesCurrentParentSnapshotAndKeepsSourceWorkspace(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if submitted.Review.WorkspacePath == "" || submitted.Review.WorkspaceBase == "" || submitted.Review.SourceHead == "" {
+	if submitted.Review == nil || submitted.Review.WorkspacePath == "" || submitted.Review.WorkspaceBase == "" || submitted.Review.SourceHead == "" {
 		t.Fatalf("workspace baseline missing: %+v", submitted.Review)
 	}
 	if submitted.Review.Summary != "fixture handoff checked" || len(submitted.Review.Evidence) != 1 || submitted.Review.Verification != "fixture" {
@@ -207,38 +152,5 @@ func TestForkUsesCurrentParentSnapshotAndKeepsSourceWorkspace(t *testing.T) {
 	spec.RequiredTools = []string{"edit"}
 	if _, err = b.submitBackgroundTask(ctx, spec, model, b.Configuration(), nil, b.getAgent()); err == nil || host.work.ID != "" {
 		t.Fatal("expanded tool ceiling admitted")
-	}
-}
-
-func TestTaskBudgetCannotRaiseConfiguredLimit(t *testing.T) {
-	for _, tc := range []struct {
-		name                                           string
-		profile, max, defaultSteps, batchCeiling, want int
-		invalid                                        bool
-	}{
-		{name: "sync default", want: 150},
-		{name: "batch default", batchCeiling: 23, want: 23},
-		{name: "batch caps oversized attempt", max: 80, batchCeiling: 23, want: 23},
-		{name: "batch preserves smaller attempt", max: 5, batchCeiling: 23, want: 5},
-		{name: "background default", defaultSteps: 12, want: 12},
-		{name: "small resumed profile", profile: 3, defaultSteps: 12, want: 3},
-		{name: "small requested limit", max: 3, defaultSteps: 12, want: 3},
-		{name: "explicit replaces default", max: 30, defaultSteps: 12, want: 30},
-		{name: "host ceiling", profile: 200, defaultSteps: 12, want: 12},
-		{name: "model ceiling", profile: 200, max: 150, want: 150},
-		{name: "model cannot request host maximum", profile: 200, max: 151, invalid: true},
-		{name: "profile ceiling", profile: 3, max: 30, invalid: true},
-		{name: "negative max", max: -1, invalid: true},
-		{name: "invalid profile", profile: 201, invalid: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			profile, err := resolveTaskStepBudget(agentprofile.Profile{MaxSteps: tc.profile}, taskbridge.TaskSpec{MaxSteps: tc.max}, tc.defaultSteps, tc.batchCeiling)
-			if (err != nil) != tc.invalid {
-				t.Fatalf("unexpected validation: %v", err)
-			}
-			if err == nil && profile.MaxSteps != tc.want {
-				t.Fatalf("max=%d; want %d", profile.MaxSteps, tc.want)
-			}
-		})
 	}
 }

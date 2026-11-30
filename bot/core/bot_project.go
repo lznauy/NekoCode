@@ -52,7 +52,9 @@ func (b *Bot) prepareReload() reloadStart {
 // reloadProject prepares configuration and extensions without holding the Bot
 // state lock. Readers keep the previous complete view until publication.
 // Runtime still serializes these mutations with agent runs and other settings.
-func (b *Bot) reloadProject() {
+func (b *Bot) reloadProject() { b.reloadProjectWithMCP(nil) }
+
+func (b *Bot) reloadProjectWithMCP(initial *config.MCPFiles) {
 	b.projectReloadMu.Lock()
 	defer b.projectReloadMu.Unlock()
 	if b.closed.Load() {
@@ -67,7 +69,7 @@ func (b *Bot) reloadProject() {
 		b.projectReloadPending.Store(true)
 		b.mu.Lock()
 		if b.ctxMgr != nil && b.promptBuilder != nil {
-			b.ctxMgr.SetSystemPrompt(b.promptBuilder.BuildStatic())
+			b.refreshSystemPrompt()
 		}
 		b.mu.Unlock()
 		return
@@ -80,13 +82,50 @@ func (b *Bot) reloadProject() {
 		defer b.clearReloadView()
 	}
 
+	roleActive := b.role != nil
+	includeUser := !roleActive || b.role.Package.UsesMCPSource("user")
+	var files config.MCPFiles
+	if initial != nil {
+		files = *initial
+	} else {
+		var projectPath string
+		if start.project != nil {
+			projectPath = start.project.MCPPath()
+		}
+		files = config.ReadMCPFiles(projectPath, includeUser)
+	}
 	if start.project != nil {
-		for _, err := range start.project.Refresh() {
+		for _, err := range start.project.RefreshWithMCP(files) {
 			fmt.Fprintf(os.Stderr, "project: %v (keeping previous valid configuration)\n", err)
 			logger.Log("project: %v", err)
 		}
 	}
-	if start.ext != nil {
+	var binding *extension.RoleBinding
+	var bindingErr error
+	var refreshedUserMCP bool
+	if includeUser {
+		servers, err := files.User, files.UserErr
+		if err == nil {
+			start.config.MCPServers = servers
+			refreshedUserMCP = true
+		} else if roleActive {
+			bindingErr = err
+		} else {
+			logger.Log("user MCP: %v", err)
+			if start.project != nil {
+				start.project.Diagnostics = append(start.project.Diagnostics, err.Error())
+			}
+		}
+	}
+	if start.ext != nil && roleActive {
+		start.ext.Reload()
+		if bindingErr == nil {
+			bindingErr = b.role.Package.CheckManifest()
+		}
+		if bindingErr == nil {
+			binding, bindingErr = bindRole(context.Background(), *b.role, &start.config, start.project, start.cwd, "main", nil)
+		}
+	} else if start.ext != nil {
 		start.ext.ReloadWithMCPDefinitions(
 			resolveMCPServers(&start.config, start.project, start.cwd),
 			configuredMCPDefinitions(&start.config, start.project),
@@ -96,12 +135,22 @@ func (b *Bot) reloadProject() {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.project = start.project
+	if refreshedUserMCP && start.ext != nil {
+		// Publish the same definitions to the settings view, even when a
+		// removed required server makes the new role binding unavailable.
+		cfg := *b.cfg
+		cfg.MCPServers = start.config.MCPServers
+		b.cfg = &cfg
+	}
+	if start.ext != nil && roleActive {
+		b.installRole(binding, bindingErr)
+	}
 	if b.promptBuilder != nil {
 		if start.project != nil {
 			b.promptBuilder.SetProjectInstructions(start.project.InstructionsPath(), start.project.Instructions)
 		}
 		if b.ctxMgr != nil {
-			b.ctxMgr.SetSystemPrompt(b.promptBuilder.BuildStatic())
+			b.refreshSystemPrompt()
 		}
 	}
 	b.reloadView = nil
@@ -116,6 +165,23 @@ func (b *Bot) clearReloadView() {
 }
 
 func (b *Bot) registerWorkspaceCommands(parser *command.Parser) {
+	if b.role != nil {
+		parser.RegisterLocalInfo("mcp", "查看当前角色绑定的 MCP 服务", func(_ context.Context, cmd *command.Command) (string, bool) {
+			if len(cmd.Args) > 0 {
+				return "角色的 MCP 由 role.yaml 选择。", true
+			}
+			snap := b.Extensions()
+			if len(snap.ConfiguredMCP) == 0 {
+				return "当前角色没有已绑定的 MCP 服务。", true
+			}
+			var out strings.Builder
+			for _, def := range snap.ConfiguredMCP {
+				h := snap.MCPHealth[def.Name]
+				fmt.Fprintf(&out, "%s · %s · %d 个方法\n", def.Name, h.Status, h.ToolCount)
+			}
+			return strings.TrimSpace(out.String()), true
+		})
+	}
 	parser.RegisterInfo("workspace", "Show project configuration; /workspace reload to refresh", func(ctx context.Context, cmd *command.Command) (string, bool) {
 		if err := ctx.Err(); err != nil {
 			return "Workspace command cancelled: " + err.Error(), true
@@ -138,6 +204,13 @@ func (b *Bot) registerWorkspaceCommands(parser *command.Parser) {
 		for _, diagnostic := range p.Diagnostics {
 			fmt.Fprintf(&out, "Warning: %s; keeping previous valid configuration.\n", diagnostic)
 		}
+		if b.roleBindingErr != nil {
+			fmt.Fprintf(&out, "Role unavailable: %v\n", b.roleBindingErr)
+		} else if bound := b.roleBinding.Load(); bound != nil {
+			for _, warning := range bound.Warnings {
+				fmt.Fprintf(&out, "Role %s: %s\n", bound.Profile.Name, warning)
+			}
+		}
 		return strings.TrimSpace(out.String()), true
 	})
 }
@@ -149,8 +222,8 @@ func (b *Bot) releaseBackgroundLease() {
 		return
 	}
 	go func() {
-		b.operationMu.Lock()
-		defer b.operationMu.Unlock()
+		_ = b.operations.acquire(context.Background(), projectRefresh)
+		defer b.operations.release()
 		b.flushPendingProjectReload()
 	}()
 }

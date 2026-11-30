@@ -44,14 +44,18 @@ func (b *Base) IsRunning() bool {
 // generation. The caller passes the generation to MarkStopped when its
 // loop exits.
 func (b *Base) Start(callerCtx context.Context) (runCtx context.Context, generation int) {
+	return b.begin(callerCtx, true)
+}
+
+func (b *Base) begin(callerCtx context.Context, ready bool) (context.Context, int) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.running && b.cancel != nil {
+	if b.cancel != nil {
 		b.cancel()
 	}
 	runCtx, cancel := context.WithCancel(context.WithoutCancel(callerCtx))
 	b.cancel = cancel
-	b.running = true
+	b.running = ready
 	b.generation++
 	return runCtx, b.generation
 }
@@ -60,7 +64,7 @@ func (b *Base) Start(callerCtx context.Context) (runCtx context.Context, generat
 // generation guard prevents a stale loop from clobbering a newer Start.
 func (b *Base) MarkStopped(generation int) {
 	b.mu.Lock()
-	if b.generation != generation || !b.running {
+	if b.generation != generation || b.cancel == nil {
 		b.mu.Unlock()
 		return
 	}

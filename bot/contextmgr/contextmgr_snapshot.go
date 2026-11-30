@@ -7,6 +7,9 @@ import (
 )
 
 type ManagerSnapshot struct {
+	ContextRole           types.RoleIdentity
+	MixedRoles            bool
+	RoleTodos             RoleTodos
 	Todos                 []protocol.TodoItem
 	TodoGroup             string
 	TodoPlans             TodoPlans
@@ -41,6 +44,9 @@ func (m *Manager) Snapshot() ManagerSnapshot {
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	return ManagerSnapshot{
+		ContextRole:           m.state.actor.RoleIdentity,
+		MixedRoles:            m.state.mixedRoles,
+		RoleTodos:             m.state.roleTodos.Clone(),
 		Todos:                 append([]protocol.TodoItem(nil), m.state.ctx.TodoItems...),
 		TodoGroup:             m.state.ctx.TodoGroup,
 		TodoPlans:             m.state.ctx.TodoPlans.Clone(),
@@ -70,7 +76,7 @@ func (m *Manager) Snapshot() ManagerSnapshot {
 func (m *Manager) turnToPersistLocked() *PrefixTurnStats {
 	turn := m.state.prefix.TurnStats()
 	if turn.Requests == 0 {
-		turn = cloneTurnStats(m.state.restoredTurn)
+		turn = m.state.restoredTurn.Clone()
 	}
 	if turn.IsZero() {
 		return nil
@@ -83,6 +89,9 @@ func (m *Manager) Restore(snap ManagerSnapshot) {
 	defer m.todoWriteMu.Unlock()
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
+	m.state.actor.RoleIdentity = snap.ContextRole
+	m.state.mixedRoles = snap.MixedRoles
+	m.state.roleTodos = snap.RoleTodos.Clone()
 	m.state.ctx.TodoItems = append([]protocol.TodoItem(nil), snap.Todos...)
 	m.state.ctx.TodoGroup = snap.TodoGroup
 	m.state.ctx.TodoPlans = snap.TodoPlans.Clone()
@@ -111,11 +120,7 @@ func (m *Manager) Restore(snap ManagerSnapshot) {
 	m.state.lastAssistantSequence = snap.LastAssistantSequence
 	m.state.transcriptBase = snap.TranscriptBase
 	m.state.transcriptLazy = snap.TranscriptLazy
-	if snap.Transcript != nil || snap.TranscriptLazy {
-		m.state.transcript = types.CloneMessages(snap.Transcript)
-	} else {
-		m.state.transcript = types.CloneMessages(snap.Messages)
-	}
+	m.state.transcript = types.CloneMessages(snap.Transcript)
 	m.restoreRuntimeContextLocked()
 	if m.state.tracker == nil {
 		m.state.tracker = &token.Tracker{}
@@ -139,7 +144,7 @@ func (m *Manager) Restore(snap ManagerSnapshot) {
 	// Keep the previous turn's cache summary available until this process runs
 	// a turn of its own.
 	if snap.PrefixTurn != nil {
-		m.state.restoredTurn = cloneTurnStats(*snap.PrefixTurn)
+		m.state.restoredTurn = snap.PrefixTurn.Clone()
 	} else {
 		m.state.restoredTurn = PrefixTurnStats{}
 	}

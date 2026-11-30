@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"sync"
@@ -12,11 +13,11 @@ func TestInspectIsDetachedAndAvailableDuringExecution(t *testing.T) {
 	p.SetSessionID("session")
 	p.ResetRun()
 	entered, release := make(chan struct{}), make(chan struct{})
-	p.Register(Hook{Name: "waiting", Point: PreModel, On: func(s State) *Result {
+	p.Register(Hook{Name: "waiting", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
 		close(entered)
 		<-release
 		s.SetString("secret", "private-state-value")
-		return nil
+		return nil, nil
 	}})
 	done := make(chan struct{})
 	go func() { defer close(done); p.BeforeModel() }()
@@ -55,7 +56,9 @@ func TestInspectCountersClassifyRejectedActions(t *testing.T) {
 	p := New()
 	p.ResetRun()
 	for _, point := range []HookPoint{PreModel, PreToolUse, Stop} {
-		if err := p.Register(Hook{Name: string(point), Point: point, On: func(State) *Result { return &Result{Decision: &Decision{Action: Reject, Reason: "denied"}} }}); err != nil {
+		if err := p.Register(Hook{Name: string(point), Point: point, Run: func(context.Context, State) (*Result, error) {
+			return &Result{Decision: &Decision{Action: Reject, Reason: "denied"}}, nil
+		}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -78,7 +81,10 @@ func TestInspectCountersClassifyRejectedActions(t *testing.T) {
 func TestInspectConcurrentReadersAndEvaluations(t *testing.T) {
 	p := New()
 	p.ResetRun()
-	p.Register(Hook{Name: "counter", Point: PreModel, On: func(s State) *Result { s.SetInt("count", s.Int("count")+1); return nil }})
+	p.Register(Hook{Name: "counter", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
+		s.SetInt("count", s.Int("count")+1)
+		return nil, nil
+	}})
 	var workers sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		workers.Add(1)

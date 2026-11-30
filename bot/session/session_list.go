@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 )
 
+const listProjectionVersion = 4
+
 // Only a disposable read model: session.json remains authoritative. Checking
 // its nanosecond mtime and size also detects changes made by another process.
 type listProjection struct {
@@ -23,30 +25,29 @@ func loadMetaAt(root, id string) (Meta, error) {
 	if err != nil {
 		return Meta{}, err
 	}
-	// Preserve the original list reader's permission repair without issuing
-	// a chmod syscall for every correctly protected session on every listing.
-	if info.Mode().Perm() != 0600 {
-		_ = os.Chmod(path, 0600)
-	}
 	cachePath := filepath.Join(root, id, "list-meta.json")
 	var cached listProjection
-	if data, err := os.ReadFile(cachePath); err == nil && json.Unmarshal(data, &cached) == nil && cached.Version == 1 && cached.SourceSize == info.Size() && cached.SourceTime == info.ModTime().UnixNano() && cached.Meta.ID == id {
+	if data, err := os.ReadFile(cachePath); err == nil && info.Mode().Perm() == 0600 && json.Unmarshal(data, &cached) == nil && cached.Version == listProjectionVersion && cached.SourceSize == info.Size() && cached.SourceTime == info.ModTime().UnixNano() && cached.Meta.ID == id {
 		return cached.Meta, nil
 	}
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return Meta{}, err
 	}
-	meta, err := decodeMeta(data)
+	stored, err := decodeManifest(data, id)
 	if err != nil {
 		return Meta{}, err
 	}
-	if meta.ID == id {
-		projection := listProjection{Version: 1, SourceSize: info.Size(), SourceTime: info.ModTime().UnixNano(), Meta: meta}
-		if data, err := json.Marshal(projection); err == nil {
-			// Read-only archives and full disks still allow listing via the manifest.
-			_ = writeListProjection(cachePath, data)
-		}
+	meta := Meta{ID: id, Name: stored.Name, CWD: stored.CWD, CreatedAt: stored.CreatedAt, UpdatedAt: stored.UpdatedAt,
+		MsgCount: max(stored.Messages.Count, stored.TranscriptSeq), ForkedFrom: stored.ForkedFrom}
+
+	if info.Mode().Perm() != 0600 {
+		_ = os.Chmod(path, 0600)
+	}
+	projection := listProjection{Version: listProjectionVersion, SourceSize: info.Size(), SourceTime: info.ModTime().UnixNano(), Meta: meta}
+	if data, err := json.Marshal(projection); err == nil {
+		// Read-only archives and full disks still allow listing via the manifest.
+		_ = writeListProjection(cachePath, data)
 	}
 	return meta, nil
 }

@@ -20,7 +20,7 @@ func newTestRecorder(t *testing.T, base string) (*EventRecorder, error) {
 // recordRun writes one event for a run so the batch has something to move.
 func recordRun(t *testing.T, rec *EventRecorder, runID core.RunID) {
 	t.Helper()
-	rec.Record(core.Event{ID: "evt_1", RunID: runID, Type: core.EventRunStarted})
+	rec.Record(core.Event{Sequence: 1, ID: "evt_1", RunID: runID, Type: core.EventRunStarted})
 }
 
 func dirsIn(t *testing.T, base string) []string {
@@ -225,7 +225,7 @@ func TestBindSessionRejectsIdentityClashWithoutMixingEvents(t *testing.T) {
 	if err := second.BindSession(sessionID); err == nil {
 		t.Fatal("duplicate run identity accepted")
 	}
-	if err := second.RecordError(core.Event{RunID: "run_1", Type: core.EventRunDone}); err != nil {
+	if err := second.RecordError(core.Event{Sequence: 1, RunID: "run_1", Type: core.EventRunDone}); err != nil {
 		t.Fatal(err)
 	}
 	for rec, want := range map[*EventRecorder]int{first: 1, second: 2} {

@@ -10,7 +10,7 @@ import (
 // failed tool execution.
 type ResultNotReadyError = protocol.ResultNotReadyError
 
-const MaxResultPage = 2000
+const MaxResultPage = protocol.MaxResultPage
 
 type ResultQuery = protocol.ResultQuery
 type ResultPage = protocol.ResultPage

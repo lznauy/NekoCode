@@ -184,6 +184,9 @@ func (b *Bot) goalCommand(ctx context.Context, cmd *command.Command) (protocol.C
 		if b.InteractionMode() != mode.Standard {
 			return handled("Select /mode standard to work on a goal.")
 		}
+		if err := protocol.AdmitGoal(ctx); err != nil {
+			return protocol.CommandResult{}, err
+		}
 		g.Status = "active"
 		g.Attempts = 0
 		g.LastObservation = ""
@@ -193,7 +196,11 @@ func (b *Bot) goalCommand(ctx context.Context, cmd *command.Command) (protocol.C
 		return protocol.CommandResult{}, err
 	}
 	if start {
-		return protocol.CommandResult{Action: protocol.CommandContinue, Output: goalStatus(g), AgentInput: "Work toward the active session goal:\n" + g.Objective}, nil
+		status := ""
+		if !protocol.HasCommandStatusDisplay(ctx) {
+			status = goalStatus(g)
+		}
+		return protocol.CommandResult{Action: protocol.CommandContinue, Output: status, AgentInput: "Work toward the active session goal:\n" + g.Objective}, nil
 	}
 	return handled(goalStatus(g))
 }

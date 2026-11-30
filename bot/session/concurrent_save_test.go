@@ -1,6 +1,7 @@
 package session
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -112,7 +113,7 @@ func TestConcurrentSessionWritersCommitOneTurn(t *testing.T) {
 	}
 }
 
-func TestLegacySessionReceivesRevisionOnFirstChange(t *testing.T) {
+func TestSessionRejectsMissingRevision(t *testing.T) {
 	isolateSaveTestHome(t)
 	manager := New(t.TempDir())
 	snapshot := manager.Current()
@@ -137,17 +138,14 @@ func TestLegacySessionReceivesRevisionOnFirstChange(t *testing.T) {
 	if err := os.WriteFile(path, raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	old, err := manager.Load(snapshot.ID)
-	if err != nil {
-		t.Fatal(err)
+	if _, err := manager.Load(snapshot.ID); err == nil {
+		t.Fatal("loaded a session without a revision")
 	}
-	before := old.Clone()
-	old.Goal.Status = "paused"
-	if err := manager.Save(old); err != nil {
-		t.Fatal(err)
+	if err := manager.Save(snapshot); err == nil {
+		t.Fatal("overwrote a session without a revision")
 	}
-	if err := manager.Save(before); !errors.Is(err, ErrSessionConflict) {
-		t.Fatalf("save from pre-upgrade snapshot: %v", err)
+	if err := manager.Rename(snapshot.ID, "new"); err == nil {
+		t.Fatal("renamed a session without a revision")
 	}
 }
 
@@ -294,4 +292,110 @@ func TestMissingManifestRecoveryRewritesMissingMessages(t *testing.T) {
 	if len(restored.Messages) != 1 || restored.Messages[0].Content != "recover this turn" {
 		t.Fatalf("recovered messages = %+v", restored.Messages)
 	}
+}
+
+func TestForegroundReadOldRevisionCannotStart(t *testing.T) {
+	isolateSaveTestHome(t)
+	first := New(t.TempDir())
+	snap := first.Current()
+	snap.Transcript = []types.Message{{Role: "user", Source: "user", Content: "initial"}}
+	if err := first.Save(snap); err != nil {
+		t.Fatal(err)
+	}
+	stale := New(first.cwd)
+	read, err := stale.LoadLazy(snap.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = stale.Activate(read); err != nil {
+		t.Fatal(err)
+	}
+	release, err := first.BeginForeground(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if undo, err := stale.BeginForeground(t.Context()); err == nil {
+		undo()
+		release()
+		t.Fatal("two concurrent writers")
+	} else if !errors.Is(err, ErrForegroundBusy) {
+		t.Fatal(err)
+	}
+	snap = first.Current()
+	snap.Transcript = append(snap.Transcript, types.Message{Role: "assistant", Content: "new answer"})
+	if err = first.Save(snap); err != nil {
+		release()
+		t.Fatal(err)
+	}
+	release()
+	if undo, err := stale.BeginForeground(t.Context()); err == nil {
+		undo()
+		t.Fatal("stale writer admitted")
+	} else if !errors.Is(err, ErrSessionConflict) {
+		t.Fatal(err)
+	}
+}
+
+func TestNestedSessionWriteKeepsLeaseUntilLastOperationFinishes(t *testing.T) {
+	isolateSaveTestHome(t)
+	owner := New(t.TempDir())
+	id := owner.CurrentID()
+	outer, release, err := owner.BeginWrite(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	_, finish, err := owner.BeginWrite(outer, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer finish()
+	release()
+	other := New(owner.cwd)
+	if _, closeOther, err := other.BeginWrite(t.Context(), id); err == nil {
+		closeOther()
+		t.Fatal("nested operation lost its lease")
+	} else if !errors.Is(err, ErrForegroundBusy) {
+		t.Fatal(err)
+	}
+	finish()
+	_, closeOther, err := other.BeginWrite(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeOther()
+	if _, undo, err := owner.BeginWrite(outer, id); err == nil {
+		undo()
+		t.Fatal("expired context retained writer authority")
+	} else if !errors.Is(err, ErrForegroundBusy) {
+		t.Fatal(err)
+	}
+}
+
+func TestCanceledNestedSessionWrite(t *testing.T) {
+	isolateSaveTestHome(t)
+	owner := New(t.TempDir())
+	id := owner.CurrentID()
+	outer, release, err := owner.BeginWrite(t.Context(), id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+
+	canceled, cancel := context.WithCancel(outer)
+	cancel()
+	_, finish, err := owner.BeginWrite(canceled, id)
+	if finish != nil {
+		finish()
+		t.Fatal("canceled operation acquired a write lease")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("nested write after cancellation returned %v", err)
+	}
+
+	_, finish, err = owner.BeginWrite(outer, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	finish()
 }

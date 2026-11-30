@@ -28,7 +28,7 @@ static cross-compilation targets are documented in [`build/README.md`](../../bui
 The optional A2A service requires `-a2a` and publishes a separate public Agent
 Card. Its message formats and body limits are described in the
 [A2A client protocol](A2A.md); startup and reverse-proxy setup are covered in
-the [A2A user guide](../users/A2A_GUIDE.md). The rules below describe the native
+the [A2A user guide](../users/integrations/A2A_GUIDE.md). The rules below describe the native
 Runtime HTTP API.
 
 ## Rules
@@ -69,11 +69,10 @@ NEKOCODE_WECOM_BOT_ID=xxx
 NEKOCODE_WECOM_BOT_SECRET=xxx
 ```
 
-If `NEKOCODE_CONNECTORS` is omitted, transports are inferred from credential
-variables for backward-compatible first boot. Setting it explicitly is
-recommended because it also starts connectors from persisted configuration
-when credentials are no longer present in the environment. Use `none` to
-disable all connector bootstrap.
+Set `NEKOCODE_CONNECTORS` to the transports to start, including on restarts
+that use saved credentials. Omitting it starts no connectors. Supplying
+credentials without a selection reports a configuration error. Use `none` to
+explicitly disable all connectors.
 
 For Feishu, Telegram, and WeCom, the first boot logs a short-lived pairing
 code or link. Complete that action by messaging the bot. Pairing and
@@ -170,8 +169,6 @@ do not need a separate escalation action. Security facts are exposed through
 the typed `approval` object (`reason`, `structures`, `capabilities`, `scope`,
 `workspace`, `sandbox`, and `write_paths`); `args` contains only the original
 tool invocation.
-Legacy clients may still send `allow_with_permission`; it is accepted and
-ignored because `allowed` now covers the capabilities displayed in the event.
 
 Question:
 

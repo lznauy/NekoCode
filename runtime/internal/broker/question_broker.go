@@ -128,6 +128,12 @@ func (b *QuestionBroker) Answer(id string, reply protocol.QuestionReply) error {
 		decisionErr = fmt.Errorf("runtime: question %s expired", id)
 		reply = protocol.QuestionReply{Rejected: true}
 	default:
+		if !reply.Rejected {
+			if err := reply.ValidateAnswers(rec.view.Questions); err != nil {
+				b.mu.Unlock()
+				return err
+			}
+		}
 	}
 	resolvedAt := time.Now()
 	rec.view.ResolvedAt = &resolvedAt

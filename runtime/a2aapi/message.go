@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/gob"
 	"encoding/json"
+	"errors"
 	"strings"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
@@ -80,47 +81,69 @@ func hasDataPart(message *a2a.Message) bool {
 	return false
 }
 
-func approvalDecision(message *a2a.Message, text string) (bool, bool) {
-	var structured struct {
+func approvalDecision(message *a2a.Message, text string) (bool, error) {
+	type decision struct {
 		Allowed *bool `json:"allowed"`
 	}
-	if decodeDataPart(message, &structured) && structured.Allowed != nil {
-		return *structured.Allowed, true
+	structured, err := decodeReplyPart(message, func(d decision) bool { return d.Allowed != nil })
+	if err != nil {
+		return false, err
+	}
+	if structured != nil {
+		return *structured.Allowed, nil
 	}
 	switch strings.ToLower(strings.TrimSpace(text)) {
 	case "allow", "approve", "yes", "y", "允许", "批准", "是":
-		return true, true
+		return true, nil
 	case "deny", "reject", "no", "n", "拒绝", "否":
-		return false, true
+		return false, nil
 	default:
-		return false, false
+		return false, errors.New("reply with allow or deny")
 	}
 }
 
-func questionReply(message *a2a.Message, text string, count int) controlruntime.QuestionReply {
-	var structured controlruntime.QuestionReply
-	if decodeDataPart(message, &structured) && (structured.Rejected || len(structured.Answers) > 0) {
-		return structured
+func questionReply(message *a2a.Message, text string, count int) (controlruntime.QuestionReply, error) {
+	structured, err := decodeReplyPart(message, func(r controlruntime.QuestionReply) bool { return r.Rejected || r.Answers != nil })
+	if err != nil {
+		return controlruntime.QuestionReply{}, err
+	}
+	if structured != nil {
+		return *structured, nil
 	}
 	answers := make([][]string, count)
 	if count > 0 {
 		answers[0] = []string{text}
 	}
-	return controlruntime.QuestionReply{Answers: answers}
+	return controlruntime.QuestionReply{Answers: answers}, nil
 }
 
-func decodeDataPart(message *a2a.Message, target any) bool {
+// An interaction ID or other metadata can arrive in a separate data part.
+func decodeReplyPart[T any](message *a2a.Message, isDecision func(T) bool) (*T, error) {
+	var result *T
 	for _, part := range message.Parts {
 		data := part.Data()
 		if data == nil {
 			continue
 		}
 		encoded, err := json.Marshal(data)
-		if err == nil && json.Unmarshal(encoded, target) == nil {
-			return true
+		if err != nil {
+			return nil, err
+		}
+		if encoded[0] != '{' {
+			continue
+		}
+		var value T
+		if err := json.Unmarshal(encoded, &value); err != nil {
+			return nil, err
+		}
+		if isDecision(value) {
+			if result != nil {
+				return nil, errors.New("reply must contain a single structured decision")
+			}
+			result = &value
 		}
 	}
-	return false
+	return result, nil
 }
 
 // The SDK's in-memory task store clones interface-valued data parts through gob.

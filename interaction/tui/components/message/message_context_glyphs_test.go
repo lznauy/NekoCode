@@ -7,7 +7,7 @@ import (
 
 func TestColorizeContextGlyphsColorsBar(t *testing.T) {
 	in := "⛁ ⛁ ⛀ ⛶ ⛶  192.3k / 1.0m"
-	out := colorizeContextGlyphs(in)
+	out := ColorizeContextGlyphs(in)
 	if out == in {
 		t.Fatal("glyphs were not colorized")
 	}
@@ -23,7 +23,7 @@ func TestColorizeContextGlyphsColorsBar(t *testing.T) {
 
 func TestColorizeContextGlyphsPassthrough(t *testing.T) {
 	in := "plain system message 普通文本"
-	if got := colorizeContextGlyphs(in); got != in {
+	if got := ColorizeContextGlyphs(in); got != in {
 		t.Fatalf("plain text changed: %q", got)
 	}
 }

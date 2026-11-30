@@ -47,7 +47,7 @@ func (m *SystemMessageItem) Render(width int) string {
 		// bare URL lines still become terminal hyperlinks.
 		content = hyperlinkURLLines(content, m.sty)
 	}
-	content = colorizeContextGlyphs(content)
+	content = ColorizeContextGlyphs(content)
 	if m.title != "" {
 		content = m.title + "\n" + content
 	}

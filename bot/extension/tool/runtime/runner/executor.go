@@ -7,7 +7,6 @@ import (
 	"nekocode/mode"
 	"nekocode/protocol"
 	"os"
-	"path/filepath"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -17,9 +16,11 @@ import (
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/permission"
 	"nekocode/bot/extension/tool/runtime/workspace"
+	"nekocode/util/fs"
 )
 
 type Executor struct {
+	roleTools          atomic.Pointer[map[string]bool] // Each published role ceiling is immutable.
 	registry           *tools.Registry
 	workspace          *workspace.Manager
 	state              *execution.ExecutionState
@@ -359,16 +360,26 @@ func (e *Executor) SetPermissionStore(store *permission.Store) {
 	e.rebuildEngineLocked()
 }
 
+// Pin a directory link when binding policy. The pending approval and its path
+// matcher then refer to the same checkout even if the user later moves the link.
+func permissionWorkspacePath(path string) string {
+	if path != "" {
+		if resolved, err := fs.CanonicalPath(path); err == nil {
+			return resolved
+		}
+	}
+	return path // Engine construction reports an invalid path and blocks the call.
+}
+
 // SetProjectStore binds the executor to a per-trusted permission store at
 // the trusted user permission directory. After this, the engine is rebuilt
 // against that project's grants/rules. Subsequent Allow/Remember calls
 // target that project file (no more cross-project leakage).
 func (e *Executor) SetProjectStore(projectRoot string) {
-	projectRoot = filepath.Clean(projectRoot)
 	e.fnMu.Lock()
 	defer e.fnMu.Unlock()
 	e.permStore = permission.NewStore(projectRoot)
-	e.permWorkspace = projectRoot
+	e.permWorkspace = permissionWorkspacePath(projectRoot)
 	e.permRevision++
 	e.rebuildEngineLocked()
 }
@@ -380,18 +391,19 @@ func (e *Executor) SetPermissionPolicy(decl permission.PermissionsDecl, workspac
 	e.fnMu.Lock()
 	defer e.fnMu.Unlock()
 	e.permDecl = decl
-	e.permWorkspace = workspace
+	e.permWorkspace = permissionWorkspacePath(workspace)
 	e.permHome = home
 	e.permRevision++
 	e.rebuildEngineLocked()
 }
 
-// SetWorkspace updates the workspace used for path-anchor resolution and
-// rebuilds the engine (e.g. after /cd). Safe to call when no policy is set.
+// SetWorkspace binds path anchors and remembered approvals to the actual
+// working directory. An isolated checkout retains the parent capability denials.
 func (e *Executor) SetWorkspace(workspace, home string) {
 	e.fnMu.Lock()
 	defer e.fnMu.Unlock()
-	e.permWorkspace = workspace
+	e.permWorkspace = permissionWorkspacePath(workspace)
+	e.permStore = e.permStore.ForWorkspace(e.permWorkspace)
 	e.permHome = home
 	e.permRevision++
 	e.rebuildEngineLocked()
@@ -512,7 +524,7 @@ func (a escalationApproval) requestCoveredBy(req core.PermissionRequest) bool {
 		}
 	}
 	return permission.ContainsAllWritePaths(
-		permission.WritePathsFromRequest(*a.predicted),
-		permission.WritePathsFromRequest(req),
+		permission.NormalizeWritePaths(a.predicted.WritePaths),
+		permission.NormalizeWritePaths(req.WritePaths),
 	)
 }

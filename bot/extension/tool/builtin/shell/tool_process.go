@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"nekocode/bot/extension/tool/runtime/core"
+
 	"nekocode/bot/extension/tool/runtime/toolutil"
 )
 
@@ -50,11 +51,15 @@ func (t *ProcessTool) ExecutionMode(map[string]any) core.ExecutionMode {
 // WaitReady checks whether wait/watch can return without waiting for a future
 // process event. It uses the caller's registry and leaves output cursors intact.
 func (t *ProcessTool) WaitReady(args map[string]any) bool {
+	return t.WaitReadyFor("", args)
+}
+
+func (t *ProcessTool) WaitReadyFor(actor string, args map[string]any) bool {
 	if t.shell == nil {
 		return true // Execute reports the unavailable manager.
 	}
 	ref, _ := args["task"].(string)
-	task, err := t.shell.registryOnce().task(t.shell.CurrentSessionID(), ref)
+	task, err := t.shell.registryOnce().task(t.shell.processOwner(actor), ref)
 	if err != nil {
 		return true // Preserve the tool's normal missing-handle error.
 	}
@@ -101,7 +106,7 @@ func (t *ProcessTool) Execute(ctx context.Context, args map[string]any) (core.To
 		observationWait = duration
 	}
 	registry := t.shell.registryOnce()
-	owner := t.shell.CurrentSessionID()
+	owner := t.shell.processOwnerForContext(ctx)
 	switch action {
 	case "list":
 		return core.ToolOutput{Text: formatProcessList(registry.list(owner))}, nil

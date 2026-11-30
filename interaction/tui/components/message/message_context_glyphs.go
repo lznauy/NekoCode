@@ -23,10 +23,10 @@ var contextGlyphStyles = map[rune]lipgloss.Style{
 
 const contextGlyphs = "⛁⛀⛶⛂⛃"
 
-// colorizeContextGlyphs wraps the context-report bar glyphs in color
+// ColorizeContextGlyphs wraps the context-report bar glyphs in color
 // styles; text without those glyphs passes through untouched. lipgloss is
 // ANSI-aware for width math, so the styled glyphs do not break wrapping.
-func colorizeContextGlyphs(s string) string {
+func ColorizeContextGlyphs(s string) string {
 	if !strings.ContainsAny(s, contextGlyphs) {
 		return s
 	}

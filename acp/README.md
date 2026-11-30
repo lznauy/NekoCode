@@ -12,7 +12,7 @@
 入口在 [`cmd/tui`](../cmd/tui/main.go)：`nekocode-tui --acp` 会走 `acp.RunStdio`，不会启动 TUI。
 
 > 协议与真实编辑器客户端（如 Zed）的交互一致；端到端一致性由
-> [`util/acp-probe`](../util/acp-probe/main.go) 做回归验证。
+> [`scripts/acp-probe`](../scripts/acp-probe/main.go) 做回归验证。
 
 ## 快速开始
 
@@ -88,6 +88,7 @@ bin/nekocode-tui --acp
   `completed` / `failed`；被权限规则拦截的工具没有前置的启动事件，会先补发
   `tool_call` 再发 `failed` 的 update）、`plan`、`usage_update`
   （上下文占用与窗口大小，供客户端显示 token 用量）等更新。
+  工具标识在当前 ACP 会话展示中唯一。同次调用的审批、预览和结果共用标识；重新加载会话时，历史记录按其位置分配回放标识。
   `user_message_chunk` 仅在 `session/load` 历史回放时出现；
 - `session/request_permission` 请求：当运行需要审批时发出，携带 `allow_once` /
   `allow_always`（仅项目级作用域）`/reject_once` 选项；

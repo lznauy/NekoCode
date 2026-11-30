@@ -509,7 +509,7 @@ func (r *taskRegistry) runningTasks(owner string, filterOwner bool) []*shellTask
 	defer r.mu.Unlock()
 	tasks := make([]*shellTask, 0, len(r.tasks))
 	for _, t := range r.tasks {
-		if (!filterOwner || t.owner == owner) && t.isRunning() {
+		if (!filterOwner || t.owner == owner || strings.HasPrefix(t.owner, owner+"\x00")) && t.isRunning() {
 			tasks = append(tasks, t)
 		}
 	}

@@ -1,6 +1,8 @@
 package recording
 
 import (
+	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -11,7 +13,7 @@ import (
 
 func TestRecordedCompactionPreservesTypedSummary(t *testing.T) {
 	want := protocol.CompactionEvent{ID: "compact", Status: protocol.CompactionCompleted, Trigger: protocol.CompactionAuto, Summary: "final summary", BeforeTokens: 1000, AfterTokens: 100}
-	rec := recordedEventFrom(core.Event{Type: core.EventCompaction, Payload: want})
+	rec := recordedEventFrom(core.Event{Sequence: 1, Type: core.EventCompaction, Payload: want})
 	event, err := rec.Event()
 	if err != nil {
 		t.Fatal(err)
@@ -23,7 +25,7 @@ func TestRecordedCompactionPreservesTypedSummary(t *testing.T) {
 }
 
 func TestDecodeRecordedPayloadRejectsUnknownCompactionState(t *testing.T) {
-	_, err := decodeRecordedPayload(core.ProtocolVersion, core.EventCompaction, []byte(`{"id":"x","status":"typo","trigger":"auto"}`))
+	_, err := core.DecodeEventPayload(core.EventCompaction, []byte(`{"id":"x","status":"typo","trigger":"auto"}`))
 	if err == nil {
 		t.Fatal("unknown compaction status was accepted")
 	}
@@ -38,12 +40,12 @@ func TestSafePathPart(t *testing.T) {
 
 func TestRecordErrorNilOrEmpty(t *testing.T) {
 	var nilRecorder *EventRecorder
-	if err := nilRecorder.RecordError(core.Event{RunID: "run_1"}); err != nil {
+	if err := nilRecorder.RecordError(core.Event{Sequence: 1, RunID: "run_1"}); err != nil {
 		t.Fatalf("nil recorder should not error: %v", err)
 	}
 
 	r := &EventRecorder{}
-	if err := r.RecordError(core.Event{RunID: ""}); err != nil {
+	if err := r.RecordError(core.Event{Sequence: 1, RunID: ""}); err != nil {
 		t.Fatalf("empty core.RunID should not error: %v", err)
 	}
 }
@@ -62,7 +64,7 @@ func TestRecordErrorReportsFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	if err := r.RecordError(core.Event{RunID: "run_1"}); err == nil {
+	if err := r.RecordError(core.Event{Sequence: 1, RunID: "run_1"}); err == nil {
 		t.Fatal("expected error for unwritable run dir")
 	}
 	if err := r.Close(); err == nil {
@@ -79,7 +81,7 @@ func TestNewEventRecorderCreatesRunDirectoryLazily(t *testing.T) {
 	if _, err := os.Stat(recorder.RunDir("run_1")); !os.IsNotExist(err) {
 		t.Fatalf("run batch should not exist before its first event: %v", err)
 	}
-	if err := recorder.RecordError(core.Event{RunID: "run_1"}); err != nil {
+	if err := recorder.RecordError(core.Event{Sequence: 1, RunID: "run_1"}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Stat(filepath.Join(recorder.RunDir("run_1"), "events.jsonl")); err != nil {
@@ -123,7 +125,7 @@ func TestWalkRecordedEventFileDoesNotChaseActiveWriter(t *testing.T) {
 	defer recorder.Close()
 	write := func() {
 		t.Helper()
-		err := recorder.RecordError(core.Event{RunID: "run_1", Type: core.EventInteractionQueue, Payload: core.InteractionQueuePayload{ID: 1, SubAgentID: "child"}})
+		err := recorder.RecordError(core.Event{Sequence: 1, RunID: "run_1", Type: core.EventInteractionQueue, Payload: core.InteractionQueuePayload{ID: 1, SubAgentID: "child"}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -144,5 +146,15 @@ func TestWalkRecordedEventFileDoesNotChaseActiveWriter(t *testing.T) {
 	err = WalkRecordedEventFile(path, func(core.Event) { n++ })
 	if err != nil || n != 2 {
 		t.Fatalf("next replay saw %d events, want 2; err=%v", n, err)
+	}
+	n = 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	err = WalkRecordedEventFileContext(ctx, path, func(core.Event) {
+		n++
+		cancel()
+	})
+	if !errors.Is(err, context.Canceled) || n != 1 {
+		t.Fatalf("cancelled replay visited %d events, err=%v", n, err)
 	}
 }

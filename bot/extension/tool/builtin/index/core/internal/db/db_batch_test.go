@@ -1,6 +1,8 @@
 package db
 
 import (
+	"bytes"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -55,7 +57,7 @@ func TestReplaceFilePersistsUnresolvedEdges(t *testing.T) {
 	}
 }
 
-func TestLegacyIndexMigrationPreservesRows(t *testing.T) {
+func TestIncompatibleIndexIsRejectedWithoutModification(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "legacy.db")
 	conn, err := sqlite.OpenConn(path, sqlite.OpenReadWrite|sqlite.OpenCreate)
 	if err != nil {
@@ -74,26 +76,20 @@ func TestLegacyIndexMigrationPreservesRows(t *testing.T) {
 	if closeErr != nil {
 		t.Fatal(closeErr)
 	}
-	d, err := OpenDB(path)
+	before, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer d.Close()
-	if err := d.migrate(); err != nil {
-		t.Fatalf("repeat migration: %v", err)
+	for range 2 {
+		if d, err := OpenDB(path); err == nil || !strings.Contains(err.Error(), "/index rebuild") {
+			if d != nil {
+				d.Close()
+			}
+			t.Fatalf("expected incompatible schema error, got %v", err)
+		}
 	}
-	g, err := d.LoadGraph()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(g.Nodes) != 2 || len(g.Edges) != 1 || g.Edges[1].ToID != 2 || d.GetFileHash("a.go") != "old" {
-		t.Fatalf("migration lost index data: %+v", g)
-	}
-	if err := d.SaveEdge(&graphpkg.Edge{ID: 2, FromID: 1, Kind: graphpkg.EdgeCalls, CalleeName: "Unknown"}); err != nil {
-		t.Fatalf("migrated schema rejects unresolved target: %v", err)
-	}
-	matches, err := d.SearchFTS("Caller", 10)
-	if err != nil || len(matches) != 1 {
-		t.Fatalf("migration damaged FTS: %v, %v", matches, err)
+	after, err := os.ReadFile(path)
+	if err != nil || !bytes.Equal(before, after) {
+		t.Fatalf("incompatible database changed: %v", err)
 	}
 }

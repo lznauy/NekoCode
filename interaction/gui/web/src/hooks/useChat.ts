@@ -15,6 +15,10 @@ import type {
   SubAgent,
   TodoItem,
   ToolStep,
+  ToolCallRef,
+  ToggleToolStep,
+  ToolStartPayload,
+  ToolDonePayload,
   InputAcceptedEvent,
   StatusEvent,
   DoneEvent,
@@ -29,9 +33,9 @@ export interface UseChatReturn {
   busy: boolean
   stopping: boolean
   error: string | null
-  send: (input?: string) => void
+  send: (input?: string, sessionID?: string) => void
   stop: () => void
-  toggleStep: (stepId: string) => void
+  toggleStep: ToggleToolStep
   setMessages: (msgs: Msg[]) => void
   clearMessages: () => void
   imageAttachments: ImageInputAttachment[]
@@ -44,6 +48,7 @@ export interface ImageInputAttachment {
 }
 
 interface PendingSubmission {
+  id: string
   draftText: string
   draftImages: ImageInputAttachment[]
   draftGeneration: number
@@ -74,7 +79,13 @@ export function useChat(): UseChatReturn {
   const [msgs, setMsgs] = useState<Msg[]>([])
   const [text, setTextState] = useState('')
   const [imageAttachments, setImageAttachments] = useState<ImageInputAttachment[]>([])
+  const draftImagesRef = useRef(imageAttachments)
+  const replaceDraftImages = useCallback((next: ImageInputAttachment[]) => {
+    draftImagesRef.current = next
+    setImageAttachments(next)
+  }, [])
   const [busy, setBusy] = useState(false)
+  const runtimeBusyRef = useRef(false)
   const [stopping, setStopping] = useState(false)
   const [error, setError] = useState<string | null>(null)
 
@@ -121,39 +132,45 @@ export function useChat(): UseChatReturn {
 	  })
 	}, [])
 
-	const settlePendingSubmission = useCallback((restoreCurrentDraft: boolean) => {
+	const settlePendingSubmission = useCallback((restoreCurrentDraft: boolean, restoreText = false) => {
 	  const pending = pendingSubmissionRef.current
 	  pendingSubmissionRef.current = null
-	  if (!pending || pending.draftImages.length === 0) return
+	  if (!pending) return
 	  const unaccepted = pending.draftImages.filter((image) => !pending.acceptedImagePaths.has(image.path))
-	  if (unaccepted.length === 0) return
+	  if (!restoreText && unaccepted.length === 0) return
 	  if (restoreCurrentDraft && pending.draftGeneration === draftGenerationRef.current) {
 		const acceptedLabels = pending.draftImages
 		  .filter((image) => pending.acceptedImagePaths.has(image.path))
 		  .map((image) => image.label)
-		const restoredText = acceptedLabels.reduce((value, label) => value.split(label).join(''), pending.draftText).trim()
+		const restoredText = acceptedLabels.length
+		  ? acceptedLabels.reduce((value, label) => value.split(label).join(''), pending.draftText).trim()
+		  : pending.draftText
 		setTextState((current) => current === '' ? restoredText : current)
-		setImageAttachments((current) => current.length === 0 ? unaccepted : current)
+		if (draftImagesRef.current.length === 0) replaceDraftImages(unaccepted)
 		return
 	  }
 	  for (const image of unaccepted) deleteClipboardImage(image.path)
-	}, [deleteClipboardImage])
+	}, [deleteClipboardImage, replaceDraftImages])
 
   const setText = useCallback((next: string) => {
 	draftGenerationRef.current += 1
     setTextState(next)
-    setImageAttachments((current) => {
-      const kept = current.filter((image) => next.includes(image.label))
-      for (const image of current) {
-		if (!kept.includes(image)) deleteClipboardImage(image.path)
-      }
-      return kept
-    })
-  }, [deleteClipboardImage])
+    const current = draftImagesRef.current
+    const kept = current.filter((image) => next.includes(image.label))
+    if (kept.length === current.length) return
+    replaceDraftImages(kept)
+    for (const image of current) {
+      if (!kept.includes(image)) deleteClipboardImage(image.path)
+    }
+  }, [deleteClipboardImage, replaceDraftImages])
 
   const pasteImages = useCallback(async (files: File[], start: number, end: number) => {
 	const generation = draftGenerationRef.current
-	if (imageAttachments.length + files.length > MAX_IMAGE_ATTACHMENTS) {
+    const replaced = draftImagesRef.current.filter((image) => {
+      const markerStart = text.indexOf(image.label)
+      return markerStart >= 0 && start < markerStart + image.label.length && end > markerStart
+    })
+	if (draftImagesRef.current.length - replaced.length + files.length > MAX_IMAGE_ATTACHMENTS) {
 	  setError(`单条消息最多附加 ${MAX_IMAGE_ATTACHMENTS} 张图片`)
 	  return
 	}
@@ -179,14 +196,11 @@ export function useChat(): UseChatReturn {
 	  return
 	}
     if (saved.length === 0) return
-	const replaced = imageAttachments.filter((image) => {
-	  const markerStart = text.indexOf(image.label)
-	  return markerStart >= 0 && start < markerStart + image.label.length && end > markerStart
-	})
+    draftGenerationRef.current += 1
 	for (const image of replaced) deleteClipboardImage(image.path)
-    setImageAttachments((current) => [...current.filter((image) => !replaced.includes(image)), ...saved])
+    replaceDraftImages([...draftImagesRef.current.filter((image) => !replaced.includes(image)), ...saved])
     setTextState((current) => insertImageMarkers(current, saved.map((image) => image.label), start, end))
-  }, [imageAttachments, text, deleteClipboardImage])
+  }, [text, deleteClipboardImage, replaceDraftImages])
 
   const flushBuffers = useCallback(() => {
     flushTimerRef.current = null
@@ -262,19 +276,12 @@ export function useChat(): UseChatReturn {
     scheduleFlush()
   }, [scheduleFlush])
 
-  const onToolStart = useCallback((e: {
-    id: string
-    toolName: string
-    args: string
-    preview: string
-    blocked?: boolean
-    reason?: string
-  }) => {
+  const onToolStart = useCallback((e: ToolStartPayload) => {
     const sid = sidRef.current
-    if (!sid) return
-    responseTextRef.current.length = 0
+    if (!sid || !e.id) return
+    if (!e.subAgentId) responseTextRef.current.length = 0
     if (interactiveTool(e.toolName)) return
-    markToolBoundary(textBufferRef, hasStreamTextRef, streamBreakPendingRef)
+    if (!e.subAgentId) markToolBoundary(textBufferRef, hasStreamTextRef, streamBreakPendingRef)
     if (compactTool(e.toolName) && !e.blocked) {
       activityBufferRef.current = addActivity(activityBufferRef.current, activityForTool(e.toolName))
       scheduleFlush()
@@ -282,6 +289,7 @@ export function useChat(): UseChatReturn {
     }
     const step: ToolStep = {
       id: e.id,
+      subAgentId: e.subAgentId,
       toolName: e.toolName,
       args: e.args,
       preview: e.preview,
@@ -298,14 +306,13 @@ export function useChat(): UseChatReturn {
 
   const onToolPreview = useCallback((e: ToolPreviewPayload) => {
     const sid = sidRef.current
-    if (!sid) return
+    if (!sid || !e.id) return
     if (interactiveTool(e.toolName)) return
     if (compactTool(e.toolName)) return
-    // Older backends omit the call ID; retain their latest-running fallback.
     setMsgs((prev) => upsert(prev, sid, (m) => {
       const steps = [...(m.steps ?? [])]
       for (let i = steps.length - 1; i >= 0; i--) {
-        if ((e.id ? steps[i].id === e.id : steps[i].toolName === e.toolName) && steps[i].status === 'running') {
+        if (sameCall(steps[i], e) && steps[i].status === 'running') {
           steps[i] = { ...steps[i], preview: e.preview }
           return { ...m, steps }
         }
@@ -314,26 +321,20 @@ export function useChat(): UseChatReturn {
     }))
   }, [])
 
-  const onToolDone = useCallback((e: {
-    id: string
-    toolName: string
-    args: string
-    output: string
-    isError: boolean
-  }) => {
+  const onToolDone = useCallback((e: ToolDonePayload) => {
     const sid = sidRef.current
-    if (!sid) return
+    if (!sid || !e.id) return
     if (interactiveTool(e.toolName)) return
     setMsgs((prev) => upsert(prev, sid, (m) => {
       const steps = [...(m.steps ?? [])]
-      const byId = e.id ? steps.findIndex((s) => s.id === e.id && !terminalStep(s)) : -1
-      const idx = byId !== -1 ? byId : steps.findIndex((s) => s.toolName === e.toolName && !terminalStep(s))
+      const idx = steps.findIndex((s) => sameCall(s, e) && !terminalStep(s))
       if (idx === -1 && compactTool(e.toolName) && !e.isError) return m
       if (idx === -1 && compactTool(e.toolName) && e.isError) {
         return {
           ...m,
           steps: [...steps, {
-            id: e.id || genId(),
+            id: e.id,
+            subAgentId: e.subAgentId,
             toolName: e.toolName,
             args: e.args,
             output: e.output,
@@ -385,7 +386,7 @@ export function useChat(): UseChatReturn {
     }))
   }, [])
 
-  const onSubAgentStart = useCallback((e: { id: string; subType: string; colorIdx: number }) => {
+  const onSubAgentStart = useCallback((e: { id: string; profile: string; colorIdx: number }) => {
     const sid = sidRef.current
     if (!sid) return
     setMsgs((prev) => upsert(prev, sid, (m) => ({
@@ -420,12 +421,6 @@ export function useChat(): UseChatReturn {
     })))
   }, [])
 
-  const onStep = useCallback((e: { action: string; toolName: string; output: string }) => {
-    // 兜底: chat think 等不分发 action 的最终文本,
-    // 主要回显到对应当前 assistant msg 的 text (按 `phase` 流程已基本覆盖, 此处空实现以保留接入点)
-    void e
-  }, [])
-
   const onDone = useCallback((e: DoneEvent) => {
     const notice: Msg | undefined = e.evidence_incomplete
       ? { id: genId(), role: 'system', text: '本次运行的记录不完整，部分操作无法核验。', streaming: false }
@@ -441,10 +436,19 @@ export function useChat(): UseChatReturn {
       ? { id: genId(), role: 'assistant', text: 'Error: ' + e.error, streaming: false }
       : undefined
     if (e.error) setError(e.error)
+    const pending = pendingSubmissionRef.current
+    const rejected = pending && pending.id === e.rejectedSubmission ? pending : null
+    const rejectedTurn = rejected ? optimisticTurnRef.current : null
+    if (rejected) {
+      optimisticTurnRef.current = null
+      settlePendingSubmission(true, true)
+    }
     const finalText = (e.output ?? '').trim()
     const safeText = isSystemOutput(finalText) ? '' : finalText
     setMsgs((prev) => {
-      const next = prev.map((message): Msg => {
+      const visible = rejected ? prev.filter(message => message.id !== rejected.id &&
+        (!rejectedTurn || rejectedTurn.replySettled || message.id !== rejectedTurn.sid)) : prev
+      const next = visible.map((message): Msg => {
         const m = settleCompaction(message, '压缩已结束，未收到完成详情')
         if (m.id !== sid) return m
         const finalSteps = (m.steps ?? []).filter((s) => persistentTool(s.toolName))
@@ -516,6 +520,7 @@ export function useChat(): UseChatReturn {
   }, [])
 
   const onStatus = useCallback((e: StatusEvent) => {
+    runtimeBusyRef.current = e.status !== 'idle'
     if (abortedRef.current) {
       if (e.status === 'idle') {
         if (cancellationRef.current) cancellationRef.current.terminal = true
@@ -528,6 +533,7 @@ export function useChat(): UseChatReturn {
   }, [beginExternalTurn, finishCancellation])
 
   const onInputAccepted = useCallback((e: InputAcceptedEvent) => {
+    runtimeBusyRef.current = true
     if (e.queued || e.source?.kind === 'task_completion' || e.source?.kind === 'gui_queue') {
       beginExternalTurn(e)
       return
@@ -583,22 +589,23 @@ export function useChat(): UseChatReturn {
     onSubAgentEnd,
     onTodos,
     onMetrics,
-    onStep,
     onDone,
     onStatus,
     onSystem,
 	onInputAccepted,
   })
 
-  const send = useCallback((input?: string) => {
+  const send = useCallback((input?: string, sessionID = '') => {
 	const t = (input ?? text).trim()
     if (!t || busy || sendingRef.current) return
-	const sendImages = input === undefined ? imageAttachments : []
+	const sendImages = input === undefined ? draftImagesRef.current : []
 	const draftText = text
-	const draftImages = imageAttachments
+	const draftImages = draftImagesRef.current
 	const draftGeneration = draftGenerationRef.current
+	const userSid = genId()
 	pendingSubmissionRef.current = {
-	  draftText,
+	  id: userSid,
+	  draftText: draftText || t,
 	  draftImages,
 	  draftGeneration,
 	  acceptedImagePaths: new Set<string>(),
@@ -609,11 +616,10 @@ export function useChat(): UseChatReturn {
     abortedRef.current = false
 	setBusy(true)
     setError(null)
-    const userSid = genId()
     userSidRef.current = userSid
     setMsgs((prev) => [...prev, { id: userSid, role: 'user' as const, text: t, streaming: false }])
     setTextState('')
-    setImageAttachments([])
+    replaceDraftImages([])
 	nextImageIDRef.current = 0
     const sid = genId()
     sidRef.current = sid
@@ -623,7 +629,7 @@ export function useChat(): UseChatReturn {
 
     const submission = { sid, pending: true }
     submissionRef.current = submission
-    const startup = safeSendMessage(t, sendImages)
+    const startup = safeSendMessage(t, sendImages, sessionID, userSid)
     startupRef.current = startup
     void startup.then(() => {
       submission.pending = false
@@ -647,7 +653,7 @@ export function useChat(): UseChatReturn {
         for (const image of draftImages) deleteClipboardImage(image.path)
       } else {
         setTextState((current) => current === '' ? (draftText || t) : current)
-        setImageAttachments((current) => current.length === 0 ? draftImages : current)
+        if (draftImagesRef.current.length === 0) replaceDraftImages(draftImages)
       }
       pendingSubmissionRef.current = null
       setMsgs((prev) => [
@@ -662,7 +668,7 @@ export function useChat(): UseChatReturn {
         sendingRef.current = false
       }
     })
-	}, [text, busy, imageAttachments, deleteClipboardImage, settlePendingSubmission])
+	}, [text, busy, replaceDraftImages, deleteClipboardImage, settlePendingSubmission])
 
   const stop = useCallback(() => {
     submissionRef.current = null
@@ -715,16 +721,15 @@ export function useChat(): UseChatReturn {
     setBusy(true)
   }, [flushBuffers, settlePendingSubmission, finishCancellation])
 
-  const toggleStep = useCallback((stepId: string) => {
-    setMsgs((prev) => {
-      let changed = false
-      const next = prev.map((m) => {
-        if (!m.steps?.some((s) => s.id === stepId)) return m
-        changed = true
-        return { ...m, steps: m.steps.map((s) => s.id === stepId ? { ...s, collapsed: !s.collapsed } : s) }
-      })
-      return changed ? next : prev
-    })
+  const toggleStep = useCallback<ToggleToolStep>((messageId, selected) => {
+    setMsgs((prev) => upsert(prev, messageId, (m) => {
+      if (!m.steps) return m
+      const index = m.steps.indexOf(selected)
+      if (index === -1) return m
+      const steps = [...m.steps]
+      steps[index] = { ...steps[index], collapsed: !steps[index].collapsed }
+      return { ...m, steps }
+    }))
   }, [])
 
   const setMessages = useCallback((next: Msg[]) => {
@@ -735,23 +740,25 @@ export function useChat(): UseChatReturn {
 	draftGenerationRef.current += 1
     resetBuffers(textBufferRef, reasoningBufferRef, textDoneRef, reasoningDoneRef, activityBufferRef, hasStreamTextRef, streamBreakPendingRef, flushTimerRef)
     setMsgs(next)
-    setImageAttachments((current) => {
-	  for (const image of current) deleteClipboardImage(image.path)
-      return []
-    })
+    const discarded = draftImagesRef.current
+    replaceDraftImages([])
+    for (const image of discarded) deleteClipboardImage(image.path)
     setTextState('')
     nextImageIDRef.current = 0
     setError(null)
     // Replacing the displayed session must not release an in-flight Abort.
     // Its acknowledgment still needs to settle the cancellation barrier.
     if (!cancellationRef.current) {
+      // Discard the previous session's optimistic send, even when the
+      // runtime rejected it before it could emit a status event.
+      setBusy(runtimeBusyRef.current)
       setStopping(false)
       sendingRef.current = false
       abortedRef.current = false
     }
     sidRef.current = null
     userSidRef.current = null
-	}, [deleteClipboardImage, settlePendingSubmission])
+	}, [deleteClipboardImage, replaceDraftImages, settlePendingSubmission])
 
   const clearMessages = useCallback(() => setMessages([]), [setMessages])
 
@@ -899,12 +906,16 @@ function isSystemOutput(text: string): boolean {
   return t.startsWith('[System]') || t.startsWith('[Agent stopped:')
 }
 
+function sameCall(a: ToolCallRef, b: ToolCallRef): boolean {
+  return a.id === b.id && (a.subAgentId ?? '') === (b.subAgentId ?? '')
+}
+
 function terminalStep(s: ToolStep): boolean {
   return s.status === 'done' || s.status === 'error' || s.status === 'blocked'
 }
 
 // reImagePath matches image_gen output lines like "  => /abs/path/nekocode_img_xxx.jpg" or "  /path/img.png".
-const RE_IMAGE_PATH = /^\s*(?:=>\s+)?(\/[^\s]+\.(?:png|jpg|jpeg|gif|webp))\s*$/i
+const RE_IMAGE_PATH = /^\s*(?:=>\s+)?((?:\/|[a-z]:[\\/]|\\\\).+\.(?:png|jpg|jpeg|gif|webp))\s*$/i
 
 function parseImageOutput(output: string): UIImageRef[] {
   if (!output) return []

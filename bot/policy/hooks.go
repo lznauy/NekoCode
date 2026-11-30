@@ -17,19 +17,18 @@ import (
 
 // HookCounters tracks admitted callbacks and decisions in the current run.
 type HookCounters struct {
-	Evaluations  int64 `json:"evaluations"`
-	Hints        int64 `json:"hints"`
-	Stops        int64 `json:"stops"`
-	BlockTools   int64 `json:"block_tools"`
-	RequireTools int64 `json:"require_tools"`
-	BlockFinals  int64 `json:"block_finals"`
-	Failures     int64 `json:"failures"`
-	Rejections   int64 `json:"rejections"`
+	Evaluations int64 `json:"evaluations"`
+	Hints       int64 `json:"hints"`
+	Stops       int64 `json:"stops"`
+	BlockTools  int64 `json:"block_tools"`
+	BlockFinals int64 `json:"block_finals"`
+	Failures    int64 `json:"failures"`
+	Rejections  int64 `json:"rejections"`
 }
 
 func (c HookCounters) String() string {
-	return fmt.Sprintf("hooks: %d eval, %d hints, %d stops, %d block_tool, %d require_tool, %d block_final, %d rejects, %d failures",
-		c.Evaluations, c.Hints, c.Stops, c.BlockTools, c.RequireTools, c.BlockFinals, c.Rejections, c.Failures)
+	return fmt.Sprintf("hooks: %d eval, %d hints, %d stops, %d block_tool, %d block_final, %d rejects, %d failures",
+		c.Evaluations, c.Hints, c.Stops, c.BlockTools, c.BlockFinals, c.Rejections, c.Failures)
 }
 
 // hookEngine owns hook registration, hook-private state and audit output.
@@ -57,7 +56,7 @@ func newHookEngine() *hookEngine {
 }
 
 func (e *hookEngine) register(h Hook) error {
-	if h.Name == "" || (h.On == nil && h.Run == nil) {
+	if h.Name == "" || h.Run == nil {
 		return errors.New("hook requires a name and handler")
 	}
 	if !contract.KnownPoint(h.Point) {
@@ -65,9 +64,6 @@ func (e *hookEngine) register(h Hook) error {
 	}
 	if h.Timeout < 0 || h.Timeout > time.Minute {
 		return errors.New("hook timeout must be between zero and one minute")
-	}
-	if h.On != nil && h.Run != nil {
-		return errors.New("hook must define exactly one handler")
 	}
 	if h.Point == SessionStart {
 		h.Once = true
@@ -219,9 +215,6 @@ func (e *hookEngine) evaluate(point HookPoint, facts Facts, contexts ...context.
 
 func (e *hookEngine) count(point HookPoint, result *Result) {
 	e.counts.Hints += int64(len(result.Hints))
-	if result.Hint != nil {
-		e.counts.Hints++
-	}
 	d, err := contract.Control(*result)
 	if err != nil {
 		return
@@ -237,9 +230,6 @@ func (e *hookEngine) count(point HookPoint, result *Result) {
 		if point == Stop {
 			e.counts.BlockFinals++
 		}
-	}
-	if result.RequireTool != nil {
-		e.counts.RequireTools++
 	}
 }
 

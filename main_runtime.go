@@ -10,8 +10,8 @@ func (a *App) InteractionMode() controlruntime.InteractionMode {
 	return a.impl.InteractionMode()
 }
 
-func (a *App) SetInteractionMode(id string) (controlruntime.InteractionMode, error) {
-	return a.impl.SetInteractionMode(id)
+func (a *App) SetInteractionModeIfCurrent(sessionID, id string) (controlruntime.InteractionMode, error) {
+	return a.impl.SetInteractionModeIfCurrent(sessionID, id)
 }
 
 func (a *App) BackgroundTasks() ([]controlruntime.BackgroundTask, error) {

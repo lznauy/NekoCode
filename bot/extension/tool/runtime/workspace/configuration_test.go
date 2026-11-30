@@ -1,6 +1,8 @@
 package workspace
 
-import "testing"
+import (
+	"testing"
+)
 
 func TestConfigurationHashReflectsEffectiveScopeAndPrimary(t *testing.T) {
 	root, first, second, extra := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()

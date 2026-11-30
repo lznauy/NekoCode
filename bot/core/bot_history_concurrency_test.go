@@ -46,6 +46,10 @@ func TestHistoryReadsStayWithinSessionDuringSwitch(t *testing.T) {
 				return
 			}
 			name := page.Messages[0].Content
+			if (name == "session-A" && page.SessionID != ids[0]) || (name == "session-B" && page.SessionID != ids[1]) {
+				failures <- fmt.Errorf("history for %s returned session ID %q", name, page.SessionID)
+				return
+			}
 			for _, msg := range page.Messages {
 				if msg.Content != name {
 					failures <- fmt.Errorf("mixed history: %q and %q", name, msg.Content)

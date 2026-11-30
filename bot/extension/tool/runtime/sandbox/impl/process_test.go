@@ -3,11 +3,29 @@ package impl
 import (
 	"context"
 	"io"
+	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 )
+
+func TestTerminateWhenProcessGroupAlreadyExited(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix process-group signalling")
+	}
+	cmd := exec.Command("true")
+	cmd.SysProcAttr = hostProcessAttributes()
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	// Exercise the interval between OS exit and completion of output draining.
+	process := Process{cmd: cmd, done: make(chan struct{})}
+	if err := process.Terminate(0); err != nil {
+		t.Fatalf("terminate an exited group: %v", err)
+	}
+}
 
 func TestStartHostInUsesExplicitDirectory(t *testing.T) {
 	directory := t.TempDir()

@@ -17,6 +17,7 @@ import (
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
 	"nekocode/logger"
+	"nekocode/util/fs"
 )
 
 // sdkLogger adapts the Lark SDK's logger to the project debug channel so SDK
@@ -98,7 +99,7 @@ func (c *feishuClient) create(ctx context.Context, chatID, msgType, content stri
 
 // sendImage uploads a local image file and delivers it as an image message.
 func (c *feishuClient) sendImage(ctx context.Context, chatID, path string) error {
-	f, err := os.Open(path)
+	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return err
 	}
@@ -147,7 +148,7 @@ func feishuFileType(path string) string {
 
 // sendFile uploads a local file and delivers it as a file message.
 func (c *feishuClient) sendFile(ctx context.Context, chatID, path string) error {
-	f, err := os.Open(path)
+	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return err
 	}

@@ -9,6 +9,8 @@ import (
 	"time"
 
 	"nekocode/bot/calllog"
+	"nekocode/bot/contextmgr/internal/compaction"
+	"nekocode/bot/contextmgr/internal/prefix"
 	"nekocode/bot/contextmgr/memory"
 	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/decision"
@@ -21,6 +23,7 @@ import (
 )
 
 type Manager struct {
+	hostMemory  string
 	todoWriteMu sync.Mutex
 	state       *managerState
 
@@ -43,6 +46,10 @@ type Manager struct {
 }
 
 type managerState struct {
+	actor              types.MessageActor
+	mixedRoles         bool
+	roleTodos          RoleTodos
+	roleWorkflow       string
 	taskUpdateSequence uint64
 	mu                 sync.RWMutex
 
@@ -50,11 +57,11 @@ type managerState struct {
 	ctx           contextContent
 	contextWindow int
 	tracker       *token.Tracker
-	prefix        prefixTracker
+	prefix        prefix.Tracker
 	revision      uint64
 	compactCount  int
 	trimCount     int
-	compressor    *replacementCompactor
+	compressor    *compaction.Compactor
 	reasoning     types.ReasoningSettings
 	// vision mirrors the active model's native image input capability so
 	// token estimation charges image tokens only when requests carry them.
@@ -93,6 +100,8 @@ func (p *appendProjection) changed(value string) bool {
 
 func (p *appendProjection) reset() { *p = appendProjection{} }
 
+type Summarizer = compaction.Summarizer
+
 type Config struct {
 	SystemPrompt       string
 	ContextWindow      int
@@ -121,7 +130,7 @@ func (m *Manager) SetToolPruner(pruner decision.ToolPruner) {
 // One closure belongs to one compaction and shares its physical-call budget
 // across batches and empty-response retries.
 func (m *Manager) streamingSummarizer(ctx context.Context, client llm.Client, delta func(string)) Summarizer {
-	remaining := maxSummaryCalls
+	remaining := compaction.MaxSummaryCalls
 	return func(msgs []types.Message, prevSummary string) (string, error) {
 		var summary string
 		var err error
@@ -130,7 +139,7 @@ func (m *Manager) streamingSummarizer(ctx context.Context, client llm.Client, de
 				return "", err
 			}
 			if remaining <= 0 {
-				return "", fmt.Errorf("compaction exceeded %d model calls; history preserved", maxSummaryCalls)
+				return "", fmt.Errorf("compaction exceeded %d model calls; history preserved", compaction.MaxSummaryCalls)
 			}
 			remaining--
 			summary, err = m.summarizeStreamOnce(ctx, client, msgs, prevSummary, delta)
@@ -157,10 +166,10 @@ func (m *Manager) summarizeStreamOnce(ctx context.Context, client llm.Client, ms
 	m.state.mu.RLock()
 	window := 0
 	if m.state.compressor != nil {
-		window = m.state.compressor.modelWindow
+		window = m.state.compressor.ModelWindow
 	}
 	m.state.mu.RUnlock()
-	requestMessages, err := prepareSummaryRequest(msgs, prevSummary, window, client)
+	requestMessages, err := compaction.PrepareRequest(msgs, prevSummary, window, client)
 	if err != nil {
 		return "", err
 	}
@@ -271,31 +280,18 @@ func New(cfg Config) *Manager {
 	if cfg.Memory != nil {
 		ctx.Memory = cfg.Memory.Build()
 	}
-	m := &Manager{state: &managerState{
+	m := &Manager{hostMemory: ctx.Memory, state: &managerState{
 		ctx:           ctx,
 		outputStore:   core.NewOutputStore(""),
 		tracker:       &token.Tracker{},
 		contextWindow: cfg.ContextWindow,
 		reasoning:     cfg.Reasoning,
 	}, runtimePrompt: cfg.RuntimePrompt, toolPruner: cfg.ToolPruner}
-	m.initCompressor(cfg.Summarizer, cfg.AutoCompactPercent)
+	m.state.compressor = compaction.New(cfg.Summarizer, cfg.AutoCompactPercent)
 	if cfg.Summarizer == nil {
-		m.state.compressor.model = cfg.CompactionModel
+		m.state.compressor.Model = cfg.CompactionModel
 	}
 	return m
-}
-
-const defaultAutoCompactPercent = 80
-
-func normalizeAutoCompactPercent(percent int) int {
-	if percent < 1 || percent > 99 {
-		return defaultAutoCompactPercent
-	}
-	return percent
-}
-
-func (m *Manager) initCompressor(summarizer Summarizer, autoCompactPercent int) {
-	m.state.compressor = newReplacementCompactor(summarizer, autoCompactPercent)
 }
 
 // SetOutputStore binds result artifacts to the active session and actor.

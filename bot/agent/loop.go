@@ -15,7 +15,7 @@ import (
 	"nekocode/util/modelbudget"
 )
 
-// maxAgentSteps is the hard ceiling on agent loop iterations. Prevents
+// maxAgentSteps is the default ceiling on agent loop iterations. Prevents
 // infinite loops when the LLM keeps producing tool calls or Stop hooks
 // keep injecting hints without progress.
 const maxAgentSteps = 150
@@ -62,6 +62,7 @@ func (r *loopRunner) runContext(ctx context.Context, input string, images []type
 		r.publishSummary(result, callback)
 		return result
 	}
+	defer a.setSteeringRun("")
 	defer r.logGovernanceSummary()
 	if a.deps.gov != nil {
 		r.applyEntryOutcome(policy.Resolve(a.deps.gov.StartRun(a.getCtx(), input)))
@@ -86,6 +87,7 @@ func (r *loopRunner) runContext(ctx context.Context, input string, images []type
 	result := r.finishRun(callback)
 	// Flush any steering messages that arrived too late to be drained during
 	// the run, so they are still recorded in the context instead of being lost.
+	a.setSteeringRun("")
 	result.Error = errors.Join(result.Error, a.drainSteering(), a.run.evidenceErr)
 	r.settleTurnHistory(beforeRun, result)
 	a.life.StopTiming()
@@ -196,6 +198,7 @@ func (r *loopRunner) startRun(input string, images []types.MessageImage) error {
 	} else {
 		a.deps.ctxMgr.AddUser(input, images)
 	}
+	a.setSteeringRun(a.run.identity.RunID)
 	return nil
 }
 
@@ -217,7 +220,7 @@ func (r *loopRunner) logGovernanceSummary() {
 
 func (r *loopRunner) stepLimitReached() bool {
 	a := r.agent
-	if a.run.step < maxAgentSteps {
+	if a.run.step < a.maxSteps {
 		return false
 	}
 	r.stepLimitHit = true

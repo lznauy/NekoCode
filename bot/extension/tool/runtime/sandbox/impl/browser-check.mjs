@@ -95,7 +95,7 @@ try {
     }
   })
   browser.stdio[3].on('error', () => {}) // A closed browser also closes its debugging pipe.
-  async function call(method, params = {}, sessionId) {
+  async function call(method, params = {}, sessionId, timeoutMs = 5000) {
     const id = ++seq
     let removeExitListener
     let timer
@@ -106,7 +106,7 @@ try {
         removeExitListener = () => browser.off('exit', onExit)
         if (browser.exitCode !== null || browser.signalCode !== null) return onExit()
         pending.set(id, resolve)
-        timer = setTimeout(() => reject(Error(method + ' timed out')), 5000)
+        timer = setTimeout(() => reject(Error(method + ' timed out')), timeoutMs)
         browser.stdio[3].write(JSON.stringify({ id, method, params, sessionId }) + '\0', err => err && reject(err))
       })
       if (message.error) throw Error(message.error.message)
@@ -117,7 +117,8 @@ try {
       pending.delete(id)
     }
   }
-  const { targetId } = await call('Target.createTarget', { url: 'about:blank' })
+  // The first response includes Chrome's cold start and renderer launch.
+  const { targetId } = await call('Target.createTarget', { url: 'about:blank' }, undefined, 15000)
   const { sessionId } = await call('Target.attachToTarget', { targetId, flatten: true })
   if (screenshot) await call('Emulation.setDeviceMetricsOverride', viewport, sessionId)
   if (!screenshot) await call('Network.enable', {}, sessionId)

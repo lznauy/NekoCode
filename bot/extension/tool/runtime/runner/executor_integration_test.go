@@ -39,7 +39,7 @@ func TestGrepArtifactSurvivesContextBudgetAndSessionReload(t *testing.T) {
 		t.Fatal(err)
 	}
 	sessions := session.New(cwd)
-	dir, err := session.ToolOutputDir(sessions.CurrentID())
+	dir, err := session.RoleOutputDir(sessions.CurrentID(), types.RoleIdentity{ID: "builtin/default", Revision: "test"})
 	if err != nil {
 		t.Fatal(err)
 	}

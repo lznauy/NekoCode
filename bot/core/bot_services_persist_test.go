@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 
 	"nekocode/bot/config"
@@ -52,6 +53,123 @@ func TestSwitchModelPersistsConfig(t *testing.T) {
 	}
 	if loaded.Active != "deepseek/alt" {
 		t.Fatalf("persisted active = %q, want %q", loaded.Active, "deepseek/alt")
+	}
+}
+
+func TestUnchangedEditorSavePreservesRuntimeAndPersistsDefaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	b, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	base := b.Configuration()
+	extensions, agent := b.ext, b.ag
+	draft := base.Clone()
+	draft.MCPServers = map[string]config.MCPServerConfig{}
+	if err := b.ApplyConfigurationChanges(base, draft); err != nil {
+		t.Fatal(err)
+	}
+	if b.ext != extensions || b.ag != agent {
+		t.Fatal("unchanged settings rebuilt live services")
+	}
+	if _, err := os.Stat(config.Path()); err != nil {
+		t.Fatal(err)
+	}
+	draft.MCPServers["docs"] = config.MCPServerConfig{Command: "docs"}
+	if err := b.ApplyConfigurationChanges(base, draft); err != nil {
+		t.Fatal(err)
+	}
+	if b.ext == extensions || b.Configuration().MCPServers["docs"].Command != "docs" {
+		t.Fatal("MCP change did not update runtime services")
+	}
+}
+
+func TestApplyConfigurationInstallsMergedMCPServers(t *testing.T) {
+	t.Chdir(t.TempDir())
+	a := newPersistTestBot(t)
+	b, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	left, right := a.Configuration(), b.Configuration()
+	// Disabled servers exercise the settings and runtime reload without launching processes.
+	left.MCPServers = map[string]config.MCPServerConfig{"docs": {Command: "docs"}}
+	right.MCPServers = map[string]config.MCPServerConfig{"notes": {Command: "notes"}}
+	if err := a.ApplyConfiguration(left); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ApplyConfiguration(right); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := b.Configuration().MCPServers; len(got) != 2 || !reflect.DeepEqual(got, saved.MCPServers) {
+		t.Fatalf("running bot has %v, disk has %v", got, saved.MCPServers)
+	}
+	left.MCPServers["docs"] = config.MCPServerConfig{Command: "new-docs"}
+	if err := a.ApplyConfiguration(left); err != nil {
+		t.Fatal(err)
+	}
+	stale := b.Configuration()
+	delete(stale.MCPServers, "docs")
+	if err := b.ApplyConfiguration(stale); err == nil {
+		t.Fatal("stale deletion succeeded")
+	}
+	if got := b.Configuration().MCPServers; !reflect.DeepEqual(got, saved.MCPServers) {
+		t.Fatalf("failed save partially installed new settings: %v", got)
+	}
+}
+
+func TestUserMCPMenuToggleOnlyInstallsSelectedChange(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	settings := b.Configuration()
+	settings.MCPServers = map[string]config.MCPServerConfig{
+		"a": {Command: filepath.Join(t.TempDir(), "missing-server")},
+		"b": {Command: "original"},
+	}
+	if err := b.ApplyConfiguration(settings); err != nil {
+		t.Fatal(err)
+	}
+	edited := settings.Clone()
+	edited.MCPServers["b"] = config.MCPServerConfig{Command: "edited"}
+	if err := config.SaveChanges(settings, edited); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.setMCPEnabled(t.Context(), "a", true, ""); err != nil {
+		t.Fatal(err)
+	}
+	live := b.Configuration().MCPServers
+	if !live["a"].Enabled || live["b"].Command != "original" {
+		t.Fatalf("unexpected live settings after toggling a: %+v", live)
+	}
+	disk, err := config.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !disk.MCPServers["a"].Enabled || disk.MCPServers["b"].Command != "edited" {
+		t.Fatalf("unexpected saved settings: %+v", disk.MCPServers)
+	}
+	b.RefreshExtensions()
+	if got := b.Configuration().MCPServers["b"].Command; got != "edited" {
+		t.Fatalf("explicit refresh kept command %q for service b", got)
+	}
+	writeWorkspaceFile(t, config.MCPPath(), "{")
+	b.RefreshExtensions()
+	if b.Configuration().MCPServers["b"].Command != "edited" || len(b.project.Diagnostics) == 0 {
+		t.Fatal("invalid user MCP file should preserve the last valid definitions and report a diagnostic")
+	}
+	if err := os.Remove(config.MCPPath()); err != nil {
+		t.Fatal(err)
+	}
+	b.RefreshExtensions()
+	if len(b.Configuration().MCPServers) != 0 {
+		t.Fatal("refresh retained removed user definitions")
 	}
 }
 
@@ -137,5 +255,80 @@ func TestPersistedModelChangesLeaveRuntimeUnchangedOnSaveFailure(t *testing.T) {
 				t.Error("failed save changed persisted model settings")
 			}
 		})
+	}
+}
+
+func TestMCPRepeatedToggleChecksDiskAndOldMenuChecksDefinition(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	const name = "service  name"
+	settings := b.Configuration()
+	settings.MCPServers = map[string]config.MCPServerConfig{name: {Command: "stub"}}
+	if err := b.ApplyConfiguration(settings); err != nil {
+		t.Fatal(err)
+	}
+	menu, ok := b.CommandMenu(t.Context(), "/mcp")
+	if !ok || len(menu.Items) != 1 {
+		t.Fatal(menu)
+	}
+	oldAction := menu.Items[0].Value
+	remote := settings.Clone()
+	server := remote.MCPServers[name]
+	server.Enabled = true
+	remote.MCPServers[name] = server
+	if err := config.SaveChanges(settings, remote); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := b.ExecuteLocalCommand(t.Context(), "/mcp disable "+name)
+	if !strings.Contains(out, "reload") {
+		t.Fatalf("repeated toggle ignored a concurrent edit: %q", out)
+	}
+	// Only the environment and source change; both commands have the same display line.
+	writeWorkspaceFile(t, b.project.MCPPath(), `{"mcpServers":{"service  name":{"command":"stub","enabled":false,"env":{"MODE":"new"}}}}`)
+	b.RefreshExtensions()
+	out, _ = b.ExecuteLocalCommand(t.Context(), oldAction)
+	if !strings.Contains(out, "菜单已过期") || b.project.Servers[name].Enabled {
+		t.Fatalf("old action submitted: %q", out)
+	}
+	menu, _ = b.CommandMenu(t.Context(), "/mcp")
+	currentAction := menu.Items[0].Value
+	writeWorkspaceFile(t, b.project.MCPPath(), `{"mcpServers":{"service  name":{"command":"stub","enabled":false,"env":{"MODE":"replaced"}}}}`)
+	b.RefreshExtensions()
+	out, _ = b.ExecuteLocalCommand(t.Context(), currentAction)
+	if !strings.Contains(out, "菜单已过期") || b.project.Servers[name].Enabled {
+		t.Fatalf("old environment accepted: %q", out)
+	}
+	menu, _ = b.CommandMenu(t.Context(), "/mcp")
+	out, _ = b.ExecuteLocalCommand(t.Context(), menu.Items[0].Value)
+	if !b.project.Servers[name].Enabled || !strings.Contains(out, "已启用") {
+		t.Fatalf("fresh action failed: %q", out)
+	}
+}
+
+func TestGUIAuthorizationPinsUserConfigurationAndOwner(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	cfg := b.Configuration()
+	cfg.MCPServers = map[string]config.MCPServerConfig{"docs": {URL: "https://127.0.0.1:1/mcp", Enabled: true, OAuthClientID: "first"}}
+	if err := b.ApplyConfiguration(cfg); err != nil {
+		t.Fatal(err)
+	}
+	revision := b.Configuration().UserMCPRevisions()["docs"]
+	if revision == "" || b.Extensions().ConfiguredMCP[0].Revision != revision {
+		t.Fatal("settings and live MCP view disagree")
+	}
+	writeWorkspaceFile(t, config.MCPPath(), `{"mcpServers":{"docs":{"url":"https://127.0.0.1:1/mcp","oauth_client_id":"second"}}}`)
+	b.RefreshExtensions()
+	if err := b.MCPAuthorizationAction("docs", "logout", revision); err == nil || !strings.Contains(err.Error(), "已过期") {
+		t.Fatalf("old GUI action accepted: %v", err)
+	}
+	newRevision := b.Configuration().UserMCPRevisions()["docs"]
+	if err := b.MCPAuthorizationAction("docs", "logout", newRevision); err != nil {
+		t.Fatal(err)
+	}
+	writeWorkspaceFile(t, b.project.MCPPath(), `{"mcpServers":{"docs":{"url":"https://127.0.0.1:1/mcp","oauth_client_id":"second"}}}`)
+	b.RefreshExtensions()
+	if err := b.MCPAuthorizationAction("docs", "logout", newRevision); err == nil {
+		t.Fatal("GUI action operated on a project override")
 	}
 }

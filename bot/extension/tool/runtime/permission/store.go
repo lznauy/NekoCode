@@ -1,23 +1,26 @@
 package permission
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"nekocode/bot/extension/tool/runtime/authority"
 	"nekocode/bot/extension/tool/runtime/netpolicy"
+	"nekocode/util/fs"
+	"nekocode/util/jsonutil"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/util/fs"
 )
 
-const permissionStoreVersion = 1
-
-// Older binaries must not interpret a scoped grant as broad net.outbound.
-const scopedNetworkCapability = "net.outbound.domains"
+const permissionStoreVersion = 3
 
 // storeMu serializes read-modify-write cycles on the shared permissions file.
 // Every Executor owns a separate Store instance bound to the same project
@@ -28,19 +31,44 @@ var storeMu sync.Mutex
 // Store persists capability grants and remembered rules for one project. The
 // project's permissions live in the trusted user authority directory.
 type Store struct {
-	root string
+	root    string
+	rootErr error
+	parent  *Store // isolated checkout inherits only the parent project's denials
 }
 
 // NewStore creates a store bound to a project root.
 func NewStore(root string) *Store {
-	return &Store{root: filepath.Clean(root)}
+	if root == "" {
+		return &Store{rootErr: errors.New("permission store requires a project directory")}
+	}
+	project, err := authority.CanonicalPath(root)
+	return &Store{root: project, rootErr: err}
+}
+
+// ForWorkspace binds approvals to the checkout shown in the prompt. Parent
+// capability denials continue to apply, independently of checkout approvals.
+func (s *Store) ForWorkspace(workspace string) *Store {
+	if s == nil || workspace == "" {
+		return s
+	}
+	local := NewStore(workspace)
+	if s.rootErr == nil && s.root == local.root {
+		return s
+	}
+	parent := s
+	if s.parent != nil {
+		parent = s.parent
+	}
+	if parent.rootErr == nil && parent.root == local.root {
+		return parent
+	}
+	local.parent = parent
+	return local
 }
 
 // Path returns the trusted store path, or an empty string if it cannot be resolved.
-func (s *Store) Path() string { return s.projectPath() }
-
-func (s *Store) projectPath() string {
-	path, _ := authority.StorePath(s.root)
+func (s *Store) Path() string {
+	path, _ := s.trustedPath()
 	return path
 }
 
@@ -50,57 +78,151 @@ type permissionFile struct {
 }
 
 type permissionProject struct {
-	Grants     []Grant         `json:"grants"`
-	Rules      []Rule          `json:"rules,omitempty"`
-	Workspaces []WorkspaceRoot `json:"workspaces,omitempty"`
+	NextRoleLaunches []string        `json:"next_role_mcp_launches,omitempty"`
+	RoleLaunches     []string        `json:"role_mcp_launches,omitempty"`
+	Grants           []Grant         `json:"capability_grants,omitempty"`
+	Rules            []Rule          `json:"rules,omitempty"`
+	Workspaces       []WorkspaceRoot `json:"workspaces,omitempty"`
 }
 
-// Grant records a user-authorized capability opening for a tool. The JSON is
-// intentionally minimal: effect + tool + capabilities + the workspace it was
-// granted for (for traceability) + the human-readable reason.
+func (p *permissionProject) UnmarshalJSON(data []byte) error {
+	type project permissionProject
+	if bytes.Equal(data, []byte("null")) {
+		return errors.New("permission project must be an object")
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	return d.Decode((*project)(p))
+}
+
+// RoleLaunches are host process startup approvals, independent of the
+// model's tool rules. Approving one role leaves other runs' rules unchanged.
+func (s *Store) AllowsRoleLaunch(digest string) (bool, error) {
+	file, err := s.load()
+	if err != nil {
+		return false, err
+	}
+	return slices.Contains(file.Projects[s.root].RoleLaunches, digest), nil
+}
+
+func (s *Store) RememberRoleLaunch(digest string) error {
+	return s.mutate(func(f *permissionFile) bool {
+		p := f.Projects[s.root]
+		if slices.Contains(p.RoleLaunches, digest) {
+			return false
+		}
+		p.RoleLaunches = append(p.RoleLaunches, digest)
+		f.Projects[s.root] = p
+		return true
+	})
+}
+
+// ApproveNextRoleLaunch allows an unattended client to claim a single startup.
+func (s *Store) ApproveNextRoleLaunch(digest string) error {
+	return s.mutate(func(f *permissionFile) bool {
+		p := f.Projects[s.root]
+		if slices.Contains(p.NextRoleLaunches, digest) {
+			return false
+		}
+		p.NextRoleLaunches = append(p.NextRoleLaunches, digest)
+		f.Projects[s.root] = p
+		return true
+	})
+}
+
+func (s *Store) TakeNextRoleLaunch(digest string) (bool, error) {
+	claimed := false
+	err := s.mutate(func(f *permissionFile) bool {
+		p := f.Projects[s.root]
+		i := slices.Index(p.NextRoleLaunches, digest)
+		if i < 0 {
+			return false
+		}
+		p.NextRoleLaunches = slices.Delete(p.NextRoleLaunches, i, i+1)
+		f.Projects[s.root] = p
+		claimed = true
+		return true
+	})
+	return claimed && err == nil, err
+}
+
+// Grant records a user-authorized capability opening for a tool. The store
+// binds each grant to a project and records the approved network and file scopes.
 type Grant struct {
 	Effect          string   `json:"effect"`
 	Tool            string   `json:"tool"`
 	Capabilities    []string `json:"capabilities"`
 	WritePaths      []string `json:"writePaths,omitempty"`
 	OutboundDomains []string `json:"outbound_domains"`
-	Workspace       string   `json:"workspace,omitempty"`
+	Workspace       string   `json:"workspace"`
 	Reason          string   `json:"reason,omitempty"`
+}
+
+// A missing domain field cannot inherit the unrestricted meaning of JSON null.
+func (g *Grant) UnmarshalJSON(data []byte) error {
+	type plain Grant
+	var in struct {
+		plain
+		Domains json.RawMessage `json:"outbound_domains"`
+	}
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(&in); err != nil {
+		return err
+	}
+	if in.Domains == nil {
+		return errors.New("capability grant requires explicit outbound_domains")
+	}
+	if err := json.Unmarshal(in.Domains, &in.plain.OutboundDomains); err != nil {
+		return err
+	}
+	*g = Grant(in.plain)
+	return nil
+}
+
+func (g Grant) validate(root string) error {
+	if g.Workspace != root || strings.TrimSpace(g.Tool) == "" || g.Tool != strings.TrimSpace(g.Tool) || (g.Effect != "allow" && g.Effect != "deny") || len(g.Capabilities) == 0 {
+		return errors.New("invalid tool, effect, capabilities or workspace")
+	}
+	if err := validateRuleTool(g.Tool); err != nil {
+		return err
+	}
+	for _, capability := range g.Capabilities {
+		switch capability {
+		case core.CapNetOutbound, core.CapProcessHost, core.CapFsWritePath:
+		default:
+			return fmt.Errorf("unknown capability %q", capability)
+		}
+	}
+	if len(g.WritePaths) > 0 && !slices.Contains(g.Capabilities, core.CapFsWritePath) {
+		return errors.New("writePaths requires fs.write.path")
+	}
+	for _, path := range g.WritePaths {
+		if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+			return fmt.Errorf("invalid grant write path %q", path)
+		}
+	}
+	if g.OutboundDomains != nil && !slices.Contains(g.Capabilities, core.CapNetOutbound) {
+		return errors.New("outbound_domains requires net.outbound")
+	}
+	domains, err := netpolicy.Normalize(g.OutboundDomains)
+	if err != nil {
+		return err
+	}
+	if !slices.Equal(domains, g.OutboundDomains) {
+		return errors.New("grant outbound_domains must contain canonical domain names in sorted order")
+	}
+	return nil
 }
 
 type WorkspaceRoot struct {
 	FileOnly *bool  `json:"file_only,omitempty"`
 	Path     string `json:"path"`
-	Access   string `json:"access"`
-}
-
-func (root WorkspaceRoot) needsFileEncoding() bool {
-	return root.FileOnly != nil && *root.FileOnly && (root.Access == "read-only" || root.Access == "read-write")
-}
-
-// Older binaries ignore file_only but reject unknown access values. Keep
-// the scope in access so it survives their read-modify-write cycles.
-func (root WorkspaceRoot) MarshalJSON() ([]byte, error) {
-	if root.needsFileEncoding() {
-		root.Access = "file-" + root.Access
-		root.FileOnly = nil
-	}
-	type wireRoot WorkspaceRoot
-	return json.Marshal(wireRoot(root))
-}
-
-func (root WorkspaceRoot) decoded() WorkspaceRoot {
-	switch root.Access {
-	case "file-read-only", "file-read-write":
-		fileOnly := true
-		root.FileOnly = &fileOnly
-		root.Access = root.Access[len("file-"):]
-	}
-	return root
+	Access   string `json:"mode"`
 }
 
 // CapabilityDecision distinguishes unavailable policy from an unmatched request.
-// Deny always wins across every alias in one immutable file snapshot.
+// Deny takes precedence over allow in the same file snapshot.
 type CapabilityDecision struct {
 	Allow bool
 	Deny  bool
@@ -108,96 +230,70 @@ type CapabilityDecision struct {
 	Err   error
 }
 
-func (s *Store) Decide(tools []string, req core.PermissionRequest) CapabilityDecision {
-	file, err := s.load()
+func (s *Store) Decide(tool string, req core.PermissionRequest) CapabilityDecision {
+	grants, err := s.capabilityGrants()
 	if err != nil {
 		return CapabilityDecision{Err: err}
 	}
-	for _, tool := range tools {
-		if g, denied := s.findInFile(file, tool, req, "deny", grantDeniesRequest); denied {
+	var decision CapabilityDecision
+	for _, g := range grants {
+		if g.Tool != tool {
+			continue
+		}
+		if g.Effect == "deny" && grantDeniesRequest(g, req) {
 			return CapabilityDecision{Deny: true, Grant: g}
 		}
-	}
-	for _, tool := range tools {
-		if g, allowed := s.findInFile(file, tool, req, "allow", grantAllowsRequest); allowed {
-			return CapabilityDecision{Allow: true, Grant: g}
+		if g.Effect == "allow" && !decision.Allow && grantAllowsRequest(g, req) {
+			decision = CapabilityDecision{Allow: true, Grant: g}
 		}
 	}
-	return CapabilityDecision{}
+	return decision
 }
 
-// Match is the legacy boolean interface; authorization callers should use Decide.
-func (s *Store) Match(tool string, req core.PermissionRequest) (Grant, bool) {
-	decision := s.Decide([]string{tool}, req)
-	return decision.Grant, decision.Allow
-}
-
-// Denied is the legacy boolean interface; authorization callers should use Decide.
-func (s *Store) Denied(tool string, req core.PermissionRequest) (Grant, bool) {
-	return s.find(normalizeToolName(tool), req, "deny", grantDeniesRequest)
-}
-
-func (s *Store) find(tool string, req core.PermissionRequest, effect string, match func(Grant, core.PermissionRequest) bool) (Grant, bool) {
-	f, err := s.load()
+func (s *Store) capabilityGrants() ([]Grant, error) {
+	file, err := s.load()
 	if err != nil {
-		return Grant{}, false
+		return nil, err
 	}
-	return s.findInFile(f, tool, req, effect, match)
-}
-
-// findInFile keeps deny and allow decisions on the same immutable disk snapshot.
-func (s *Store) findInFile(f permissionFile, tool string, req core.PermissionRequest, effect string, match func(Grant, core.PermissionRequest) bool) (Grant, bool) {
-	project, ok := f.Projects[s.root]
-	if !ok {
-		return Grant{}, false
-	}
-	tool = normalizeToolName(tool)
-	for _, g := range project.Grants {
-		if g.Effect != effect || normalizeToolName(g.Tool) != tool {
-			continue
+	grants := file.Projects[s.root].Grants
+	if s.parent != nil {
+		parent, err := s.parent.load()
+		if err != nil {
+			return nil, err
 		}
-		if g.Workspace != "" && g.Workspace != s.root {
-			continue
-		}
-		if match(g, req) {
-			return g, true
+		for _, g := range parent.Projects[s.parent.root].Grants {
+			if g.Effect == "deny" {
+				grants = append(grants, g)
+			}
 		}
 	}
-	return Grant{}, false
+	return grants, nil
 }
 
 func (s *Store) Allow(tool string, req core.PermissionRequest) error {
-	if req.Scope == "once" {
-		return errors.New("one-time capability approval cannot be persisted")
+	if req.Scope != "project" {
+		return fmt.Errorf("persisting capability approval requires project scope, got %q", req.Scope)
 	}
 	domains, err := netpolicy.FromDetails(req.Details)
 	if err != nil {
 		return err
 	}
-	tool = normalizeToolName(tool)
 	return s.mutate(func(f *permissionFile) bool {
 		p := f.Projects[s.root]
 		g := Grant{
 			Effect:          "allow",
 			Tool:            tool,
 			Capabilities:    append([]string(nil), req.Capabilities...),
-			WritePaths:      WritePathsFromRequest(req),
+			WritePaths:      NormalizeWritePaths(req.WritePaths),
 			OutboundDomains: domains,
 			Workspace:       s.root,
 			Reason:          req.Reason,
-		}
-		if domains != nil {
-			for i, capability := range g.Capabilities {
-				if capability == core.CapNetOutbound {
-					g.Capabilities[i] = scopedNetworkCapability
-				}
-			}
 		}
 		for _, existing := range p.Grants {
 			if existing.Effect == g.Effect && existing.Tool == g.Tool &&
 				existing.Workspace == g.Workspace &&
 				slices.Equal(existing.Capabilities, g.Capabilities) &&
-				slices.Equal(normalizeWritePaths(existing.WritePaths), g.WritePaths) &&
+				slices.Equal(NormalizeWritePaths(existing.WritePaths), g.WritePaths) &&
 				(existing.OutboundDomains == nil) == (g.OutboundDomains == nil) && slices.Equal(existing.OutboundDomains, g.OutboundDomains) {
 				return false
 			}
@@ -208,21 +304,8 @@ func (s *Store) Allow(tool string, req core.PermissionRequest) error {
 	})
 }
 
-// Older approvals persisted the parent directory of a requested file. A
-// legacy temp-root record cannot identify which temp file was requested.
-func (root WorkspaceRoot) legacyTempRoot() bool {
-	if root.FileOnly != nil {
-		return false
-	}
-	return fs.IsTempRoot(root.Path)
-}
-
 func (root WorkspaceRoot) restorable() bool {
-	if !filepath.IsAbs(root.Path) || filepath.Clean(root.Path) != root.Path ||
-		(root.Access != "read-only" && root.Access != "read-write") || root.legacyTempRoot() {
-		return false
-	}
-	fileOnly := root.FileOnly != nil && *root.FileOnly
+	fileOnly := *root.FileOnly
 	requiredPath := root.Path
 	if fileOnly {
 		// The approved file can be recreated, but its directory must still
@@ -248,17 +331,15 @@ func (s *Store) RememberWorkspaceRoot(root WorkspaceRoot) error {
 	return s.mutate(func(f *permissionFile) bool {
 		p := f.Projects[s.root]
 		for i, existing := range p.Workspaces {
-			existing = existing.decoded()
-			existingFileOnly := existing.FileOnly != nil && *existing.FileOnly
-			if existing.Path != root.Path || existingFileOnly != *root.FileOnly {
+			if existing.Path != root.Path || *existing.FileOnly != *root.FileOnly {
 				continue
 			}
-			if existing.legacyTempRoot() || root.Access == "read-write" || existing.Access != "read-write" {
-				p.Workspaces[i] = root
-				f.Projects[s.root] = p
-				return true
+			if root.Access == existing.Access || (root.Access == "read-only" && existing.Access == "read-write") {
+				return false
 			}
-			return false
+			p.Workspaces[i] = root
+			f.Projects[s.root] = p
+			return true
 		}
 		p.Workspaces = append(p.Workspaces, root)
 		f.Projects[s.root] = p
@@ -266,28 +347,31 @@ func (s *Store) RememberWorkspaceRoot(root WorkspaceRoot) error {
 	})
 }
 
-func (s *Store) WorkspaceRoots() []WorkspaceRoot {
+func (s *Store) WorkspaceRoots() ([]WorkspaceRoot, error) {
 	f, err := s.load()
 	if err != nil {
-		return nil
+		return nil, err
 	}
-	p, ok := f.Projects[s.root]
-	if !ok {
-		return nil
+	return f.Projects[s.root].workspaceRoots(), nil
+}
+
+// HasWorkspaceRoot checks the exact stored target before retrying a task checkpoint.
+func (s *Store) HasWorkspaceRoot(path, access string, fileOnly bool) (bool, error) {
+	f, err := s.load()
+	if err != nil {
+		return false, err
 	}
-	if slices.ContainsFunc(p.Workspaces, WorkspaceRoot.needsFileEncoding) {
-		// Upgrade development-format grants before activating them. Reload
-		// under the store lock so a concurrent approval is preserved.
-		if err := s.mutate(func(latest *permissionFile) bool {
-			p = latest.Projects[s.root]
-			return slices.ContainsFunc(p.Workspaces, WorkspaceRoot.needsFileEncoding)
-		}); err != nil {
-			return nil
+	for _, root := range f.Projects[s.root].Workspaces {
+		if root.Path == path && *root.FileOnly == fileOnly && (root.Access == access || (access == "read-only" && root.Access == "read-write")) {
+			return root.restorable(), nil
 		}
 	}
+	return false, nil
+}
+
+func (p permissionProject) workspaceRoots() []WorkspaceRoot {
 	var roots []WorkspaceRoot
 	for _, root := range p.Workspaces {
-		root = root.decoded()
 		if root.restorable() {
 			roots = append(roots, root)
 		}
@@ -304,7 +388,7 @@ func (s *Store) mutate(update func(*permissionFile) (changed bool)) error {
 	storeMu.Lock()
 	defer storeMu.Unlock()
 
-	path, err := authority.StorePath(s.root)
+	path, err := s.trustedPath()
 	if err != nil {
 		return err
 	}
@@ -313,31 +397,36 @@ func (s *Store) mutate(update func(*permissionFile) (changed bool)) error {
 		return err
 	}
 	defer unlock()
-	f, err := loadPermissionFile(path)
+	f, err := loadPermissionFile(path, s.root)
 	if err != nil {
 		return err
 	}
-	if f.Version == 0 {
-		f.Version = permissionStoreVersion
-	}
-	if f.Projects == nil {
-		f.Projects = map[string]permissionProject{}
-	}
+
 	if !update(&f) {
 		return nil
+	}
+	if err := f.validate(s.root); err != nil {
+		return err
 	}
 	return savePermissionFile(path, f)
 }
 
+func (s *Store) trustedPath() (string, error) {
+	if s.rootErr != nil {
+		return "", s.rootErr
+	}
+	return authority.StorePath(s.root)
+}
+
 func (s *Store) load() (permissionFile, error) {
-	path, err := authority.StorePath(s.root)
+	path, err := s.trustedPath()
 	if err != nil {
 		return permissionFile{}, err
 	}
-	return loadPermissionFile(path)
+	return loadPermissionFile(path, s.root)
 }
 
-func loadPermissionFile(path string) (permissionFile, error) {
+func loadPermissionFile(path, root string) (permissionFile, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return permissionFile{Version: permissionStoreVersion, Projects: map[string]permissionProject{}}, nil
@@ -345,14 +434,59 @@ func loadPermissionFile(path string) (permissionFile, error) {
 	if err != nil {
 		return permissionFile{}, err
 	}
-	var f permissionFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return permissionFile{}, err
+	var header struct {
+		Version int `json:"version"`
 	}
-	if f.Projects == nil {
-		f.Projects = map[string]permissionProject{}
+	if err := json.Unmarshal(data, &header); err != nil {
+		return permissionFile{}, fmt.Errorf("read permissions %s: %w", path, err)
+	}
+	if header.Version != permissionStoreVersion {
+		return permissionFile{}, fmt.Errorf("unsupported permission store version %d in %s (expected %d); move the old file aside and approve the required permissions again", header.Version, path, permissionStoreVersion)
+	}
+	var f permissionFile
+	if err := jsonutil.Decode(data, &f, strings.ToUpper); err != nil {
+		return permissionFile{}, fmt.Errorf("invalid permissions %s: %w", path, err)
+	}
+	if err := f.validate(root); err != nil {
+		return permissionFile{}, fmt.Errorf("invalid permissions %s: %w", path, err)
 	}
 	return f, nil
+}
+
+func (f permissionFile) validate(root string) error {
+	if f.Projects == nil {
+		return errors.New("permission store requires projects")
+	}
+	for name, project := range f.Projects {
+		if !filepath.IsAbs(name) || name != root {
+			return fmt.Errorf("unexpected project scope %q; expected %q; move the incompatible permission file aside and approve the required permissions again", name, root)
+		}
+		for _, digest := range slices.Concat(project.RoleLaunches, project.NextRoleLaunches) {
+			raw, err := hex.DecodeString(digest)
+			if err != nil || len(raw) != sha256.Size || strings.ToLower(digest) != digest {
+				return fmt.Errorf("invalid role_mcp_launches fingerprint %q", digest)
+			}
+		}
+		for i, g := range project.Grants {
+			if err := g.validate(root); err != nil {
+				return fmt.Errorf("invalid capability_grants[%d]: %w", i, err)
+			}
+		}
+		for i, rule := range project.Rules {
+			if err := validateStoredRule(rule); err != nil {
+				return fmt.Errorf("invalid rules[%d]: %w", i, err)
+			}
+			if rule.Workspace != root {
+				return fmt.Errorf("rules[%d] belongs to another workspace", i)
+			}
+		}
+		for i, w := range project.Workspaces {
+			if !filepath.IsAbs(w.Path) || filepath.Clean(w.Path) != w.Path || w.FileOnly == nil || (w.Access != "read-write" && w.Access != "read-only") {
+				return fmt.Errorf("invalid workspaces[%d] path, mode or file_only", i)
+			}
+		}
+	}
+	return nil
 }
 
 func savePermissionFile(path string, f permissionFile) error {
@@ -365,24 +499,5 @@ func savePermissionFile(path string, f permissionFile) error {
 	}
 	data = append(data, '\n')
 
-	// Write to a temp file then rename so a concurrent reader (or a crash)
-	// never observes a truncated/partial permissions file.
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".permissions-*.tmp")
-	if err != nil {
-		return err
-	}
-	tmpName := tmp.Name()
-	defer func() { _ = os.Remove(tmpName) }()
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tmpName, path)
+	return fs.WritePrivateAtomic(path, data)
 }

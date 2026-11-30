@@ -3,6 +3,7 @@ package skill
 import (
 	"fmt"
 	"html"
+	"slices"
 	"strings"
 )
 
@@ -84,6 +85,13 @@ func FormatForContext(sk *Skill) string {
 	}
 	sb.WriteString("</skill_content>")
 	return sb.String()
+}
+
+// SameWorkflow compares the fields delivered by FormatForContext. Discovery
+// descriptions can change without changing the workflow already in a session.
+func (sk *Skill) SameWorkflow(other *Skill) bool {
+	return sk != nil && other != nil && sk.Name == other.Name && sk.Dir == other.Dir &&
+		sk.Content == other.Content && slices.Equal(sk.Files, other.Files)
 }
 
 func compactSkillMetadata(value string) string {

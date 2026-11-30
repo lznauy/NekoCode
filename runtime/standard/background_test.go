@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -16,8 +17,6 @@ import (
 
 	"nekocode/bot/config"
 	"nekocode/bot/core"
-	"nekocode/bot/extension/tool/runtime/taskbridge"
-	"nekocode/bot/session"
 	"nekocode/bot/worktree"
 	"nekocode/mode"
 	controlruntime "nekocode/runtime"
@@ -125,7 +124,7 @@ func testSuperAgentBackgroundRealBot(t *testing.T, general, dirty bool) {
 				if !strings.Contains(string(req.Messages), "real worker evidence") {
 					t.Error("worker did not execute the real read tool")
 				}
-				delta = map[string]any{"tool_calls": []any{toolCall("nekocode_submit_result", map[string]any{"summary": "VERIFIED_" + marker, "evidence": []string{"read evidence.txt"}, "files": []string{}, "verification": "Read actual fixture", "unfinished": []string{}, "risks": []string{}})}}
+				delta = map[string]any{"tool_calls": []any{toolCall("nekocode_submit_result", map[string]any{"outcome": "complete", "summary": "VERIFIED_" + marker, "evidence": []string{"read evidence.txt"}, "files": []string{}, "verification": "Read actual fixture", "unfinished": []string{}, "risks": []string{}})}}
 			}
 			finish = "tool_calls"
 		} else {
@@ -255,11 +254,15 @@ func testSuperAgentBackgroundRealBot(t *testing.T, general, dirty bool) {
 		if err != nil || len(items) != 2 {
 			t.Fatalf("worktrees not retained: %+v %v", items, err)
 		}
+		tasks, err := rt.BackgroundTasks(bot.CurrentSessionID())
+		if err != nil {
+			t.Fatal(err)
+		}
 		seen := map[string]bool{}
 		for _, item := range items {
-			page, err := session.ReadSubagentResult(ctx, bot.CurrentSessionID(), taskbridge.ResultQuery{ID: item.TaskID, Limit: 20})
-			if err != nil || page.WorkspaceBase != item.Base || page.SourceHead != item.SourceHead {
-				t.Fatalf("result lost host-supplied workspace baseline: %+v %v", page, err)
+			i := slices.IndexFunc(tasks, func(task controlruntime.BackgroundTask) bool { return task.ID == item.TaskID })
+			if i < 0 || tasks[i].Review == nil || tasks[i].Review.WorkspaceBase != item.Base || tasks[i].Review.SourceHead != item.SourceHead || tasks[i].ResultRef == "" {
+				t.Fatalf("background result missing workspace baseline for %s: %+v", item.TaskID, tasks)
 			}
 			if item.Snapshot != dirty {
 				t.Fatalf("wrong snapshot mode: %+v", item)

@@ -2,13 +2,13 @@ package contextmgr
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"reflect"
 	"strings"
 	"testing"
 
+	"nekocode/bot/contextmgr/internal/compaction"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 	httputil "nekocode/util/http"
@@ -20,70 +20,6 @@ func summaryTestHistory(old string) []types.Message {
 		history = append(history, types.Message{Role: "user", Content: fmt.Sprintf("recent %d", i)}, types.Message{Role: "assistant", Content: "recent reply"})
 	}
 	return history
-}
-
-func TestSummaryBatchesCoverFullSourceAndArchive(t *testing.T) {
-	source := types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "call", Function: types.FunctionCall{Name: "shell", Arguments: strings.Repeat("参数\\\"\n", 6000) + "TAIL"}}}}
-	archive := strings.Repeat("old archive ", 1500) + "ARCHIVE_TAIL"
-	rc := newReplacementCompactor(nil, 80)
-	rc.modelWindow = 16000
-	batches, err := rc.planSummaryBatches([]types.Message{source}, archive)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(batches) < 2 || len(batches) > maxSummaryCalls {
-		t.Fatalf("batches = %d", len(batches))
-	}
-	var reconstructed []string
-	current := ""
-	lastID, part := "", 0
-	for _, batch := range batches {
-		if _, err := prepareSummaryRequest(batch.messages, strings.Repeat("s", rc.summaryOutput()*4), rc.modelWindow, nil); err != nil {
-			t.Fatal("reserved carry does not fit", err)
-		}
-		for _, msg := range batch.messages {
-			var fragment struct {
-				Source string `json:"source_sha256"`
-				Part   int    `json:"part"`
-				Final  bool   `json:"final"`
-				Data   string `json:"data"`
-			}
-			if json.Unmarshal([]byte(msg.Content), &fragment) == nil && fragment.Source != "" {
-				if lastID != fragment.Source {
-					if current != "" {
-						t.Fatal("source changed before final fragment")
-					}
-					lastID, part = fragment.Source, 0
-				}
-				part++
-				if fragment.Part != part {
-					t.Fatal("fragment sequence gap")
-				}
-				current += fragment.Data
-				if fragment.Final {
-					reconstructed = append(reconstructed, current)
-					current = ""
-				}
-			} else {
-				reconstructed = append(reconstructed, formatSummaryMessages([]types.Message{msg}))
-			}
-		}
-	}
-	want := []string{formatSummaryMessages([]types.Message{{Role: "archive", Content: archive}}), formatSummaryMessages([]types.Message{source})}
-	if current != "" || !reflect.DeepEqual(reconstructed, want) {
-		t.Fatal("source fragments did not reconstruct exact ordered records")
-	}
-	calls := 0
-	_, err = rc.summarizeBatches([]types.Message{source}, archive, func(messages []types.Message, prev string) (string, error) {
-		if calls > 0 && prev != fmt.Sprintf("batch %d", calls) {
-			t.Fatalf("previous batch missing: %q", prev)
-		}
-		calls++
-		return fmt.Sprintf("<summary>batch %d</summary>", calls), nil
-	})
-	if err != nil || calls != len(batches) {
-		t.Fatalf("batch execution = %d, %v", calls, err)
-	}
 }
 
 func TestSummaryBatchFailureIsAtomic(t *testing.T) {
@@ -109,7 +45,7 @@ func TestSummaryBatchFailureIsAtomic(t *testing.T) {
 				}
 				return "<summary>intermediate</summary>", nil
 			}})
-			m.state.compressor.modelWindow = 16000
+			m.state.compressor.ModelWindow = 16000
 			for _, msg := range summaryTestHistory(strings.Repeat("source ", 11000)) {
 				m.Add(msg.Role, msg.Content)
 			}
@@ -130,16 +66,6 @@ func TestSummaryBatchFailureIsAtomic(t *testing.T) {
 				t.Fatal("failed batch mutated context")
 			}
 		})
-	}
-}
-
-func TestSummaryBatchLimitPreflightDoesNotCallModel(t *testing.T) {
-	calls := 0
-	rc := newReplacementCompactor(func([]types.Message, string) (string, error) { calls++; return "<summary>ok</summary>", nil }, 80)
-	rc.modelWindow = 16000
-	_, _, _, err := rc.summarize(summaryTestHistory(strings.Repeat("data ", 100000)), "", 64000, nil, nil)
-	if err == nil || calls != 0 || !strings.Contains(err.Error(), "8") {
-		t.Fatalf("preflight = calls %d, error %v", calls, err)
 	}
 }
 
@@ -194,14 +120,14 @@ func TestCompactionBatchesCountPhysicalCallsAndUsageOnce(t *testing.T) {
 				t.Fatalf("started events = %d", started)
 			}
 			if retryEmpty {
-				if applied || err == nil || client.calls != maxSummaryCalls || failed != 1 {
+				if applied || err == nil || client.calls != compaction.MaxSummaryCalls || failed != 1 {
 					t.Fatalf("retry ceiling = applied %v err %v calls %d failed %d", applied, err, client.calls, failed)
 				}
 				if !reflect.DeepEqual(before, m.Snapshot()) {
 					t.Fatal("call ceiling committed partial summary")
 				}
 			} else {
-				if !applied || err != nil || client.calls < 2 || client.calls > maxSummaryCalls || completed != 1 {
+				if !applied || err != nil || client.calls < 2 || client.calls > compaction.MaxSummaryCalls || completed != 1 {
 					t.Fatalf("batch calls = %d, applied %v, error %v", client.calls, applied, err)
 				}
 				joined := ""

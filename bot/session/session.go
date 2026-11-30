@@ -1,13 +1,14 @@
 package session
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"nekocode/protocol"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sync"
 
 	"nekocode/bot/provider/types"
@@ -50,8 +51,7 @@ func replaceRootFile(root *os.Root, name string, data []byte, perm os.FileMode) 
 	if err != nil {
 		return true, err
 	}
-	defer folder.Close()
-	return true, syncDirectoryHandle(folder)
+	return true, fs.SyncAndCloseDirectory(folder)
 }
 
 func writeAndSync(tmp *os.File, data []byte) error {
@@ -74,31 +74,40 @@ func syncDir(path string) error {
 	if err != nil {
 		return err
 	}
-	err = syncDirectoryHandle(dir)
-	if closeErr := dir.Close(); err == nil {
-		err = closeErr
-	}
-	return err
-}
-
-func syncDirectoryHandle(dir *os.File) error {
-	// Windows FlushFileBuffers requires a writable handle and does not
-	// support syncing an opened directory. File contents are synced before
-	// publishing them by rename.
-	if runtime.GOOS == "windows" {
-		return nil
-	}
-	return dir.Sync()
+	return fs.SyncAndCloseDirectory(dir)
 }
 
 // Manager owns only the current session identity and persistence lifecycle.
 // Cross-module state capture and restore belongs to the bot assembly layer.
 type Manager struct {
 	mu        sync.Mutex
-	persistMu sync.Mutex
+	persistMu persistenceLock
 	cwd       string
 	sess      *Snapshot
 }
+
+// A fork may wait behind a save or backup which itself is waiting on a
+// different process. Allow the fork to leave that queue on cancellation.
+type persistenceLock struct {
+	once sync.Once
+	held chan struct{}
+}
+
+func (l *persistenceLock) lockContext(ctx context.Context) error {
+	l.once.Do(func() { l.held = make(chan struct{}, 1) })
+	select {
+	case l.held <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			l.Unlock()
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+func (l *persistenceLock) Lock()   { _ = l.lockContext(context.Background()) }
+func (l *persistenceLock) Unlock() { <-l.held }
 
 // DefaultExportPath is the default context-export destination under ~/.nekocode/exports.
 // Applications can override it before exporting. An unavailable home leaves
@@ -232,10 +241,42 @@ func (s *Snapshot) discardDraft() error {
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if err := os.RemoveAll(d); err != nil {
+	// An unsaved draft has no manifest to discard. Its directory can already
+	// contain recorded commands, background receipts and delegated sessions.
+	if s.revision == "" {
+		return nil
+	}
+	sessions, err := os.OpenRoot(dir())
+	if err != nil {
 		return err
 	}
-	s.revision = nil
+	defer sessions.Close()
+	info, err = sessions.Lstat(s.ID)
+	if err != nil {
+		return err
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("invalid session directory: %s", s.ID)
+	}
+	root, err := sessions.OpenRoot(s.ID)
+	if err != nil {
+		return err
+	}
+	// The manifest stays authoritative if removal stops after the fence.
+	// Once both are gone, the next save can commit the same draft identity.
+	for _, name := range []string{commitHeaderName, "session.json"} {
+		if err := root.Remove(name); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return errors.Join(err, root.Close())
+		}
+	}
+	s.revision = ""
+	// These are disposable once the conversation has been removed. The
+	// recording and worker directories have their own retention lifecycle.
+	for _, name := range []string{messagesPath("", 0), messagesPath("", 1), "list-meta.json", transcriptFileName, "transcript.idx"} {
+		_ = root.Remove(name)
+	}
+	_ = root.Close()
+	_ = sessions.Remove(s.ID) // succeeds only if no other component owns files here
 	return nil
 }
 
@@ -260,11 +301,49 @@ func (m *Manager) Load(id string) (*Snapshot, error) {
 }
 
 // LoadLazy restores active context and history metadata without retaining old
-// transcript bodies. Load remains an explicit full-history compatibility API.
+// transcript bodies. Load reads the full transcript.
 func (m *Manager) LoadLazy(id string) (*Snapshot, error) {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
-	return loadMode(id, true)
+	if err := validateID(id); err != nil {
+		return nil, err
+	}
+	unlock, err := lockSession(id)
+	if err != nil {
+		return nil, &protocol.SessionError{Code: protocol.SessionUnavailable, Cause: err}
+	}
+	defer unlock()
+	root := dir()
+	snapshot, err := loadModeAt(root, id, true)
+	if err == nil {
+		return snapshot, nil
+	}
+	var classified *protocol.SessionError
+	if errors.As(err, &classified) {
+		return nil, err
+	}
+	return nil, &protocol.SessionError{Code: restoreFailureCode(root, id, err), Cause: err}
+}
+
+// Only a missing session directory beneath an accessible store permits replacing a binding.
+func restoreFailureCode(root, id string, err error) protocol.SessionErrorCode {
+	var pathErr *os.PathError
+	if !errors.As(err, &pathErr) {
+		return protocol.SessionCorrupt
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return protocol.SessionUnavailable
+	}
+	_, err = os.Lstat(filepath.Join(root, id))
+	if err == nil {
+		return protocol.SessionCorrupt
+	} // A required file is missing inside the session.
+	if errors.Is(err, os.ErrNotExist) {
+		if info, err := os.Stat(root); err == nil && info.IsDir() {
+			return protocol.SessionNotFound
+		}
+	}
+	return protocol.SessionUnavailable
 }
 
 // Activate replaces the current session with a previously loaded snapshot.

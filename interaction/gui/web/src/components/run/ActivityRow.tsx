@@ -1,18 +1,19 @@
 // ActivityRow: one tool call with a compact call header and an explicit result body.
 import { memo, useCallback, useId, useMemo, useRef } from 'react'
-import type { ToolStep } from '../../types/events'
-import { useScrollContainer } from '../MessageList'
+import type { ToolStep, ToggleToolStep } from '../../types/events'
+import { useScrollContainer } from '../../hooks/useScrollContainer'
 import { isUnifiedDiffContent } from '../../lib/diffFormat'
 import { cn } from '../../lib/classnames'
 import { compactArgs, editSummary, isMCPTool, pathFromArgs, prettyTool, toolDetail } from './helpers'
-import { UnifiedDiff } from './UnifiedDiff'
+import { UnifiedDiff } from '../shared/UnifiedDiff'
 
 interface ActivityRowProps {
+  messageId: string
   step: ToolStep
-  toggleStep: (stepId: string) => void
+  toggleStep: ToggleToolStep
 }
 
-export const ActivityRow = memo(function ActivityRow({ step, toggleStep }: ActivityRowProps) {
+export const ActivityRow = memo(function ActivityRow({ messageId, step, toggleStep }: ActivityRowProps) {
   const rowRef = useRef<HTMLDivElement>(null)
   const scrollRef = useScrollContainer()
   const bodyId = useId()
@@ -28,7 +29,7 @@ export const ActivityRow = memo(function ActivityRow({ step, toggleStep }: Activ
     if (rowEl && scrollEl) {
       offsetBefore = rowEl.getBoundingClientRect().top - scrollEl.getBoundingClientRect().top
     }
-    toggleStep(step.id)
+    toggleStep(messageId, step)
     if (rowEl && scrollEl) {
       requestAnimationFrame(() => {
         requestAnimationFrame(() => {
@@ -40,7 +41,7 @@ export const ActivityRow = memo(function ActivityRow({ step, toggleStep }: Activ
         })
       })
     }
-  }, [canExpand, toggleStep, step.id, scrollRef])
+  }, [canExpand, toggleStep, messageId, step, scrollRef])
 
   // hook 顺序: useMemo 必须无条件调用。
   const argsLabel = useMemo(() => compactArgs(step.args), [step.args])

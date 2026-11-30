@@ -4,16 +4,20 @@ import (
 	"context"
 	"time"
 
+	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/runner"
 	"nekocode/bot/policy"
 )
 
-// ObservePermissions attaches audit-only hooks to the actor-local executor.
+// ObserveExecutor attaches audit-only hooks to the actor-local executor.
 // The parent governance handle observes subagents without granting them any of
 // its ledger evidence, and callback results never become approval decisions.
-func ObservePermissions(executor *runner.Executor, gov *policy.Policy, actor string) {
+func ObserveExecutor(executor *runner.Executor, gov *policy.Policy, actor string) {
 	if gov == nil {
 		return
+	}
+	executor.ExecutionState().OnFileChanged = func(ctx context.Context, tool, path string) {
+		gov.Observe(ctx, policy.FileChanged, policy.Facts{ActorID: actor, Tool: policy.ToolFacts{Name: tool, TargetPath: path, Args: map[string]any{"path": path, "call_id": core.ToolCallIDFromContext(ctx)}}})
 	}
 	executor.SetPermissionObserver(func(ctx context.Context, event runner.PermissionEvent) {
 		point := policy.PermissionRequest

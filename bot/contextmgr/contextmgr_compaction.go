@@ -3,11 +3,13 @@ package contextmgr
 import (
 	"context"
 	"fmt"
-	"nekocode/bot/contextmgr/token"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
+
+	"nekocode/bot/contextmgr/internal/compaction"
+	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/decision"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/provider/types"
@@ -77,10 +79,7 @@ func (m *Manager) restoreDeferredResults() (bool, error) {
 	if count == 0 {
 		return false, nil
 	}
-	window := m.state.contextWindow
-	if window <= 0 {
-		window = defaultBudget
-	}
+	window := token.EffectiveWindow(m.state.contextWindow)
 	// Admit the whole replacement, including savings from shorter results.
 	// Validate everything before changing messages or delivery bookkeeping.
 	if m.estimatedTokens()+delta > window-window/10 {
@@ -127,14 +126,14 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	if compressor == nil {
 		return false, nil
 	}
-	if !force && !compressor.shouldAutoCompact(snap.budget, snap.estimate) {
+	if !force && !compressor.ShouldAutoCompact(snap.budget, snap.estimate) {
 		return false, nil
 	}
 	// Reuse existing complete artifacts before paying for a model summary.
 	// The pressure check above already establishes the cache checkpoint.
 	if !force && m.checkpointWorkingSet() {
 		snap, compressor = m.compactionInput()
-		if compressor == nil || !compressor.shouldAutoCompact(snap.budget, snap.estimate) {
+		if compressor == nil || !compressor.ShouldAutoCompact(snap.budget, snap.estimate) {
 			return true, nil
 		}
 	}
@@ -201,9 +200,9 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 			}
 		}
 	}()
-	summarizer := compressor.summarizer
-	if compressor.model != nil {
-		summarizer = m.streamingSummarizer(ctx, compressor.model, func(delta string) {
+	summarizer := compressor.Summarizer
+	if compressor.Model != nil {
+		summarizer = m.streamingSummarizer(ctx, compressor.Model, func(delta string) {
 			streamed.WriteString(delta)
 			ev.Status, ev.Delta = protocol.CompactionDelta, delta
 			emit()
@@ -212,7 +211,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	if summarizer != nil {
 		// The wrapper marks the event started when the summarizer actually
 		// runs. It is per-compaction state, so it is handed to summarize
-		// instead of written back to compressor.summarizer: storing it there
+		// instead of written back to compressor.Summarizer: storing it there
 		// would wrap the previous wrapper again on the next compaction and
 		// replay its stale Started event.
 		inner := summarizer
@@ -235,7 +234,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	// Optional relevance pruning (e.g. Jev): stale tool results in the
 	// summarized prefix are replaced by placeholders before the summarizer
 	// runs. Fail-open — pruner errors leave history untouched.
-	archive, recent, trimmed, err := compressor.summarize(snap.history, snap.archive, snap.budget, summarizer, func(history []types.Message, keepStart int) []types.Message {
+	archive, recent, trimmed, err := compressor.Summarize(snap.history, snap.archive, snap.budget, summarizer, func(history []types.Message, keepStart int) []types.Message {
 		return m.pruneStaleToolResults(ctx, history, keepStart)
 	})
 	if err != nil {
@@ -248,7 +247,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 		return false, err
 	}
 	if trimmed == 0 {
-		if !force && snap.estimate >= compressor.effectiveBudget(snap.budget) {
+		if !force && snap.estimate >= token.EffectiveWindow(snap.budget) {
 			return false, contextFullError(snap.estimate, snap.budget)
 		}
 		return false, nil
@@ -265,7 +264,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	candidate.Archive, candidate.Messages = archive, recent
 	projected := append(candidate.BuildLayer0(), candidate.BuildData()...)
 	projected = append(projected, recent...)
-	finalBudget, err := estimateRequestBudget(projected, nil, snap.budget, outputTokens, m.state.reasoning, m.state.vision, 0)
+	finalBudget, err := token.EstimateRequestBudget(projected, nil, snap.budget, outputTokens, m.state.reasoning, m.state.vision, 0)
 	if err != nil {
 		return false, err
 	}
@@ -280,7 +279,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	m.restoreRuntimeContextLocked()
 	m.state.revision++
 	m.state.compactCount++
-	m.state.prefix.compacted = true
+	m.state.prefix.MarkCompacted()
 	m.state.trimCount += trimmed
 	m.state.tracker.RecordPrompt(m.totalTokenEstimate())
 
@@ -314,9 +313,7 @@ func (m *Manager) SetAfterCompaction(fn func()) {
 }
 
 func contextFullError(used, budget int) error {
-	if budget <= 0 {
-		budget = defaultBudget
-	}
+	budget = token.EffectiveWindow(budget)
 	return fmt.Errorf("context full: %d tokens used of %d budget (only %d remaining)",
 		used, budget, budget-used)
 }
@@ -436,7 +433,7 @@ func truncateRunes(s string, n int) string {
 	return strings.TrimSpace(string(r[:n]))
 }
 
-func (m *Manager) compactionInput() (compactionSnapshot, *replacementCompactor) {
+func (m *Manager) compactionInput() (compactionSnapshot, *compaction.Compactor) {
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	history := append([]types.Message(nil), m.state.ctx.Messages...)
@@ -447,7 +444,7 @@ func (m *Manager) compactionInput() (compactionSnapshot, *replacementCompactor) 
 	}, cloneCompactor(m.state.compressor)
 }
 
-func cloneCompactor(src *replacementCompactor) *replacementCompactor {
+func cloneCompactor(src *compaction.Compactor) *compaction.Compactor {
 	if src == nil {
 		return nil
 	}

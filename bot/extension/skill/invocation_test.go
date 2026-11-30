@@ -45,7 +45,7 @@ func TestLoadDiagnosticsAndReload(t *testing.T) {
 	}
 	write("context: fork")
 	m := NewWithDirs(nil, nil, 32000, []string{dir})
-	m.Load(nil)
+	m.Load()
 	errors := m.LoadErrors()
 	if !strings.Contains(errors[path], "unsupported context") {
 		t.Fatalf("diagnostic: %v", errors)
@@ -58,7 +58,7 @@ func TestLoadDiagnosticsAndReload(t *testing.T) {
 		t.Fatal("invalid skill registered")
 	}
 	write("context: inline")
-	m.Reload(nil)
+	m.Reload()
 	if len(m.LoadErrors()) != 0 {
 		t.Fatalf("stale diagnostic: %v", m.LoadErrors())
 	}

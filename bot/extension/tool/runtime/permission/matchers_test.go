@@ -4,13 +4,13 @@ import "testing"
 
 func TestEnvSeparatorStillConsumesAssignments(t *testing.T) {
 	for _, command := range []string{`env -- FOO=bar rm target`, `env -i -- FOO=bar rm target`, `env FOO=bar rm target`} {
-		if !BashRuleMatches("rm *", map[string]any{"command": command}, MatchAnySubcommand) {
+		if !ShellRuleMatches("rm *", map[string]any{"command": command}, MatchAnySubcommand) {
 			t.Errorf("deny projection missed wrapped rm: %q", command)
 		}
 	}
 }
 
-func TestBashMatcherRetainsCanonicalAssignmentConstraints(t *testing.T) {
+func TestShellMatcherRetainsCanonicalAssignmentConstraints(t *testing.T) {
 	for _, tc := range []struct {
 		spec, command string
 		want          bool
@@ -24,14 +24,14 @@ func TestBashMatcherRetainsCanonicalAssignmentConstraints(t *testing.T) {
 		{`echo *`, `FOO=bar echo hello`, true},
 		{`env *`, `env rm target`, false},
 	} {
-		if got, _ := (BashMatcher{}).Match(tc.spec, map[string]any{"command": tc.command}); got != tc.want {
+		if got, _ := (ShellMatcher{}).Match(tc.spec, map[string]any{"command": tc.command}); got != tc.want {
 			t.Errorf("Match(%q, %q)=%t want %t", tc.spec, tc.command, got, tc.want)
 		}
 	}
 }
 
-func TestBashMatcher(t *testing.T) {
-	m := BashMatcher{}
+func TestShellMatcher(t *testing.T) {
+	m := ShellMatcher{}
 	cases := []struct {
 		spec string
 		cmd  string
@@ -42,7 +42,6 @@ func TestBashMatcher(t *testing.T) {
 		{"npm run *", "npm install", false},
 		{"npm run", "npm run", true},
 		{"npm run", "npm run build", false},
-		{"npm run:*", "npm run build", true},
 		{"*", "anything here", true},
 		{"ls *", "ls -la", true},
 		{"ls *", "lsof", false},
@@ -65,8 +64,8 @@ func TestBashMatcher(t *testing.T) {
 	}
 }
 
-func TestBashMatcherCompoundMustMatchAll(t *testing.T) {
-	m := BashMatcher{}
+func TestShellMatcherCompoundMustMatchAll(t *testing.T) {
+	m := ShellMatcher{}
 	// "ls *" should NOT match "ls -la && rm -rf /" — rm is not allowed by the rule.
 	got, _ := m.Match("ls *", map[string]any{"command": "ls -la && rm -rf /"})
 	if got {
@@ -79,8 +78,8 @@ func TestBashMatcherCompoundMustMatchAll(t *testing.T) {
 	}
 }
 
-func TestBashMatcherIsShellAware(t *testing.T) {
-	m := BashMatcher{}
+func TestShellMatcherIsShellAware(t *testing.T) {
+	m := ShellMatcher{}
 	got, _ := m.Match("echo *", map[string]any{"command": `echo "a && b"`})
 	if !got {
 		t.Fatal("quoted shell separators must not split the command")
@@ -91,8 +90,8 @@ func TestBashMatcherIsShellAware(t *testing.T) {
 	}
 }
 
-func TestBashMatcherExactCompoundCommand(t *testing.T) {
-	m := BashMatcher{}
+func TestShellMatcherExactCompoundCommand(t *testing.T) {
+	m := ShellMatcher{}
 	cmd := `echo "喵~ 你好！" && date && uname -a`
 	got, _ := m.Match(cmd, map[string]any{"command": cmd})
 	if !got {
@@ -106,23 +105,23 @@ func TestBashMatcherExactCompoundCommand(t *testing.T) {
 
 func TestBashDenyMatchesAnySubcommand(t *testing.T) {
 	info := map[string]any{"command": "ls -la && sudo rm -rf /tmp/x"}
-	if !BashRuleMatches("sudo *", info, MatchAnySubcommand) {
+	if !ShellRuleMatches("sudo *", info, MatchAnySubcommand) {
 		t.Fatal("deny-style matching should catch sudo in any subcommand")
 	}
-	if BashRuleMatches("ls *", info, MatchAllSubcommands) {
+	if ShellRuleMatches("ls *", info, MatchAllSubcommands) {
 		t.Fatal("allow-style matching still requires every subcommand to match")
 	}
 }
 
 func TestBashDenyMatchesCommandSubstitution(t *testing.T) {
 	info := map[string]any{"command": "echo $(sudo rm -rf /tmp/x)"}
-	if !BashRuleMatches("sudo *", info, MatchAnySubcommand) {
+	if !ShellRuleMatches("sudo *", info, MatchAnySubcommand) {
 		t.Fatal("deny-style matching should catch sudo inside command substitution")
 	}
 }
 
-func TestBashMatcherStripsWrappers(t *testing.T) {
-	m := BashMatcher{}
+func TestShellMatcherStripsWrappers(t *testing.T) {
+	m := ShellMatcher{}
 	for _, command := range []string{
 		"timeout 30 npm run test",
 		"nice -n 5 npm run test",
@@ -233,8 +232,8 @@ func TestBuiltinRulesNonEmpty(t *testing.T) {
 
 func TestDefaultMatchers(t *testing.T) {
 	m := DefaultMatchers()
-	if m["bash"] == nil {
-		t.Fatal("bash matcher missing")
+	if m["shell"] == nil {
+		t.Fatal("shell matcher missing")
 	}
 	if m["edit"] == nil {
 		t.Fatal("edit matcher missing")
@@ -259,7 +258,7 @@ func mergeMaps(a, b map[string]any) map[string]any {
 }
 
 func TestBashMatchForEffect(t *testing.T) {
-	m := BashMatcher{}
+	m := ShellMatcher{}
 	info := map[string]any{"command": "ls -la && sudo rm -rf /tmp/x"}
 	// deny/ask → any subcommand matching fires
 	for _, effect := range []Effect{EffectDeny, EffectAsk} {

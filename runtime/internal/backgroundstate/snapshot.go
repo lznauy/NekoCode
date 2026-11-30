@@ -1,0 +1,112 @@
+package backgroundstate
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"nekocode/runtime/internal/core"
+	"nekocode/util/fs"
+)
+
+const HistoryLimit = 256
+const DemandTextLimit = 64 << 10
+const maxSnapshotBytes = 32 << 20
+const currentVersion = 2
+
+type Snapshot struct {
+	RetiredByTask map[string]Usage `json:"retired_by_task,omitempty"`
+	RetiredUsage  Usage            `json:"retired_usage"`
+	Version       int              `json:"version"`
+	Tasks         []Task           `json:"tasks"`
+	Demands       []Demand         `json:"demands,omitempty"`
+}
+
+func Load(path, sessionID string, recovery Recovery) (Snapshot, error) {
+	if path == "" {
+		return Snapshot{}, nil
+	}
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return Snapshot{}, nil
+	}
+	if err != nil {
+		return Snapshot{}, err
+	}
+	defer file.Close()
+	return Decode(file, sessionID, recovery)
+}
+
+func Decode(file *os.File, sessionID string, recovery Recovery) (Snapshot, error) {
+	var state Snapshot
+	info, err := file.Stat()
+	if err != nil {
+		return Snapshot{}, err
+	}
+	if info.Size() > maxSnapshotBytes {
+		return Snapshot{}, fmt.Errorf("background state exceeds size limit")
+	}
+	if err := json.NewDecoder(file).Decode(&state); err != nil {
+		return Snapshot{}, fmt.Errorf("read background state: %w", err)
+	}
+	if err := state.validate(sessionID); err != nil {
+		return Snapshot{}, err
+	}
+	if err := recovery.reconcile(&state, sessionID); err != nil {
+		return Snapshot{}, err
+	}
+	return state, nil
+}
+
+func (state *Snapshot) validate(sessionID string) error {
+	if state.Version != currentVersion {
+		return fmt.Errorf("unsupported background state version %d; expected %d", state.Version, currentVersion)
+	}
+	if len(state.Tasks) > HistoryLimit || len(state.Demands) > HistoryLimit {
+		return fmt.Errorf("unsupported background state")
+	}
+	seenTasks := make(map[string]bool, len(state.Tasks))
+	for _, task := range state.Tasks {
+		if task.ID == "" || task.SessionID != sessionID || seenTasks[task.ID] {
+			return fmt.Errorf("invalid background task ownership")
+		}
+		if task.ResultVersion != 1 {
+			return fmt.Errorf("unsupported result version %d for background task %q; expected 1", task.ResultVersion, task.ID)
+		}
+		if task.UpdateSequence < uint64(len(task.PendingUpdates)) {
+			return fmt.Errorf("background task %q is missing update sequence", task.ID)
+		}
+		if task.Review != nil && task.Review.Outcome == "" {
+			return fmt.Errorf("background task %q is missing review outcome", task.ID)
+		}
+		seenTasks[task.ID] = true
+	}
+	seenDemands := make(map[core.RunID]bool, len(state.Demands))
+	for _, demand := range state.Demands {
+		if !demand.valid(sessionID) || seenDemands[demand.ID] {
+			return fmt.Errorf("invalid background demand receipt")
+		}
+		seenDemands[demand.ID] = true
+	}
+	return nil
+}
+
+func (state Snapshot) Save(path string) error {
+	if path == "" {
+		return nil
+	}
+	state.Version = currentVersion
+	data, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	if len(data) > maxSnapshotBytes {
+		return fmt.Errorf("background state exceeds size limit")
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		return err
+	}
+	return fs.WritePrivateAtomic(path, data)
+}

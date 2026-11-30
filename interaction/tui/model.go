@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"nekocode/interaction"
 	"nekocode/mode"
+	"nekocode/protocol"
 	"strings"
 	"time"
 
@@ -28,7 +29,7 @@ type RuntimeClient interface {
 	PermissionMode() string
 	ContextSnapshot() controlruntime.ContextSnapshot
 	WorkspaceChanges() controlruntime.WorkspaceChanges
-	SessionMessages() []controlruntime.DisplayMessage
+	SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error)
 	Close() error
 }
 
@@ -37,6 +38,14 @@ type sessionDeleter interface {
 }
 
 type Model struct {
+	checkedAgent    *commandPanel
+	manageTaskDraft *components.InputDraft
+	panel           *commandPanel
+	// Retain the destination until the command finishes, even if its panel closes.
+	commandRun                controlruntime.RunID
+	runPanel                  *commandPanel
+	commandNotice, noticeCopy string
+
 	queue          messageQueue
 	sessionMenu    string
 	sessionName    *sessionNameEditor
@@ -69,6 +78,11 @@ type Model struct {
 	runtimeEvents         <-chan controlruntime.Event
 	metrics               controlruntime.MetricsSnapshot
 	commandMenuBack       []string
+	browsePage            string
+	pendingMenuRefresh    string
+	menuRefreshScheduled  bool
+	commandMenuSession    *string
+	displayedSession      string
 	pendingInputHistory   []string
 	clipboardGeneration   uint64
 	sessionLoadGeneration uint64
@@ -90,13 +104,10 @@ type Model struct {
 	sessionHistoryPaging  bool
 	sessionHistoryDirty   bool
 	refreshTelemetry      *controlruntime.MetricsSnapshot
-	sessionPendingChat    *pendingSessionChat
 	tasks                 *taskOverlay
 	taskStates            map[string]string // current parent run only
 	taskSummarySyncedAt   time.Time
 }
-
-var displayVersion = version.Version
 
 func NewModel(rt RuntimeClient) (*Model, error) {
 	sp := spinner.New()
@@ -113,10 +124,10 @@ func NewModel(rt RuntimeClient) (*Model, error) {
 	}
 	m := &Model{
 		Runtime:       rt,
-		Header:        components.NewHeader(80, displayVersion),
+		Header:        components.NewHeader(80, version.Version),
 		Messages:      components.NewMessages(80, 14, &sty),
 		Input:         components.NewInput(80),
-		Splash:        components.NewSplash(80, 24, displayVersion),
+		Splash:        components.NewSplash(80, 24),
 		Spinner:       sp,
 		Suggestions:   components.NewSuggestions(&sty),
 		ConfirmBar:    components.NewConfirmBar(&sty),
@@ -126,6 +137,9 @@ func NewModel(rt RuntimeClient) (*Model, error) {
 		Height:        24,
 		state:         stateReady,
 		runtimeEvents: events,
+	}
+	if source, ok := rt.(sessionSelectionReader); ok {
+		m.displayedSession = source.CurrentSessionID()
 	}
 	m.Input.SetTaskObserver(canObserveTasks(rt))
 	m.Input.SetHistory(loadInputHistory())
@@ -273,42 +287,17 @@ func todoItemsText(items []controlruntime.TodoItem) string {
 	if len(items) == 0 {
 		return ""
 	}
-	done := countCompleted(items)
+	done := protocol.CountCompleted(items)
 	if done == len(items) {
 		return fmt.Sprintf("✓ All %d tasks complete", done)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Tasks %d/%d", done, len(items))
 	for _, it := range items {
-		fmt.Fprintf(&b, "\n%s %s", todoStatusIcon(it.Status), it.Content)
+		fmt.Fprintf(&b, "\n%s %s", it.StatusIcon(), it.Content)
 		if it.Reason != "" {
 			fmt.Fprintf(&b, "（%s）", it.Reason)
 		}
 	}
 	return b.String()
-}
-
-func countCompleted(items []controlruntime.TodoItem) int {
-	n := 0
-	for _, it := range items {
-		if it.Status == "completed" {
-			n++
-		}
-	}
-	return n
-}
-
-func todoStatusIcon(status string) string {
-	switch status {
-	case "in_progress":
-		return "▸"
-	case "completed":
-		return "✓"
-	case "blocked":
-		return "!"
-	case "cancelled":
-		return "–"
-	default:
-		return "·"
-	}
 }

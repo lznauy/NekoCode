@@ -1,5 +1,5 @@
 // Package skill provides a file-based skill system: skills are discovered
-// from SKILL.md files (built-in, plugin, and user directories), exposed to
+// from SKILL.md files (built-in, project, and user directories), exposed to
 // the model through a "skill" tool, and injected into the conversation
 // context on demand.
 //
@@ -68,27 +68,28 @@ func NewWithDirs(ctx *ctxmgr.Manager, toolRegistry *tools.Registry, contextWindo
 	return m
 }
 
-// Load discovers built-in, local, and plugin skills.
-func (m *Manager) Load(pluginDirs []string) {
-	m.reload(pluginDirs, nil)
+// Load discovers built-in and local skills.
+func (m *Manager) Load() {
+	m.reload(nil)
 }
 
 // Reload repeats discovery while preserving loaded skill state.
-func (m *Manager) Reload(pluginDirs []string) {
-	m.reload(pluginDirs, m.LoadedSet())
+func (m *Manager) Reload() {
+	m.reload(m.LoadedSet())
 }
 
-func (m *Manager) reload(pluginDirs []string, loaded map[string]bool) {
+func (m *Manager) reload(loaded map[string]bool) {
+	previous := m.reg
 	m.reg = newRegistry()
-	dirs := append(append([]string(nil), m.dirs...), pluginDirs...)
-	m.reg.Load(dirs)
+	m.reg.Load(m.dirs)
 	for _, sk := range bundledSkills() {
 		if !m.reg.Has(sk.Name) {
 			m.reg.Register(sk)
 		}
 	}
 	for name := range loaded {
-		if m.reg.Has(name) {
+		old, _ := previous.Get(name)
+		if current, ok := m.reg.Get(name); ok && current.SameWorkflow(old) {
 			m.reg.MarkLoaded(name)
 		}
 	}

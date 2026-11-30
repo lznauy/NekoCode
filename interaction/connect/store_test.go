@@ -24,15 +24,15 @@ func TestFileStorePreservesOtherSections(t *testing.T) {
 		AppID string `json:"app_id,omitempty"`
 	}
 
-	if err := store.Save("telegram", telegramCfg{ActiveProfile: "main"}); err != nil {
+	if err := store.SaveVersioned("telegram", telegramCfg{ActiveProfile: "main"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save("feishu", feishuCfg{AppID: "cli_a"}); err != nil {
+	if err := store.SaveVersioned("feishu", feishuCfg{AppID: "cli_a"}, nil); err != nil {
 		t.Fatal(err)
 	}
 
 	var tg telegramCfg
-	if err := store.Load("telegram", &tg); err != nil {
+	if _, err := store.LoadVersioned("telegram", &tg); err != nil {
 		t.Fatal(err)
 	}
 	if tg.ActiveProfile != "main" {
@@ -40,17 +40,18 @@ func TestFileStorePreservesOtherSections(t *testing.T) {
 	}
 
 	// And the reverse: saving telegram must keep the feishu section.
-	if err := store.Save("telegram", telegramCfg{ActiveProfile: "alt"}); err != nil {
+	if err := store.SaveVersioned("telegram", telegramCfg{ActiveProfile: "alt"}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var fs feishuCfg
-	if err := store.Load("feishu", &fs); err != nil {
+	if _, err := store.LoadVersioned("feishu", &fs); err != nil {
 		t.Fatal(err)
 	}
 	if fs.AppID != "cli_a" {
 		t.Fatalf("feishu section clobbered by telegram save: %+v", fs)
 	}
-	if tg.ActiveProfile = ""; store.Load("telegram", &tg) != nil || tg.ActiveProfile != "alt" {
+	tg.ActiveProfile = ""
+	if _, err := store.LoadVersioned("telegram", &tg); err != nil || tg.ActiveProfile != "alt" {
 		t.Fatalf("telegram section = %+v, want alt", tg)
 	}
 }
@@ -60,25 +61,25 @@ func TestFileStoreLoadMissing(t *testing.T) {
 	var out struct {
 		X string `json:"x"`
 	}
-	if err := store.Load("nope", &out); err != nil {
+	if _, err := store.LoadVersioned("nope", &out); err != nil {
 		t.Fatalf("missing file should load as zero, got %v", err)
 	}
 
 	// Unknown section in an existing file also loads as zero.
-	if err := store.Save("other", map[string]string{"a": "b"}); err != nil {
+	if err := store.SaveVersioned("other", map[string]string{"a": "b"}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Load("nope", &out); err != nil {
+	if _, err := store.LoadVersioned("nope", &out); err != nil {
 		t.Fatalf("missing section should load as zero, got %v", err)
 	}
 }
 
 func TestFileStoreRawRoundTrip(t *testing.T) {
 	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
-	if err := store.Save("a", map[string]int{"n": 1}); err != nil {
+	if err := store.SaveVersioned("a", map[string]int{"n": 1}, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save("b", map[string]int{"n": 2}); err != nil {
+	if err := store.SaveVersioned("b", map[string]int{"n": 2}, nil); err != nil {
 		t.Fatal(err)
 	}
 	var raw map[string]json.RawMessage
@@ -106,7 +107,7 @@ func TestFileStoreConcurrentInstancesPreserveSections(t *testing.T) {
 			defer wg.Done()
 			<-start
 			store := &FileStore{path: path}
-			failures <- store.Save(fmt.Sprintf("connector-%d", i), i)
+			failures <- store.SaveVersioned(fmt.Sprintf("connector-%d", i), map[string]int{"n": i}, nil)
 		}()
 	}
 	close(start)
@@ -118,12 +119,12 @@ func TestFileStoreConcurrentInstancesPreserveSections(t *testing.T) {
 		}
 	}
 	for i := range count {
-		var got int
-		if err := (&FileStore{path: path}).Load(fmt.Sprintf("connector-%d", i), &got); err != nil {
+		var got map[string]int
+		if _, err := (&FileStore{path: path}).LoadVersioned(fmt.Sprintf("connector-%d", i), &got); err != nil {
 			t.Fatal(err)
 		}
-		if got != i {
-			t.Fatalf("section %d = %d", i, got)
+		if got["n"] != i {
+			t.Fatalf("section %d = %v", i, got)
 		}
 	}
 	data, err := os.ReadFile(path)
@@ -144,7 +145,7 @@ func TestFileStorePersistsSectionsAcrossProcesses(t *testing.T) {
 	if section := os.Getenv("NEKOCODE_TEST_CONNECT_SECTION"); section != "" {
 		store := &FileStore{path: os.Getenv("NEKOCODE_TEST_CONNECT_PATH")}
 		for i := range entries {
-			if err := store.Save(fmt.Sprintf("%s-%d", section, i), true); err != nil {
+			if err := store.SaveVersioned(fmt.Sprintf("%s-%d", section, i), map[string]bool{"enabled": true}, nil); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -168,7 +169,7 @@ func TestFileStorePersistsSectionsAcrossProcesses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var saved map[string]bool
+	var saved map[string]json.RawMessage
 	if err := json.Unmarshal(sections, &saved); err != nil {
 		t.Fatal(err)
 	}
@@ -178,13 +179,13 @@ func TestFileStorePersistsSectionsAcrossProcesses(t *testing.T) {
 }
 
 func TestFileStoreRejectsInvalidExistingJSON(t *testing.T) {
-	for _, original := range []string{"broken json", "{", "[]", "true"} {
+	for _, original := range []string{"broken json", "{", "[]", "true", "null"} {
 		t.Run(original, func(t *testing.T) {
 			store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
 			if err := os.WriteFile(store.path, []byte(original), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := store.Save("telegram", true); err == nil {
+			if err := store.SaveVersioned("telegram", map[string]bool{"enabled": true}, nil); err == nil {
 				t.Fatal("invalid config was overwritten")
 			}
 			got, err := os.ReadFile(store.path)
@@ -198,16 +199,27 @@ func TestFileStoreRejectsInvalidExistingJSON(t *testing.T) {
 	}
 }
 
-func TestFileStoreSaveNullAndPrivatePermissions(t *testing.T) {
+func TestFileStoreRejectsUnversionedSection(t *testing.T) {
 	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
-	if err := os.WriteFile(store.path, []byte("null"), 0644); err != nil {
+	if err := os.WriteFile(store.path, []byte(`{"telegram":{"profiles":[]}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.Save("telegram", true); err != nil {
+	var cfg struct{ Profiles []string }
+	if _, err := store.LoadVersioned("telegram", &cfg); err == nil {
+		t.Fatal("accepted unversioned configuration")
+	}
+}
+
+func TestFileStoreWritesPrivatePermissions(t *testing.T) {
+	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
+	if err := os.WriteFile(store.path, []byte("{}"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	var got bool
-	if err := store.Load("telegram", &got); err != nil || !got {
+	if err := store.SaveVersioned("telegram", map[string]bool{"enabled": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	var got map[string]bool
+	if _, err := store.LoadVersioned("telegram", &got); err != nil || !got["enabled"] {
 		t.Fatalf("load = %v, %v", got, err)
 	}
 	info, err := os.Stat(store.path)
@@ -228,7 +240,7 @@ func TestFileStoreSaveNullAndPrivatePermissions(t *testing.T) {
 
 func TestFileStoreReadFailurePreservesTarget(t *testing.T) {
 	store := &FileStore{path: t.TempDir()}
-	if err := store.Save("telegram", true); err == nil {
+	if err := store.SaveVersioned("telegram", map[string]bool{"enabled": true}, nil); err == nil {
 		t.Fatal("save to directory succeeded")
 	}
 	info, err := os.Stat(store.path)
@@ -239,7 +251,7 @@ func TestFileStoreReadFailurePreservesTarget(t *testing.T) {
 
 func TestFileStoreReadersSeeCompleteJSON(t *testing.T) {
 	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
-	if err := store.Save("telegram", 0); err != nil {
+	if err := store.SaveVersioned("telegram", map[string]int{"n": 0}, nil); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan struct{})
@@ -252,15 +264,15 @@ func TestFileStoreReadersSeeCompleteJSON(t *testing.T) {
 				return
 			default:
 			}
-			var got int
-			if err := store.Load("telegram", &got); err != nil {
+			var got map[string]int
+			if _, err := store.LoadVersioned("telegram", &got); err != nil {
 				result <- err
 				return
 			}
 		}
 	}()
 	for i := range 32 {
-		if err := store.Save("telegram", i); err != nil {
+		if err := store.SaveVersioned("telegram", map[string]int{"n": i}, nil); err != nil {
 			close(done)
 			<-result
 			t.Fatal(err)
@@ -274,14 +286,14 @@ func TestFileStoreReadersSeeCompleteJSON(t *testing.T) {
 
 func TestVersionedConfigComparesOnlyItsSectionUnderLock(t *testing.T) {
 	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
-	// Handwritten config from before versions existed. Saving another section reformats the file.
-	if err := os.WriteFile(store.path, []byte(`{"legacy": { "app_id" : "x&y" }}`), 0600); err != nil {
+	// Saving another section reformats the file.
+	if err := os.WriteFile(store.path, []byte(`{"profile": { "_revision":"test", "app_id" : "x&y" }}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	var config map[string]string
-	version, err := store.LoadVersioned("legacy", &config)
+	version, err := store.LoadVersioned("profile", &config)
 	if err != nil || config["app_id"] != "x&y" {
-		t.Fatalf("load legacy: %v, %v", config, err)
+		t.Fatalf("load profile: %v, %v", config, err)
 	}
 	if err := store.SaveVersioned("other", map[string]string{"app_id": "other"}, nil); err != nil {
 		t.Fatal(err)
@@ -289,22 +301,32 @@ func TestVersionedConfigComparesOnlyItsSectionUnderLock(t *testing.T) {
 	var wg sync.WaitGroup
 	results := make(chan error, 2)
 	for _, id := range []string{"first", "second"} {
-		wg.Go(func() { results <- store.SaveVersioned("legacy", map[string]string{"app_id": id}, version) })
+		wg.Go(func() { results <- store.SaveVersioned("profile", map[string]string{"app_id": id}, version) })
 	}
 	wg.Wait()
 	first, second := <-results, <-results
 	if !(first == nil && errors.Is(second, ErrConfigChanged) || second == nil && errors.Is(first, ErrConfigChanged)) {
 		t.Fatalf("expected one commit and one conflict: %v, %v", first, second)
 	}
-	version, err = store.LoadVersioned("legacy", &config)
+	version, err = store.LoadVersioned("profile", &config)
 	if err != nil {
 		t.Fatal(err)
 	}
-	config["app_id"] = "manually replaced"
-	if err := store.Save("legacy", config); err != nil {
+	file, err := store.readSections()
+	if err != nil {
 		t.Fatal(err)
 	}
-	if err := store.SaveVersioned("legacy", config, version); !errors.Is(err, ErrConfigChanged) {
+	var edited map[string]string
+	if err := json.Unmarshal(file["profile"], &edited); err != nil {
+		t.Fatal(err)
+	}
+	edited["app_id"] = "manually replaced"
+	file["profile"], _ = json.Marshal(edited)
+	data, _ := json.Marshal(file)
+	if err := os.WriteFile(store.path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SaveVersioned("profile", config, version); !errors.Is(err, ErrConfigChanged) {
 		t.Fatalf("manual edit with the same revision was overwritten: %v", err)
 	}
 }

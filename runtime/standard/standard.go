@@ -18,10 +18,19 @@ import (
 
 // New constructs the standard application runtime.
 func New() (*controlruntime.Runtime, error) {
-	standardBot, err := core.New()
+	return NewWithRole("")
+}
+
+func NewWithRole(path string) (*controlruntime.Runtime, error) {
+	bot, err := core.NewWithRole(path)
 	if err != nil {
 		return nil, fmt.Errorf("standard runtime: %w", err)
 	}
+	return WithBot(bot)
+}
+
+// WithBot takes ownership of an initialized bot and wires the standard services.
+func WithBot(standardBot *core.Bot) (*controlruntime.Runtime, error) {
 	rt := FromBot(standardBot)
 	// The deliver_file tool bridges model → IM chats through the runtime's
 	// connector manager; the bot itself stays connector-agnostic.
@@ -65,6 +74,6 @@ func FromBot(standardBot *core.Bot) *controlruntime.Runtime {
 	adapter.wireTaskLister(rt)
 	// Background MCP authorization outcomes surface as system messages in
 	// every transport, not only where the user happened to run /mcp-login.
-	standardBot.SetMCPAuthNotifier(rt.Notify)
+	standardBot.SetMCPAuthNotifier(func(server, text string) { rt.NotifyFrom(controlruntime.SourceRef{Kind: "mcp", ID: server}, text) })
 	return rt
 }

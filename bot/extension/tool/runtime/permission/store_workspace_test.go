@@ -1,8 +1,8 @@
 package permission
 
 import (
-	"encoding/json"
 	"fmt"
+	"nekocode/bot/extension/tool/runtime/core"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,7 +24,7 @@ func TestWorkspaceRootsDoNotFollowReplacedDirectory(t *testing.T) {
 	if err := store.RememberWorkspaceRoot(WorkspaceRoot{Path: approved, Access: "read-write"}); err != nil {
 		t.Fatal(err)
 	}
-	if roots := NewStore(store.root).WorkspaceRoots(); len(roots) != 1 {
+	if roots, err := NewStore(store.root).WorkspaceRoots(); err != nil || len(roots) != 1 {
 		t.Fatalf("valid grant lost: %v", roots)
 	}
 	if err := os.Rename(approved, approved+"-old"); err != nil {
@@ -33,12 +33,12 @@ func TestWorkspaceRootsDoNotFollowReplacedDirectory(t *testing.T) {
 	if err := os.Symlink(other, approved); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	if roots := NewStore(store.root).WorkspaceRoots(); len(roots) != 0 {
+	if roots, err := NewStore(store.root).WorkspaceRoots(); err != nil || len(roots) != 0 {
 		t.Fatalf("replaced directory must require approval again: %v", roots)
 	}
 }
 
-func TestLegacyDirectoryGrantsAndTempRootReapproval(t *testing.T) {
+func TestWorkspaceDirectoryRequiresExplicitScope(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("TMPDIR", dir)
 	nested := filepath.Join(dir, "build")
@@ -46,27 +46,17 @@ func TestLegacyDirectoryGrantsAndTempRootReapproval(t *testing.T) {
 		t.Fatal(err)
 	}
 	store := NewStore(t.TempDir())
-	// The old format persisted filepath.Dir(requestedFile).
-	if err := store.mutate(func(f *permissionFile) bool {
-		p := f.Projects[store.root]
-		for _, file := range []string{filepath.Join(dir, "result.log"), filepath.Join(nested, "result.log")} {
-			p.Workspaces = append(p.Workspaces, WorkspaceRoot{Path: filepath.Dir(file), Access: "read-write"})
-		}
-		f.Projects[store.root] = p
-		return true
-	}); err != nil {
+	p := permissionFile{Version: permissionStoreVersion, Projects: map[string]permissionProject{
+		store.root: {Workspaces: []WorkspaceRoot{{Path: nested, Access: "read-write"}}},
+	}}
+	if err := savePermissionFile(store.Path(), p); err != nil {
 		t.Fatal(err)
 	}
-	roots := store.WorkspaceRoots()
-	if len(roots) != 1 || roots[0].Path != nested || (roots[0].FileOnly != nil && *roots[0].FileOnly) {
-		t.Fatalf("legacy directory restoration: %+v", roots)
+	if roots, err := store.WorkspaceRoots(); err == nil || len(roots) != 0 {
+		t.Fatalf("restored invalid workspace %+v %v", roots, err)
 	}
-	if err := store.RememberWorkspaceRoot(WorkspaceRoot{Path: dir, Access: "read-only"}); err != nil {
-		t.Fatal(err)
-	}
-	roots = NewStore(store.root).WorkspaceRoots()
-	if len(roots) != 2 || roots[0].Path != dir || roots[0].Access != "read-only" || roots[0].FileOnly == nil || *roots[0].FileOnly {
-		t.Fatalf("explicit replacement: %+v", roots)
+	if err := store.RememberWorkspaceRoot(WorkspaceRoot{Path: dir, Access: "read-only"}); err == nil {
+		t.Fatal("overwrote an invalid store")
 	}
 }
 
@@ -90,7 +80,10 @@ func TestRememberedFileCanBeRecreatedAfterRestart(t *testing.T) {
 	}
 	check := func(want bool) {
 		t.Helper()
-		roots := NewStore(store.root).WorkspaceRoots()
+		roots, err := NewStore(store.root).WorkspaceRoots()
+		if err != nil {
+			t.Fatal(err)
+		}
 		if want && len(roots) == 1 && roots[0].Path == path && roots[0].Access == "read-write" && roots[0].FileOnly != nil && *roots[0].FileOnly {
 			return
 		}
@@ -124,7 +117,7 @@ func TestRememberedFileCanBeRecreatedAfterRestart(t *testing.T) {
 	check(false)
 }
 
-func TestRememberedFileAccessSurvivesDowngradeWithoutBecomingDirectory(t *testing.T) {
+func TestDevelopmentWorkspaceGrantRequiresReapproval(t *testing.T) {
 	project, err := filepath.EvalSymlinks(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
@@ -139,50 +132,17 @@ func TestRememberedFileAccessSurvivesDowngradeWithoutBecomingDirectory(t *testin
 	if err := os.WriteFile(store.Path(), []byte(data), 0600); err != nil {
 		t.Fatal(err)
 	}
-	for _, access := range []string{"read-only", "read-write"} {
-		roots := NewStore(project).WorkspaceRoots()
-		if len(roots) != 1 || roots[0].FileOnly == nil || !*roots[0].FileOnly || roots[0].Path != path {
-			t.Fatalf("lost exact grant before %s: %+v", access, roots)
-		}
-		if roots[0].Access != "read-only" {
-			t.Fatalf("unexpected initial access: %+v", roots)
-		}
-		if access == "read-write" {
-			root := roots[0]
-			root.Access = access
-			if err := store.RememberWorkspaceRoot(root); err != nil {
-				t.Fatal(err)
-			}
-		}
-		raw, err := os.ReadFile(store.Path())
-		if err != nil {
-			t.Fatal(err)
-		}
-		// The released reader only recognizes Path and Access and skips
-		// records whose access isn't read-only or read-write.
-		var legacy struct {
-			Projects map[string]struct {
-				Workspaces []struct{ Path, Access string }
-			}
-		}
-		if err := json.Unmarshal(raw, &legacy); err != nil {
-			t.Fatal(err)
-		}
-		stored := legacy.Projects[project].Workspaces
-		if len(stored) != 1 || stored[0].Access == "read-only" || stored[0].Access == "read-write" {
-			t.Fatalf("downgrade would expose a directory grant: %+v", stored)
-		}
-		// Rewriting through the old schema drops file_only entirely.
-		raw, err = json.Marshal(legacy)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(store.Path(), raw, 0600); err != nil {
-			t.Fatal(err)
-		}
-		roots = NewStore(project).WorkspaceRoots()
-		if len(roots) != 1 || roots[0].Access != access || roots[0].FileOnly == nil || !*roots[0].FileOnly {
-			t.Fatalf("lost %s file grant after older writer: %+v", access, roots)
-		}
+	if d := store.Decide("shell", core.PermissionRequest{}); d.Err == nil || d.Allow {
+		t.Fatalf("unexpected old permission-store decision: %+v", d)
+	}
+	if err := store.RememberWorkspaceRoot(WorkspaceRoot{Path: project, Access: "read-write"}); err == nil {
+		t.Fatal("modified an unsupported permission store")
+	}
+	if roots, err := store.WorkspaceRoots(); err == nil || len(roots) != 0 {
+		t.Fatalf("restored obsolete workspace scope: %+v", roots)
+	}
+	current, err := os.ReadFile(store.Path())
+	if err != nil || string(current) != data {
+		t.Fatal("reading old file grants rewrote the permission store", err)
 	}
 }

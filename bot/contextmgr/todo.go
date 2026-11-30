@@ -35,10 +35,16 @@ func (m *Manager) ApplyTodos(update protocol.TodoUpdate, persist func() error) (
 		}
 		return protocol.TodoPlan{}, fmt.Errorf("unknown plan_id %q in this session; no changes were applied. Omit plan_id to start a plan for the current demand, or use an exact saved plan_id returned by todo_write. Never invent plan IDs", group)
 	}
-	previous = protocol.EnsureTodoIDs(previous)
 	next := append([]protocol.TodoItem(nil), previous...)
 	var err error
-	if !update.SelectOnly {
+	if update.SelectOnly {
+		for _, item := range previous {
+			if item.ID == "" {
+				err = fmt.Errorf("saved todo has no ID")
+				break
+			}
+		}
+	} else {
 		if update.Patch {
 			next, err = protocol.PatchTodos(previous, update.Items)
 		} else {

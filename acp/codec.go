@@ -242,8 +242,8 @@ func (c *connection) flushWrites(timeout time.Duration) {
 	}
 }
 
-func (c *connection) notify(method string, params any) error {
-	return c.write(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+func (c *connection) notify(ctx context.Context, method string, params any) error {
+	return c.writeContext(ctx, map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
 }
 
 func (c *connection) request(ctx context.Context, method string, params any, result any) error {
@@ -383,7 +383,10 @@ func (c *connection) writeLoop() {
 func (c *connection) writeDirect(b []byte) error {
 	c.writeMu.Lock()
 	defer c.writeMu.Unlock()
-	_, err := c.out.Write(b)
+	n, err := c.out.Write(b)
+	if err == nil && n != len(b) {
+		return io.ErrShortWrite
+	}
 	return err
 }
 

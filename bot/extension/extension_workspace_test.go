@@ -166,20 +166,20 @@ func TestWorkspaceRemovalRestoresShadowedSessionMCP(t *testing.T) {
 func TestExtensionsStayInConfiguredProject(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
-	pluginDir := filepath.Join(root, ".nekocode", "plugins", "local")
-	if err := os.MkdirAll(filepath.Join(pluginDir, ".claude-plugin"), 0o755); err != nil {
+	dir := filepath.Join(root, ".nekocode", "roles", "local")
+	if err := os.MkdirAll(dir, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(pluginDir, ".claude-plugin", "plugin.json"), []byte(`{"name":"local"}`), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, "role.yaml"), []byte("schema_version: 2\nid: local\ninstructions: Review."), 0600); err != nil {
 		t.Fatal(err)
 	}
 	m := New(Config{ProjectRoot: root})
 	defer m.Close()
 	t.Chdir(t.TempDir())
-	m.Load()
-	m.Reload()
-	snapshot := m.Snapshot()
-	if len(snapshot.Plugins) != 1 || snapshot.Plugins[0].Dir != pluginDir {
-		t.Fatalf("plugin discovery changed project: %+v", snapshot.Plugins)
+	for _, load := range []func(){m.Load, m.Reload} {
+		load()
+		if _, err := m.AgentProfile("project/local"); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

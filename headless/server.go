@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"nekocode/protocol"
 	rt "nekocode/runtime"
 	"nekocode/util/modelbudget"
 	"nekocode/util/version"
@@ -126,23 +127,39 @@ func Serve(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backend Ba
 		}
 		s.conn.wg.Wait()
 	}()
+	replaced := false
 	if options.Resume != "" {
 		err = backend.ResumeSession(options.Resume)
+		var failure *protocol.SessionError
+		if options.NewIfMissing && errors.As(err, &failure) && failure.Code == protocol.SessionNotFound {
+			_, err = backend.NewSession()
+			replaced = err == nil
+		}
 	} else {
 		_, err = backend.NewSession()
 	}
 	if err == nil {
 		s.sessionID = backend.CurrentSessionID()
-		if s.sessionID == "" {
-			err = errors.New("backend did not bind a session")
+		if s.sessionID == "" || options.Resume != "" && !replaced && s.sessionID != options.Resume || replaced && s.sessionID == options.Resume {
+			err = errors.New("backend did not bind the requested session")
 		}
+	}
+	if err == nil && options.Resume != "" && !options.once {
+		fields := map[string]any{"subtype": "session_bound"}
+		if replaced {
+			fields["replaced_session_id"] = options.Resume
+			fields["reason"] = protocol.SessionNotFound
+		}
+		err = s.send("system", fields)
 	}
 	if err == nil {
 		err = s.serve(ctx)
 	}
 	if err != nil {
 		// This is a connection failure, not a successful turn settlement.
-		_ = s.send("system", map[string]any{"subtype": "error", "error": err.Error(), "fatal": true})
+		fields := errorFields(err)
+		fields["subtype"], fields["fatal"] = "error", true
+		_ = s.send("system", fields)
 	}
 	flushCtx, stopFlush := context.WithTimeout(ctx, 2*time.Second)
 	defer stopFlush()
@@ -153,6 +170,9 @@ func (s *server) serve(ctx context.Context) error {
 	events, err := s.backend.Events(ctx, rt.EventFilter{Reliable: true})
 	if err != nil {
 		return err
+	}
+	if events == nil {
+		return errors.New("runtime event stream unavailable")
 	}
 	reads := s.conn.reads
 	if s.options.Prompt != "" {
@@ -180,8 +200,8 @@ func (s *server) serve(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		case err := <-s.conn.errors:
-			return err
+		case <-s.conn.writeFailed:
+			return s.conn.writeErr
 		case incoming := <-reads:
 			if errors.Is(incoming.err, io.EOF) {
 				s.eof = true
@@ -260,6 +280,9 @@ func (s *server) start(ctx context.Context, input userInput) error {
 	id, err := s.backend.StartRun(turnCtx, rt.Input{
 		Source: rt.SourceRef{Kind: "headless", ID: input.id}, Text: input.text, Images: inputImages,
 	})
+	if err == nil && id == "" {
+		err = errors.New("runtime did not return a run ID")
+	}
 	if err != nil {
 		cancel()
 		if sendErr := s.sendTurn("system", init); sendErr != nil {
@@ -372,6 +395,29 @@ func (s *server) clearQueue() []string {
 	s.queue = nil
 	s.queueBytes = 0
 	return ids
+}
+
+// Control frames target this connection even when another frontend shares the runtime.
+func (s *server) cancelCurrentTurn(ctx context.Context, cancelQueued bool) (rt.RunCancellation, error) {
+	if s.active != nil && s.active.runID != "" {
+		return s.backend.CancelRunWithResult(ctx, s.active.runID)
+	}
+	// Runtime admission can precede delivery of RunStarted to this connection.
+	// Select an explicit ID so a later foreground turn cannot be cancelled by mistake.
+	reader, ok := s.backend.(interface{ CurrentRun() (rt.RunSnapshot, bool) })
+	if !ok {
+		if len(s.pendingTurns) > 0 && !cancelQueued {
+			return rt.RunCancellation{}, errors.New("turn start not yet observed; retry interrupt after system/init")
+		}
+		// cancelQueuedTurns addresses admitted inputs by their exact IDs.
+		return rt.RunCancellation{}, nil
+	}
+	run, found := reader.CurrentRun()
+	if found && run.ID != "" && run.FinishedAt == nil && (s.pendingTurns[run.ID] != nil ||
+		s.ownsCoordinatorRun(rt.Event{RunID: run.ID, Source: run.Source})) {
+		return s.backend.CancelRunWithResult(ctx, run.ID)
+	}
+	return rt.RunCancellation{}, nil
 }
 
 func (s *server) cancelQueuedTurns(ctx context.Context) ([]string, error) {

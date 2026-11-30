@@ -9,7 +9,7 @@ import uuid
 
 # Bump when execution, delivery scoring or cost accounting semantics change.
 # Source fingerprints remain provenance, including presentation-only edits.
-EVALUATION_CONTRACT_VERSION = 5
+EVALUATION_CONTRACT_VERSION = 6
 
 
 def digest(value):
@@ -98,16 +98,20 @@ def configuration_receipt(root):
     """Hash configuration inputs without copying any credentials into artifacts."""
     root = Path(root)
     hashes = {}
-    for name in ["config.json", "permissions.json", "plugins.json", "settings.json"]:
+    for name in ["config.json", ".mcp.json", ".a2a.json"]:
         path = root / name
-        if path.is_file():
+        if path.is_symlink():
+            hashes[name] = json_hash({"symlink": os.readlink(path)})
+        elif path.is_file():
             hashes[name] = digest(path.read_bytes())
-    for name in ["skills", "agents", "hooks", "rules", "plugins"]:
+    for name in ["skills", "roles"]:
         path = root / name
-        if path.is_dir():
+        if path.is_symlink():
+            hashes[name] = json_hash({"symlink": os.readlink(path)})
+        elif path.is_dir():
             hashes[name] = tree_hash(path)
     return {"sha256": json_hash(hashes), "input_hashes": hashes,
-            "limitations": ["Environment credentials, remote MCP state and files outside this config tree are not pinned.",
+            "limitations": ["Environment credentials, permission grants, remote service state and symlink targets are not pinned.",
                             "A runtime binary can discover additional project/ancestor settings; inspect observed tools/extensions."]}
 
 

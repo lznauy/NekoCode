@@ -20,7 +20,7 @@ func TestWebToolsLiteralKeywords(t *testing.T) {
 		if err != nil || !strings.Contains(out.Text, "needle data") || strings.Contains(out.Text, "unrelated tail") || out.Artifact.Path == "" {
 			t.Fatalf("keywords not applied or full source lost: %q %v", out.Text, err)
 		}
-		for _, args := range []map[string]any{{"keywords": 42}, {"keywords": nil}, {"keywords": "needle", "prompt": "different"}, {"prompt": false}} {
+		for _, args := range []map[string]any{{"keywords": 42}, {"keywords": nil}, {"keywords": "needle", "prompt": "different"}, {"prompt": "needle"}} {
 			args["url"] = testTargetURL
 			if _, err := tool.Execute(t.Context(), args); err == nil {
 				t.Fatalf("invalid keywords accepted: %#v", args)

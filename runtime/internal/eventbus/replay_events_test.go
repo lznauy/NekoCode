@@ -17,9 +17,9 @@ func TestSubscriberReplayFiltersAndContinuesWithLiveEvents(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	ch, err := b.SubscribeReplayEvents(ctx, core.EventFilter{RunID: "target", After: 4, Types: []core.EventType{core.EventRunDone}}, []core.Event{
-		{ID: "evt_3", RunID: "target", Type: core.EventRunDone},
-		{ID: "evt_5", RunID: "target", Type: core.EventAssistantDelta},
-		{ID: "evt_5", RunID: "target", Type: core.EventRunDone},
+		{ID: "evt_3", Sequence: 3, RunID: "target", Type: core.EventRunDone},
+		{ID: "evt_5", Sequence: 5, RunID: "target", Type: core.EventAssistantDelta},
+		{ID: "evt_5", Sequence: 5, RunID: "target", Type: core.EventRunDone},
 	})
 	if err != nil {
 		t.Fatal(err)

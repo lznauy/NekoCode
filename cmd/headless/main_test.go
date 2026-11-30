@@ -85,7 +85,16 @@ func TestCLIOnceAndResume(t *testing.T) {
 		}
 		return out.String(), diagnostics.String(), code
 	}
-	out, diagnostics, code := run("", "exec", "first task", "--output-format=json")
+	roleFile := filepath.Join(root, "review.role.yaml")
+	if err := os.WriteFile(roleFile, []byte("schema_version: 2\nid: reviewer\ninstructions: Review requests.\ntools: []\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	handshake := `{"type":"control_request","request_id":"role-init","request":{"subtype":"initialize"}}`
+	out, diagnostics, code := run(handshake+"\n", "--role", roleFile)
+	if code != 0 || !strings.Contains(out, `"request_id":"role-init"`) {
+		t.Fatalf("role-only persistent connection: exit=%d stderr=%s stdout=%s", code, diagnostics, out)
+	}
+	out, diagnostics, code = run("", "exec", "first task", "--output-format=json")
 	if code != 0 {
 		t.Fatalf("exit=%d stderr=%s stdout=%s", code, diagnostics, out)
 	}

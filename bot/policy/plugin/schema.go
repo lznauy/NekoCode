@@ -3,6 +3,7 @@ package plugin
 import (
 	"encoding/json"
 	"fmt"
+	"nekocode/util/jsonutil"
 )
 
 // This is intentionally a small, explicit subset; unsupported constraints fail
@@ -15,10 +16,10 @@ type outputSchema struct {
 func parseOutputSchema(raw []byte) (outputSchema, error) {
 	var schema outputSchema
 	var fields map[string]json.RawMessage
-	if err := strictJSON(raw, &fields); err != nil || fields == nil {
+	if err := jsonutil.Decode(raw, &fields, nil); err != nil || fields == nil {
 		return schema, fmt.Errorf("schema must be an object")
 	}
-	if err := strictJSON(raw, &schema); err != nil {
+	if err := jsonutil.Decode(raw, &schema, nil); err != nil {
 		return schema, fmt.Errorf("only top-level type and required are supported: %w", err)
 	}
 	if value, ok := fields["type"]; ok && (schema.Type == "" || string(value) == "null") {
@@ -51,7 +52,7 @@ func validatePluginOutput(raw []byte, output string) error {
 		return nil
 	}
 	var value any
-	if err := strictJSON([]byte(output), &value); err != nil {
+	if err := jsonutil.Decode([]byte(output), &value, nil); err != nil {
 		return fmt.Errorf("output is not valid JSON (output_schema specified); output rejected")
 	}
 	schema, err := parseOutputSchema(raw)

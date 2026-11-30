@@ -122,13 +122,6 @@ type submitResponse struct {
 	RunID controlruntime.RunID `json:"run_id"`
 }
 
-type approvalRequest struct {
-	Allowed  bool `json:"allowed"`
-	Remember bool `json:"remember,omitempty"`
-	// Deprecated compatibility input; unified approvals ignore it.
-	AllowWithPermission bool `json:"allow_with_permission,omitempty"`
-}
-
 type questionRequest struct {
 	Answers  [][]string `json:"answers,omitempty"`
 	Rejected bool       `json:"rejected,omitempty"`
@@ -367,16 +360,12 @@ func (s *Server) handleAbort(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleApproval(w http.ResponseWriter, r *http.Request) {
-	var req approvalRequest
+	var req controlruntime.ApprovalDecision
 	if err := decodeJSON(r, &req); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	err := s.rt.DecideApproval(r.Context(), r.PathValue("approvalID"), controlruntime.ApprovalDecision{
-		Allowed:             req.Allowed,
-		Remember:            req.Remember,
-		AllowWithPermission: req.AllowWithPermission,
-	})
+	err := s.rt.DecideApproval(r.Context(), r.PathValue("approvalID"), req)
 	if err != nil {
 		writeRuntimeError(w, err)
 		return

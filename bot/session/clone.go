@@ -30,6 +30,7 @@ func (s *Snapshot) Clone() *Snapshot {
 	out.Goal = s.Goal.clone()
 	out.Todos = append([]protocol.TodoItem(nil), s.Todos...)
 	out.TodoPlans = s.TodoPlans.Clone()
+	out.RoleTodos = s.RoleTodos.Clone()
 	if s.Subagent != nil {
 		metadata := *s.Subagent
 		metadata.Skills = slices.Clone(s.Subagent.Skills)
@@ -47,9 +48,7 @@ func (s *Snapshot) Clone() *Snapshot {
 	out.Ledger.BlockedTools = cloneToolEvents(s.Ledger.BlockedTools)
 	out.Ledger.ToolErrors = cloneToolEvents(s.Ledger.ToolErrors)
 	if s.PrefixTurn != nil {
-		stats := *s.PrefixTurn
-		stats.PeakMiss.Parts = slices.Clone(stats.PeakMiss.Parts)
-		stats.LowestHit.Parts = slices.Clone(stats.LowestHit.Parts)
+		stats := s.PrefixTurn.Clone()
 		out.PrefixTurn = &stats
 	}
 	return &out

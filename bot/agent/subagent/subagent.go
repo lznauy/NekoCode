@@ -12,7 +12,7 @@ import (
 	"nekocode/bot/agent/internal/toolpolicy"
 	"nekocode/bot/calllog"
 	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/agentprofile"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/execution"
@@ -30,7 +30,7 @@ import (
 const (
 	taskToolName                 = "task"
 	submitResultToolName         = "nekocode_submit_result"
-	maxSubAgentSteps             = agentprofile.DefaultMaxSteps
+	maxSubAgentSteps             = roles.DefaultMaxSteps
 	maxCompletionProtocolRetries = 2
 	// MaxEvidenceIDs bounds optional parent handoff association work.
 	MaxEvidenceIDs = 16
@@ -109,15 +109,15 @@ func (e *Engine) Run(ctx context.Context, cfg RunConfig) (result *Result, runErr
 	identity.TaskID, identity.AttemptID = cfg.SubagentID, cfg.AttemptID
 	ctx = calllog.WithSession(protocol.WithExecutionIdentity(ctx, identity), cfg.SessionID)
 	ctx = modelbudget.WithRole(ctx, modelbudget.Work, identity.TaskID+":"+identity.AttemptID)
-	if cfg.Profile.MaxSteps < 0 || cfg.Profile.MaxSteps > agentprofile.MaxSteps {
-		return nil, fmt.Errorf("max_steps must be between 0 and %d", agentprofile.MaxSteps)
+	if cfg.Profile.MaxSteps < 0 || cfg.Profile.MaxSteps > roles.MaxSteps {
+		return nil, fmt.Errorf("max_steps must be between 0 and %d", roles.MaxSteps)
 	}
 	if len(cfg.SkillNames) != 0 && len(cfg.SkillNames) != len(cfg.SkillContents) {
 		return nil, fmt.Errorf("skill names and contents must have matching lengths")
 	}
 	cfg.SkillNames = append([]string(nil), cfg.SkillNames...)
 	cfg.SkillContents = append([]string(nil), cfg.SkillContents...)
-	cfg.Profile = agentprofile.Clone(cfg.Profile)
+	cfg.Profile = roles.Clone(cfg.Profile)
 	ctx = protocol.WithProfileConfiguration(ctx, cfg.Profile.ConfigurationHash())
 	if e.toolRegistry.Has(submitResultToolName) {
 		return nil, fmt.Errorf("sub-agent tool registry contains reserved lifecycle tool name %q", submitResultToolName)
@@ -150,6 +150,9 @@ func (e *Engine) Run(ctx context.Context, cfg RunConfig) (result *Result, runErr
 		restored.SystemPrompt = buildSystemPrompt(cfg)
 		ctxMgr.Restore(restored)
 		closeInterruptedTools(ctxMgr, restored.Messages)
+	}
+	if cfg.Profile.Package != nil {
+		ctxMgr.SetSkillList(cfg.SkillList)
 	}
 	// Mask any inherited reader, including standalone children with no durable identity.
 	ctx = refbridge.WithReader(ctx, referenceReader(cfg, ctxMgr, executor.ExecutionState().OutputStore))
@@ -454,7 +457,7 @@ func submittedResult(calls []core.ToolCallItem) (handoff Handoff, submitted bool
 		var parseErr error
 		handoff.Summary, parseErr = requiredResultString(call.Args, "summary")
 		if parseErr == nil {
-			handoff.Outcome, handoff.NextAction, parseErr = optionalHandoffOutcome(call.Args)
+			handoff.Outcome, handoff.NextAction, parseErr = parseHandoffOutcome(call.Args)
 		}
 		if parseErr == nil {
 			handoff.EvidenceIDs, parseErr = optionalEvidenceIDs(call.Args)
@@ -657,7 +660,7 @@ func buildResult(rawOutput string, meta runMeta) *Result {
 
 func buildHandoffResult(handoff Handoff, meta runMeta) *Result {
 	status := StatusCompleted
-	if protocol.HandoffIncomplete(handoff.Outcome, handoff.Unfinished) {
+	if len(handoff.Unfinished) > 0 {
 		status = StatusPartial
 	}
 	result := newResult(status, formatHandoff(handoff), meta)

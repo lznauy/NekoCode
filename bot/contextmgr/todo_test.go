@@ -76,24 +76,6 @@ func TestTodoResumeSelectsSavedPlanWithoutChangingOtherDemand(t *testing.T) {
 	}
 }
 
-func TestSelectingLegacyPlanMigratesDuplicateDescriptions(t *testing.T) {
-	m := New(Config{})
-	m.SelectTodoGroup("legacy")
-	m.SetTodos([]protocol.TodoItem{{Content: "review", Status: "pending"}, {Content: "review", Status: "pending"}})
-	saved := 0
-	plan, err := m.ApplyTodos(protocol.TodoUpdate{PlanID: "legacy", SelectOnly: true}, func() error { saved++; return nil })
-	if err != nil || saved != 1 || plan.Items[0].ID == "" || plan.Items[0].ID == plan.Items[1].ID {
-		t.Fatalf("legacy IDs not migrated: %+v %v", plan, err)
-	}
-	items := append([]protocol.TodoItem(nil), plan.Items...)
-	items[0].Status = "cancelled"
-	items[0].Reason = "duplicate step"
-	updated, err := m.ApplyTodos(protocol.TodoUpdate{Items: items}, nil)
-	if err != nil || updated.Items[1].ID != plan.Items[1].ID {
-		t.Fatalf("migrated steps cannot be updated: %+v %v", updated, err)
-	}
-}
-
 func TestTodoFailedSaveCannotResurrectPlanAfterResetOrRestore(t *testing.T) {
 	for _, restore := range []bool{false, true} {
 		t.Run(fmt.Sprint(restore), func(t *testing.T) {

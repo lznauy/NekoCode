@@ -1,13 +1,11 @@
 package eventbus
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
-	"strconv"
-	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"nekocode/protocol"
@@ -113,12 +111,7 @@ func (b *EventBus) subscribeHistory(ctx context.Context, filter core.EventFilter
 	}
 	var history []core.Event
 	if recorded != nil {
-		for _, ev := range recorded {
-			ev = NormalizeRecordedEvent(ev)
-			if !isCompactionDelta(ev) && eventMatches(filter, ev) {
-				history = append(history, cloneEvent(ev))
-			}
-		}
+		history = b.recordedReplayLocked(filter, recorded)
 	} else if replay {
 		history = b.historyLocked(filter)
 	}
@@ -151,6 +144,40 @@ func (b *EventBus) subscribeHistory(ctx context.Context, filter core.EventFilter
 	}()
 
 	return sub.out, nil
+}
+
+// A recording can miss a write or stop just before the next publication.
+// Merge the retained live events while registering, giving their committed
+// payloads precedence (a recording failure can amend the terminal result).
+func (b *EventBus) recordedReplayLocked(filter core.EventFilter, recorded []core.Event) []core.Event {
+	history := b.historyLocked(filter)
+	type key struct {
+		run core.RunID
+		seq uint64
+	}
+	local := make(map[key]bool, len(history))
+	for _, ev := range history {
+		local[key{ev.RunID, ev.Sequence}] = true
+	}
+	for _, ev := range recorded {
+		id := key{ev.RunID, ev.Sequence}
+		if !local[id] && !isCompactionDelta(ev) && eventMatches(filter, ev) {
+			history = append(history, cloneEvent(ev))
+		}
+	}
+	if len(local) == 0 {
+		return history // The archive supplies a bounded chronological window.
+	}
+	slices.SortStableFunc(history, func(a, b core.Event) int { return cmp.Compare(a.Sequence, b.Sequence) })
+	size := 0
+	for i := len(history) - 1; i >= 0; i-- {
+		size += eventBytes(history[i])
+		if i < len(history)-1 && (len(history)-i > defaultEventHistoryLimit || size > defaultEventHistoryBytes) {
+			clear(history[:i+1])
+			return history[i+1:]
+		}
+	}
+	return history
 }
 
 func (s *subscriber) enqueue(ev core.Event) {
@@ -274,10 +301,20 @@ func (b *EventBus) Publish(ev core.Event) core.Event {
 	return b.PublishCommitted([]core.Event{ev}, nil)[0]
 }
 
+// PublishTaskStep keeps the public task ID stable while archiving the event
+// under its original attempt. Admission-only events have no recording ID.
+func (b *EventBus) PublishTaskStep(ev core.Event, recordingID core.RunID) core.Event {
+	return b.publishCommitted([]core.Event{ev}, nil, &recordingID)[0]
+}
+
 // PublishCommitted commits a batch before releasing its execution replies and
 // invoking ordinary observers. The callback must not block. It runs even when
 // the bus is nil or closed. Ordered observers retain their non-reentrant contract.
 func (b *EventBus) PublishCommitted(events []core.Event, committed func()) []core.Event {
+	return b.publishCommitted(events, committed, nil)
+}
+
+func (b *EventBus) publishCommitted(events []core.Event, committed func(), recordingID *core.RunID) []core.Event {
 	if b == nil {
 		if committed != nil {
 			committed()
@@ -295,8 +332,9 @@ func (b *EventBus) PublishCommitted(events []core.Event, committed func()) []cor
 	for i, ev := range events {
 		b.mu.Lock()
 		if ev.Sequence == 0 {
-			ev.Sequence = atomic.AddUint64(&b.nextEventID, 1)
+			ev.Sequence = b.nextEventID + 1
 		}
+		b.nextEventID = max(b.nextEventID, ev.Sequence)
 		if ev.ID == "" {
 			ev.ID = fmt.Sprintf("evt_%d", ev.Sequence)
 		}
@@ -312,6 +350,9 @@ func (b *EventBus) PublishCommitted(events []core.Event, committed func()) []cor
 			continue
 		}
 		record := b.recordingSink
+		if recordingID != nil && *recordingID == "" {
+			record = nil
+		}
 		observers := append([]func(core.Event){}, b.observers...)
 		ordered := append([]func(core.Event){}, b.orderedObservers...)
 		b.observerWG.Add(len(observers) + len(ordered))
@@ -322,7 +363,11 @@ func (b *EventBus) PublishCommitted(events []core.Event, committed func()) []cor
 		if record != nil {
 			func() {
 				defer b.observerWG.Done()
-				if err := record(cloneEvent(ev)); err != nil && ev.IsRunTerminal() {
+				archived := cloneEvent(ev)
+				if recordingID != nil {
+					archived.RunID = *recordingID
+				}
+				if err := record(archived); err != nil && ev.IsRunTerminal() {
 					if result, ok := ev.Payload.(core.RunResult); ok {
 						result.EvidenceIncomplete = true
 						ev.Payload = result
@@ -441,59 +486,20 @@ func (b *EventBus) Close() {
 	b.observerWG.Wait()
 }
 
-func (b *EventBus) ImportHistory(events []core.Event) {
-	if b == nil || len(events) == 0 {
+// ImportHistory also reserves sequence numbers for events excluded by retention.
+func (b *EventBus) ImportHistory(events []core.Event, through uint64) {
+	if b == nil {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	var maxID uint64
-	for _, ev := range b.history {
-		n := ev.Sequence
-		if n == 0 {
-			n, _ = parseEventSequence(ev.ID)
-		}
-		if n > maxID {
-			maxID = n
+	b.nextEventID = max(b.nextEventID, through)
+	for _, ev := range events {
+		b.nextEventID = max(b.nextEventID, ev.Sequence)
+		if !isCompactionDelta(ev) {
+			b.appendHistoryLocked(ev)
 		}
 	}
-	for i := range events {
-		ev := &events[i]
-		*ev = NormalizeRecordedEvent(*ev)
-		if ev.Sequence > maxID {
-			maxID = ev.Sequence
-		}
-		if !isCompactionDelta(*ev) {
-			b.appendHistoryLocked(*ev)
-		}
-	}
-	for {
-		old := atomic.LoadUint64(&b.nextEventID)
-		if maxID <= old || atomic.CompareAndSwapUint64(&b.nextEventID, old, maxID) {
-			break
-		}
-	}
-}
-
-// NormalizeRecordedEvent fills fields absent from older archive formats before
-// cursor filtering. Explicit sequences remain authoritative.
-func NormalizeRecordedEvent(ev core.Event) core.Event {
-	if ev.Version == "" {
-		ev.Version = core.ProtocolVersion
-	}
-	if ev.Sequence == 0 {
-		ev.Sequence, _ = parseEventSequence(ev.ID)
-	}
-	return ev
-}
-
-func parseEventSequence(id string) (uint64, bool) {
-	raw := strings.TrimPrefix(id, "evt_")
-	if raw == id || raw == "" {
-		return 0, false
-	}
-	n, err := strconv.ParseUint(raw, 10, 64)
-	return n, err == nil
 }
 
 func eventMatches(filter core.EventFilter, ev core.Event) bool {

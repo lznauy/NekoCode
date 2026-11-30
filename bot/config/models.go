@@ -12,14 +12,7 @@ import (
 	"unicode"
 )
 
-// ProviderConfig owns connection settings shared by its models.
-type ProviderConfig struct {
-	Name     string            `json:"name"`
-	BaseURL  string            `json:"base_url,omitempty"`
-	APIKey   string            `json:"api_key,omitempty"`
-	Protocol string            `json:"protocol,omitempty"`
-	Models   []ModelDefinition `json:"models"`
-}
+type ProviderConfig protocol.ProviderConfig
 
 type ModelDefinition = protocol.ModelDefinition
 
@@ -40,6 +33,9 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 		if _, activeSupplied := fields["active"]; !activeSupplied {
 			next.Active = ""
 		}
+	}
+	if fields["image_gen_models"] {
+		next.ImageGenModels = nil
 	}
 	if err := decodeConfigJSON(data, &next); err != nil {
 		return err

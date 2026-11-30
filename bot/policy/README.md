@@ -47,7 +47,7 @@
 
 `PreToolUse` 在主 Agent 和可写子 Agent 的工具路径执行。每个执行者使用独立授权 ledger，避免主 Agent、子 Agent 或兄弟 Agent 的读取跨上下文授权；子 Agent 工具结果以不生成授权的方式汇入主 run 共享审计 ledger。
 主 run 的共享 policy 在子 Agent 路径只接收审计结果，不执行其 hooks，也不能替代或满足子 Agent 的本地写前读门禁；子 Agent 只执行每次 run 新建的本地确定性 policy。
-子 Agent 当前只参与 `PreToolUse`；执行结果写入 ledger，但不触发主 Agent 的 `PostToolUse/PostToolBatch` 控制流。
+子 Agent 的本地工具门禁只执行 `PreToolUse`。父 Policy 能观察子 Agent 的审批和 `FileChanged` 文件改动；执行结果写入 ledger，但不触发主 Agent 的 `PostToolUse/PostToolBatch` 控制流。
 `read_before_write` 是结构化调用顺序门禁，不提供文件系统事务或对外部并发修改的原子版本保证。
 
 ## 新增 hook 前的检查
@@ -68,7 +68,7 @@
 - `policy.go`、`policy_tools.go`：运行时入口与生命周期衔接。
 - `builtin/`：少量默认确定性 hook。
 - `ledger/`：工具事实与当前 run 授权证据。
-- `plugin/`：用户显式配置的扩展 hook；不代表默认治理原则可以放宽。
+- `plugin/`：Go 宿主显式加载的声明式 Hook；不代表默认治理原则可以放宽。
 - `contract/point.go`：事件名称、控制能力和插件默认行为的统一定义；配置别名由插件适配层派生。
 - `hooks.go`：注册、事件调度、版本检查与状态提交。
 - `hook_execution.go`：单个回调的超时、执行、结果归一化及候选状态校验。
@@ -79,7 +79,7 @@
 
 共享类型和结果合并位于 `contract/`。核心控制决定为 continue/reject/stop；
 插件执行方式只负责把 JSON 事件转换为共享结果，运行时通过统一 Outcome 执行。
-配置、生命周期、失败策略、兼容字段和进程内 Go 回调的协作取消边界见
+配置、生命周期、失败策略、结果契约和进程内 Go 回调的协作取消边界见
 [Hook 插件协议](plugin/README.md)。
 
 父 policy 观察 SubagentStart/SubagentStop，但不会因此执行子 Agent 的工具 hooks，
@@ -87,4 +87,4 @@
 
 `Policy.Inspect()` 提供不执行回调的只读快照，包含注册信息、状态用量、当前执行、计数和最近审计；私有状态值不对外暴露。执行记录通过 run_id 与 evaluation_id 关联，详见插件协议中的只读诊断。
 
-新增触发点时，先在 `contract/` 声明 Point 常量并补充 `point.go` 的能力定义；插件名称及默认模式随之派生。再接入实际生命周期，并更新控制能力与插件行为的兼容性测试。`PostToolUseFailure` 仅是失败过滤别名，不能新增为核心触发点。旧字段的事件专属转换继续集中在 `contract.Normalize`，不进入调度或适配器重复实现。
+新增触发点时，先在 `contract/` 声明 Point 常量并补充 `point.go` 的能力定义；插件名称及默认模式随之派生。再接入实际生命周期，并更新控制能力与插件行为的兼容性测试。`PostToolUseFailure` 仅是失败过滤别名，不能新增为核心触发点。

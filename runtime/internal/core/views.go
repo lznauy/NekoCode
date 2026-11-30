@@ -64,7 +64,6 @@ type SubAgentView struct {
 	UpdatedAt time.Time           `json:"updated_at"`
 
 	ID         string     `json:"id"`
-	Type       string     `json:"type,omitempty"` // compatibility alias for Profile
 	Profile    string     `json:"profile,omitempty"`
 	Skills     []string   `json:"skills,omitempty"`
 	Color      int        `json:"color,omitempty"`

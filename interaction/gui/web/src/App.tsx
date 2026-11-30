@@ -1,32 +1,32 @@
-import { isSlashCommandInput } from './lib/commandInput'
+import { isHooksBrowserInput, isSlashCommandInput } from './lib/commandInput'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { SessionSidebar } from './components/session'
-import { TopBar } from './components/TopBar'
-import { MessageList } from './components/MessageList'
-import { EmptyState } from './components/EmptyState'
-import { BackgroundTasks } from './components/BackgroundTasks'
-import { TaskLibrary } from './components/TaskLibrary'
-import { InputBar } from './components/InputBar'
-import { ContextPanel } from './components/ContextPanel'
-import ConfirmDialog from './components/ConfirmDialog'
-import type { ConfirmEntry } from './components/ConfirmDialog'
-import QuestionDialog from './components/QuestionDialog'
-import type { QuestionEntry } from './components/QuestionDialog'
-import { ConfigPanel } from './components/ConfigPanel'
-import type { ConfigTab } from './components/ConfigPanel'
-import { SkillPanel } from './components/SkillPanel'
+import { TopBar } from './components/layout/TopBar'
+import { MessageList } from './components/chat/MessageList'
+import { EmptyState } from './components/chat/EmptyState'
+import { BackgroundTasks } from './components/tasks/BackgroundTasks'
+import { TaskLibrary } from './components/tasks/TaskLibrary'
+import { InputBar } from './components/chat/InputBar'
+import { ContextPanel } from './components/chat/ContextPanel'
+import ConfirmDialog from './components/prompts/ConfirmDialog'
+import type { ConfirmEntry } from './components/prompts/ConfirmDialog'
+import QuestionDialog from './components/prompts/QuestionDialog'
+import type { QuestionEntry } from './components/prompts/QuestionDialog'
+import { ConfigPanel } from './components/settings/ConfigPanel'
+import type { ConfigTab } from './components/settings/ConfigPanel'
+import { SkillPanel } from './components/settings/SkillPanel'
 import { useChat } from './hooks/useChat'
 import { useModelInfo } from './hooks/useModelInfo'
 import { useAutoScroll } from './hooks/useAutoScroll'
 import { useTextareaResize } from './hooks/useTextareaResize'
 import { mapDisplayMessage, shouldHydrateEmptySession, shouldReloadSessionMessages, useSessions } from './hooks/useSessions'
+import type { SessionChangeEvent } from './hooks/useSessions'
 import { useTheme } from './hooks/useTheme'
 import {
   safeClearSelectedSkill,
   safeInteractionMode,
   safeSetInteractionMode,
 	safeCommandMenu,
-  safeContextSnapshot,
   safeEventsOn,
   safeGetConfig,
   safeQuit,
@@ -35,10 +35,8 @@ import {
   safeSwitchModel,
 } from './lib/wails'
 import type { GUICommandMenu, GUIInteractionMode } from './lib/wails'
-import type { ConfirmEvent, Msg, QuestionEvent } from './types/events'
+import type { ConfirmEvent, DoneEvent, Msg, QuestionEvent } from './types/events'
 import type { ModelConfig } from './types/config'
-import type { protocol } from '../wailsjs/go/models'
-type ContextSnapshot = protocol.ContextSnapshot
 import type { SkillView } from './types/skills'
 
 type RuntimePrompt = { kind: 'confirm'; entry: ConfirmEntry } | { kind: 'question'; entry: QuestionEntry }
@@ -49,17 +47,6 @@ export default function App() {
   const model = useModelInfo(modelRefreshKey)
   const { containerRef, endRef, follow } = useAutoScroll([msgs])
   const { taRef, resize } = useTextareaResize()
-
-  const {
-    sessions,
-    currentId,
-    loading: sessionsLoading,
-    error: sessionError,
-    createSession,
-    switchSession,
-    deleteSession,
-    refresh: refreshSessions,
-  } = useSessions()
 
   const { theme, toggle: toggleTheme } = useTheme()
 
@@ -77,14 +64,41 @@ export default function App() {
   const [interactionMode, setInteractionMode] = useState<GUIInteractionMode | null>(null)
   const [modeChanging, setModeChanging] = useState(false)
   const [activeMode, setActiveMode] = useState('')
-	const attachmentDraftSessionRef = useRef<string | null>(null)
+  const [hydratedSession, setHydratedSession] = useState<string | null>(null)
   const sessionActionRef = useRef(0)
+  const applySessionChange = useCallback((change: SessionChangeEvent) => {
+    sessionActionRef.current++
+    setHydratedSession(change.id || null)
+    if (!shouldReloadSessionMessages(change)) return
+    setSelectedSkill('')
+    setMessages((change.messages ?? []).map(mapDisplayMessage))
+    follow()
+  }, [setMessages, follow])
+  const {
+    sessions, currentId, loading: sessionsLoading, selecting: sessionSelecting,
+    error: sessionError, createSession, switchSession, deleteSession, refresh: refreshSessions,
+  } = useSessions(applySessionChange)
   const [contextOpen, setContextOpen] = useState(false)
-  const [contextLoading, setContextLoading] = useState(false)
-  const [contextSnapshot, setContextSnapshot] = useState<ContextSnapshot | null>(null)
-	const [commandMenu, setCommandMenu] = useState<GUICommandMenu | null>(null)
-  const [commandMenuQuery, setCommandMenuQuery] = useState('')
-  const activeCommandMenu = !busy && !modeChanging && commandMenuQuery === text.trim() ? commandMenu : null
+  const [sessionChanges, setSessionChanges] = useState(0)
+  const needsHistory = !msgs.length && shouldHydrateEmptySession(currentId, hydratedSession)
+  const controlsLocked = modeChanging || sessionChanges > 0 || sessionSelecting || needsHistory ||
+    (sessionsLoading && !currentId)
+  const [commandMenu, setCommandMenu] = useState<{
+    menu: GUICommandMenu
+    input: string
+    sessionID: string | null
+  } | null>(null)
+  const activeCommandMenu = !busy && !controlsLocked && !(imageAttachments.length && commandMenu?.menu.browse_root) && commandMenu?.input === text.trim() &&
+    commandMenu.sessionID === currentId ? commandMenu.menu : null
+
+  const withSessionChange = useCallback(async <T,>(action: () => Promise<T>) => {
+    setSessionChanges(count => count + 1)
+    try {
+      return await action()
+    } finally {
+      setSessionChanges(count => count - 1)
+    }
+  }, [])
 
   useEffect(() => {
     if (modeChanging) return
@@ -110,54 +124,34 @@ export default function App() {
     setModeChanging(true)
     setControlError('')
     try {
-      const state = await safeSetInteractionMode(id)
+      const state = await safeSetInteractionMode(id, currentId ?? '')
       if (sessionAction === sessionActionRef.current) setInteractionMode(state)
     } catch (err) {
       if (sessionAction === sessionActionRef.current) setControlError('切换模式失败：' + String(err))
     } finally { setModeChanging(false) }
-  }, [busy, modeChanging])
+  }, [busy, modeChanging, currentId])
 
 
-	useEffect(() => {
-	  const input = text.trim()
-	  if (busy || (!isSlashCommandInput(input) && !input.startsWith('$'))) {
-		setCommandMenu(null)
-		return
-	  }
-      setCommandMenu(null)
-	  let current = true
-      const publish = (menu: GUICommandMenu | null) => {
+  useEffect(() => {
+    const input = text.trim()
+    setCommandMenu(null)
+    if (busy || controlsLocked || (!isSlashCommandInput(input) && !input.startsWith('$'))) return
+    let current = true
+    const load = async () => {
+      let menu = await safeCommandMenu(input, currentId ?? '')
+      if (!current) return
+      if (!menu && !/\s/.test(input)) {
+        const root = await safeCommandMenu(input.startsWith('$') ? '$' : '/', currentId ?? '')
         if (!current) return
-        setCommandMenuQuery(input)
-        setCommandMenu(menu)
+        if (root) menu = {...root, items: root.items.filter(item => item.value.startsWith(input))}
       }
-	  const load = async () => {
-		const direct = await safeCommandMenu(input)
-		if (!current) return
-		if (direct) {
-		  publish(direct)
-		  return
-		}
-		if (/\s/.test(input)) {
-		  setCommandMenu(null)
-		  return
-		}
-		const root = await safeCommandMenu(input.startsWith('$') ? '$' : '/')
-		if (!current) return
-		if (!root) {
-		  setCommandMenu(null)
-		  return
-		}
-		root.items = root.items.filter((item) => item.value.startsWith(input))
-		publish(root)
-	  }
-      void load().catch((err: unknown) => {
-        if (!current) return
-        publish(null)
-        setControlError('读取命令菜单失败：' + String(err))
-      })
-	  return () => { current = false }
-	}, [busy, text])
+      if (menu) setCommandMenu({menu, input, sessionID: currentId})
+    }
+    void load().catch((err: unknown) => {
+      if (current) setControlError('读取命令菜单失败：' + String(err))
+    })
+    return () => { current = false }
+  }, [busy, controlsLocked, currentId, text])
 
   const refreshControls = useCallback(async () => {
     try {
@@ -173,16 +167,6 @@ export default function App() {
     refreshControls()
   }, [refreshControls])
 
-  const openContext = useCallback(async () => {
-    setContextOpen(true)
-    setContextLoading(true)
-    try {
-      setContextSnapshot(await safeContextSnapshot())
-    } finally {
-      setContextLoading(false)
-    }
-  }, [])
-
   const switchModel = useCallback(async (name: string) => {
     setControlError('')
     try {
@@ -195,23 +179,23 @@ export default function App() {
     const sessionAction = sessionActionRef.current
     setControlError('')
     try {
-      await safeSelectSkill(name)
+      await safeSelectSkill(name, currentId ?? '')
       if (sessionAction !== sessionActionRef.current) return
       setSelectedSkill(name)
       void refreshControls()
     } catch (err) { if (sessionAction === sessionActionRef.current) setControlError('选择技能失败：' + String(err)) }
-  }, [refreshControls])
+  }, [refreshControls, currentId])
 
   const clearSkill = useCallback(async () => {
     const sessionAction = sessionActionRef.current
     setControlError('')
     try {
-      await safeClearSelectedSkill()
+      await safeClearSelectedSkill(currentId ?? '')
       if (sessionAction !== sessionActionRef.current) return
       setSelectedSkill('')
       void refreshControls()
     } catch (err) { if (sessionAction === sessionActionRef.current) setControlError('清除技能失败：' + String(err)) }
-  }, [refreshControls])
+  }, [refreshControls, currentId])
 
   const handleTextChange = useCallback(
     (value: string) => {
@@ -222,22 +206,22 @@ export default function App() {
   )
 
   const handleSend = useCallback(() => {
-    if (modeChanging) return
+    if (controlsLocked || (!imageAttachments.length && isHooksBrowserInput(text))) return
     setControlError('')
-    send()
+    send(undefined, currentId ?? '')
     follow()
     requestAnimationFrame(() => {
       if (taRef.current) {
         taRef.current.style.height = 'auto'
       }
     })
-  }, [send, taRef, follow, modeChanging])
+  }, [send, taRef, follow, controlsLocked, currentId, text, imageAttachments.length])
 
 	const handleCommandSelect = useCallback((item: GUICommandMenu['items'][number]) => {
       if (!activeCommandMenu) return
       setControlError('')
 	  if (item.submit) {
-		send(item.value)
+		send(item.value, currentId ?? '')
 		follow()
 		return
 	  }
@@ -246,7 +230,7 @@ export default function App() {
 		taRef.current?.focus()
 		resize()
 	  })
-	}, [activeCommandMenu, follow, resize, send, setText, taRef])
+	}, [activeCommandMenu, currentId, follow, resize, send, setText, taRef])
 
   const handlePromptSelect = useCallback(
     (prompt: string) => {
@@ -261,61 +245,61 @@ export default function App() {
 
   const handleCreateSession = useCallback(async () => {
     const action = ++sessionActionRef.current
-    const meta = await createSession()
-    if (meta && action === sessionActionRef.current) clearMessages()
-  }, [createSession, clearMessages])
+    const meta = await withSessionChange(createSession)
+    if (meta && action === sessionActionRef.current) {
+      setHydratedSession(meta.id)
+      clearMessages()
+    }
+  }, [createSession, clearMessages, withSessionChange])
 
   const handleSwitchSession = useCallback(
     async (id: string): Promise<Msg[] | null> => {
-      if (id === currentId) return null
+      if (id === currentId && !sessionSelecting) return null
       if (busy) return null
       const action = ++sessionActionRef.current
-      const loaded = await switchSession(id)
+      const loaded = await withSessionChange(() => switchSession(id))
       if (loaded && action === sessionActionRef.current) {
+        setHydratedSession(id)
         setMessages(loaded)
         follow()
       }
       return loaded ?? null
     },
-    [busy, currentId, switchSession, setMessages, follow],
+    [busy, currentId, sessionSelecting, switchSession, setMessages, follow, withSessionChange],
   )
 
   const handleDeleteSession = useCallback(
     async (id: string) => {
       const wasCurrent = id === currentId
       const action = ++sessionActionRef.current
-      const result = await deleteSession(id)
+      const result = wasCurrent ? await withSessionChange(() => deleteSession(id)) : await deleteSession(id)
 	  if (result.deleted && wasCurrent && action === sessionActionRef.current) clearMessages()
     },
-    [currentId, deleteSession, clearMessages],
+    [currentId, deleteSession, clearMessages, withSessionChange],
   )
 
   useEffect(() => {
-	if (currentId && attachmentDraftSessionRef.current === currentId) {
-	  return
-	}
-	if (currentId && shouldHydrateEmptySession(currentId, attachmentDraftSessionRef.current) && msgs.length === 0 && !sessionsLoading && !busy) {
+    if (currentId && needsHistory && !sessionsLoading && !busy) {
+      setHydratedSession(currentId)
       const action = sessionActionRef.current
-      switchSession(currentId).then((loaded) => {
+      switchSession(currentId, true).then((loaded) => {
         if (loaded && action === sessionActionRef.current) {
           setMessages(loaded)
           follow()
         }
       })
     }
-  }, [currentId, sessionsLoading, busy, msgs.length, switchSession, setMessages, follow])
+  }, [currentId, sessionsLoading, busy, needsHistory, switchSession, setMessages, follow])
 
   // 监听 agent:confirm 事件
   useEffect(() => {
     const offRequested = safeEventsOn('agent:confirm', (e: unknown) => {
       const ce = e as ConfirmEvent
-      if (ce?.id && ce?.toolName) {
-        const entry: ConfirmEntry = {
-          id: ce.id, toolName: ce.toolName, args: ce.args ?? {}, preview: ce.preview ?? '',
-          kind: ce.kind ?? 'permission', approval: ce.approval, subAgentID: ce.subAgentID,
-        }
-        setPrompts(current => current.some(item => item.kind === 'confirm' && item.entry.id === entry.id) ? current : [...current, {kind: 'confirm', entry}])
+      if (!ce?.id || !ce.toolName || !ce.args || typeof ce.args !== 'object' || Array.isArray(ce.args)) {
+        setControlError('审批请求格式无效，请检查运行时版本。')
+        return
       }
+      setPrompts(current => current.some(item => item.kind === 'confirm' && item.entry.id === ce.id) ? current : [...current, {kind: 'confirm', entry: ce}])
     })
     const offResolved = safeEventsOn('agent:confirm_resolved', (e: unknown) => {
       const resolved = e as { id?: string }
@@ -328,7 +312,7 @@ export default function App() {
     const offRequested = safeEventsOn('agent:question', (e: unknown) => {
       const qe = e as QuestionEvent
       if (qe?.id && Array.isArray(qe.questions)) {
-        const entry: QuestionEntry = { id: qe.id, questions: qe.questions, subAgentID: qe.subAgentID }
+        const entry: QuestionEntry = qe
         setPrompts(current => current.some(item => item.kind === 'question' && item.entry.id === entry.id) ? current : [...current, {kind: 'question', entry}])
       }
     })
@@ -340,27 +324,14 @@ export default function App() {
   }, [])
 
   useEffect(() => {
-    return safeEventsOn('agent:done', () => {
+    return safeEventsOn('agent:done', (event: unknown) => {
+      const runID = (event as DoneEvent | undefined)?.runID
+      if (runID) setPrompts(current => current.filter(item => item.entry.runID !== runID))
       setActiveMode('')
-      void refreshSessions()
+      void refreshSessions(currentId === null)
       setModelRefreshKey(key => key + 1)
     })
-  }, [refreshSessions])
-
-  useEffect(() => {
-	return safeEventsOn('session:changed', (event: unknown) => {
-	  const change = event as Parameters<typeof shouldReloadSessionMessages>[0]
-      if (change.reason === 'rename') return
-      sessionActionRef.current++
-	  if (change.attachmentDraft || change.reason === 'new') attachmentDraftSessionRef.current = change.id ?? null
-	  else attachmentDraftSessionRef.current = null
-	  if (!shouldReloadSessionMessages(change)) return
-      setSelectedSkill('')
-      const messages = change.messages
-      setMessages(Array.isArray(messages) ? messages.map(mapDisplayMessage) : [])
-      follow()
-    })
-  }, [setMessages, follow])
+  }, [refreshSessions, currentId])
 
   const showEmptyWorkspace = !sessionsLoading && sessions.length === 0 && msgs.length === 0
 
@@ -382,7 +353,7 @@ export default function App() {
           theme={theme}
           onToggleTheme={toggleTheme}
           onSwitchModel={switchModel}
-          onOpenContext={openContext}
+          onOpenContext={() => setContextOpen(true)}
           onOpenConfig={() => {
             setConfigInitialTab('overview')
             setConfigOpen(true)
@@ -407,7 +378,7 @@ export default function App() {
           stopping={stopping}
           interactionMode={interactionMode}
           activeMode={busy ? activeMode : ''}
-          modeChanging={modeChanging}
+          controlsLocked={controlsLocked}
           onSelectMode={switchInteractionMode}
           skills={skills}
           selectedSkill={selectedSkill}
@@ -457,12 +428,7 @@ export default function App() {
           refreshControls()
         }}
       />
-      <ContextPanel
-        open={contextOpen}
-        snapshot={contextSnapshot}
-        loading={contextLoading}
-        onClose={() => setContextOpen(false)}
-      />
+      {contextOpen && <ContextPanel key={currentId} onClose={() => setContextOpen(false)} />}
       <SkillPanel
         open={skillsOpen}
         busy={busy}

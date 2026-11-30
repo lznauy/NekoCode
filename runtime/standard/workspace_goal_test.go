@@ -1,0 +1,71 @@
+package standard
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"nekocode/bot/config"
+	"nekocode/bot/session"
+	rt "nekocode/runtime"
+	"nekocode/util/filelock"
+	"nekocode/util/fs"
+)
+
+func TestBusyWorkspaceLeavesGoalUnchanged(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	project := t.TempDir()
+	t.Chdir(project)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("rejected goal started a model request")
+		http.Error(w, "unexpected", http.StatusBadRequest)
+	}))
+	defer server.Close()
+	external := t.TempDir()
+	cfg := config.Config{Workspaces: []config.WorkspaceConfig{{Path: external, Access: "read-write"}}, Active: "local/test", Providers: []config.ProviderConfig{{Name: "local", Protocol: "openai", APIKey: "test", BaseURL: server.URL, Models: []config.ModelDefinition{{Name: "test", Model: "gpt-4o"}}}}}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer engine.Close()
+	manager := session.New(project)
+	old := manager.StartNew()
+	old.Goal = &session.Goal{Objective: "Original goal", Status: "paused"}
+	if err = manager.Save(old); err != nil {
+		t.Fatal(err)
+	}
+	if err = engine.ResumeSession(old.ID); err != nil {
+		t.Fatal(err)
+	}
+	lease, err := filelock.WorkspaceWriter(filepath.Join(fs.NekocodeDataDir("sessions"), "other", "background.json"), external)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lease.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	id, err := engine.StartRun(ctx, rt.Input{Text: "/goal replacement", Source: rt.SourceRef{Kind: "gui"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = engine.WaitRun(ctx, id); err != nil {
+		t.Fatal(err)
+	}
+	view, ok := engine.LookupRun(id)
+	if !ok || view.Status != rt.RunFailed || view.InputAccepted || view.Error != filelock.ErrWorkspaceBusy.Error() {
+		t.Fatalf("rejected goal: %+v", view)
+	}
+	saved, err := manager.Load(old.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.Goal == nil || saved.Goal.Objective != old.Goal.Objective || saved.Goal.Status != "paused" {
+		t.Fatalf("previous goal changed: %+v", saved.Goal)
+	}
+}

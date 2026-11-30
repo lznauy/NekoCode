@@ -103,7 +103,7 @@ func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstr
 	ctx = protocol.WithAccessObservation(ctx, a.deps.toolExecutor.AccessObservation())
 	reminder := a.todoProgressReminder()
 	hasTodoReminder := len(reminder) > 0
-	if remaining := maxAgentSteps - a.run.step; remaining == 20 || remaining == 5 {
+	if remaining := a.maxSteps - a.run.step; remaining == 20 || remaining == 5 {
 		reminder = append(reminder, types.Message{Role: "user", Source: types.MessageSourceHint,
 			Content: fmt.Sprintf("This run has %d working steps left, including this one. Use the remaining steps for the user's outstanding requirements and verification. Report any unfinished work accurately.", remaining)})
 	}
@@ -146,6 +146,11 @@ func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstr
 		a.deps.ctxMgr.AddAssistant(types.Message{Role: "assistant", Content: result.Text,
 			ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature,
 			ToolCalls: llmstream.ToLLMToolCalls(result.ToolCalls)})
+		if save := a.deps.beforeToolDispatch; save != nil {
+			if err := save(); err != nil {
+				return nil, fmt.Errorf("save tool call before dispatch: %w", err)
+			}
+		}
 	}
 	return result, nil
 }

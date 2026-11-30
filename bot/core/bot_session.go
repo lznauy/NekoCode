@@ -21,8 +21,10 @@ import (
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
 	"nekocode/logger"
+	"nekocode/mode"
 	"nekocode/protocol"
 	"nekocode/util/attachment"
+	"nekocode/util/filelock"
 )
 
 func (b *Bot) initSession() {
@@ -50,6 +52,25 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 	p.RegisterInfo("goal", "Manage a persistent session goal", func(_ context.Context, _ *command.Command) (string, bool) {
 		return goalStatus(b.sess.CurrentGoal()), true
 	})
+	p.RegisterMenu("goal", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+		if len(cmd.Args) != 0 {
+			return protocol.CommandMenu{}, false
+		}
+		g := b.sess.CurrentGoal()
+		menu := protocol.CommandMenu{Title: "会话目标"}
+		if g != nil {
+			menu.Title += " · " + g.Status
+			menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: "查看详情", Description: g.Objective, Value: "/goal", Submit: true})
+			for _, op := range []string{"pause", "resume", "accept", "confirm", "refine", "check", "delegate", "clear"} {
+				if (op == "confirm" && (g.Status != "review" || g.Proposal == "")) || (op == "accept" && g.Status != "review") {
+					continue
+				}
+				menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: op, Value: "/goal " + op, Submit: op != "refine" && op != "check"})
+			}
+		}
+		menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: "设置目标", Value: "/goal set", Description: "输入目标并开始执行"})
+		return menu, true
+	})
 	p.RegisterInfo("fork", "Fork the current conversation into a new session", func(ctx context.Context, cmd *command.Command) (string, bool) {
 		if len(cmd.Args) != 0 {
 			return "Usage: /fork", true
@@ -57,6 +78,9 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 		snapshot, err := b.ForkSession(ctx)
 		if err != nil {
 			return "Failed to fork session: " + err.Error(), true
+		}
+		if protocol.HasCommandStatusDisplay(ctx) {
+			return "", true
 		}
 		return fmt.Sprintf("Forked session %s from %s (%d history messages). Workspace files are shared. /sessions %s to return.", snapshot.ID, snapshot.ForkedFrom, snapshot.ForkedAtSeq, snapshot.ForkedFrom), true
 	})
@@ -72,6 +96,9 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 		if err != nil {
 			return fmt.Sprintf("Failed to resume session %s: %v", id, err), true
 		}
+		if protocol.HasCommandStatusDisplay(ctx) {
+			return "", true
+		}
 		return fmt.Sprintf("Resumed session %s (%d messages restored).", id, snapshot.TranscriptSeq+len(snapshot.Transcript)), true
 	}
 	p.RegisterInfo("sessions", "Resume a saved session", resume)
@@ -83,6 +110,9 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 		path, count, err := b.sess.ExportHistory(base, tail, "")
 		if err != nil {
 			return fmt.Sprintf("Failed to %v", err), true
+		}
+		if protocol.HasCommandStatusDisplay(ctx) {
+			return path, true
 		}
 		return fmt.Sprintf("Context exported to %s (%d messages)", path, count), true
 	})
@@ -210,10 +240,36 @@ func (b *Bot) activateSessionLocked(snapshot *session.Snapshot) (*session.Snapsh
 	oldID := b.sess.CurrentID()
 	// A history must never silently resume against another project's tools.
 	if strings.TrimSpace(snapshot.CWD) == "" {
-		return nil, fmt.Errorf("session %s is missing cwd metadata; restore its original absolute cwd in session.json before resuming", id)
+		return nil, &protocol.SessionError{Code: protocol.SessionCorrupt, Cause: fmt.Errorf("session %s is missing cwd metadata; restore its original absolute cwd in session.json before resuming", id)}
 	}
 	if b.cwd != "" && !sameProjectDirectory(snapshot.CWD, b.cwd) {
 		return nil, fmt.Errorf("session belongs to %q; open that project to resume it", snapshot.CWD)
+	}
+	if err := b.checkRoleMode(mode.ID(snapshot.InteractionMode)); err != nil {
+		return nil, fmt.Errorf("resume session %s without --role to change its saved mode: %w", id, err)
+	}
+	// Bind the historical projection to the target's permissions and current
+	// project definitions. Finish reading it before releasing the old session.
+	saved := snapshot.ContextSnapshot()
+	if (saved.ContextRole.ID == "" || saved.ContextRole.Revision == "") &&
+		(saved.TranscriptBase > 0 || len(saved.Transcript) > 0 || len(saved.Messages) > 0 || saved.Archive != "") {
+		return nil, &protocol.SessionError{Code: protocol.SessionCorrupt, Cause: fmt.Errorf("session %s has conversation history without a complete context role identity", id)}
+	}
+	b.reloadProject()
+	var role types.RoleIdentity
+	var projected *contextmgr.RoleHistory
+	if b.ag != nil && b.ext != nil {
+		b.mu.Lock()
+		role = b.historyRoleWithPermission(b.permissionModeForSessionLocked(id))
+		saved.Budget = b.activeRunModel().EffectiveContextWindow()
+		b.mu.Unlock()
+		if saved.ContextRole != role || contextmgr.NeedsHistoryRepair(saved.Messages, role) {
+			var err error
+			projected, err = projectRoleHistory(context.Background(), role, saved, snapshot.WalkHistoryContext)
+			if err != nil {
+				return nil, err
+			}
+		}
 	}
 	if oldID != id {
 		if err := b.closeSessionRuntime(oldID); err != nil {
@@ -225,14 +281,20 @@ func (b *Bot) activateSessionLocked(snapshot *session.Snapshot) (*session.Snapsh
 	}
 	b.bindPermissionSession()
 	b.storeInteractionMode(snapshot.InteractionMode)
-	b.ctxMgr.Restore(snapshot.ContextSnapshot())
+	b.ctxMgr.Restore(saved)
+	b.deferredCheckpointSession = ""
 	if b.checkpoints != nil {
-		b.checkpoints.Activate(snapshot.ID, snapshot.CheckpointTurns, snapshot.CheckpointNext)
+		b.checkpoints.ActivateView(id, snapshot.CheckpointTurns, snapshot.CheckpointNext)
+		b.deferredCheckpointSession = id
 	}
 	// Session files may contain a prompt from an older NekoCode version. Keep
 	// conversation state, but always pair it with the current stable rules;
 	// volatile environment data is injected separately on every Build.
-	b.reloadProject()
+	if b.promptBuilder != nil {
+		b.mu.Lock()
+		b.refreshSystemPrompt()
+		b.mu.Unlock()
+	}
 	if ag := b.getAgent(); ag != nil {
 		ag.RestoreSessionUsage(snapshot.CompletionTokens)
 	}
@@ -250,11 +312,58 @@ func (b *Bot) activateSessionLocked(snapshot *session.Snapshot) (*session.Snapsh
 	if b.cmd != nil {
 		b.cmd.ResetSkill()
 	}
-	b.bindSessionResources()
-	if err := b.recoverCheckpointEvents(snapshot.ID); err != nil {
-		return snapshot, &sessionCommitError{operation: "resume", err: err}
+	if role.ID != "" {
+		b.applyRoleHistory(types.MessageActor{RoleIdentity: role}, projected)
+	}
+	b.bindSessionResourcesForSnapshot(true)
+	if b.checkpoints != nil {
+		// Opening a running session is a read. Only recover interrupted
+		// rewinds (which can change workspace files) while holding the lease.
+		ctx, release, err := b.sess.BeginWrite(context.Background(), id)
+		if errors.Is(err, session.ErrForegroundBusy) || errors.Is(err, session.ErrSessionConflict) {
+			return snapshot, nil
+		}
+		if err != nil {
+			return snapshot, &sessionCommitError{operation: "resume", err: err}
+		}
+		defer release()
+		if err := b.restoreWriterCheckpoints(ctx, id); err != nil {
+			if errors.Is(err, filelock.ErrWorkspaceBusy) {
+				return snapshot, nil
+			}
+			return snapshot, &sessionCommitError{operation: "resume", err: err}
+		}
 	}
 	return snapshot, nil
+}
+
+// Caller holds historyMu and the writer lease for this snapshot.
+func (b *Bot) restoreWriterCheckpoints(ctx context.Context, id string) error {
+	// Another window may have crashed after this window last opened the
+	// same snapshot. Its checkpoint journal can be newer than session.json.
+	paths, err := b.checkpoints.RecoveryPaths(id)
+	if err != nil {
+		return err
+	}
+	if paths == nil && b.deferredCheckpointSession != id {
+		return nil
+	}
+	if paths != nil {
+		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), append(paths, b.cwd))
+		if err != nil {
+			return err
+		}
+		defer release()
+	}
+	snap := b.sess.Current()
+	if err = b.checkpoints.ActivateForWrite(id, snap.CheckpointTurns, snap.CheckpointNext); err != nil {
+		return err
+	}
+	if err = b.recoverCheckpointEvents(id); err != nil {
+		return err
+	}
+	b.deferredCheckpointSession = ""
+	return nil
 }
 
 func sameProjectDirectory(left, right string) bool {
@@ -300,6 +409,7 @@ func (b *Bot) resetConversation() (string, error) {
 
 // clearConversationState resets the session-owned conversation state together.
 func (b *Bot) clearConversationState() {
+	b.deferredCheckpointSession = ""
 	b.storeInteractionMode("")
 	b.ctxMgr.Reset()
 	if ag := b.getAgent(); ag != nil {
@@ -340,6 +450,16 @@ func (b *Bot) ensureSessionIdentity() string {
 func (b *Bot) DeleteSession(id string) error {
 	b.historyMu.Lock()
 	defer b.historyMu.Unlock()
+	_, release, err := b.sess.BeginWrite(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	defer release()
+	deletion, err := session.BeginDeletion(id)
+	if err != nil {
+		return err
+	}
+	defer deletion.Close()
 	if err := b.closeSessionRuntime(id); err != nil {
 		return err
 	}
@@ -348,7 +468,7 @@ func (b *Bot) DeleteSession(id string) error {
 		b.bindSessionResources()
 		return fmt.Errorf("stage session image attachments: %w", err)
 	}
-	if err := b.sess.Delete(id); err != nil {
+	if err := deletion.Remove(); err != nil {
 		b.bindSessionResources()
 		return errors.Join(err, attachmentDelete.Rollback())
 	}
@@ -387,12 +507,20 @@ func (e *sessionCommitError) Error() string {
 func (e *sessionCommitError) Unwrap() error           { return e.err }
 func (e *sessionCommitError) MutationCommitted() bool { return true }
 
-func (b *Bot) rewindCheckpoint(turn string) (string, error) {
+func (b *Bot) rewindCheckpoint(ctx context.Context, turn string) (string, error) {
 	if b.checkpoints == nil || b.sess == nil {
 		return "", fmt.Errorf("checkpoint rewind is unavailable")
 	}
-	result, err := b.checkpoints.Rewind(b.sess.CurrentID(), turn)
+	id := b.sess.CurrentID()
+	result, err := b.checkpoints.RewindWithWriter(id, turn, func(paths []string) (func(), error) {
+		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), append(paths, b.cwd))
+		return release, err
+	})
 	if err != nil {
+		// A failed rollback may have left a staged journal for the next writer.
+		b.historyMu.Lock()
+		b.deferredCheckpointSession = id
+		b.historyMu.Unlock()
 		var partial *checkpoint.PartialRewindError
 		if errors.As(err, &partial) {
 			b.invalidateRewindPaths(partial.Changes)
@@ -422,16 +550,19 @@ func (b *Bot) recoverCheckpointEvents(sessionID string) error {
 		return nil
 	}
 	pending := b.checkpoints.Recovered(sessionID)
-	added := false
+	if len(pending) == 0 {
+		return nil
+	}
 	for _, result := range pending {
 		if !b.hasRewindEvent(result.RewindID) {
 			b.invalidateRewindPaths(result.Changes)
 			event, _ := formatRewindEvent(result)
 			b.ctxMgr.Add("user", event, types.MessageSourceRuntimeEvent)
-			added = true
 		}
 	}
-	if added {
+	// A failed save can leave the event in the live transcript tail. Persist
+	// that tail before acknowledging the journal even when this retry found it.
+	if base, end, _ := b.ctxMgr.TranscriptPosition(); end > base {
 		if err := b.saveSession(); err != nil {
 			return fmt.Errorf("persist recovered rewind event: %w", err)
 		}
@@ -559,22 +690,35 @@ func formatSessionList(sessions []session.Meta) string {
 	return out.String()
 }
 
-func (b *Bot) bindSessionResources() {
+func (b *Bot) bindSessionResources() { b.bindSessionResourcesForSnapshot(false) }
+
+func (b *Bot) bindSessionResourcesForSnapshot(reloaded bool) {
 	if b.sess == nil {
 		return
 	}
 	id := b.sess.CurrentID()
-	if b.sessionOutput.store == nil || b.sessionOutput.id != id {
-		dir := ""
-		if id != "" {
-			var err error
-			dir, err = session.ToolOutputDir(id)
-			if err != nil {
-				logger.Log("bind session output: %v", err)
-				return
-			}
+	var actor types.MessageActor
+	var mixed bool
+	if b.ctxMgr != nil {
+		actor, mixed = b.ctxMgr.RoleState()
+	}
+	dir := ""
+	if id != "" {
+		var err error
+		dir, err = session.RoleOutputDir(id, actor.RoleIdentity)
+		if err != nil {
+			logger.Log("bind session output: %v", err)
+			return
 		}
-		b.sessionOutput.id, b.sessionOutput.store = id, toolcore.NewOutputStore(dir)
+
+	}
+	scopeChanged := b.sessionOutput.store == nil || b.sessionOutput.id != id || b.sessionOutput.dir != dir || b.sessionOutput.mixed != mixed
+	if scopeChanged {
+		if b.toolbox != nil && b.sessionOutput.id == id {
+			b.toolbox.Workspace().DropSession(id)
+		}
+		b.sessionOutput.id, b.sessionOutput.dir, b.sessionOutput.mixed = id, dir, mixed
+		b.sessionOutput.store = toolcore.NewOutputStore(dir)
 	}
 	if b.ag != nil {
 		b.ag.Executor().ExecutionState().OutputStore = b.sessionOutput.store
@@ -588,18 +732,64 @@ func (b *Bot) bindSessionResources() {
 	if b.toolbox != nil {
 		b.toolbox.SetSessionID(id)
 		if id != "" {
-			if dir, err := session.ToolOutputDir(id); err == nil {
-				if _, err := b.toolbox.Workspace().AddSessionRoot(dir, workspace.AccessReadOnly); err != nil {
-					logger.Log("tool output: restore session access: %v", err)
-				}
+			if _, err := b.toolbox.Workspace().AddSessionRoot(dir, workspace.AccessReadOnly); err != nil {
+				logger.Log("tool output: restore session access: %v", err)
 			}
-			if dir, err := attachment.ImageDir(id); err == nil {
+			if dir, err := attachment.ImageDir(id); err == nil && b.role == nil && !mixed {
 				if _, err := b.toolbox.Workspace().AddSessionRoot(dir, workspace.AccessReadOnly); err != nil {
 					logger.Log("attachment: grant session image directory %s: %v", id, err)
+				}
+			} else if (reloaded || scopeChanged) && actor.ID != "" && b.ctxMgr != nil {
+				if err := b.restoreRoleImages(id, actor.RoleIdentity); err != nil {
+					logger.Log("attachment: restore role access: %v", err)
 				}
 			}
 		}
 	}
+}
+
+// Only host-recorded references from the owning role revision can restore
+// a grant. Text envelopes and user-provided workspace paths confer no access.
+func (b *Bot) restoreRoleImages(id string, owner types.RoleIdentity) error {
+	dir, err := attachment.ImageDir(id)
+	if err != nil {
+		return err
+	}
+	paths := make(map[string]bool)
+	collect := func(msg types.Message) {
+		if msg.Role != "user" || msg.Source != "user" || msg.Actor.RoleIdentity != owner {
+			return
+		}
+		for _, image := range msg.Images {
+			paths[image.Path] = true
+		}
+		for _, path := range msg.ToolImagePaths {
+			paths[path] = true
+		}
+	}
+	base, tail, _ := b.ctxMgr.TranscriptTail()
+	if err := b.sess.WalkHistory(base, func(msg types.Message) error {
+		collect(msg)
+		return nil
+	}); err != nil {
+		return err
+	}
+	for _, msg := range tail {
+		collect(msg)
+	}
+	for path := range paths {
+		if filepath.Dir(path) != dir {
+			continue
+		}
+		canonical, err := attachment.CanonicalSessionFile(id, path)
+		if err == nil {
+			err = b.toolbox.Workspace().AllowOutputFiles([]string{canonical})
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Log("attachment: skipped unavailable session image: %v", err)
+		}
+	}
+	return nil
 }
 
 func (b *Bot) closeSessionRuntime(id string) error {
@@ -636,7 +826,7 @@ func (b *Bot) checkpointInfos() ([]protocol.CheckpointInfo, error) {
 	if b.checkpoints == nil || b.sess == nil {
 		return nil, errors.New("checkpoints unavailable")
 	}
-	history, err := b.checkpoints.History(b.sess.CurrentID())
+	history, err := b.checkpoints.VisibleHistory(b.sess.CurrentID())
 	if err != nil {
 		return nil, err
 	}
@@ -646,9 +836,9 @@ func (b *Bot) checkpointInfos() ([]protocol.CheckpointInfo, error) {
 		label := turn.UserMessage
 		position := "Latest message"
 		if label == "" {
-			label = "Legacy checkpoint " + turn.Turn
-			position = "Legacy checkpoint"
-		} else if i > 0 {
+			label = "Checkpoint " + turn.Turn
+		}
+		if i > 0 {
 			position = fmt.Sprintf("%d messages ago", i)
 		}
 		points = append(points, protocol.CheckpointInfo{
@@ -664,5 +854,10 @@ func (b *Bot) checkpointInfos() ([]protocol.CheckpointInfo, error) {
 func (b *Bot) RenameSession(id, name string) error {
 	b.historyMu.Lock()
 	defer b.historyMu.Unlock()
+	_, release, err := b.sess.BeginWrite(context.Background(), id)
+	if err != nil {
+		return err
+	}
+	defer release()
 	return b.sess.Rename(id, name)
 }

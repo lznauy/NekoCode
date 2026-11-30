@@ -37,11 +37,14 @@ func TestRulesHashTracksEffectiveDeclarationsNotTimestamps(t *testing.T) {
 func TestGrantHashObservesOtherStoreAndLoadFailure(t *testing.T) {
 	root := t.TempDir()
 	a, b := NewStore(root), NewStore(root)
+	if _, role, err := a.RoleAuthority(); err != nil || role != "" {
+		t.Fatalf("empty store changed default role revision: %q, %v", role, err)
+	}
 	first, err := a.GrantsHash()
 	if err != nil {
 		t.Fatal(err)
 	}
-	req := core.PermissionRequest{Capabilities: []string{core.CapNetOutbound}, Reason: "private-reason-sentinel"}
+	req := core.PermissionRequest{Scope: "project", Capabilities: []string{core.CapNetOutbound}, Reason: "private-reason-sentinel"}
 	if err := b.Allow("shell", req); err != nil {
 		t.Fatal(err)
 	}
@@ -49,7 +52,10 @@ func TestGrantHashObservesOtherStoreAndLoadFailure(t *testing.T) {
 	if err != nil || next == first {
 		t.Fatalf("other store mutation invisible: %v", err)
 	}
-	if _, ok := a.Match("shell", req); !ok {
+	if _, role, err := a.RoleAuthority(); err != nil || role == "" {
+		t.Fatalf("role missed the new stored capability: %q, %v", role, err)
+	}
+	if !a.Decide("shell", req).Allow {
 		t.Fatal("observation changed authority")
 	}
 	if err := os.WriteFile(a.Path(), []byte("malformed-secret-sentinel"), 0600); err != nil {

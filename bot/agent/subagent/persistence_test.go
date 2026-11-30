@@ -52,7 +52,7 @@ func TestResumeRestoresOnlyOwnArtifactReadAccess(t *testing.T) {
 
 func completionScript() []types.StreamToken {
 	return []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "submitted", Name: submitResultToolName,
-		Arguments: `{"summary":"done","evidence":[],"files":[],"verification":"checked","unfinished":[],"risks":[]}`}}}
+		Arguments: `{"outcome":"complete","summary":"done","evidence":[],"files":[],"verification":"checked","unfinished":[],"risks":[]}`}}}
 }
 
 func TestLiveOutputSequenceMatchesResumedTranscript(t *testing.T) {

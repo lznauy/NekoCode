@@ -100,7 +100,7 @@ func (m *Model) taskAttemptsView(width int) string {
 		if d.attemptsErr != "" {
 			return fmt.Sprintf("轮次加载失败：%s · r 重试", d.attemptsErr)
 		}
-		return "旧版记录，没有独立执行轮次。"
+		return "尚无已保存的执行轮次。"
 	}
 	lines := make([]string, 0, len(attempts)+2)
 	for i, attempt := range attempts {
@@ -148,7 +148,6 @@ func (m *Model) taskPanelView(w, h int) string {
 		return fillTaskBackground(fitTaskBody(strings.Join(lines, "\n"), w, h), w, h)
 	}
 	inner, bodyHeight := taskContentSize(w, h)
-	sty := styles.DefaultStyles()
 	title := "子任务"
 	status, footer, body := "", "↑↓ 选择 · Enter 查看 · a 范围 · d 删除 · / 搜索 · Esc 关闭", ""
 	if d := s.detail; d != nil {
@@ -202,9 +201,6 @@ func (m *Model) taskPanelView(w, h int) string {
 		if d.showAttempts {
 			title = "‹ 子任务 / 轮次"
 			status = fmt.Sprintf("%d 个已保存轮次", len(d.attemptList()))
-			if d.info.RunCount > len(d.attemptList()) {
-				status += " · 含旧版记录"
-			}
 			body = m.taskAttemptsView(inner)
 			footer = "↑↓ 选择 · Enter 查看 · / 收起 · Esc 返回"
 		} else if d.inspector != nil {
@@ -281,6 +277,9 @@ func (m *Model) taskPanelView(w, h int) string {
 			title = "子任务 / 全部会话"
 		}
 		status = fmt.Sprintf("%s · %d 个任务 · Ctrl+G 关闭", scope, s.listPage.Total)
+		if _, ok := m.Runtime.(backgroundController); ok {
+			status = "m 管理 · i 收件箱 · " + status
+		}
 		if s.query != "" || s.searching {
 			status = "搜索：" + s.query
 			if s.searching {
@@ -364,6 +363,12 @@ func (m *Model) taskPanelView(w, h int) string {
 	if inner < 26 {
 		footer = "↑↓ Enter Esc"
 	}
+	return renderPanelFrame(w, h, title, status, body, footer)
+}
+
+func renderPanelFrame(w, h int, title, status, body, footer string) string {
+	inner, bodyHeight := taskContentSize(w, h)
+	sty := styles.DefaultStyles()
 	row := func(text string) string { return ansi.Truncate(text, inner, "…") }
 	gap := "\n"
 	if h >= 16 {
@@ -516,9 +521,6 @@ func taskListMetrics(info controlruntime.SubagentSummary, width int) string {
 	parts := []string{fmt.Sprintf("轮次 %d", info.RunCount)}
 	attempt := info.LatestAttempt
 	if attempt == nil {
-		if width >= 100 {
-			parts = append(parts, "旧版无明细")
-		}
 		return strings.Join(parts, " · ")
 	}
 	if total := attempt.CacheHitTokens + attempt.CacheMissTokens; total > 0 {
@@ -570,7 +572,7 @@ func (m *Model) rebuildTaskDetail() {
 		}
 	}
 	var entries []taskEntry
-	prefix := "legacy:"
+	prefix := "task:"
 	if d.attempt != nil {
 		prefix = "attempt:" + d.attempt.ID + ":"
 	}

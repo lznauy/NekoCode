@@ -19,12 +19,22 @@ type ToolResultMsg struct {
 
 func (m *Manager) Add(role, content string, source ...string) {
 	s := ""
+	if role == "user" {
+		s = "user"
+	}
 	if len(source) > 0 {
 		s = source[0]
 	}
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	m.addMessageLocked(types.Message{Role: role, Content: content, Source: s})
+}
+
+// AddSteering records accepted input and the tool-readable attachments selected by its user.
+func (m *Manager) AddSteering(content string, toolImagePaths []string) {
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	m.addMessageLocked(types.Message{Role: "user", Content: content, Source: "user", ToolImagePaths: slices.Clone(toolImagePaths)})
 }
 
 // AddTaskUpdate atomically records user text and its task-local receipt.
@@ -40,6 +50,7 @@ func (m *Manager) AddTaskUpdate(sequence uint64, text string) {
 }
 
 func (m *Manager) addMessageLocked(message types.Message) {
+	message.Actor = m.state.actor
 	m.state.ctx.Messages = append(m.state.ctx.Messages, message)
 	m.state.transcript = append(m.state.transcript, message)
 	if message.Role == "assistant" {
@@ -60,7 +71,7 @@ func (m *Manager) addMessageLocked(message types.Message) {
 func (m *Manager) AddUser(content string, images []types.MessageImage) {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
-	message := types.Message{Role: "user", Content: content, Source: "user", Images: slices.Clone(images)}
+	message := types.Message{Role: "user", Content: content, Source: "user", Actor: m.state.actor, Images: slices.Clone(images)}
 	m.state.ctx.Messages = append(m.state.ctx.Messages, message)
 	m.state.transcript = append(m.state.transcript, message)
 	m.state.tracker.AddNew(len("user") + len(content))
@@ -83,6 +94,7 @@ func (m *Manager) AddAssistant(message types.Message) {
 	defer m.state.mu.Unlock()
 	message = message.Clone()
 	message.Role = "assistant"
+	message.Actor = m.state.actor
 	m.state.ctx.Messages = append(m.state.ctx.Messages, message)
 	m.state.transcript = append(m.state.transcript, message)
 	m.state.lastAssistantSequence = m.state.transcriptBase + len(m.state.transcript)
@@ -100,10 +112,7 @@ func (m *Manager) AddToolResultsBatch(results []ToolResultMsg) {
 	// One shared budget for the whole batch. Leave half the remaining space
 	// for request overhead, assistant output and the next compaction. Reserve
 	// message metadata separately; content bytes conservatively bound tokens.
-	window := m.state.contextWindow
-	if window <= 0 {
-		window = defaultBudget
-	}
+	window := token.EffectiveWindow(m.state.contextWindow)
 	remaining := max(0, (window-m.estimatedTokens()-window/10)/2)
 	for _, r := range results {
 		remaining = max(0, remaining-token.EstimateString(r.Message.ToolCallID)-8)
@@ -136,7 +145,7 @@ func (m *Manager) AddToolResultsBatch(results []ToolResultMsg) {
 				}
 			}
 		}
-		message := types.Message{Role: role, ToolCallID: r.Message.ToolCallID, IsError: r.Message.IsError}
+		message := types.Message{Role: role, Actor: m.state.actor, ToolCallID: r.Message.ToolCallID, IsError: r.Message.IsError}
 		if r.ToolName == "skill" {
 			message.SkillName = r.Message.SkillName
 			message.SkillDelivery = skillAdmission(r.Message.SkillName, "tool", output.Render(), m.state.transcriptBase+len(m.state.transcript)+1)
@@ -213,6 +222,9 @@ func (m *Manager) AddToolResultsBatch(results []ToolResultMsg) {
 		}
 		transcriptMessage.ReadID = ""
 		transcriptMessage.Source = ""
+		if role == "user" {
+			transcriptMessage.Source = types.MessageSourceRuntimeEvent
+		}
 		transcriptMessage.DeferredContent = ""
 		// The transcript keeps the untruncated original, but bounded: one
 		// giant tool result (e.g. reading a huge file) must not exceed the
@@ -260,6 +272,9 @@ func (m *Manager) Reset() {
 	m.state.ctx.Archive = ""
 	m.state.transcript = nil
 	m.state.transcriptBase = 0
+	m.state.mixedRoles = false
+	m.state.roleTodos = nil
+	m.state.actor.RunID = ""
 	m.state.lastAssistantSequence = 0
 	m.state.transcriptLazy = false
 	m.state.ctx.Hints = ""

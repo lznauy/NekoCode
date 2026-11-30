@@ -100,3 +100,25 @@ func TestToolEvidenceUsesOptionalACPMetadata(t *testing.T) {
 		}
 	}
 }
+
+func TestApprovalsAndUpdatesShareTheirInvocationID(t *testing.T) {
+	var turn turnUpdates
+	prior := ""
+	for i := 0; i < 2; i++ {
+		approved := controlruntime.Event{RunID: "r", Type: controlruntime.EventApprovalRequested, Payload: controlruntime.ApprovalView{CallID: "raw", SubAgentID: "worker"}}
+		if err := turn.projectToolIdentity(&approved); err != nil {
+			t.Fatal(err)
+		}
+		id := approved.Payload.(controlruntime.ApprovalView).CallID
+		if id == "" || id == prior {
+			t.Fatal("reused ACP ID", id)
+		}
+		for _, kind := range []controlruntime.EventType{controlruntime.EventToolStarted, controlruntime.EventToolPreview, controlruntime.EventToolCompleted} {
+			update := controlruntime.Event{RunID: "r", Type: kind, Payload: controlruntime.ToolPayload{CallID: "raw", SubAgentID: "worker"}}
+			if err := turn.projectToolIdentity(&update); err != nil || update.Payload.(controlruntime.ToolPayload).CallID != id {
+				t.Fatalf("%s: %+v %v", kind, update, err)
+			}
+		}
+		prior = id
+	}
+}

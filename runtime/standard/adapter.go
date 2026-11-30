@@ -2,7 +2,6 @@ package standard
 
 import (
 	"context"
-	"maps"
 	"slices"
 	"unicode/utf8"
 
@@ -12,6 +11,7 @@ import (
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
 	"nekocode/logger"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/standard/internal/viewmodel"
 	"nekocode/util/attachment"
@@ -25,6 +25,10 @@ type adapter struct {
 
 func adapt(standardBot *core.Bot) *adapter {
 	return &adapter{bot: standardBot}
+}
+
+func (a *adapter) BeginSubmission(ctx context.Context, input string) (context.Context, func(), error) {
+	return a.bot.BeginSubmission(ctx, input)
 }
 
 func (a *adapter) Run(ctx context.Context, input string, host controlruntime.RunHost) (string, error) {
@@ -63,8 +67,7 @@ func (a *adapter) ExecuteCommand(ctx context.Context, input string, host control
 }
 
 func (a *adapter) CurrentModel() controlruntime.ModelSelection {
-	config := a.bot.Configuration()
-	return viewmodel.Model(config.ActiveModelConfig())
+	return viewmodel.Model(a.bot.CurrentModel())
 }
 
 // PermissionMode reports the permission mode: "full" when the full-takeover
@@ -81,20 +84,12 @@ func (a *adapter) PermissionMode() string {
 }
 
 func (a *adapter) ImageAttachmentsEnabled() bool {
-	// Pasted images are consumable when the active model accepts native image
-	// input, or when an image-understanding model is configured for the tool
-	// proxy path.
-	configuration := a.bot.Configuration()
-	if configuration.ActiveModelConfig().EffectiveVision() {
-		return true
-	}
-	return len(configuration.ImageUnderstandModels) > 0
+	return a.VisionEnabled() || slices.Contains(a.bot.ToolNames(), "image_understand")
 }
 
 // VisionEnabled reports whether the active model accepts native image input.
 func (a *adapter) VisionEnabled() bool {
-	configuration := a.bot.Configuration()
-	return configuration.ActiveModelConfig().EffectiveVision()
+	return a.bot.CurrentModel().EffectiveVision()
 }
 
 func (a *adapter) SwitchModel(name string) (controlruntime.ModelSelection, error) {
@@ -111,12 +106,21 @@ func (a *adapter) SwitchSessionModel(name string) (controlruntime.ModelSelection
 	return a.CurrentModel(), nil
 }
 
-// ModelOptions projects the configured models and the active one for session
+// ModelOptions projects the selectable models and the active one for session
 // config surfaces. API keys and other secrets stay in the config layer.
 func (a *adapter) ModelOptions() ([]controlruntime.ModelOption, string) {
-	configuration := a.bot.Configuration()
-	options := make([]controlruntime.ModelOption, 0, len(configuration.AllModels()))
-	for _, model := range configuration.AllModels() {
+	models, active := a.bot.SelectableModels()
+	return modelOptions(models), active
+}
+
+// ConfiguredModels projects model options without exposing provider credentials.
+func ConfiguredModels(configuration config.Config) []controlruntime.ModelOption {
+	return modelOptions(configuration.AllModels())
+}
+
+func modelOptions(models []config.ModelConfig) []controlruntime.ModelOption {
+	options := make([]controlruntime.ModelOption, 0, len(models))
+	for _, model := range models {
 		capability := config.ReasoningCapabilityFor(model)
 		options = append(options, controlruntime.ModelOption{
 			Name:             model.Name,
@@ -125,7 +129,7 @@ func (a *adapter) ModelOptions() ([]controlruntime.ModelOption, string) {
 			ReasoningEfforts: capability.Efforts, ReasoningSource: capability.Source, ReasoningReference: capability.Reference,
 		})
 	}
-	return options, configuration.Active
+	return options
 }
 
 func (a *adapter) ContextSnapshot() controlruntime.ContextSnapshot {
@@ -146,13 +150,6 @@ func (a *adapter) RefreshSkillManagement() controlruntime.SkillManagementView {
 	return a.SkillManagementView()
 }
 
-func (a *adapter) SetPluginEnabled(name string, enabled bool) (controlruntime.SkillManagementView, error) {
-	if err := a.bot.SetPluginEnabled(name, enabled); err != nil {
-		return controlruntime.SkillManagementView{}, err
-	}
-	return a.SkillManagementView(), nil
-}
-
 func (a *adapter) ConfigView() controlruntime.ConfigView {
 	return viewmodel.Config(a.bot.Configuration())
 }
@@ -164,18 +161,29 @@ func (a *adapter) ApplyConfig(view controlruntime.ConfigView) (controlruntime.Co
 	return a.ConfigView(), nil
 }
 
+func (a *adapter) ApplyConfigChanges(base, draft controlruntime.ConfigView) (controlruntime.ConfigView, error) {
+	if err := a.bot.ApplyConfigurationChanges(viewmodel.ToConfig(base), viewmodel.ToConfig(draft)); err != nil {
+		return controlruntime.ConfigView{}, err
+	}
+	return a.ConfigView(), nil
+}
+
 func (a *adapter) ListSessions() []controlruntime.SessionMeta {
 	return viewmodel.SessionMetas(a.bot.ListSessions())
 }
 
 func (a *adapter) SessionMessages() []controlruntime.DisplayMessage {
 	snapshot := a.bot.Conversation()
-	return viewmodel.DisplayMessages(snapshot.Transcript)
+	messages := viewmodel.DisplayMessages(snapshot.Transcript)
+	a.labelSessionRoles(messages)
+	return messages
 }
 
 func (a *adapter) SessionMessagesPage(offset, limit int) (controlruntime.SessionMessagePage, error) {
 	snapshot := a.bot.Conversation()
-	return viewmodel.DisplayMessagesPage(snapshot.Transcript, offset, limit)
+	page, err := viewmodel.DisplayMessagesPage(snapshot.Transcript, offset, limit)
+	a.labelSessionRoles(page.Messages)
+	return page, err
 }
 
 func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
@@ -187,6 +195,11 @@ func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.Sessio
 	// JSONL and remains available through streaming /export.
 	for i := range raw.Messages {
 		m := &raw.Messages[i]
+		// User input is clipped after projection, once its attachment metadata
+		// has been stripped from the complete message.
+		if m.Role == "user" {
+			continue
+		}
 		m.Content = historyPreview(m.Content)
 		m.ReasoningContent = historyPreview(m.ReasoningContent)
 		m.ToolCalls = slices.Clone(m.ToolCalls)
@@ -194,7 +207,27 @@ func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.Sessio
 			m.ToolCalls[j].Function.Arguments = historyPreview(m.ToolCalls[j].Function.Arguments)
 		}
 	}
-	return controlruntime.SessionHistoryWindow{Messages: viewmodel.DisplayMessagesWindow(raw.Messages, raw.End), Before: raw.Before, End: raw.End, HasMore: raw.HasMore, Total: raw.Total}, nil
+	messages := viewmodel.DisplayMessagesWindow(raw.Messages, raw.End)
+	for i := range messages {
+		if messages[i].Role == "user" {
+			messages[i].Content = historyPreview(messages[i].Content)
+		}
+	}
+	a.labelSessionRoles(messages)
+	return controlruntime.SessionHistoryWindow{SessionID: new(raw.SessionID), Messages: messages, Before: raw.Before, End: raw.End, HasMore: raw.HasMore, Total: raw.Total}, nil
+}
+
+// Resolve the configured name only for messages attributed to this role.
+func (a *adapter) labelSessionRoles(messages []controlruntime.DisplayMessage) {
+	role := a.bot.Role()
+	if role == nil || role.DisplayName == "" || role.DisplayName == role.HistoryID() {
+		return
+	}
+	for i := range messages {
+		if messages[i].RoleID == role.HistoryID() {
+			messages[i].RoleDisplayName = role.DisplayName
+		}
+	}
 }
 
 func historyPreview(content string) string {
@@ -229,6 +262,7 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 			ExecuteLocalCommand: a.bot.ExecuteLocalCommand,
 			CommandMenu:         a.bot.CommandMenu,
 			Steer:               a.bot.Steer,
+			SteerImages:         a.bot.SteerImages,
 		},
 		Models: controlruntime.ModelsServices{
 			CurrentModel:            a.CurrentModel,
@@ -254,40 +288,47 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 			SelectSkill:            a.bot.SelectSkill,
 			ClearSelectedSkill:     a.bot.ClearSelectedSkill,
 			RefreshSkillManagement: a.RefreshSkillManagement,
-			SetPluginEnabled:       a.SetPluginEnabled,
 		},
 		Config: controlruntime.ConfigServices{
 			ConfigView:          a.ConfigView,
 			ResolveModelProfile: a.ResolveModelProfile,
 			ApplyConfig:         a.ApplyConfig,
+			ApplyConfigChanges:  a.ApplyConfigChanges,
 		},
 		Sessions: controlruntime.SessionsServices{
-			BackgroundStatePath:   a.bot.BackgroundStatePath,
-			SubagentUsage:         a.SubagentUsage,
-			DeleteSubagent:        session.DeleteSubagent,
-			SubagentDeleted:       session.SubagentDeleted,
-			SearchSubagentOutputs: a.SearchSubagentOutputs,
-			ExportSubagentOutputs: session.ExportSubagentOutputs,
-			Subagents:             a.Subagents,
-			SubagentAttempts:      a.SubagentAttempts,
-			SubagentHistory:       a.SubagentHistory,
-			SubagentToolOutput:    a.SubagentToolOutput,
-			CurrentSessionID:      a.bot.CurrentSessionID,
-			EnsureSessionIdentity: a.bot.EnsureSessionIdentity,
-			CaptureDraft:          a.bot.CaptureSessionDraft,
-			ListSessions:          a.ListSessions,
-			SessionMessages:       a.SessionMessages,
-			SessionMessagesPage:   a.SessionMessagesPage,
-			HistoryWindow:         a.SessionHistoryWindow,
-			ResumeSession:         a.bot.ResumeSession,
-			NewSession:            a.NewSession,
-			DeleteSession:         a.bot.DeleteSession,
-			RenameSession:         a.bot.RenameSession,
+			BackgroundStatePath:       a.bot.BackgroundStatePath,
+			SubagentUsage:             a.SubagentUsage,
+			DeleteSubagent:            session.DeleteSubagent,
+			SubagentDeleted:           session.SubagentDeleted,
+			SearchSubagentOutputs:     a.SearchSubagentOutputs,
+			ExportSubagentOutputs:     session.ExportSubagentOutputs,
+			Subagents:                 a.Subagents,
+			SubagentsForAuthorization: a.subagentsForAuthorization,
+			SubagentAttempts:          a.SubagentAttempts,
+			SubagentHistory:           a.SubagentHistory,
+			SubagentToolOutput:        a.SubagentToolOutput,
+			CurrentSessionID:          a.bot.CurrentSessionID,
+			TaskRoleScope:             a.bot.TaskRoleScope,
+			EnsureSessionIdentity:     a.bot.EnsureSessionIdentity,
+			CaptureDraft:              a.bot.CaptureSessionDraft,
+			ListSessions:              a.ListSessions,
+			SessionMessages:           a.SessionMessages,
+			ReplayMessages: func() []controlruntime.DisplayMessage {
+				return viewmodel.ReplayMessages(a.bot.Conversation().Transcript)
+			},
+			SessionMessagesPage: a.SessionMessagesPage,
+			HistoryWindow:       a.SessionHistoryWindow,
+			ResumeSession:       a.bot.ResumeSession,
+			NewSession:          a.NewSession,
+			DeleteSession:       a.bot.DeleteSession,
+			RenameSession:       a.bot.RenameSession,
 		},
 		Tools: controlruntime.ToolsServices{
-			Checkpoints: a.bot.Checkpoints,
-			ToolNames:   a.bot.ToolNames,
-			Rewind:      a.bot.Rewind,
+			WorkspaceRoot:       a.bot.WorkspaceRoot,
+			WorkspaceWriteRoots: a.bot.WorkspaceWriteRoots,
+			Checkpoints:         a.bot.Checkpoints,
+			ToolNames:           a.bot.ToolNames,
+			Rewind:              a.bot.Rewind,
 		},
 		MCP: controlruntime.MCPServices{
 			MCPAuthorizationAction: a.bot.MCPAuthorizationAction,
@@ -305,18 +346,7 @@ var _ controlruntime.Runner = (*adapter)(nil)
 func sessionMCPConfigs(servers []controlruntime.MCPServerSpec) map[string]mcp.ServerConfig {
 	configs := make(map[string]mcp.ServerConfig, len(servers))
 	for _, server := range servers {
-		configs[server.Name] = mcp.ServerConfig{
-			Command:                server.Config.Command,
-			URL:                    server.Config.URL,
-			AllowInsecureHTTP:      server.Config.AllowInsecureHTTP,
-			Headers:                maps.Clone(server.Config.Headers),
-			OAuthClientID:          server.Config.OAuthClientID,
-			OAuthClientSecret:      server.Config.OAuthClientSecret,
-			OAuthClientMetadataURL: server.Config.OAuthClientMetadataURL,
-			OAuthCallbackPort:      server.Config.OAuthCallbackPort,
-			Args:                   append([]string(nil), server.Config.Args...),
-			Env:                    maps.Clone(server.Config.Env),
-		}
+		configs[server.Name] = mcp.FromSettings(protocol.MCPServerConfig(server.Config), "")
 	}
 	return configs
 }

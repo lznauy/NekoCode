@@ -106,7 +106,7 @@ func (r *remoteClient) Start(ctx context.Context) error {
 	stop := context.AfterFunc(r.ctx, cancel)
 	defer stop()
 	defer cancel()
-	if err := r.auth.load(); err != nil {
+	if err := r.auth.load(connectCtx); err != nil {
 		return err
 	}
 	client := sdk.NewClient(&sdk.Implementation{Name: "NekoCode", Version: "0.1.0"}, nil)

@@ -6,11 +6,14 @@ package diff
 import (
 	"fmt"
 	"strings"
+
+	"nekocode/util/secrets"
 )
 
 const (
 	DefaultContext    = 3
 	NoChanges         = "(no changes)"
+	NoNewlineMarker   = `\ No newline at end of file`
 	maxExactDiffCells = 1_000_000
 )
 
@@ -67,7 +70,7 @@ func ToolHeader(tool, path string) string {
 // RenderTextChange renders a complete before/after preview. It is the shared
 // entry point for tools that modify text and want the standard diff format.
 func RenderTextChange(oldText, newText string, opts TextChangeOptions) string {
-	hunks := ComputeDiff(oldText, newText, opts.Context)
+	hunks := PreviewHunks(oldText, newText, opts.Context)
 	if len(hunks) == 0 {
 		return opts.NoChangeText
 	}
@@ -76,7 +79,49 @@ func RenderTextChange(oldText, newText string, opts TextChangeOptions) string {
 	if opts.Header == "" {
 		return body
 	}
-	return strings.TrimRight(opts.Header, "\n") + "\n" + body
+	return strings.TrimRight(secrets.Redact(opts.Header), "\n") + "\n" + body
+}
+
+// PreviewHunks retains the actual changed lines, including token rotations,
+// while removing credentials before line numbers or JSON encoding split them.
+func PreviewHunks(oldText, newText string, context int) []Hunk {
+	hunks := ComputeDiff(oldText, newText, context)
+	if len(hunks) == 0 {
+		return hunks
+	}
+	changedLines := func(source string) []string {
+		safe := secrets.RedactPreservingLines(source)
+		if safe == source {
+			return nil
+		}
+		return strings.Split(safe, "\n")
+	}
+	oldLines, newLines := changedLines(oldText), changedLines(newText)
+	if oldLines == nil && newLines == nil {
+		return hunks
+	}
+	for _, hunk := range hunks {
+		for i := range hunk.Lines {
+			line := &hunk.Lines[i]
+			before, after := line.Text, line.Text
+			if oldLines != nil && line.OldNo > 0 {
+				before = oldLines[line.OldNo-1]
+			}
+			if newLines != nil && line.NewNo > 0 {
+				after = newLines[line.NewNo-1]
+			}
+			switch {
+			case before != line.Text && after != line.Text && before != after:
+				// A shared context line overlaps different multiline credentials.
+				line.Text = secrets.Replacement
+			case before != line.Text:
+				line.Text = before
+			default:
+				line.Text = after
+			}
+		}
+	}
+	return hunks
 }
 
 // ComputeDiff produces a line diff between old and new text.
@@ -274,7 +319,7 @@ func RenderHunks(hunks []Hunk) string {
 				fmt.Fprintf(&sb, " %d:%s\n", l.OldNo, l.Text)
 			}
 			if l.NoNewline {
-				sb.WriteString("\\ No newline at end of file\n")
+				sb.WriteString(NoNewlineMarker + "\n")
 			}
 		}
 	}

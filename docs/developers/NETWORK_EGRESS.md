@@ -1,8 +1,8 @@
 # Shell 网络域名限制
 
-> 已实现 Linux 原生命名空间后端的 HTTP/HTTPS 出站域名限制。未指定域集合的旧网络策略保持原行为。
+> Linux 原生命名空间后端可按域名限制 HTTP/HTTPS 出站访问。
 
-主要读者为修改权限、Shell 工具、沙箱或审批交互的开发者。日常使用入口见 [用户指南](../users/USER_GUIDE.md#shell-出站域名白名单)。
+主要读者为修改权限、Shell 工具、沙箱或审批交互的开发者。日常使用入口见 [配置出站域名](../users/configuration/CONFIGURATION_GUIDE.md#shell-出站域名白名单)。
 
 ## 用户配置
 
@@ -33,17 +33,17 @@
 
 工具参数中的 null、字符串或混合类型数组会报错。提供域集合后，`network: true` 不能移除域限制；`sandbox_mode: host` 与域集合不能组合。已有广域网络 grant 也不会移除本次限制。
 
-批准前，TUI、GUI、连接渠道的审批卡展示规范化后的域集合。选择“始终允许”只记住这个域集合的授权，后续扩大集合需要重新核验。授权记录使用 `net.outbound.domains` 标记，旧版本无法将它当作广域 `net.outbound` 授权使用。
+批准前，TUI、GUI、连接渠道的审批卡展示规范化后的域集合。选择“始终允许”只记住这个域集合的授权，后续扩大集合需要重新核验。权限文件 v3 的 `capability_grants` 记录真实能力 `net.outbound` 和显式的 `outbound_domains`。其中 `null` 表示不限域名，`[]` 表示禁止出站，缺失该字段会报错。
 
 ## 支持边界与错误
 
 - 第一版支持 Linux amd64/arm64 原生命名空间、HTTP 和 HTTPS CONNECT。amd64 的原生集成测试已执行；其他后端不支持域限制。
 - HTTPS CONNECT 保持 TLS 端到端透传，不安装 CA，不解密内容。授权表示允许连接指定目标域的地址和 443 端口，不验证隧道内协议、SNI 或业务内容。
 - 出站代理拒绝回环、私网、链路本地、未指定、多播及部分特殊转换地址。DNS 返回混合公私地址也会拒绝；校验后直接拨号选中的 IP，不重新解析。
-- 不支持 UDP/QUIC、SSH、任意端口、本地服务或上游代理链。HTTP 重定向由客户端处理，后续请求重新核验域名。通过环境变量指向企业代理的旧配置不会被接入受限出口链。
+- 不支持 UDP/QUIC、SSH、任意端口、本地服务或上游代理链。HTTP 重定向由客户端处理，后续请求重新核验域名。通过环境变量指向企业代理的配置不会被接入受限出口链。
 - 不遵守 HTTP_PROXY/HTTPS_PROXY 的程序无法直接联网。设置 NO_PROXY、删除代理变量、直连 IPv4/IPv6、连接宿主 Unix socket 都不会获得其他出口。
 - 命中未授权域时返回 HTTP 403 或 CONNECT 拒绝，包含目标域与原因；不会在代理内部自动弹出审批。命令可能将该错误转换为自己的退出码，curl 的 HTTP 请求应使用 `--fail` 让 HTTP 403 产生非零状态。
-- 命名空间不可用时返回 `NetworkIsolationError`，不尝试 Landlock 或宿主执行。Landlock 的旧布尔策略只限制文件写入，不能当作网络隔离承诺。
+- 命名空间不可用时返回 `NetworkIsolationError`，不尝试 Landlock 或宿主执行。Landlock 后端的布尔策略只限制文件写入，不能当作网络隔离承诺。
 - 为避免旁路，受限命令及后代不能创建 Unix socket、使用 io_uring、ptrace 或切换命名空间，并失去 namespace capabilities。依赖这些功能的程序可能不兼容，错误不会自动放宽限制。
 
 ## 实现与生命周期
@@ -86,6 +86,6 @@ go test -race ./bot/config ./bot/extension/tool/runtime/netpolicy ./bot/extensio
 
 原生集成测试使用本地 HTTP/HTTPS 服务和仅测试代码可替换的解析/拨号函数，不放宽生产路径的私网限制。覆盖允许域、未授权域、混合公私 DNS、直连与 Unix socket 旁路、空集合、并发策略隔离、HTTPS 隧道、异步取消、退出码和禁止降级。user/network namespace 不可用时原生测试会跳过，跳过不能作为此功能的集成验收通过。
 
-GUI 审批卡测试：在 `interaction/gui/web` 运行 `npm test -- src/components/__tests__/ConfirmDialog.test.tsx`，并运行 `tsc --noEmit`。
+GUI 审批卡测试：在 `interaction/gui/web` 运行 `npm test -- src/components/prompts/ConfirmDialog.test.tsx`，并运行 `tsc --noEmit`。
 
-回退旧版本前，应显式移除或迁移使用 `outbound_domains` 的配置；旧配置解析器可能忽略该字段。保留授权文件备份，不把域名 grant 手工改成广域授权。
+权限文件版本不符时，备份并移走该项目的权限文件，重新审批所需权限。

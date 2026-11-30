@@ -3,9 +3,11 @@ package core
 import (
 	"context"
 	"fmt"
+	"nekocode/bot/contextmgr"
 
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/refbridge"
+	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 )
 
@@ -34,6 +36,7 @@ func (b *Bot) contextReferences(ctx context.Context, sessionID string, q refbrid
 	if store := toolcore.OutputStoreFromContext(ctx); store != nil && store != b.sessionOutput.store {
 		return refbridge.Page{}, fmt.Errorf("reference actor unavailable")
 	}
+	actor, mixed := b.ctxMgr.RoleState()
 	if q.TaskID != "" || q.AttemptID != "" {
 		if q.Kind != refbridge.EvidenceKind || q.TaskID == "" || q.AttemptID == "" || toolcore.OutputStoreFromContext(ctx) == nil {
 			return refbridge.Page{}, fmt.Errorf("invalid attempt evidence query")
@@ -44,11 +47,20 @@ func (b *Bot) contextReferences(ctx context.Context, sessionID string, q refbrid
 	if !lazy {
 		base = 0
 	}
-	source := refbridge.Source{Page: b.sess.ReferencePage, Record: b.sess.ReferenceRecord, Skill: b.referenceSkill}
+	source := refbridge.Source{Page: b.sess.ReferencePage, Record: b.sess.ReferenceRecord, Skill: b.referenceSkill, Conversation: contextmgr.ConversationExcerpt}
+	if mixed {
+		source.Visible = func(msg types.Message) bool { return msg.Actor.RoleIdentity == actor.RoleIdentity }
+	}
 	return source.Read(ctx, sessionID, q, base, tail)
 }
 
 func (b *Bot) referenceSkill(name string) (string, bool) {
+	if b.role != nil {
+		if bound := b.roleBinding.Load(); bound != nil {
+			return bound.SkillContent(name)
+		}
+		return "", false
+	}
 	if b.ext == nil {
 		return "", false
 	}

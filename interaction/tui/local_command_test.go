@@ -19,6 +19,10 @@ func (b *failingStartBot) StartRun(context.Context, controlruntime.Input) (contr
 	return "", errors.New("model unavailable")
 }
 
+func (b *failingStartBot) StartRunIfCurrent(ctx context.Context, _ string, input controlruntime.Input) (controlruntime.RunID, error) {
+	return b.StartRun(ctx, input)
+}
+
 type failingSteerBot struct{ localFakeBot }
 
 func (b *failingSteerBot) SteerRun(context.Context, controlruntime.RunID, controlruntime.Input) error {
@@ -95,9 +99,8 @@ func TestLocalCommandPreservesUnsentImageDraft(t *testing.T) {
 	if m.Input.Value() != value || len(m.Input.ImageAttachments()) != 1 {
 		t.Fatalf("local command discarded image draft: value=%q images=%#v", m.Input.Value(), m.Input.ImageAttachments())
 	}
-	items := m.Messages.Items()
-	if len(items) < 2 || !strings.Contains(items[len(items)-1].Render(100), "图片未发送") {
-		t.Fatalf("local command did not explain preserved image draft: %#v", items)
+	if m.Messages.Len() != 0 || m.panel == nil || !strings.Contains(m.commandNotice, "图片未发送") {
+		t.Fatal("preserved image draft or command result did not receive local feedback")
 	}
 }
 

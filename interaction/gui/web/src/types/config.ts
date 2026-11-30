@@ -95,6 +95,7 @@ export interface JevConfig {
 }
 
 export interface ConfigView {
+  mcp_revisions?: Record<string, string>
   jev?: JevConfig
   path: string
   exists: boolean

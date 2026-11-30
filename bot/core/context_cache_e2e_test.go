@@ -17,6 +17,7 @@ func TestContextReportAfterResumeOfCompactedSession(t *testing.T) {
 				return "<summary>durable summary of the earlier conversation</summary>", nil
 			},
 		})}
+		b.ctxMgr.SetRole(sessionTestActor, nil)
 		b.initSession()
 		return b
 	}

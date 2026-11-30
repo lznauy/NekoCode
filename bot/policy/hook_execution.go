@@ -2,7 +2,6 @@ package policy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"time"
 
@@ -21,12 +20,8 @@ func executeHook(ctx context.Context, h Hook, state *hookState) (*Result, bool) 
 		err = hookCtx.Err()
 	}
 	cancel()
-	if err == nil && result != nil {
-		normalized := contract.Normalize(string(h.Point), state.facts.Tool.Name, *result)
-		result = &normalized
-		if result.StatePatch != nil {
-			applyStatePatch(state, result.StatePatch)
-		}
+	if err == nil && result != nil && result.StatePatch != nil {
+		applyStatePatch(state, result.StatePatch)
 	}
 	if err == nil {
 		err = contract.ValidateState(contract.StatePatch{Ints: state.ints, Strings: state.strings})
@@ -56,13 +51,7 @@ func invokeHook(ctx context.Context, h Hook, s State) (r *Result, err error) {
 	if err = ctx.Err(); err != nil {
 		return nil, err
 	}
-	if h.Run != nil {
-		return h.Run(ctx, s)
-	}
-	if h.On == nil {
-		return nil, errors.New("missing hook handler")
-	}
-	return h.On(s), nil
+	return h.Run(ctx, s)
 }
 
 func evaluationCanceled(parent, ctx context.Context) Result {

@@ -72,7 +72,7 @@ func (b *windowSessionRuntime) SessionHistoryWindow(before, limit int) (controlr
 	}
 	var messages []controlruntime.DisplayMessage
 	for i := first; i <= end; i++ {
-		messages = append(messages, controlruntime.DisplayMessage{Role: "user", Content: fmt.Sprint(i)})
+		messages = append(messages, controlruntime.DisplayMessage{Sequence: i, Role: "user", Content: fmt.Sprint(i)})
 	}
 	return controlruntime.SessionHistoryWindow{Messages: messages, Before: first, End: end, Total: 10000, HasMore: first > 1}, nil
 }
@@ -118,7 +118,7 @@ func (b *telemetryWindowRuntime) SessionMessages() []controlruntime.DisplayMessa
 
 func (b *telemetryWindowRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
 	return controlruntime.SessionHistoryWindow{
-		Messages: []controlruntime.DisplayMessage{{Role: "user", Content: "question"}, {Role: "assistant", Content: "answer"}},
+		Messages: []controlruntime.DisplayMessage{{Role: "user", Content: "question", Sequence: 1}, {Role: "assistant", Content: "answer", Sequence: 2}},
 		Before:   1, End: 2, Total: 2,
 	}, nil
 }
@@ -175,6 +175,7 @@ func TestLatestTelemetrySurvivesReloadButDoesNotLeakToOlderPage(t *testing.T) {
 }
 
 func TestQueuedChatStartsAfterConcurrentControlRunCompletes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	b := &windowSessionRuntime{}
 	m, err := NewModel(b)
 	if err != nil {
@@ -188,8 +189,8 @@ func TestQueuedChatStartsAfterConcurrentControlRunCompletes(t *testing.T) {
 	loaded := cmd().(sessionLoadedMsg)
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
 	m.handleDone(doneMsg{})
-	m.applySessionLoaded(loaded)
-	if len(b.submitted) != 1 || b.submitted[0] != "queued input" || m.sessionPendingChat != nil {
+	m.Update(loaded)
+	if len(b.submitted) != 1 || b.submitted[0] != "queued input" || len(m.queue.items) != 0 {
 		t.Fatal("queued chat was stranded after deferred control completion")
 	}
 }
@@ -317,6 +318,9 @@ type completedTurnWindowRuntime struct {
 }
 
 func (b *completedTurnWindowRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
+	for i := range b.history {
+		b.history[i].Sequence = i + 1
+	}
 	return controlruntime.SessionHistoryWindow{Messages: b.history, Before: 1, End: len(b.history), Total: len(b.history)}, nil
 }
 func TestRestoredSessionKeepsCompletionMissingFromHistory(t *testing.T) {
@@ -370,12 +374,12 @@ func TestRestoredSessionKeepsCompletionMissingFromHistory(t *testing.T) {
 
 func TestUnpersistedRepeatedTurnIsNotMistakenForOldTurn(t *testing.T) {
 	turn := &completedTurn{input: "same question", after: 2, assistant: message.ChatMessage{Role: "assistant", Content: "same answer"}}
-	history := []controlruntime.DisplayMessage{{Role: "user", Content: "same question"}, {Role: "assistant", Content: "same answer"}}
+	history := []controlruntime.DisplayMessage{{Sequence: 1, Role: "user", Content: "same question"}, {Sequence: 2, Role: "assistant", Content: "same answer"}}
 	got, _ := withCompletedTurns(controlruntime.SessionHistoryWindow{Messages: history, Before: 1, End: 2}, []*completedTurn{turn}, turn, nil)
 	if len(got) != 4 {
 		t.Fatalf("repeated unpersisted turn was deduplicated: %d messages", len(got))
 	}
-	persisted := []controlruntime.DisplayMessage{{Role: "user", Content: "same question"}, {Role: "assistant", Content: "same answer"}, {Role: "user", Content: "same question"}, {Role: "assistant", Content: "same answer"}}
+	persisted := []controlruntime.DisplayMessage{{Sequence: 1, Role: "user", Content: "same question"}, {Sequence: 2, Role: "assistant", Content: "same answer"}, {Sequence: 3, Role: "user", Content: "same question"}, {Sequence: 4, Role: "assistant", Content: "same answer"}}
 	if got, _ := withCompletedTurns(controlruntime.SessionHistoryWindow{Messages: persisted, Before: 1, End: 4}, []*completedTurn{turn}, turn, nil); len(got) != 4 {
 		t.Fatalf("persisted repeated turn duplicated: %d messages", len(got))
 	}
@@ -579,5 +583,32 @@ func TestRepeatedCoordinatorRepliesRemainSeparateTurns(t *testing.T) {
 	}
 	if got := strings.Count(text.String(), reply); got != 2 || len(m.transientTurns) != 0 {
 		t.Fatalf("separate committed turns were duplicated or lost: count=%d transient=%d %s", got, len(m.transientTurns), text.String())
+	}
+}
+
+func TestRestoredRoleUsesDisplayNameOrShortID(t *testing.T) {
+	for _, c := range []struct{ id, display, want string }{
+		{"user/debugger", "调试助手", "调试助手"},
+		{"user/debugger", "", "Debugger"},
+		{"builtin/default", "", "Default"},
+		{"project/SQL", "", "SQL"},
+		{"", "", "历史角色未知"},
+	} {
+		history := restoredChatMessages([]controlruntime.DisplayMessage{{Role: "assistant", RoleID: c.id, RoleDisplayName: c.display}})
+		if history[0].Title != c.want {
+			t.Errorf("role %q (%q): got %q, want %q", c.id, c.display, history[0].Title, c.want)
+		}
+	}
+}
+
+func TestHistoryWindowRejectsMissingSequence(t *testing.T) {
+	b := &coordinatorHistoryRuntime{completedTurnWindowRuntime: completedTurnWindowRuntime{history: []controlruntime.DisplayMessage{{Role: "assistant", Content: "incomplete"}}}, rawTotal: 1}
+	m, err := NewModel(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := sessionLoadResult(t, m.loadSessionMessages())
+	if result.err == nil || !strings.Contains(result.err.Error(), "sequence") {
+		t.Fatalf("missing sequence: %v", result.err)
 	}
 }

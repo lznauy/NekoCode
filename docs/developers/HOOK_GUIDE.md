@@ -1,10 +1,10 @@
 # Hook 使用与开发指南
 
-> **主要读者：** 用户侧扩展作者；第八节另面向 Go 接入开发者。修改核心 Hook 引擎时再参考架构文档。
+本文面向 Go 宿主开发者。NekoCode 的策略引擎支持 JS、命令和 Go 回调。自定义声明式 Hook 由宿主调用 `policy.LoadPluginHooks` 加载，再注册到自己的 Policy。默认客户端和 v2 角色包没有自动扫描 `hooks.json` 的入口。
 
-本文面向想给 NekoCode 增加自动检查、运行提示或诊断记录的使用者，也介绍如何在 Go 应用中接入 Hook。示例基于当前 v1 插件协议。
+在 NekoCode 输入 `/hooks` 查看当前运行时注册的条目和各生命周期事件。输入 `/hooks active` 查看激活条目，或用 `/hooks PreToolUse` 查看单个事件。一次性 Hook 成功执行后，详情会标记为本作用域已执行。
 
-第一次使用，可以先完成第二节的本地插件，再按需要阅读后续内容。字段和兼容规则的完整说明见 [Hook 插件协议](../../bot/policy/plugin/README.md)，核心治理边界见 [Policy 原则](../../bot/policy/README.md)。
+第二节准备一组示例文件，第八节给出可以直接运行的 Go 验证程序。字段和兼容规则见 [Hook 协议](../../bot/policy/plugin/README.md)和 [Policy 原则](../../bot/policy/README.md)。
 
 ## 一、Hook 能做什么
 
@@ -20,9 +20,9 @@ Hook 是在指定时机运行的一段代码。例如，工具即将执行时检
 
 动作读取事件，返回提示、控制决定或私有状态更新。JS 和外部命令使用相同的事件与结果字段。
 
-提示会影响模型下一次响应，但不授予工具权限。拒绝会阻止当前动作；结束决定会终止当前运行。Hook 命令本身会作为本机进程执行，安装插件前应检查其代码。
+提示会影响模型下一次响应，但不授予工具权限。拒绝会阻止当前动作；结束决定会终止当前运行。Hook 命令本身会作为本机进程执行，宿主注册前应检查其代码。
 
-## 二、创建第一个 Hook 插件
+## 二、准备 Hook 配置和脚本
 
 这个示例拒绝 `write`、`edit` 工具修改文件名恰好为 `.env` 的目标，并给出原因。它演示结构化参数检查，不覆盖 Shell、其他工具或其他文件名，也不替代文件系统权限与沙箱。
 
@@ -32,27 +32,10 @@ Hook 是在指定时机运行的一段代码。例如，工具即将执行时检
 
 ```text
 my-hook-demo/
-├── .claude-plugin/
-│   └── plugin.json
 ├── hooks.json
 └── hooks/
     └── protect-env.js
 ```
-
-在 `.claude-plugin/plugin.json` 中声明插件与 Hook 配置位置：
-
-```json
-{
-  "name": "my-hook-demo",
-  "version": "0.1.0",
-  "description": "Hook 教学示例",
-  "hooks": {
-    "source": "hooks.json"
-  }
-}
-```
-
-`source` 相对于插件根目录，不能写成相对于 `.claude-plugin/` 的路径。
 
 ### 2. 声明触发条件
 
@@ -83,7 +66,7 @@ my-hook-demo/
 - `PreToolUse` 下的数组是多个独立条目；每个条目都有自己的 ID、状态和失败策略。
 - 条目内部的 `hooks` 数组是多个动作，按顺序执行并合并结果。
 
-`matcher` 完整匹配工具名，`write|edit` 只匹配这两个工具，不匹配 `rewrite`。省略或写空字符串会匹配全部工具。它使用 Go 正则语法，只有工具前后事件支持具体工具匹配器。
+`matcher` 完整匹配工具名，`write|edit` 只匹配这两个工具，不匹配 `rewrite`。省略或写空字符串会匹配全部工具。它使用 Go 正则语法，工具前后事件及审批观察事件（`PermissionRequest`、`PermissionDenied`）支持按工具名匹配。
 
 `timeout` 的单位是毫秒，`1000` 表示一秒。`id` 建议显式填写，方便在日志里找到同一条规则。
 
@@ -117,36 +100,13 @@ function hook(event) {
 
 JS 每次调用都创建新的虚拟机，不能靠全局变量保存上一次调用的计数。跨调用的临时状态要放进 `event.state`。
 
-### 4. 安装并确认加载
+### 4. 验证并重新加载
 
-从能访问 `my-hook-demo` 的项目目录启动 NekoCode，在输入框中执行以下斜杠命令；这些不是终端 Shell 命令：
-
-```text
-/plugin install ./my-hook-demo
-/plugin info my-hook-demo
-/plugin list
-```
-
-本地安装会把插件复制到用户插件目录 `~/.nekocode/plugins/`。安装过程会尝试激活插件；如果失败，先检查 `/plugin info my-hook-demo` 显示的加载错误，修复后重新启用。
-
-让模型尝试通过 `write` 或 `edit` 修改一个测试用 `.env` 文件，可以观察拒绝结果。只有实际调用这两个工具时才会触发；模型直接回答、使用 Shell 或委托子 Agent，不能作为这个示例规则的触发验证。需要不调用模型的确定性验证，见第八节。
-
-### 5. 修改后重新加载
-
-加载时会编译 JS 并保留脚本快照，保存文件不会自动更新正在使用的 Hook。
-
-如果修改的是已安装副本，可在任务结束后执行：
-
-```text
-/plugin disable my-hook-demo
-/plugin enable my-hook-demo
-```
-
-也可以重启应用。若修改的是最初的 `./my-hook-demo` 源目录，应重新执行安装，把新版本复制到安装目录。再次对已启用插件执行 `enable`，不能代替禁用后启用。
+运行第八节的 Go 示例。它会读取本节的配置和脚本，用两个文件名验证规则。加载时会编译并保留 JS 快照，改动脚本后重新运行示例即可验证新版本。
 
 ## 三、选对事件和失败策略
 
-当前有 16 个内部触发点，对应 17 个配置事件名。`PostToolUseFailure` 只是工具执行后事件的失败过滤视图。
+当前有 17 个内部触发点，对应 18 个配置事件名。`PostToolUseFailure` 只是工具执行后事件的失败过滤视图。
 
 | 配置事件 | 适合做什么 | 使用时注意 |
 | --- | --- | --- |
@@ -158,6 +118,7 @@ JS 每次调用都创建新的虚拟机，不能靠全局变量保存上一次�
 | `PostToolUse` | 根据工具结果补充提示 | 包含成功、失败；已阻断工具不触发，不能撤销已发生的执行 |
 | `PostToolUseFailure` | 工具调用报错或进程以已知非零退出码结束；分别读取 `error` 和 `process.exit_code` | 与 `PostToolUse` 共享内部触发点 |
 | `PostToolBatch` | 查看一批工具的汇总结果 | `batch` 包含成功、失败和被阻断的调用 |
+| `FileChanged` | 内置 `write` 或 `edit` 成功创建文件或改变内容后，读取 `args.path`（实际绝对路径）、`args.call_id` 和 `actor_id` | 仅观察，支持工具名 matcher。创建空文件会触发，重复写入相同内容、预览和失败调用均跳过。范围限于这两个工具，Shell 和外部编辑器的写入不在其中 |
 | `PermissionRequest` | 记录即将交给用户的审批 | 仅观察；允许工具名 matcher，不能批准或拒绝 |
 | `PermissionDenied` | 记录用户或权限规则的明确拒绝 | `args.source` 区分 `user` 与 `rule`；仅观察 |
 | `Stop` | 检查最终回答 | 正常循环拒绝后有限重试；终止恢复路径不再重试 |
@@ -213,8 +174,6 @@ Denied 的 `error` 为 true，`error_message` 为拒绝原因。`actor_id` 为 `
 }
 ```
 
-协议继续使用 v1：本次只增加可选事件名，旧事件和载荷不变。旧版本不认识这两个配置名，会在加载时明确报错；没有配置新事件的旧插件保持原行为。
-
 ## 四、理解事件与返回值
 
 配置中的事件名是 `PreToolUse`，传入脚本的 `event.event` 则是 `pre_tool_use`。不要在脚本里混用这两种写法。
@@ -236,7 +195,7 @@ Denied 的 `error` 为 true，`error_message` 为拒绝原因。`actor_id` 为 `
 
 例如，压缩和子 Agent 生命周期附加的 `status` 在 `args` 中，不能假设存在顶层 `event.status`。完整事件结构见 [共享类型](../../bot/policy/contract/types.go)。
 
-新代码使用 `decision` 和 `hints`，不必使用旧的 `block_tool`、`require_tool` 等兼容字段：
+通过 `decision` 控制流程，使用 `hints` 提供提示。
 
 ```json
 {
@@ -262,7 +221,7 @@ Denied 的 `error` 为 true，`error_message` 为拒绝原因。`actor_id` 为 `
 
 没有输出时，JS 可以返回 `null`。返回字符串会被当作提示，不会被当作拒绝决定，即使字符串内容看起来像 JSON。
 
-同一结果只能有一个控制决定，不能把 `decision` 和旧控制字段混用。不同条目的结果统一合并，优先级为 `stop > reject > continue`；提示全部保留。结束和拒绝同时出现时，当前输出仍然被拒绝，不能由另一个“完成”决定覆盖。
+同一结果只能有一个控制决定。不同条目的结果统一合并，优先级为 `stop > reject > continue`；提示全部保留。结束和拒绝同时出现时，当前输出仍然被拒绝，不能由另一个“完成”决定覆盖。
 
 ## 五、调用外部命令
 
@@ -308,11 +267,11 @@ print(json.dumps({
 
 命令以插件根目录为工作目录，通过 stdin 读取一个 JSON 事件。stdout 只写结果，调试信息写 stderr；不要往 stdout 混入启动日志。退出码非零按动作失败处理。
 
-`PLUGIN_ROOT` 和 `CLAUDE_PLUGIN_ROOT` 是环境变量，Shell 中应像示例一样引用并加双引号。事件参数通过 stdin 传入，不要把它们拼接进 Shell 命令。
+`PLUGIN_ROOT` 指向插件根目录，Shell 中应像示例一样引用并加双引号。事件参数通过 stdin 传入，不要把它们拼接进 Shell 命令。
 
 `RunEnd` 的提示用于结束阶段的观测，不会再触发一次模型请求。需要影响下一次模型响应的提示，应放在 `PreModel` 或合适的工具事件。
 
-显式 `version: 1` 时，命令默认解析 JSON；没有版本的旧配置默认把 stdout 当作文本。新插件建议声明版本和输出格式。需要旧式文本提示时，写 `output_format: "text"`。
+配置必须声明 `"version": 1`。命令默认解析 JSON；需要文本提示时，设置 `"output_format": "text"`。
 
 ## 六、保存少量私有状态
 
@@ -333,10 +292,10 @@ print(json.dumps({
 
 | 现象 | 优先检查 |
 | --- | --- |
-| 安装后看不到效果 | `/plugin info my-hook-demo`、`/plugin list` 是否报告加载错误，插件是否启用 |
-| 改了 JS 仍执行旧逻辑 | 改的是源目录还是安装副本？是否重新安装或重新加载？ |
+| 宿主未触发 Hook | 检查 `LoadPluginHooks` 和 `Register` 的返回错误，通过 `Policy.Inspect()` 确认注册情况 |
+| 改了 JS 仍执行旧逻辑 | 确认宿主实际传入的根目录，重新加载并注册修改后的配置 |
 | 工具没有触发 | 实际工具名是否匹配？是否走了子 Agent 或其他工具路径？ |
-| 命令输出 JSON 却只显示为文字 | 是否声明顶层 `version: 1` 或 `output_format: "json"`？ |
+| 命令输出 JSON 却只显示为文字 | 检查是否显式设置了 `output_format: "text"`。 |
 | guard 突然拒绝 | 检查语法、返回结构、超时、状态容量及命令退出码 |
 | observer 返回了拒绝却没阻断 | 显式 observer 不允许返回控制决定；错误只进入诊断 |
 | 两个动作的状态对不上 | 动作收到条目快照，patch 在整条目成功后提交 |
@@ -368,7 +327,7 @@ JS 使用 Goja，不是 Node.js 环境；没有 Node 的 `require`、`process` �
 
 ## 八、在 Go 中验证与扩展
 
-### 不调用模型验证插件
+### 不调用模型验证 Hook
 
 在仓库根目录新建临时文件 `hook_demo.go`，填写下面的完整程序。程序读取第二节的 `./my-hook-demo`，直接构造工具事件，不访问模型，也不会实际写文件：
 
@@ -444,7 +403,7 @@ if err != nil {
 }
 ```
 
-主 Agent 通过 `agent.Config.Policy` 使用这个 Policy。接入模型和工具的完整例子见 [hooks-guard 示例](../../examples/hooks-guard/main.go)；其中使用旧 `On`、`BlockTool` 字段，仍受兼容支持，新代码优先用 `Run`、`Decision`。
+主 Agent 通过 `agent.Config.Policy` 使用这个 Policy。接入模型和工具的完整例子见 [hooks-guard 示例](../../examples/hooks-guard/main.go)。
 
 Go 回调只填写 `Run` 或 `On` 中的一个。`Guard: true` 控制出错时是否阻断，不会由 `Point` 自动推导；Go 的默认值与插件配置默认值不同。回调必须主动响应 context，进程内代码无法被安全强制终止，也不要从回调重入同一个 Policy 的评估或 `ResetRun()`。
 

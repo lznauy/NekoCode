@@ -7,18 +7,18 @@ func rememberedShellEngine(command string) *Engine {
 	for i := range rules {
 		rules[i].Source = "remembered"
 	}
-	return newBashEngine(rules...)
+	return newShellEngine(rules...)
 }
 
 func TestShellStatementApprovalCanCombineWithOtherCommandGrants(t *testing.T) {
 	e := rememberedShellEngine(`curl https://a.test > result.json && date`)
 	for _, command := range []string{`curl https://b.test`, `curl https://a.test > result.json && date`, `date && curl https://a.test > result.json`} {
-		if d := e.EvaluateContext(t.Context(), "shell", bashCall(command), EffectAsk); d.Effect != EffectAllow {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectAllow {
 			t.Errorf("approved units not reused: %s: %+v", command, d)
 		}
 	}
 	command := `curl https://b.test > different.json && date`
-	if d := e.EvaluateContext(t.Context(), "shell", bashCall(command), EffectAsk); d.Effect != EffectAsk {
+	if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectAsk {
 		t.Fatalf("new redirection silently allowed: %+v", d)
 	}
 	pending := e.PendingShellRules("shell", command)
@@ -51,7 +51,7 @@ func TestShellContextApprovalsDoNotEscapeTheirScript(t *testing.T) {
 			continue
 		}
 		e := rememberedShellEngine(command)
-		if d := e.EvaluateContext(t.Context(), "shell", bashCall(command+"; date"), EffectAsk); d.Effect != EffectAsk {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command+"; date"), EffectAsk); d.Effect != EffectAsk {
 			t.Errorf("context approval extended to new script: %s: %+v", command, d)
 		}
 	}
@@ -60,7 +60,7 @@ func TestShellContextApprovalsDoNotEscapeTheirScript(t *testing.T) {
 func TestDynamicStatementDoesNotGrantItsNestedCommands(t *testing.T) {
 	e := rememberedShellEngine(`curl https://a.test && printf '%s' "$(cat secret.txt)"`)
 	for _, command := range []string{`cat other.txt`, `curl https://b.test && printf '%s' "$(cat other.txt)"`} {
-		if d := e.EvaluateContext(t.Context(), "shell", bashCall(command), EffectAsk); d.Effect != EffectAsk {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectAsk {
 			t.Errorf("nested command or new substitution unexpectedly authorized: %s: %+v", command, d)
 		}
 	}
@@ -93,9 +93,9 @@ func TestShellWrapperMatchingIsCaseInsensitive(t *testing.T) {
 }
 
 func TestExecIsNeverSilentlyAllowedByInnerRule(t *testing.T) {
-	e := newBashEngine(Rule{Tool: "shell", Specifier: "ls *", Effect: EffectAllow, Source: "builtin"})
+	e := newShellEngine(Rule{Tool: "shell", Specifier: "ls *", Effect: EffectAllow, Source: "builtin"})
 	for _, command := range []string{`ls -la`, `exec ls -la`, `EXEC ls -la`} {
-		d := e.EvaluateContext(t.Context(), "shell", bashCall(command), EffectAsk)
+		d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk)
 		if command == `ls -la` {
 			if d.Effect != EffectAllow {
 				t.Fatalf("baseline allow broken: %+v", d)
@@ -116,8 +116,8 @@ func TestSessionExactApprovalIsReusedByDynamicStatement(t *testing.T) {
 			rules[i].Source = "session"
 		}
 	}
-	e := newBashEngine(append(rules, Rule{Tool: "shell", Specifier: "echo *", Effect: EffectAllow, Source: "builtin"})...)
-	if d := e.EvaluateContext(t.Context(), "shell", bashCall(command), EffectAsk); d.Effect != EffectAllow {
+	e := newShellEngine(append(rules, Rule{Tool: "shell", Specifier: "echo *", Effect: EffectAllow, Source: "builtin"})...)
+	if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectAllow {
 		t.Fatalf("session exact approval not reused: %+v", d)
 	}
 }
@@ -145,8 +145,8 @@ func TestReusedShellApprovalsStillHonorDenyAndAsk(t *testing.T) {
 			rules[i].Source = "remembered"
 		}
 		rules = append(rules, Rule{Tool: "shell", Specifier: "curl *", Effect: effect, Source: "declared"})
-		e := newBashEngine(rules...)
-		if d := e.EvaluateContext(t.Context(), "shell", bashCall(`curl https://b.test && date`), EffectAsk); d.Effect != effect {
+		e := newShellEngine(rules...)
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(`curl https://b.test && date`), EffectAsk); d.Effect != effect {
 			t.Fatalf("explicit guard bypassed: %+v", d)
 		}
 	}
@@ -155,19 +155,19 @@ func TestReusedShellApprovalsStillHonorDenyAndAsk(t *testing.T) {
 func BenchmarkShellApprovalReuse(b *testing.B) {
 	command := `curl https://a.test && printf '%s' "$(date)" && curl https://b.test`
 	e := rememberedShellEngine(command)
-	e.EvaluateContext(b.Context(), "shell", bashCall(command), EffectAsk)
+	e.EvaluateContext(b.Context(), "shell", CallInfoForShell(command), EffectAsk)
 	b.ReportAllocs()
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		e.EvaluateContext(b.Context(), "shell", bashCall(command), EffectAsk)
+		e.EvaluateContext(b.Context(), "shell", CallInfoForShell(command), EffectAsk)
 	}
 }
 
 func TestPathCommandsCannotDisappearFromApproval(t *testing.T) {
-	e := newBashEngine(Rule{Tool: "shell", Specifier: "echo *", Effect: EffectAllow, Source: "project"}, Rule{Tool: "shell", Specifier: "date", Effect: EffectAllow, Source: "project"})
+	e := newShellEngine(Rule{Tool: "shell", Specifier: "echo *", Effect: EffectAllow, Source: "project"}, Rule{Tool: "shell", Specifier: "date", Effect: EffectAllow, Source: "project"})
 	for _, path := range []string{"./evil.sh", "/tmp/evil.sh", "/bin/rm /tmp/victim"} {
 		command := "echo hi; date; " + path
-		if d := e.Evaluate("shell", bashCall(command), EffectAsk); d.Effect != EffectAsk {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectAsk {
 			t.Errorf("path command bypassed approval: %s: %+v", command, d)
 		}
 		pending := e.PendingShellRules("shell", command)

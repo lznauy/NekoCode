@@ -2,7 +2,12 @@ package connect
 
 import (
 	"context"
+	"errors"
+	"sync/atomic"
 	"testing"
+	"time"
+
+	controlruntime "nekocode/runtime"
 )
 
 func TestBaseLifecycle(t *testing.T) {
@@ -52,5 +57,96 @@ func TestNaturalStopCancelsAllLoopsOfOnlyItsGeneration(t *testing.T) {
 	b.MarkStopped(g2)
 	if second.Err() == nil || b.IsRunning() {
 		t.Fatal("natural stop left sibling loops active")
+	}
+}
+
+type closingEventRuntime struct {
+	menuRuntime
+	first chan controlruntime.Event
+	calls atomic.Int32
+}
+
+func (r *closingEventRuntime) Events(context.Context, controlruntime.EventFilter) (<-chan controlruntime.Event, error) {
+	if r.calls.Add(1) == 1 {
+		return r.first, nil
+	}
+	return nil, context.Canceled
+}
+
+type deliveryProbe chan Intent
+
+func (deliveryProbe) Caps() Capabilities { return Capabilities{} }
+func (p deliveryProbe) Post(_ context.Context, intent Intent) error {
+	p <- intent
+	return nil
+}
+
+func TestStartDispatchDeliversFirstResultAndStopsAfterRuntimeCloses(t *testing.T) {
+	runtime := &closingEventRuntime{first: make(chan controlruntime.Event, 1)}
+	base := NewBase(runtime, "test", "Test")
+	defer base.Stop()
+	sink := make(deliveryProbe, 1)
+	run, _, err := base.StartDispatch(t.Context(), sink)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runtime.first <- controlruntime.Event{RunID: "first", Type: controlruntime.EventRunDone, Payload: controlruntime.RunResult{Output: "ready"}}
+	select {
+	case got := <-sink:
+		if got.RunID != "first" || got.Text != "ready" {
+			t.Fatalf("first result: %+v", got)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("connector lost its first reply")
+	}
+	close(runtime.first)
+	select {
+	case <-run.Done():
+		if base.IsRunning() {
+			t.Fatal("connector still accepts input after its event stream closed")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("connector failed to stop after runtime shutdown")
+	}
+}
+
+type delayedEventRuntime struct {
+	menuRuntime
+	entered chan context.Context
+	release chan struct{}
+}
+
+func (r *delayedEventRuntime) Events(ctx context.Context, _ controlruntime.EventFilter) (<-chan controlruntime.Event, error) {
+	r.entered <- ctx
+	<-r.release
+	return make(chan controlruntime.Event), nil
+}
+
+func TestStoppedOrReplacedStartupCannotBecomeReady(t *testing.T) {
+	for _, action := range []string{"stop", "replace"} {
+		t.Run(action, func(t *testing.T) {
+			rt := &delayedEventRuntime{entered: make(chan context.Context), release: make(chan struct{})}
+			b := NewBase(rt, "test", "Test")
+			defer b.Stop()
+			result := make(chan error, 1)
+			go func() {
+				_, _, err := b.StartDispatch(t.Context(), make(deliveryProbe, 1))
+				result <- err
+			}()
+			pending := <-rt.entered
+			var next context.Context
+			if action == "stop" {
+				_ = b.Stop()
+			} else {
+				next, _ = b.Start(t.Context())
+			}
+			close(rt.release)
+			if err := <-result; !errors.Is(err, context.Canceled) || pending.Err() == nil {
+				t.Fatalf("superseded startup: err=%v, subscription=%v", err, pending.Err())
+			}
+			if b.IsRunning() != (next != nil) || next != nil && next.Err() != nil {
+				t.Fatal("late subscription changed the current generation")
+			}
+		})
 	}
 }

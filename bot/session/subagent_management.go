@@ -2,13 +2,16 @@ package session
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"nekocode/util/filelock"
 )
@@ -80,7 +83,7 @@ func lockSubagentManagement(root string) (*os.File, error) {
 	path := filepath.Join("subagents", ".management.lock")
 	// Exclusive creation never follows a pre-existing symlink. An existing lock
 	// is opened without truncation and verified against its regular-file identity.
-	f, err := openTaskLockFile(sessionRoot, path)
+	f, err := filelock.OpenInRoot(sessionRoot, path)
 	if err != nil {
 		return nil, err
 	}
@@ -100,32 +103,6 @@ func lockSubagentManagement(root string) (*os.File, error) {
 		}
 		time.Sleep(5 * time.Millisecond)
 	}
-}
-
-// openTaskLockFile refuses aliases and verifies the identity of existing locks.
-func openTaskLockFile(root *os.Root, path string) (*os.File, error) {
-	f, err := root.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
-	if os.IsExist(err) {
-		info, statErr := root.Lstat(path)
-		if statErr != nil {
-			return nil, statErr
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("task lock is not a regular file")
-		}
-		f, err = root.OpenFile(path, os.O_RDWR, 0600)
-		if err == nil {
-			opened, statErr := f.Stat()
-			if statErr != nil || !os.SameFile(info, opened) {
-				f.Close()
-				return nil, fmt.Errorf("task lock changed while opening")
-			}
-		}
-	}
-	if err != nil {
-		return nil, err
-	}
-	return f, nil
 }
 
 // DeleteSubagent only removes the task's own directory and output namespace.
@@ -150,7 +127,21 @@ func DeleteSubagent(parentID, id string) error {
 	}
 	defer sessionRoot.Close()
 	d := filepath.Join("subagents", id)
-	for _, path := range []string{d, "tool-results", filepath.Join("tool-results", "subagents"), filepath.Join("subagents", ".deleted")} {
+	if err := taskManagementDirectory(sessionRoot, "role-results", false); err != nil {
+		return err
+	}
+	var outputs []string
+	roles, err := fs.ReadDir(sessionRoot.FS(), "role-results")
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	for _, role := range roles {
+		hash, err := hex.DecodeString(role.Name())
+		if err == nil && len(hash) == 32 {
+			outputs = append(outputs, filepath.Join("role-results", role.Name(), "subagents"))
+		}
+	}
+	for _, path := range append([]string{d, filepath.Join("subagents", ".deleted")}, outputs...) {
 		if err := taskManagementDirectory(sessionRoot, path, false); err != nil {
 			return err
 		}
@@ -188,8 +179,10 @@ func DeleteSubagent(parentID, id string) error {
 	} else if err := marker.Close(); err != nil {
 		return err
 	}
-	if err := sessionRoot.RemoveAll(filepath.Join("tool-results", "subagents", id)); err != nil {
-		return fmt.Errorf("remove task outputs: %w", err)
+	for _, output := range outputs {
+		if err := sessionRoot.RemoveAll(filepath.Join(output, id)); err != nil {
+			return fmt.Errorf("remove task outputs: %w", err)
+		}
 	}
 	if err := sessionRoot.RemoveAll(d); err != nil {
 		return fmt.Errorf("remove task history: %w", err)
@@ -212,6 +205,9 @@ type SubagentSearchPage struct {
 // WalkSubagentOutputs streams only the committed prefix. The callback receives
 // original output pages, so large artifacts never accumulate in process memory.
 func walkSubagentOutputs(ctx context.Context, parentID, id string, after int, visit func(int, string) (bool, error)) (int, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
 	root, err := subagentRoot(parentID)
 	if err != nil {
 		return 0, err
@@ -222,6 +218,9 @@ func walkSubagentOutputs(ctx context.Context, parentID, id string, after int, vi
 	info, err := readSubagentInfo(root, parentID, id)
 	if err != nil {
 		return 0, err
+	}
+	if info.TranscriptSeq == 0 {
+		return 0, nil
 	}
 	f, err := os.Open(filepath.Join(root, id, transcriptFileName))
 	if err != nil {
@@ -292,7 +291,14 @@ func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, afte
 		combined := tail + text
 		index := strings.Index(combined, query)
 		if index >= 0 && lastHit != seq {
-			out.Hits = append(out.Hits, SubagentSearchHit{Sequence: seq, Preview: string([]rune(combined[max(0, index-80):min(len(combined), index+len(query)+200)]))})
+			start, end := max(0, index-80), min(len(combined), index+len(query)+200)
+			for start < index && !utf8.RuneStart(combined[start]) {
+				start++
+			}
+			for end > index+len(query) && end < len(combined) && !utf8.RuneStart(combined[end]) {
+				end--
+			}
+			out.Hits = append(out.Hits, SubagentSearchHit{Sequence: seq, Preview: strings.Clone(combined[start:end])})
 			lastHit = seq
 			if len(out.Hits) >= limit {
 				out.Next = seq
@@ -300,7 +306,8 @@ func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, afte
 				return true, nil
 			}
 		}
-		tail = combined[max(0, len(combined)-len(query)+1):]
+		// Keep enough context for a matching term that straddles two pages.
+		tail = combined[max(0, len(combined)-len(query)+1-80):]
 		out.Next = seq
 		return false, nil
 	})

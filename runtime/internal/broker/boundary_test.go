@@ -10,7 +10,7 @@ import (
 
 func TestBrokerApprovalPendingIsDetached(t *testing.T) {
 	b := NewApprovalBroker(nil, core.SourceRef{}, nil)
-	wait := b.Register(protocol.ConfirmRequest{ToolName: "shell", Args: map[string]any{"nested": map[string]any{"value": "original"}}, Approval: &protocol.ApprovalContext{Scope: protocol.ApprovalScopeOnce, RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "original"}}}})
+	wait := b.Register(protocol.ConfirmRequest{ToolName: "shell", Args: map[string]any{"nested": map[string]any{"value": "original"}}, Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeOnce, RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "original"}}}).WithDecisionOptions("shell")})
 	first := b.Pending()[0]
 	first.Args["nested"].(map[string]any)["value"] = "changed"
 	first.Approval.Scope = protocol.ApprovalScopeProject
@@ -43,7 +43,7 @@ func TestBrokerQuestionPendingIsDetached(t *testing.T) {
 func TestBrokerApprovalResolvedObserverCanReenter(t *testing.T) {
 	bus := eventbus.NewEventBus()
 	b := NewApprovalBroker(bus, core.SourceRef{}, nil)
-	wait := b.Register(protocol.ConfirmRequest{ToolName: "shell"})
+	wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"})
 	id := b.Pending()[0].ID
 	done := make(chan error, 1)
 	bus.AddObserver(func(event core.Event) {
@@ -63,10 +63,10 @@ func TestBrokerApprovalResolvedObserverCanReenter(t *testing.T) {
 		if !wait().Allowed {
 			t.Error("observer could not receive committed reply")
 		}
-		if !b.Request(protocol.ConfirmRequest{ToolName: "nested-request"}).Allowed {
+		if !b.Request(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("nested-request"), ToolName: "nested-request"}).Allowed {
 			t.Error("reentrant request failed")
 		}
-		nested := b.Register(protocol.ConfirmRequest{ToolName: "nested"})
+		nested := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("nested"), ToolName: "nested"})
 		b.Close()
 		if !nested().Cancelled {
 			t.Error("close did not cancel nested request")
@@ -96,7 +96,7 @@ func TestBrokerQuestionResolvedObserverCanReenter(t *testing.T) {
 		if event.Type == core.EventQuestionRequested {
 			questions := event.Payload.(core.QuestionView).Questions
 			if len(questions) > 0 && questions[0].Question == "nested-request" {
-				_ = b.Answer(event.Payload.(core.QuestionView).ID, protocol.QuestionReply{})
+				_ = b.Answer(event.Payload.(core.QuestionView).ID, protocol.QuestionReply{Answers: [][]string{{"yes"}}})
 				return
 			}
 		}
@@ -112,7 +112,7 @@ func TestBrokerQuestionResolvedObserverCanReenter(t *testing.T) {
 		if wait().Rejected {
 			t.Error("observer could not receive committed reply")
 		}
-		if b.Request(protocol.QuestionRequest{Questions: []protocol.QuestionItem{{Question: "nested-request"}}}).Rejected {
+		if b.Request(protocol.QuestionRequest{Questions: []protocol.QuestionItem{{Question: "nested-request", Custom: true}}}).Rejected {
 			t.Error("reentrant request failed")
 		}
 		nested := b.Register(protocol.QuestionRequest{})
@@ -139,7 +139,7 @@ func TestBrokerResolutionRacesCancelExactlyOnce(t *testing.T) {
 	for range 25 {
 		bus := eventbus.NewEventBus()
 		b := NewApprovalBroker(bus, core.SourceRef{}, nil)
-		wait := b.Register(protocol.ConfirmRequest{ToolName: "shell"})
+		wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"})
 		id := b.Pending()[0].ID
 		done := make(chan struct{}, 2)
 		go func() { _ = b.Decide(id, core.ApprovalDecision{Allowed: true}); done <- struct{}{} }()
@@ -167,7 +167,7 @@ func TestBrokerResolutionRacesCancelExactlyOnce(t *testing.T) {
 
 func TestBrokerQuestionAnswerIsDetached(t *testing.T) {
 	b := NewQuestionBroker(nil, core.SourceRef{}, nil)
-	wait := b.Register(protocol.QuestionRequest{})
+	wait := b.Register(protocol.QuestionRequest{Questions: []protocol.QuestionItem{{Question: "Value?", Custom: true}}})
 	reply := protocol.QuestionReply{Answers: [][]string{{"original"}}}
 	if err := b.Answer(b.Pending()[0].ID, reply); err != nil {
 		t.Fatal(err)
@@ -181,8 +181,8 @@ func TestBrokerQuestionAnswerIsDetached(t *testing.T) {
 func TestBrokerCloseCommitsAllRepliesBeforeObservers(t *testing.T) {
 	bus := eventbus.NewEventBus()
 	b := NewApprovalBroker(bus, core.SourceRef{}, nil)
-	first := b.Register(protocol.ConfirmRequest{})
-	second := b.Register(protocol.ConfirmRequest{})
+	first := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell")})
+	second := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell")})
 	observed := false
 	bus.AddObserver(func(event core.Event) {
 		if event.Type != core.EventApprovalResolved || observed {
@@ -234,7 +234,7 @@ func TestBrokerRequestedObserversSeeRequestBeforeResolution(t *testing.T) {
 			}
 		})
 		bus.AddObserver(func(event core.Event) { seen = append(seen, event.Type) })
-		wait := b.Register(protocol.ConfirmRequest{})
+		wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell")})
 		if !wait().Cancelled {
 			t.Fatal("close did not cancel request")
 		}

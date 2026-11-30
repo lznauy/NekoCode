@@ -17,6 +17,10 @@ func (m *Manager) ConfigurationHash() string {
 	m.mu.RLock()
 	primary, roots := m.primary, m.snapshotLocked()
 	m.mu.RUnlock()
+	return configurationHash(primary, roots)
+}
+
+func configurationHash(primary string, roots []Root) string {
 	slices.SortFunc(roots, func(a, b Root) int {
 		if order := strings.Compare(a.Path, b.Path); order != 0 {
 			return order

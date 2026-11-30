@@ -7,11 +7,11 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/taskbridge"
+	"nekocode/protocol"
 )
 
 const resultRefPrefix = "task-result.v1."
@@ -24,25 +24,14 @@ type taskResultIdentity struct {
 	Digest  string `json:"sha256"`
 }
 
-// ReadSubagentResult reads canonical terminal metadata, never observation.json
-// or arbitrary paths. The reference pins parent/task/attempt/content together;
-// it identifies evidence and grants no authority or permission to execute it.
-func ReadSubagentResult(ctx context.Context, parentID string, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
-	return readSubagentResult(ctx, parentID, q, false)
-}
-
-// ReadLegacySubagentResult is the compatibility fallback for synchronous and
-// older attempts. Runtime-owned attempts must never borrow transcript success.
-func ReadLegacySubagentResult(ctx context.Context, parentID string, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
-	return readSubagentResult(ctx, parentID, q, true)
-}
-
-func readSubagentResult(ctx context.Context, parentID string, q taskbridge.ResultQuery, legacyOnly bool) (taskbridge.ResultPage, error) {
+// ReadSynchronousSubagentResult reads the canonical result of a foreground
+// attempt. Only the scheduler can return a committed background report.
+func ReadSynchronousSubagentResult(ctx context.Context, parentID string, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
 	fail := func(err error) (taskbridge.ResultPage, error) { return taskbridge.ResultPage{}, err }
 	if err := ctx.Err(); err != nil {
 		return fail(err)
 	}
-	if q.Limit < 1 || q.Limit > taskbridge.MaxResultPage || q.Offset < 0 {
+	if !q.ValidRange() {
 		return fail(fmt.Errorf("invalid result offset or limit"))
 	}
 	if q.Offset > 0 && q.Ref == "" {
@@ -74,21 +63,9 @@ func readSubagentResult(ctx context.Context, parentID string, q taskbridge.Resul
 	if len(q.ID) > 255 || len(q.AttemptID) > 255 {
 		return fail(fmt.Errorf("invalid result identity"))
 	}
-	file, err := os.Open(filepath.Join(root, q.ID, "session.json"))
+	header, err := readSubagentHeader(filepath.Join(root, q.ID, "session.json"), parentID, q.ID)
 	if err != nil {
 		return fail(err)
-	}
-	defer file.Close()
-	var header struct {
-		ID            string            `json:"id"`
-		FormatVersion int               `json:"format_version"`
-		Subagent      *SubagentMetadata `json:"subagent"`
-	}
-	if err := json.NewDecoder(file).Decode(&header); err != nil {
-		return fail(err)
-	}
-	if header.ID != q.ID || header.Subagent == nil || header.Subagent.ParentSessionID != parentID || header.FormatVersion < 2 || header.FormatVersion > currentSnapshotVersion {
-		return fail(fmt.Errorf("invalid subagent result ownership or format"))
 	}
 	meta := header.Subagent
 	if q.AttemptID == "" {
@@ -101,10 +78,10 @@ func readSubagentResult(ctx context.Context, parentID string, q taskbridge.Resul
 			break
 		}
 	}
-	if selected == nil {
+	if selected == nil || !protocol.TaskRoleFromContext(ctx).Allows(selected.Delegator.RoleIdentity) {
 		return fail(fmt.Errorf("attempt not found; use task_list latest_attempt.id or a previous result_ref"))
 	}
-	if legacyOnly && selected.RuntimeResult {
+	if selected.RuntimeResult {
 		return fail(fmt.Errorf("attempt result is owned by runtime; its committed report is unavailable, child transcript is not a substitute"))
 	}
 	switch selected.Status {
@@ -124,17 +101,19 @@ func readSubagentResult(ctx context.Context, parentID string, q taskbridge.Resul
 	if err != nil {
 		return fail(err)
 	}
-	text := []rune(selected.Result)
-	if q.Offset > len(text) {
-		return fail(fmt.Errorf("result offset exceeds total"))
-	}
-	end := q.Offset + min(q.Limit, len(text)-q.Offset)
-	if err := ctx.Err(); err != nil {
-		return fail(err)
-	}
 	isolation := meta.Isolation
 	if isolation == "" {
 		isolation = "shared"
 	}
-	return taskbridge.ResultPage{WorkspaceBase: meta.WorkspaceBase, SourceHead: meta.SourceHead, WorkspaceKind: meta.WorkspaceKind, Isolation: isolation, ID: q.ID, AttemptID: selected.ID, Ref: resultRefPrefix + base64.RawURLEncoding.EncodeToString(raw), Status: selected.Status, Content: string(text[q.Offset:end]), Offset: q.Offset, NextOffset: end, Total: len(text), HasMore: end < len(text)}, nil
+	page, err := q.Paginate(selected.Result, taskbridge.ResultPage{
+		WorkspaceBase: meta.WorkspaceBase, SourceHead: meta.SourceHead, WorkspaceKind: meta.WorkspaceKind, Isolation: isolation,
+		ID: q.ID, AttemptID: selected.ID, Ref: resultRefPrefix + base64.RawURLEncoding.EncodeToString(raw), Status: selected.Status,
+	})
+	if err != nil {
+		return fail(err)
+	}
+	if err := ctx.Err(); err != nil {
+		return fail(err)
+	}
+	return page, nil
 }

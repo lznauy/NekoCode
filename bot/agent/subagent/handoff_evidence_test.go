@@ -9,7 +9,7 @@ import (
 )
 
 func handoffArgs() map[string]any {
-	return map[string]any{"summary": "done", "evidence": []any{}, "files": []any{}, "verification": "not run", "unfinished": []any{}, "risks": []any{}}
+	return map[string]any{"outcome": "complete", "summary": "done", "evidence": []any{}, "files": []any{}, "verification": "not run", "unfinished": []any{}, "risks": []any{}}
 }
 
 func TestHandoffEvidenceIDsAreOptionalBoundedAndCloned(t *testing.T) {

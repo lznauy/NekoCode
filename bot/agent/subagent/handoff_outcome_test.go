@@ -11,14 +11,12 @@ import (
 
 func TestGenericHandoffOutcomesAcrossTaskDomains(t *testing.T) {
 	for _, domain := range []string{"implement game controls", "research competing approaches", "review changed code"} {
-		for _, outcome := range []string{"", "complete", "continue", "blocked", "decision"} {
+		for _, outcome := range []string{"complete", "continue", "blocked", "decision"} {
 			t.Run(domain+"/"+outcome, func(t *testing.T) {
 				args := handoffArgs()
-				if outcome != "" {
-					args["outcome"] = outcome
-				}
+				args["outcome"] = outcome
 				args["summary"] = domain
-				if outcome != "" && outcome != "complete" {
+				if outcome != "complete" {
 					args["next_action"] = "perform next scoped check; stop on one decisive result"
 					args["unfinished"] = []any{"remaining task"}
 				}
@@ -28,10 +26,10 @@ func TestGenericHandoffOutcomesAcrossTaskDomains(t *testing.T) {
 				if err != nil || result.Handoff == nil || result.Handoff.Outcome != outcome {
 					t.Fatalf("%+v %v", result, err)
 				}
-				if (result.Status == StatusCompleted) != (outcome == "" || outcome == "complete") {
+				if (result.Status == StatusCompleted) != (outcome == "complete") {
 					t.Fatal("scheduling handoff promoted unfinished work to completion")
 				}
-				if outcome != "" && !strings.Contains(result.Content, "Handoff outcome: "+outcome) {
+				if !strings.Contains(result.Content, "Handoff outcome: "+outcome) {
 					t.Fatal("outcome lost in durable canonical report")
 				}
 			})
@@ -85,9 +83,9 @@ func TestGenericWorkerSchemaHasNoMandatoryReviewWorkflow(t *testing.T) {
 	if _, ok := fields["outcome"]; !ok {
 		t.Fatal("generic scheduling outcome missing")
 	}
-	legacy := handoffArgs()
-	h, _, err := submittedResult([]core.ToolCallItem{{Name: submitResultToolName, Args: legacy}})
-	if err != nil || h.Outcome != "" {
-		t.Fatal("legacy handoff changed")
+	args := handoffArgs()
+	delete(args, "outcome")
+	if _, _, err := submittedResult([]core.ToolCallItem{{Name: submitResultToolName, Args: args}}); err == nil {
+		t.Fatal("missing outcome was accepted")
 	}
 }

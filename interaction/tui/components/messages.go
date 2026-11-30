@@ -182,17 +182,9 @@ func (m *Messages) ProcessToolBlock(b block.ContentBlock) {
 	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.AddToolBlock(b) })
 }
 
-func (m *Messages) AddToolOutput(toolName, output string, isError bool, callID ...string) {
-	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.AddToolOutput(toolName, output, isError, callID...) })
-}
-
-func (m *Messages) UpdateToolPreview(toolName, preview string, callID ...string) {
-	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.UpdateToolPreview(toolName, preview, callID...) })
-}
-
-func (m *Messages) UpdateToolPreviewForCall(callID, subID, toolName, preview string, decision protocol.ToolDecision) {
+func (m *Messages) UpdateToolPreviewForCall(callID, subID, preview string, decision protocol.ToolDecision) {
 	m.UpdateProcessing(func(p *processing.ProcessingItem) {
-		p.UpdateToolPreviewForCall(callID, subID, toolName, preview, decision)
+		p.UpdateToolPreviewForCall(callID, subID, preview, decision)
 	})
 }
 
@@ -226,8 +218,8 @@ func (m *Messages) RemoveSubAgent(id string) {
 	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.RemoveSubAgent(id) })
 }
 
-func (m *Messages) AddSubToolOutput(subID, toolName, output string, isError bool, callID ...string) {
-	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.AddSubToolOutput(subID, toolName, output, isError, callID...) })
+func (m *Messages) FinishToolCall(callID, subID, output string, isError bool) {
+	m.UpdateProcessing(func(p *processing.ProcessingItem) { p.FinishToolCall(callID, subID, output, isError) })
 }
 
 func (m *Messages) ClearProcessing() {
@@ -345,6 +337,7 @@ func (m *Messages) messageItem(msg message.ChatMessage) Item {
 		return message.NewUserMessageItem(m.sty, msg.Content)
 	case "assistant":
 		a := message.NewAssistantMessageItem(m.sty, msg.Content)
+		a.SetRoleLabel(msg.Title)
 		a.SetReasoning(msg.Reasoning)
 		if msg.RenderedContent != "" {
 			a.SetRenderedContent(msg.RenderedContent)

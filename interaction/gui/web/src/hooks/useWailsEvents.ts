@@ -5,7 +5,6 @@ import type {
   DeltaEvent,
   DoneEvent,
   StatusEvent,
-  StepEvent,
   PhaseEvent,
   ReasoningEvent,
   ToolStartPayload,
@@ -32,7 +31,6 @@ export interface AgentEventHandlers {
   onSubAgentEnd?: (e: SubAgentEndPayload) => void
   onTodos?: (e: TodosPayload) => void
   onMetrics?: (e: MetricsPayload) => void
-  onStep: (e: StepEvent) => void
   onDone: (e: DoneEvent) => void
   onStatus: (e: StatusEvent) => void
   onConfirm?: (e: ConfirmEvent) => void
@@ -59,7 +57,6 @@ export function useWailsEvents(handlers: AgentEventHandlers): void {
     cleanups.push(safeEventsOn('agent:subagent_end', (e: unknown) => ref.current.onSubAgentEnd?.(e as SubAgentEndPayload)))
     cleanups.push(safeEventsOn('agent:todos', (e: unknown) => ref.current.onTodos?.(e as TodosPayload)))
     cleanups.push(safeEventsOn('agent:metrics', (e: unknown) => ref.current.onMetrics?.(e as MetricsPayload)))
-    cleanups.push(safeEventsOn('agent:step', (e: unknown) => ref.current.onStep(e as StepEvent)))
     cleanups.push(safeEventsOn('agent:done', (e: unknown) => ref.current.onDone(e as DoneEvent)))
     cleanups.push(safeEventsOn('agent:status', (e: unknown) => ref.current.onStatus(e as StatusEvent)))
     cleanups.push(safeEventsOn('agent:confirm', (e: unknown) => ref.current.onConfirm?.(e as ConfirmEvent)))

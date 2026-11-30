@@ -3,6 +3,7 @@ package session
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -41,6 +42,10 @@ func transcriptScanner(r io.Reader) *bufio.Scanner {
 }
 
 func loadTranscript(sessionDir string, confirmed int) ([]types.Message, error) {
+	return readTranscript(context.Background(), sessionDir, confirmed)
+}
+
+func readTranscript(ctx context.Context, sessionDir string, confirmed int) ([]types.Message, error) {
 	path := filepath.Join(sessionDir, transcriptFileName)
 	file, err := os.Open(path)
 	if os.IsNotExist(err) {
@@ -58,6 +63,9 @@ func loadTranscript(sessionDir string, confirmed int) ([]types.Message, error) {
 	var good int64
 	scanner := transcriptScanner(file)
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		raw := scanner.Bytes()
 		var record transcriptRecord
 		if err := json.Unmarshal(raw, &record); err != nil || record.Seq != len(messages)+1 {
@@ -83,6 +91,9 @@ func loadTranscript(sessionDir string, confirmed int) ([]types.Message, error) {
 	}
 	if err := scanner.Err(); err != nil {
 		return nil, fmt.Errorf("read transcript: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	if info, err := file.Stat(); err != nil {
 		return nil, err

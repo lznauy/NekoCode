@@ -10,11 +10,14 @@ import (
 	"sync"
 
 	"github.com/google/uuid"
+
 	"nekocode/bot/agent"
 	"nekocode/bot/agent/subagent"
 	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
+	"nekocode/bot/core/internal/delegation"
 	"nekocode/bot/extension/mcp"
+	"nekocode/bot/extension/roles"
 	tools "nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/builtin/capability"
 	"nekocode/bot/extension/tool/builtin/catalog"
@@ -28,6 +31,7 @@ import (
 	"nekocode/bot/worktree"
 	"nekocode/mode"
 	"nekocode/protocol"
+	"nekocode/util/fs"
 )
 
 // submitBackgroundTask resolves all mutable parent dependencies before handing
@@ -37,7 +41,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	if !ok {
 		return nil, fmt.Errorf("host does not support background tasks; use the standard runtime")
 	}
-	if spec.Profile != "" && spec.Profile != "executor" {
+	if spec.Profile != "" && spec.Profile != roles.ExecutorID {
 		return nil, fmt.Errorf("Super Agent can only submit dedicated executor tasks")
 	}
 	if spec.ReviewPolicy != "" && spec.ReviewPolicy != "immediate" && spec.ReviewPolicy != "batch" {
@@ -50,7 +54,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		return nil, fmt.Errorf("fork_from requires a new task with explicit isolation and no after dependencies")
 	}
 	if spec.ResumeID != "" && len(spec.After) > 0 {
-		return nil, fmt.Errorf("new dependencies require a new task; resumed result inputs may only narrow")
+		return nil, fmt.Errorf("new dependencies require a new task; resume uses the previously shared result inputs")
 	}
 	if spec.ResumeID == "" && spec.Isolation == "" && (len(spec.After) > 0 || len(spec.InputRefs) > 0) {
 		return nil, fmt.Errorf("after/inputs share reports only, not workspace files. Choose isolation=shared, worktree or snapshot explicitly for a new report-processing task; use resume_id of the upstream task to inspect or verify its actual saved code. No task was started")
@@ -63,9 +67,10 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 		spec.Isolation = "worktree"
 	}
-	spec.Profile = "executor"
+	spec.Profile = roles.ExecutorID
 	parentID, cwd, home := b.sess.CurrentID(), b.cwd, b.home
 	id := spec.ResumeID
+	var savedTask session.SubagentInfo
 	var savedGroup string
 	var savedCeiling []string
 	var updateSequenceFloor uint64
@@ -76,10 +81,13 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		if err != nil {
 			return nil, err
 		}
+		if !metadata.AllowsRole(protocol.TaskRoleFromContext(ctx)) {
+			return nil, fmt.Errorf("task unavailable in the current role")
+		}
 		if metadata.Profile == "" && metadata.LatestAttempt == nil {
 			return nil, fmt.Errorf("task setup stopped before its first execution attempt; inspect the original setup failure and submit a new task with the corrected workspace settings")
 		}
-		if metadata.Profile != "executor" {
+		if metadata.Profile != roles.ExecutorID {
 			return nil, fmt.Errorf("cannot resume legacy %s task in Super Agent; submit a new executor task", metadata.Profile)
 		}
 		if spec.InputRefs == nil {
@@ -91,15 +99,10 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 				}
 			}
 		}
+		savedTask = metadata
 		savedGroup = metadata.GroupID
 		savedCeiling = metadata.ToolCeiling
 		updateSequenceFloor = metadata.TaskUpdateSequence
-		if spec.Profile == "" {
-			spec.Profile = metadata.Profile
-		}
-		if spec.Profile != metadata.Profile {
-			return nil, fmt.Errorf("cannot change profile on resume")
-		}
 		if spec.Isolation == "" {
 			spec.Isolation = metadata.Isolation
 		}
@@ -112,7 +115,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	} else {
 		id = uuid.NewString()
 		if spec.ForkID != "" {
-			metadata, page, context, err := captureTaskHandoff(ctx, parentID, spec.ForkID)
+			metadata, page, context, err := delegation.CaptureHandoff(ctx, parentID, spec.ForkID)
 			if err != nil {
 				return nil, err
 			}
@@ -135,7 +138,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			renderedRefs = []string{page.Ref}
 		}
 	}
-	inputRefs, resultReader, resultContext, err := captureResultInputs(ctx, parentID, spec.InputRefs, renderedRefs...)
+	inputRefs, resultReader, resultContext, err := delegation.CaptureInputs(ctx, parentID, spec.InputRefs, renderedRefs...)
 	if err != nil {
 		return nil, err
 	}
@@ -146,7 +149,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	if err := profile.CheckSource(ctx); err != nil {
 		return nil, err
 	}
-	profile, err = resolveTaskStepBudget(profile, spec, taskbridge.DefaultBackgroundSteps, 0)
+	profile, err = delegation.ApplyStepBudget(profile, spec, taskbridge.DefaultBackgroundSteps, 0)
 	if err != nil {
 		return nil, err
 	}
@@ -203,11 +206,14 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	if profile.Isolation == "worktree" && spec.Isolation != "worktree" {
 		return nil, fmt.Errorf("profile requires worktree isolation")
 	}
+	if len(spec.Skills) > 0 && !profile.Package.AllowTaskSkills {
+		return nil, fmt.Errorf("role %s does not permit adding workflows", profile.Name)
+	}
 	names, contents, err := b.delegatedSkills(append(profile.Skills, spec.Skills...))
 	if err != nil {
 		return nil, err
 	}
-	selected, err := resolveSubagentModel(&configuration, parent, profile.Model)
+	selected, err := delegation.ResolveModel(&configuration, parent, profile.Model)
 	if err != nil {
 		return nil, err
 	}
@@ -221,6 +227,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	permissionAuthority := b.permissionAuthority
 	b.mu.Unlock()
 	permissionAuthority.ConfigureChildPermissionMode(authority)
+	authority.LimitPermissionMode()
 
 	// Capture only a service binding; all Agent/toolbox state stays independent.
 	mcpScope := b.ext.CaptureDelegatedMCP()
@@ -232,7 +239,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			return taskbridge.ResultPage{}, fmt.Errorf("dependencies are not ready")
 		}
 	}
-	bindSharedResultReader(probe, probeReader)
+	delegation.BindResultReader(probe, probeReader)
 	if profile.RequiredRole == mode.Coordinator {
 		names := probe.Registry.DelegatableNames()
 		// Executor uses the capabilities supported by this independently created
@@ -302,7 +309,45 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 	}
 	cfg := subagent.RunConfig{Profile: profile, Prompt: spec.Prompt + resultContext, SkillNames: names, SkillContents: contents, ProjectInstructions: instructions, SessionID: parentID, SubagentID: id,
-		ContextWindow: effectiveModelWindow(selected), AutoCompactPercent: configuration.EffectiveAutoCompactPercent(), CompactionWindow: effectiveModelWindow(configuration.ResolveModel(configuration.CompactionModel))}
+		ContextWindow: effectiveModelWindow(selected), AutoCompactPercent: configuration.EffectiveAutoCompactPercent(), CompactionWindow: effectiveModelWindow(compactionModelConfig(&configuration, parent))}
+	binding := delegation.ExecutionBinding(cfg, probe.Registry, nil, selected, compactionModelConfig(&configuration, parent), &configuration)
+	// Sample the independently bound worker's actual workspace and grants. Only
+	// the parent's permission mode and restrictions are carried into a checkout.
+	configureWorker := func(e *runner.Executor, target string) {
+		authority.ConfigureChildPermissions(e)
+		e.SetWorkspace(target, home)
+	}
+	currentBinding := func(access protocol.AccessObservation) string {
+		digest := delegation.WorkerScope(binding, access, mcpScope)
+		if digest == "" {
+			return ""
+		}
+		return "worker-workspace/v2:" + digest
+	}
+	if spec.ResumeID != "" {
+		target := cwd
+		if spec.Isolation == "worktree" {
+			lease, err := worktree.AcquireExisting(parentID, id)
+			if err != nil {
+				return nil, err
+			}
+			info, loadErr := lease.Load(ctx, cwd, id)
+			if err := errors.Join(loadErr, lease.Close()); err != nil {
+				return nil, err
+			}
+			target = info.Cwd
+			manager, err := worktreeWorkspace(target)
+			if err != nil {
+				return nil, err
+			}
+			probe.Registry.SetWorkspace(manager)
+		}
+		check := runner.NewExecutor(probe.Registry)
+		configureWorker(check, target)
+		if err := savedTask.CheckExecutionBinding(currentBinding(check.AccessObservation()), inputRefs); err != nil {
+			return nil, err
+		}
+	}
 	coordination := protocol.CoordinationFromContext(ctx)
 	group := coordination.GroupID
 	if !coordination.Notification {
@@ -316,6 +361,8 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 		group = savedGroup
 	}
+	delegator, _ := b.ctxMgr.RoleState()
+	taskRole := protocol.TaskRoleFromContext(ctx)
 	if group == "" {
 		group = protocol.ExecutionFromContext(ctx).RunID
 	}
@@ -323,23 +370,27 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	work.Isolation, work.SchedulingNote = spec.Isolation, schedulingNote
 	work.ReviewPolicy = spec.ReviewPolicy
 	if spec.Isolation == "worktree" {
-		work.Workspace = cwd + "#worktree:" + id
+		work.Workspace, err = fs.WorktreeCheckoutPath(parentID, id)
+		if err != nil {
+			return nil, err
+		}
 	}
 	work.Run = func(taskCtx context.Context, background protocol.BackgroundHost) (submitted protocol.BackgroundResult, runErr error) {
+		taskCtx = protocol.WithTaskRole(taskCtx, taskRole)
 		// Dependencies are resolved only after admission to an execution slot. The
 		// scheduler pins upstream attempts until this task has captured their results.
 		taskRefs, taskReader, taskContext := inputRefs, resultReader, resultContext
 		if len(spec.After) > 0 {
 			refs := slices.Clone(spec.InputRefs)
 			for _, upstream := range spec.After {
-				page, err := readTaskResult(taskCtx, parentID, taskbridge.ResultQuery{ID: upstream, Limit: 256})
+				page, err := delegation.ReadResult(taskCtx, parentID, taskbridge.ResultQuery{ID: upstream, Limit: 256})
 				if err != nil {
 					return protocol.BackgroundResult{}, fmt.Errorf("dependency result: %w", err)
 				}
 				refs = append(refs, page.Ref)
 			}
 			var err error
-			taskRefs, taskReader, taskContext, err = captureResultInputs(taskCtx, parentID, refs)
+			taskRefs, taskReader, taskContext, err = delegation.CaptureInputs(taskCtx, parentID, refs)
 			if err != nil {
 				return protocol.BackgroundResult{}, err
 			}
@@ -352,21 +403,24 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			return protocol.BackgroundResult{}, err
 		}
 		defer child.Close()
+		// Keep live permission revocations effective even while this worker is queued.
+		authority.LimitPermissionMode()
 		taskGroup := protocol.CoordinationFromContext(taskCtx).GroupID
 		if taskGroup == "" {
 			taskGroup = group
 		}
-		if err := child.SetGroupID(taskGroup); err != nil {
-			return protocol.BackgroundResult{}, err
+		if spec.ResumeID == "" {
+			// Retain a diagnostic record if checkout setup fails before binding.
+			defer func() {
+				if runErr != nil {
+					runErr = errors.Join(runErr, child.SetGroupID(taskGroup))
+				}
+			}()
 		}
 		local := cfg
 		local.Prompt = spec.Prompt + handoff + taskContext
 		if source, ok := background.(protocol.BackgroundInputSource); ok {
 			local.PendingUpdates = source.ApplyUpdates
-		}
-		if spec.ResumeID != "" {
-			snapshot := child.Snapshot().ContextSnapshot()
-			local.ResumeContext = &snapshot
 		}
 		target := cwd
 		var lease *worktree.Lease
@@ -381,7 +435,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 					return protocol.BackgroundResult{}, fmt.Errorf("automatic worktree preflight changed: %s; no worker model was started. Resubmit with isolation=shared to inspect the current working copy", reason)
 				}
 			}
-			lease, err = worktree.Acquire(parentID, id)
+			lease, err = acquireTaskWorktree(parentID, id, spec.ResumeID != "")
 			if err != nil {
 				return protocol.BackgroundResult{}, err
 			}
@@ -403,9 +457,21 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 				local.Prompt += " Parent uncommitted changes are excluded."
 			}
 		}
-		box := catalog.NewToolboxWithConfig(catalog.ToolboxConfig{Workspace: workspace.New(target, nil), ImageGenModels: configuration.ImageGenModels, ImageUnderstandModels: configuration.ImageUnderstandModels})
+		var manager *workspace.Manager
+		if local.IsolatedWorkspace {
+			manager, err = worktreeWorkspace(target)
+			if err != nil {
+				return protocol.BackgroundResult{}, err
+			}
+			if err := reserveWorktreeRoots(taskCtx, manager); err != nil {
+				return protocol.BackgroundResult{}, err
+			}
+		} else {
+			manager = workspace.New(target, nil)
+		}
+		box := catalog.NewToolboxWithConfig(catalog.ToolboxConfig{Workspace: manager, ImageGenModels: configuration.ImageGenModels, ImageUnderstandModels: configuration.ImageUnderstandModels})
 		defer func() { runErr = errors.Join(runErr, box.Close()) }()
-		bindSharedResultReader(box, taskReader)
+		delegation.BindResultReader(box, taskReader)
 		if slices.Contains(profile.Tools, capability.ToolName) {
 			box.Registry.RegisterWithOptions(capability.New(mcpScope), tools.RegistrationOptions{ResolveTarget: capability.ResolveTarget, DelegationAllowed: true})
 		}
@@ -413,16 +479,36 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		box.WireInteraction(background.Ask, nil)
 		local.ConfirmFn = background.Confirm
 		local.ConfigurePermissions = func(e *runner.Executor) {
-			authority.ConfigureChildPermissions(e)
-			e.SetWorkspace(target, home)
+			configureWorker(e, target)
 			box.SetSandboxEngine(e.SandboxEngine())
+		}
+		worker := runner.NewExecutor(box.Registry)
+		configureWorker(worker, target)
+		access := worker.AccessObservation()
+		current := currentBinding(access)
+		if err := child.BindExecution(current, taskRole, taskRefs); err != nil {
+			return protocol.BackgroundResult{}, err
+		}
+		if err := child.SetGroupID(taskGroup); err != nil {
+			return protocol.BackgroundResult{}, err
+		}
+		if local.IsolatedWorkspace && current != "" {
+			manager.BindAdditionalGrants(func(hash string) error {
+				expanded := access
+				expanded.WorkspaceHash = hash
+				return child.ExpandExecutionBinding(currentBinding(expanded))
+			})
+		}
+		if spec.ResumeID != "" {
+			snapshot := child.Snapshot().ContextSnapshot()
+			local.ResumeContext = &snapshot
 		}
 		// Only the immutable output namespace is shared; caches/checkpoints and
 		// parent model-usage callbacks belong to the foreground turn.
 		local.ToolState = execution.NewExecutionState()
 		local.ToolState.OutputStore = parentOutputs
 		local.Environment = func() prompt.Environment {
-			return prompt.Environment{Cwd: target, Roots: []prompt.Root{{Path: target, Access: "read-write"}}, ManagedProcesses: box.ManagedProcessSummary()}
+			return workerEnvironment(manager, box.ManagedProcessSummary())
 		}
 		if err := child.SetIsolation(spec.Isolation); err != nil {
 			return protocol.BackgroundResult{}, err
@@ -451,6 +537,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		if err := child.SetResultInputs(taskRefs); err != nil {
 			return protocol.BackgroundResult{}, err
 		}
+		child.SetDelegator(delegator)
 		if err := child.BeginBackground(protocol.ExecutionFromContext(taskCtx).AttemptID, profile.Name, spec.Prompt, names, spec.Title); err != nil {
 			return protocol.BackgroundResult{}, err
 		}
@@ -482,7 +569,6 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		emit := func(ev protocol.StepEvent) {
 			ev.SubAgentID = id
 			ev.SubAgentProfile = profile.Name
-			ev.SubAgentType = profile.Name
 			ev.SubAgentAttemptID = attempt.ID
 			ev.SubAgentAttemptSeq = attempt.Seq
 			background.Step(ev)
@@ -566,6 +652,9 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 func (b *Bot) BackgroundStatePath(sessionID string) string {
 	if sessionID == "" || filepath.Base(sessionID) != sessionID || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, "/\\") {
 		return ""
+	}
+	if b.home == "" {
+		return filepath.Join(fs.NekocodeDataDir("sessions"), sessionID, "background.json")
 	}
 	return filepath.Join(b.home, ".nekocode", "sessions", sessionID, "background.json")
 }

@@ -54,3 +54,18 @@ func TestQuestionBarCustomAnswerReplacesSingleSelection(t *testing.T) {
 		t.Fatalf("single choice returned multiple answers: %+v", got.Answers)
 	}
 }
+
+func TestQuestionBarDeduplicatesCustomMultiSelection(t *testing.T) {
+	bar := NewQuestionBar(nil)
+	var got rt.QuestionReply
+	bar.SetRequest(&rt.QuestionRequest{Questions: []rt.QuestionItem{{
+		Question: "Choose?", Options: []rt.QuestionOption{{Label: "A"}}, Multiple: true, Custom: true,
+	}}}, func(reply rt.QuestionReply) { got = reply })
+	bar.Toggle()
+	bar.Move(1)
+	bar.Type(" A ")
+	bar.Submit()
+	if !reflect.DeepEqual(got.Answers, [][]string{{"A"}}) {
+		t.Fatalf("duplicate choice: %+v", got.Answers)
+	}
+}

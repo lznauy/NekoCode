@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"nekocode/bot/policy/contract"
+	"nekocode/util/jsonutil"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -15,15 +16,15 @@ import (
 
 func TestLoadRejectsInvalidConfiguration(t *testing.T) {
 	for _, config := range []string{
-		`{"Unknown":[]}`,
-		`{"version":2}`,
-		`{"PreToolUse":[{"hooks":[{"type":"unknown"}]}]}`,
-		`{"PreToolUse":[{"matcher":"[","hooks":[{"type":"command","command":"true"}]}]}`,
-		`{"PreToolUse":[{"hooks":[{"type":"command","command":"true","timeout":-1}]}]}`,
-		`{"PreToolUse":[{"hooks":[{"type":"js","code":"true","path":"a.js"}]}]}`,
-		`{"PreToolUse":[{"unknown":true,"hooks":[{"type":"js","code":"null"}]}]}`,
-		`{"PreToolUse":[{"id":"same","hooks":[{"type":"js","code":"null"}]},{"id":"same","hooks":[{"type":"js","code":"null"}]}]}`,
-		`{"PostToolUse":[{"mode":"guard","hooks":[{"type":"js","code":"null"}]}]}`,
+		`{"version":1,"Unknown":[]}`,
+		`{"version":2}`, `{}`,
+		`{"version":1,"PreToolUse":[{"hooks":[{"type":"unknown"}]}]}`,
+		`{"version":1,"PreToolUse":[{"matcher":"[","hooks":[{"type":"command","command":"true"}]}]}`,
+		`{"version":1,"PreToolUse":[{"hooks":[{"type":"command","command":"true","timeout":-1}]}]}`,
+		`{"version":1,"PreToolUse":[{"hooks":[{"type":"js","code":"true","path":"a.js"}]}]}`,
+		`{"version":1,"PreToolUse":[{"unknown":true,"hooks":[{"type":"js","code":"null"}]}]}`,
+		`{"version":1,"PreToolUse":[{"id":"same","hooks":[{"type":"js","code":"null"}]},{"id":"same","hooks":[{"type":"js","code":"null"}]}]}`,
+		`{"version":1,"PostToolUse":[{"mode":"guard","hooks":[{"type":"js","code":"null"}]}]}`,
 	} {
 		t.Run(config, func(t *testing.T) {
 			root := t.TempDir()
@@ -51,8 +52,8 @@ func TestGeneratedIDSurvivesUnrelatedEntry(t *testing.T) {
 		}
 		return h
 	}
-	before := load(`{"Stop":[{"hooks":[{"type":"js","code":"null"}]}]}`)
-	after := load(`{"PreModel":[{"hooks":[{"type":"js","code":"null"}]}],"Stop":[{"hooks":[{"type":"js","code":"null"}]}]}`)
+	before := load(`{"version":1,"Stop":[{"hooks":[{"type":"js","code":"null"}]}]}`)
+	after := load(`{"version":1,"PreModel":[{"hooks":[{"type":"js","code":"null"}]}],"Stop":[{"hooks":[{"type":"js","code":"null"}]}]}`)
 	if before[0].Name != after[1].Name {
 		t.Fatalf("identity changed: %s -> %s", before[0].Name, after[1].Name)
 	}
@@ -78,8 +79,8 @@ func TestCommandReceivesEventAndReturnsDecision(t *testing.T) {
 
 func TestAllActionsRunAndMergeHints(t *testing.T) {
 	result := runPluginActions(t.TempDir(), "PreToolUse", Event{}, []hookAction{
-		{Type: "js", Code: `({hint:{content:"first"}})`},
-		{Type: "js", Code: `({hint:{content:"second"},decision:{action:"reject",reason:"blocked"}})`},
+		{Type: "js", Code: `({hints:[{content:"first"}]})`},
+		{Type: "js", Code: `({hints:[{content:"second"}],decision:{action:"reject",reason:"blocked"}})`},
 	})
 	if result == nil || result.Err != nil || len(result.Hints) != 2 || result.Decision == nil || result.Decision.Action != "reject" {
 		t.Fatalf("result=%+v", result)
@@ -102,20 +103,10 @@ func TestJSAndCommandHonorParentCancellation(t *testing.T) {
 }
 
 func TestStructuredResultRejectsTyposAndConflicts(t *testing.T) {
-	for _, raw := range []string{`{"decison":{"action":"reject"}}`, `{"decision":{"action":"unknown"}}`, `{"decision":{"action":"reject"},"block_tool":{}}`, `{"hint":{"contnet":"lost"}}`} {
+	for _, raw := range []string{`"old plain-text JS result"`, `{"statePatch":{}}`, `{"hint":{"content":"old"}}`, `{"block_tool":{"reason":"old"}}`, `{"decison":{"action":"reject"}}`, `{"decision":{"action":"unknown"}}`, `{"decision":{"action":"reject"},"block_tool":{}}`, `{"hint":{"contnet":"lost"}}`} {
 		if _, err := decodeStructuredResult([]byte(raw)); err == nil {
 			t.Fatalf("accepted %s", raw)
 		}
-	}
-}
-
-func TestLegacyPostToolRequirementsSurviveMultipleActions(t *testing.T) {
-	got := runPluginActions(t.TempDir(), "PostToolUse", Event{}, []hookAction{
-		{Type: "js", Code: `({require_tool:{tool:"verify",reason:"check changes"},state_patch:{ints:{count:1}}})`},
-		{Type: "js", Code: `({hint:{content:"another hint"}})`},
-	})
-	if got == nil || got.Err != nil || got.Decision != nil || len(got.Hints) != 2 || got.StatePatch.Ints["count"] != 1 {
-		t.Fatalf("result=%+v", got)
 	}
 }
 
@@ -125,7 +116,7 @@ func TestCommandOutputProtocolIsExplicit(t *testing.T) {
 		wantError    bool
 		wantText     string
 	}{
-		{"legacy JSON is text", `{"PreToolUse":[{"hooks":[{"type":"command","command":"printf '%s' '{\"status\":\"ok\"}'"}]}]}`, false, `{"status":"ok"}`},
+
 		{"v1 rejects non-protocol text", `{"version":1,"PreToolUse":[{"hooks":[{"type":"command","command":"printf ordinary-text"}]}]}`, true, ""},
 		{"v1 explicit text", `{"version":1,"PreToolUse":[{"hooks":[{"type":"command","output_format":"text","command":"printf '%s' '{\"status\":\"ok\"}'"}]}]}`, false, `{"status":"ok"}`},
 	} {
@@ -142,7 +133,7 @@ func TestCommandOutputProtocolIsExplicit(t *testing.T) {
 			if got == nil || (got.Err != nil) != tc.wantError {
 				t.Fatalf("result=%+v", got)
 			}
-			if tc.wantText != "" && (got.Hint == nil || !strings.Contains(got.Hint.Content, tc.wantText)) {
+			if tc.wantText != "" && (len(got.Hints) == 0 || !strings.Contains(got.Hints[0].Content, tc.wantText)) {
 				t.Fatalf("text output lost: %+v", got)
 			}
 		})
@@ -152,22 +143,22 @@ func TestCommandOutputProtocolIsExplicit(t *testing.T) {
 func TestJSProgramIsSnapshotUntilReloadAndVMsArePrivate(t *testing.T) {
 	root := t.TempDir()
 	script := filepath.Join(root, "hook.js")
-	if err := os.WriteFile(script, []byte(`var count = typeof count === "undefined" ? 1 : count+1; hook=function(){return {hint:{content:String(count)}}}`), 0600); err != nil {
+	if err := os.WriteFile(script, []byte(`var count = typeof count === "undefined" ? 1 : count+1; hook=function(){return {hints:[{content:String(count)}]}}`), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"PreModel":[{"hooks":[{"type":"js","path":"hook.js"}]}]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"version":1,"PreModel":[{"hooks":[{"type":"js","path":"hook.js"}]}]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	hooks, err := Load(root, "hooks.json")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(script, []byte(`({hint:{content:"reloaded"}})`), 0600); err != nil {
+	if err := os.WriteFile(script, []byte(`({hints:[{content:"reloaded"}]})`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	for i := 0; i < 2; i++ {
 		got := hooks[0].On(Event{})
-		if got == nil || got.Err != nil || got.Hint == nil || got.Hint.Content != "1" {
+		if got == nil || got.Err != nil || len(got.Hints) == 0 || got.Hints[0].Content != "1" {
 			t.Fatalf("program snapshot or VM isolation lost: %+v", got)
 		}
 	}
@@ -177,7 +168,7 @@ func TestJSProgramIsSnapshotUntilReloadAndVMsArePrivate(t *testing.T) {
 		go func() {
 			defer workers.Done()
 			got := hooks[0].On(Event{})
-			if got == nil || got.Err != nil || got.Hint == nil || got.Hint.Content != "1" {
+			if got == nil || got.Err != nil || len(got.Hints) == 0 || got.Hints[0].Content != "1" {
 				t.Error("compiled program leaked state between VMs")
 			}
 		}()
@@ -187,7 +178,7 @@ func TestJSProgramIsSnapshotUntilReloadAndVMsArePrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := hooks[0].On(Event{}); got == nil || got.Hint == nil || got.Hint.Content != "reloaded" {
+	if got := hooks[0].On(Event{}); got == nil || len(got.Hints) == 0 || got.Hints[0].Content != "reloaded" {
 		t.Fatalf("reload did not update program: %+v", got)
 	}
 }
@@ -199,7 +190,7 @@ func TestCommandAndJSEventsHaveIdenticalDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	js, err := runPluginJS(root, event, hookAction{Type: "js", Code: `JSON.stringify(event)`})
+	js, err := runPluginJS(root, event, hookAction{Type: "js", Code: `({hints:[{content:JSON.stringify(event)}]})`})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -207,10 +198,10 @@ func TestCommandAndJSEventsHaveIdenticalDefaults(t *testing.T) {
 	if err := json.Unmarshal([]byte(output), &commandEvent); err != nil {
 		t.Fatal(err)
 	}
-	if js == nil || js.Hint == nil {
+	if js == nil || len(js.Hints) == 0 {
 		t.Fatalf("JS result=%+v", js)
 	}
-	if err := json.Unmarshal([]byte(js.Hint.Content), &jsEvent); err != nil {
+	if err := json.Unmarshal([]byte(js.Hints[0].Content), &jsEvent); err != nil {
 		t.Fatal(err)
 	}
 	if !reflect.DeepEqual(commandEvent, jsEvent) {
@@ -256,35 +247,10 @@ func FuzzDecodeStructuredResult(f *testing.F) {
 	})
 }
 
-func TestLegacyToolScopeIsStableAcrossActionCount(t *testing.T) {
-	for _, tool := range []string{"read", "write"} {
-		for _, multiple := range []bool{false, true} {
-			actions := []hookAction{{Type: "js", Code: `({block_tool:{tool:"write",reason:"write only"},state_patch:{ints:{count:1}}})`}}
-			if multiple {
-				actions = append(actions, hookAction{Type: "js", Code: `({hint:{content:"independent"}})`})
-			}
-			result := runPluginActions(t.TempDir(), "PreToolUse", Event{Tool: tool}, actions)
-			if result == nil || result.Err != nil {
-				t.Fatalf("result=%+v", result)
-			}
-			d, err := contract.Control(*result)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if (d.Action == contract.Reject) != (tool == "write") {
-				t.Fatalf("tool=%s multiple=%t decision=%+v", tool, multiple, d)
-			}
-			if result.StatePatch == nil || result.StatePatch.Ints["count"] != 1 {
-				t.Fatal("tool scope filtering lost state")
-			}
-		}
-	}
-}
-
-func TestLegacyTextOutputKeepsTruncation(t *testing.T) {
-	result := runPluginActions(t.TempDir(), "PreToolUse", Event{}, []hookAction{{Type: "command", Command: `awk 'BEGIN {for(i=0;i<10000;i++) printf "x"}'`}})
-	if result == nil || result.Err != nil || result.Hint == nil || !strings.Contains(result.Hint.Content, `truncated="true"`) {
-		t.Fatalf("legacy text truncation changed: %+v", result)
+func TestTextOutputKeepsTruncation(t *testing.T) {
+	result := runPluginActions(t.TempDir(), "PreToolUse", Event{}, []hookAction{{Type: "command", OutputFormat: "text", Command: `awk 'BEGIN {for(i=0;i<10000;i++) printf "x"}'`}})
+	if result == nil || result.Err != nil || len(result.Hints) == 0 || !strings.Contains(result.Hints[0].Content, `truncated="true"`) {
+		t.Fatalf("text truncation changed: %+v", result)
 	}
 }
 
@@ -299,7 +265,7 @@ func TestAmbiguousJSONIsRejected(t *testing.T) {
 		}
 	}
 	root := t.TempDir()
-	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"PreToolUse":[{"hooks":[{"type":"js","code":"null"}]}],"PreToolUse":[]}`), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(`{"version":1,"PreToolUse":[{"hooks":[{"type":"js","code":"null"}]}],"PreToolUse":[]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(root, "hooks.json"); err == nil {
@@ -310,7 +276,7 @@ func TestAmbiguousJSONIsRejected(t *testing.T) {
 func TestUnsupportedSchemaFailsDuringLoad(t *testing.T) {
 	for _, schema := range []string{`{"type":"typo"}`, `{"type":7}`, `{"required":[false]}`, `{"properties":{"count":{"minimum":1}}}`} {
 		root := t.TempDir()
-		config := `{"PreModel":[{"hooks":[{"type":"js","code":"null","output_schema":` + schema + `}]}]}`
+		config := `{"version":1,"PreModel":[{"hooks":[{"type":"js","code":"null","output_schema":` + schema + `}]}]}`
 		if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -329,13 +295,13 @@ func TestPluginFileAndJSONLimits(t *testing.T) {
 	if _, err := Load(root, "hooks.json"); err == nil {
 		t.Fatal("oversized config accepted")
 	}
-	nested := strings.Repeat("[", maxJSONDepth+2) + "0" + strings.Repeat("]", maxJSONDepth+2)
+	nested := strings.Repeat("[", jsonutil.MaxDepth+2) + "0" + strings.Repeat("]", jsonutil.MaxDepth+2)
 	var value any
-	if err := strictJSON([]byte(nested), &value); err == nil {
+	if err := jsonutil.Decode([]byte(nested), &value, nil); err == nil {
 		t.Fatal("excessive nesting accepted")
 	}
 	entries := strings.Repeat(`{"hooks":[{"type":"command","command":"true"}]},`, 256) + `{"hooks":[{"type":"command","command":"true"}]}`
-	if err := os.WriteFile(config, []byte(`{"PreModel":[`+entries+`]}`), 0600); err != nil {
+	if err := os.WriteFile(config, []byte(`{"version":1,"PreModel":[`+entries+`]}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := Load(root, "hooks.json"); err == nil {
@@ -360,7 +326,7 @@ func TestPluginFileAndJSONLimits(t *testing.T) {
 func TestPluginFilesRejectEscapingSymlinks(t *testing.T) {
 	outside := t.TempDir()
 	outsideFiles := map[string]string{
-		"hooks.json": `{"PreModel":[]}`,
+		"hooks.json": `{"version":1,"PreModel":[]}`,
 		"hook.js":    `null`,
 		"data.txt":   "outside",
 	}
@@ -391,7 +357,7 @@ func TestPluginFilesRejectEscapingSymlinks(t *testing.T) {
 			name: "external JS",
 			write: func(t *testing.T, root string) {
 				t.Helper()
-				config := `{"PreModel":[{"hooks":[{"type":"js","path":"hook.js"}]}]}`
+				config := `{"version":1,"PreModel":[{"hooks":[{"type":"js","path":"hook.js"}]}]}`
 				if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -466,7 +432,7 @@ func TestEventCapabilitiesPreservePluginBehavior(t *testing.T) {
 	path := filepath.Join(root, "hooks.json")
 	load := func(name, mode, matcher string) ([]Hook, error) {
 		t.Helper()
-		config, err := json.Marshal(map[string]any{name: []any{map[string]any{"mode": mode, "matcher": matcher, "hooks": []any{map[string]any{"type": "js", "code": "null"}}}}})
+		config, err := json.Marshal(map[string]any{"version": 1, name: []any{map[string]any{"mode": mode, "matcher": matcher, "hooks": []any{map[string]any{"type": "js", "code": "null"}}}}})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -497,7 +463,7 @@ func TestEventCapabilitiesPreservePluginBehavior(t *testing.T) {
 			t.Errorf("tool matcher at %s: %v", event.Name, err)
 		}
 	}
-	if len(seen) != 17 || !seen["PostToolUseFailure"] {
+	if len(seen) != 18 || !seen["PostToolUseFailure"] {
 		t.Fatalf("configuration events changed: %v", seen)
 	}
 }

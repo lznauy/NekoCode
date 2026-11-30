@@ -31,7 +31,7 @@ func TestStandardCannotCreateOrResumeExecutor(t *testing.T) {
 	if err := child.SetToolCeiling([]string{"read"}); err != nil {
 		t.Fatal(err)
 	}
-	if err := child.Begin("executor", "read", nil); err != nil {
+	if err := child.Begin("builtin/executor", "read", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "done"); err != nil {
@@ -130,7 +130,7 @@ func TestExecutorGeneralReviewHasShellAndResumeCannotExpandCeiling(t *testing.T)
 		child.Close()
 		t.Fatal(err)
 	}
-	if err := child.Begin("executor", "read files", nil); err != nil {
+	if err := child.Begin("builtin/executor", "read files", nil); err != nil {
 		child.Close()
 		t.Fatal(err)
 	}

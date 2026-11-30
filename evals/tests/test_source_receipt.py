@@ -5,10 +5,30 @@ from pathlib import Path
 import unittest
 from unittest.mock import patch
 
-from agent_eval.storage import source_receipt, validate_output_directory
+from agent_eval.storage import configuration_receipt, source_receipt, validate_output_directory
 
 
 class SourceReceiptTests(unittest.TestCase):
+    def test_configuration_receipt_tracks_roles_and_effective_a2a_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            role = root / "roles" / "reviewer" / "role.yaml"
+            role.parent.mkdir(parents=True)
+            role.write_text("first")
+            before = configuration_receipt(root)
+            (root / "a2a.json").write_text("legacy")
+            self.assertEqual(before, configuration_receipt(root))
+            role.write_text("second")
+            self.assertNotEqual(before["sha256"], configuration_receipt(root)["sha256"])
+            (root / ".a2a.json").write_text("credential-sentinel")
+            receipt = configuration_receipt(root)
+            self.assertEqual(set(receipt["input_hashes"]), {"roles", ".a2a.json"})
+            self.assertNotIn("credential-sentinel", str(receipt))
+            (root / "a2a.json").write_text("shadowed")
+            (root / "plugins").mkdir()
+            (root / "plugins" / "registry.json").write_text("retired")
+            self.assertEqual(receipt, configuration_receipt(root))
+
     def test_output_must_be_external_or_an_ignored_untracked_directory(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

@@ -3,6 +3,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
+from agent_eval.compare import comparable_cost
 from agent_eval.telemetry import Telemetry
 
 
@@ -46,6 +47,27 @@ class IncrementalTelemetryTests(unittest.TestCase):
         self.telemetry.refresh()
         self.assertEqual(set(self.telemetry.calls), {"a"})
         self.assertEqual(self.telemetry.read_errors, {})
+
+    def test_complete_invalid_rows_keep_affected_metrics_out_of_comparisons(self):
+        self.log.write_text(self.row('a') + '{broken}\n' + self.row('b'))
+        journal = self.root/'sessions/session/runs/r/events.jsonl'
+        journal.parent.mkdir(parents=True)
+        journal.write_text('[]\n{"run_id":"r","sequence":1,"type":"tool_started"}\n')
+        self.telemetry.refresh()
+        self.telemetry.refresh()
+        cost = self.telemetry.cost()
+        self.assertEqual((cost['model_calls'], cost['tool_started']), (2, 1))
+        checked = comparable_cost({'cost': cost, 'integrity': {'telemetry_read_errors': self.telemetry.read_errors}})
+        self.assertIsNone(checked['model_calls'])
+        self.assertIsNone(checked['tool_started'])
+
+    def test_invalid_background_version_is_unknown(self):
+        state = self.root/'sessions/session/background.json'
+        state.parent.mkdir(parents=True)
+        for version in [[], {}, True, 2.0]:
+            with self.subTest(version=version):
+                state.write_text(json.dumps({'version': version, 'tasks': []}))
+                self.assertIsNone(self.telemetry.background())
 
     def test_rotation_replacement_and_copytruncate_preserve_observed_cost(self):
         self.log.write_text(self.row('a'))

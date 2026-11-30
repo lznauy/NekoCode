@@ -53,7 +53,7 @@ func TestImageUnderstandToolOpenAI(t *testing.T) {
 
 	ctx, path := imageUnderstandTestContext(t)
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "vision", Provider: "openai", Protocol: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
+		Name: "fast", Provider: "openai", Protocol: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
 	}})
 	output, err := tool.Execute(ctx, map[string]any{"path": path, "prompt": "What is shown?"})
 	if err != nil {
@@ -326,7 +326,7 @@ func TestImageUnderstandToolAnthropic(t *testing.T) {
 
 	ctx, path := imageUnderstandTestContext(t)
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "claude", Provider: "anthropic", APIKey: "secret", Model: "claude-vision", BaseURL: server.URL,
+		Name: "fast", Provider: "anthropic", APIKey: "secret", Model: "claude-vision", BaseURL: server.URL,
 	}})
 	output, err := tool.Execute(ctx, map[string]any{"path": path})
 	if err != nil {
@@ -464,7 +464,7 @@ func TestImageUnderstandToolRejectsNonImage(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := workspace.WithManager(context.Background(), workspace.New(dir, nil))
-	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{Name: "vision", Provider: "openai", Model: "vision-1"}})
+	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{Name: "fast", Provider: "openai", Model: "vision-1"}})
 	_, err := tool.Execute(ctx, map[string]any{"path": path})
 	if err == nil || !strings.Contains(err.Error(), "unsupported image type") {
 		t.Fatalf("expected image type error, got %v", err)
@@ -478,7 +478,7 @@ func TestImageUnderstandPermissionPlanNamesFileAndDestination(t *testing.T) {
 		t.Fatal(err)
 	}
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "vision", Provider: "openai", Model: "vision-1", BaseURL: "https://vision.example/v1",
+		Name: "fast", Provider: "openai", Model: "vision-1", BaseURL: "https://vision.example/v1",
 	}})
 	plan := tool.PermissionPlan(map[string]any{"path": "sample.png"}, dir)
 	if plan.Scope != "once" || !strings.Contains(plan.Reason, path) || !strings.Contains(plan.Reason, "vision.example") {
@@ -496,7 +496,7 @@ func TestImageUnderstandRejectsFileChangedAfterPermissionPlan(t *testing.T) {
 	defer server.Close()
 	ctx, path := imageUnderstandTestContext(t)
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "vision", Provider: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
+		Name: "fast", Provider: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
 	}})
 	args := map[string]any{"path": path}
 	tool.PermissionPlan(args, filepath.Dir(path))
@@ -516,7 +516,7 @@ func TestImageUnderstandRejectsFileChangedAfterPermissionPlan(t *testing.T) {
 func TestImageUnderstandToolRejectsInsecureRemoteEndpoint(t *testing.T) {
 	ctx, path := imageUnderstandTestContext(t)
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "vision", Provider: "openai", Model: "vision-1", BaseURL: "http://example.com/v1",
+		Name: "fast", Provider: "openai", Model: "vision-1", BaseURL: "http://example.com/v1",
 	}})
 	_, err := tool.Execute(ctx, map[string]any{"path": path})
 	if err == nil || !strings.Contains(err.Error(), "requires HTTPS") {
@@ -537,7 +537,7 @@ func TestImageUnderstandToolDoesNotFollowRedirects(t *testing.T) {
 
 	ctx, path := imageUnderstandTestContext(t)
 	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
-		Name: "vision", Provider: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
+		Name: "fast", Provider: "openai", APIKey: "secret", Model: "vision-1", BaseURL: server.URL,
 	}})
 	_, err := tool.Execute(ctx, map[string]any{"path": path})
 	if err == nil || !strings.Contains(err.Error(), "307") {

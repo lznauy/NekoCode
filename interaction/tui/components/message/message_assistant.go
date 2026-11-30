@@ -14,6 +14,7 @@ import (
 )
 
 type AssistantMessageItem struct {
+	roleLabel       string
 	content         string
 	renderedContent string
 	reasoning       string
@@ -23,6 +24,13 @@ type AssistantMessageItem struct {
 	sty             *styles.Styles
 	cache           cachedRender
 	mu              sync.Mutex
+}
+
+func (m *AssistantMessageItem) SetRoleLabel(label string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.roleLabel = label
+	m.cache = cachedRender{}
 }
 
 func NewAssistantMessageItem(sty *styles.Styles, content string) *AssistantMessageItem {
@@ -77,9 +85,16 @@ func (m *AssistantMessageItem) Render(width int) string {
 	cw := fullMessageWidth(width)
 	contentW := cw
 
-	sepW := contentW
-	separator := m.sty.Border.Render(strings.Repeat("─", sepW))
-	msgParts := []string{separator}
+	heading := ""
+	if label := strings.Join(strings.Fields(ansi.Strip(m.roleLabel)), " "); label != "" {
+		indent := min(4, cw-1)
+		label = ansi.Truncate(label, cw-indent, "…")
+		heading = strings.Repeat(" ", indent) + m.sty.Base.Bold(true).Render(label)
+		if lipgloss.Width(heading) < cw {
+			heading += " "
+		}
+	}
+	msgParts := []string{heading + m.sty.Border.Render(strings.Repeat("─", cw-lipgloss.Width(heading)))}
 
 	if len(m.blocks) > 0 {
 		cards := block.RenderTools(m.blocks, contentW, m.sty)
@@ -115,11 +130,14 @@ func (m *AssistantMessageItem) Render(width int) string {
 	if m.telemetry != nil {
 		msgParts = append(msgParts, "", renderTelemetryFooter(*m.telemetry, contentW, m.sty))
 	}
+	if heading != "" && len(msgParts) > 1 && msgParts[1] != "" {
+		msgParts[0] += "\n"
+	}
 
 	msgBlock := lipgloss.NewStyle().
 		Width(cw).
 		MaxWidth(cw).
-		Render(strings.TrimSpace(lipgloss.JoinVertical(lipgloss.Left, msgParts...)))
+		Render(lipgloss.JoinVertical(lipgloss.Left, msgParts...))
 
 	m.cache.rendered = msgBlock
 	m.cache.width = cw

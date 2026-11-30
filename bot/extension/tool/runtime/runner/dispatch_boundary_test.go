@@ -81,7 +81,7 @@ func TestPrivilegedRetryRejectsChangedFileTargetBeforeRemembering(t *testing.T) 
 			if !confirmed || tool.privilegedCalls != 0 || !strings.Contains(result.Error, "file target changed") || len(result.Evidence.Executions) != 1 {
 				t.Errorf("changed target reached privileged dispatch: confirmed=%t calls=%d result=%+v", confirmed, tool.privilegedCalls, result)
 			}
-			if decision := e.permStore.Decide([]string{"write"}, req); decision.Err != nil || decision.Allow {
+			if decision := e.permStore.Decide("write", req); decision.Err != nil || decision.Allow {
 				t.Errorf("changed target left an authorization behind: %+v", decision)
 			}
 		})

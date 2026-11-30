@@ -19,7 +19,7 @@ type ConfirmBar struct {
 	action   *actionConfirmation
 	sty      *styles.Styles
 	selected int
-	respond  func(ok bool, remember bool)
+	respond  func(ok bool, remember bool) bool
 }
 
 type actionConfirmation struct {
@@ -33,6 +33,16 @@ func NewConfirmBar(sty *styles.Styles) *ConfirmBar {
 }
 
 func (c *ConfirmBar) SetRequest(req *controlruntime.ConfirmRequest, respond func(ok bool, remember bool)) {
+	c.SetRequestWithResult(req, func(ok, remember bool) bool {
+		if respond != nil {
+			respond(ok, remember)
+		}
+		return true
+	})
+}
+
+// SetRequestWithResult keeps the selection available if delivery fails.
+func (c *ConfirmBar) SetRequestWithResult(req *controlruntime.ConfirmRequest, respond func(ok, remember bool) bool) {
 	c.req = req
 	c.action = nil
 	c.selected = 0
@@ -49,7 +59,10 @@ func (c *ConfirmBar) SetDestructive(title, description, acceptLabel string, resp
 	if respond == nil {
 		c.respond = nil
 	} else {
-		c.respond = func(ok bool, _ bool) { respond(ok) }
+		c.respond = func(ok bool, _ bool) bool {
+			respond(ok)
+			return true
+		}
 	}
 }
 
@@ -79,24 +92,24 @@ func (c *ConfirmBar) Move(delta int) {
 	c.selected = (c.selected + delta + n) % n
 }
 
-func (c *ConfirmBar) Submit() {
-	if c.req == nil && c.action == nil {
-		return
-	}
+func (c *ConfirmBar) Submit() bool {
 	opts := c.options()
+	if len(opts) == 0 {
+		return false
+	}
 	if c.selected >= len(opts) {
 		c.selected = 0
 	}
-	opts[c.selected].Action(c)
+	option := opts[c.selected]
+	return c.Respond(option.Allowed, option.Remember)
 }
 
-func (c *ConfirmBar) Respond(ok bool, remember bool) {
-	if c.respond != nil {
-		c.respond(ok, remember)
+func (c *ConfirmBar) Respond(ok bool, remember bool) bool {
+	if c.respond != nil && !c.respond(ok, remember) {
+		return false
 	}
-	c.req = nil
-	c.action = nil
-	c.respond = nil
+	c.Clear()
+	return true
 }
 
 // CanRemember reports whether every part of this approval can be persisted.
@@ -120,24 +133,24 @@ func (c *ConfirmBar) options() []confirmOption {
 		// Cancel first: the safe default sits at index 0 and the destructive
 		// accept action renders last, in the danger palette.
 		return []confirmOption{
-			{Label: "取消", Action: func(c *ConfirmBar) { c.Respond(false, false) }},
-			{Label: acceptLabel, Danger: true, Action: func(c *ConfirmBar) { c.Respond(true, false) }},
+			{Label: "取消"},
+			{Label: acceptLabel, Danger: true, Allowed: true},
 		}
 	}
 	if c.req == nil {
 		return nil
 	}
 	var opts []confirmOption
-	for _, option := range c.req.Approval.DecisionOptions(c.req.ToolName) {
-		opts = append(opts, confirmOption{Label: option.Label, Action: func(c *ConfirmBar) { c.Respond(option.Allowed, option.Remember) }})
+	for _, option := range c.req.Approval.DecisionOptions() {
+		opts = append(opts, confirmOption{Label: option.Label, Allowed: option.Allowed, Remember: option.Remember})
 	}
 	return opts
 }
 
 type confirmOption struct {
-	Label  string
-	Danger bool
-	Action func(*ConfirmBar)
+	Label             string
+	Danger            bool
+	Allowed, Remember bool
 }
 
 func confirmMaxLines(termHeight int) int {
@@ -304,9 +317,6 @@ func (c *ConfirmBar) titleText() string {
 	if c.isPermissionConfirm() {
 		return "权限确认"
 	}
-	if c.req.Kind == controlruntime.ConfirmKindInstall {
-		return "安装确认"
-	}
 	return "Confirm"
 }
 
@@ -330,11 +340,6 @@ func (c *ConfirmBar) formatDesc() string {
 		if p, ok := c.req.Args["path"].(string); ok && p != "" {
 			return "edit " + p
 		}
-	case "/plugin install":
-		if summary, ok := c.req.Args["summary"].(string); ok && summary != "" {
-			return summary
-		}
-		return "Install plugin from " + fmt.Sprint(c.req.Args["source"])
 	}
 	if p, ok := c.req.Args["path"].(string); ok && p != "" {
 		return c.req.ToolName + " " + p
@@ -422,7 +427,7 @@ func (c *ConfirmBar) formatPermissionFields(includeCommand bool) string {
 	if len(approval.ApprovedRules) > 0 {
 		lines = append(lines, "通过: "+formatRuleList(approval.ApprovedRules))
 	}
-	if approval.CanRemember() && len(persistent) > 0 && approval.RememberWorkspace != "" {
+	if approval.CanRemember() && (len(persistent) > 0 || len(approval.Capabilities) > 0 || approval.Source == "workspace") && approval.RememberWorkspace != "" {
 		lines = append(lines, "长期授权生效项目: "+approval.RememberWorkspace)
 	}
 	if approval.CanRemember() && len(approval.Capabilities) > 0 {

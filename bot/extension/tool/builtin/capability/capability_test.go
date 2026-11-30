@@ -67,6 +67,42 @@ func TestResolveTargetEscapesAmbiguousSeparators(t *testing.T) {
 	}
 }
 
+func TestTargetNamePreservesServerAndMethodBoundaries(t *testing.T) {
+	for _, tc := range []struct{ server, method, want string }{
+		{"project/docs_", "lookup", "mcp__project%2Fdocs%5F__lookup"},
+		{"project/docs", "_lookup", "mcp__project%2Fdocs__%5Flookup"},
+		{"project/docs__v2", "find_item", "mcp__project%2Fdocs%5F%5Fv2__find_item"},
+		{"user/a___", "_b", "mcp__user%2Fa%5F%5F%5F__%5Fb"},
+		{"user/a___", "b", "mcp__user%2Fa%5F%5F%5F__b"},
+		{"project/docs%5F", "lookup", "mcp__project%2Fdocs%255F__lookup"},
+		{"project/user/docs", "lookup", "mcp__project%2Fuser/docs__lookup"},
+		{"project%2Fdocs", "lookup", "mcp__project%252Fdocs__lookup"},
+		{"team/docs", "lookup", "mcp__team/docs__lookup"},
+	} {
+		target, ok := ResolveTarget(map[string]any{"action": "call", "server": tc.server, "tool": tc.method})
+		if !ok || target.Name != tc.want {
+			t.Errorf("%q/%q: got %q, want %q", tc.server, tc.method, target.Name, tc.want)
+		}
+	}
+}
+
+func TestRoleTargetKeepsManifestSource(t *testing.T) {
+	for _, tc := range []struct{ server, method, want string }{
+		{"project/docs", "lookup", "mcp__project/docs__lookup"},
+		{"user/project/docs_", "_lookup", "mcp__user/project/docs%5F__%5Flookup"},
+		{"project/docs%2Fteam", "lookup", "mcp__project/docs%252Fteam__lookup"},
+	} {
+		args := map[string]any{"action": "call", "server": tc.server, "tool": tc.method}
+		target, ok := ResolveRoleTarget(args)
+		if !ok || target.Name != tc.want {
+			t.Errorf("%q/%q: got %q, want %q", tc.server, tc.method, target.Name, tc.want)
+		}
+		if literal, ok := ResolveTarget(args); !ok || literal.Name == target.Name {
+			t.Fatalf("literal key %q received the same target %q", tc.server, target.Name)
+		}
+	}
+}
+
 func TestExecuteBadUsage(t *testing.T) {
 	tool := New(mcp.New())
 	ctx := context.Background()

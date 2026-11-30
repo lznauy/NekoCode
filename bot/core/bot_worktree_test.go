@@ -17,6 +17,7 @@ import (
 	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"nekocode/bot/session"
 	"nekocode/bot/worktree"
+	"nekocode/util/fs"
 )
 
 func TestWorktreeApplyCheckpointDoesNotOwnFailedBegin(t *testing.T) {
@@ -84,7 +85,7 @@ func TestDelegatedWorktreeIsolationAndResume(t *testing.T) {
 		counts[id]++
 		mu.Unlock()
 		name := "nekocode_submit_result"
-		args := map[string]any{"summary": "done", "evidence": []string{"fixture"}, "files": []string{"same.txt"}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}}
+		args := map[string]any{"outcome": "complete", "summary": "done", "evidence": []string{"fixture"}, "files": []string{"same.txt"}, "verification": "fixture", "unfinished": []string{}, "risks": []string{}}
 		switch step {
 		case 0:
 			name = "read"
@@ -112,6 +113,7 @@ func TestDelegatedWorktreeIsolationAndResume(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer b.Close()
+	b.SetFullAccess(true)
 	task, e := b.toolbox.Registry.Get("task")
 	if e != nil {
 		t.Fatal(e)
@@ -152,9 +154,15 @@ func TestDelegatedWorktreeIsolationAndResume(t *testing.T) {
 	if _, e := task.Execute(t.Context(), map[string]any{"resume_id": "first", "isolation": "shared", "prompt": "task-first"}); e == nil {
 		t.Fatal("changed isolation on resume")
 	}
+	preserveForegroundOutput(t, b)
 	if _, e := task.Execute(t.Context(), map[string]any{"resume_id": "first", "prompt": "task-first"}); e != nil {
 		t.Fatal(e)
 	}
+	b.SetFullAccess(false)
+	if _, err := task.Execute(t.Context(), map[string]any{"resume_id": "first", "prompt": "task-first"}); err == nil || !strings.Contains(err.Error(), "scope changed") {
+		t.Fatalf("changed child permission mode could resume: %v", err)
+	}
+	b.SetFullAccess(true)
 	parser := b.cmd.Parser()
 	runCommand := func(input string) string {
 		t.Helper()
@@ -163,6 +171,19 @@ func TestDelegatedWorktreeIsolationAndResume(t *testing.T) {
 			t.Fatalf("command unhandled: %s", input)
 		}
 		return text
+	}
+	for _, action := range []string{"diff", "apply", "remove"} {
+		id := "missing-" + action
+		if text := runCommand("/worktree " + action + " " + id); !strings.Contains(text, id) {
+			t.Fatalf("unexpected missing task response: %q", text)
+		}
+		checkout, err := fs.WorktreeCheckoutPath(b.sess.CurrentID(), id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Lstat(filepath.Dir(checkout)); !os.IsNotExist(err) {
+			t.Fatalf("%s created a worktree task directory: %v", action, err)
+		}
 	}
 	if _, during := parser.CommandAvailability("/worktree apply first"); during {
 		t.Fatal("application command allowed during active run")

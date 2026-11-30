@@ -69,7 +69,7 @@ func TestTaskProcessOmitsDotOnlyAssistantMessages(t *testing.T) {
 	d.page.Records[2].Content = "."
 	m.rebuildTaskDetail()
 	for _, entry := range d.entries {
-		if entry.key == "legacy:record:2" {
+		if entry.key == "task:record:2" {
 			t.Fatal("dot-only intermediate assistant message was rendered")
 		}
 		if entry.call != nil && entry.call.ID == "read-1" && entry.result.Content != "." {
@@ -79,7 +79,7 @@ func TestTaskProcessOmitsDotOnlyAssistantMessages(t *testing.T) {
 	sendTaskOutput(m, 1, controlruntime.SubAgentOutput{ID: d.id, MessageSeq: 5, Kind: "text_delta", Text: "."})
 	m.handleTaskMessage(taskFrameMsg{generation: m.tasks.generation, request: m.tasks.streamRequest, id: d.id})
 	for _, entry := range d.entries {
-		if entry.key == "legacy:record:5" {
+		if entry.key == "task:record:5" {
 			t.Fatal("dot-only live assistant message was rendered")
 		}
 	}

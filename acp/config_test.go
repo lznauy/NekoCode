@@ -239,3 +239,21 @@ func hasConfigOption(result any, id string) bool {
 	}
 	return false
 }
+
+func TestMalformedOptionTypePreservesSessionSettings(t *testing.T) {
+	for _, tc := range []struct {
+		kind    any
+		value   string
+		initial bool
+	}{
+		{"boolean", "null", true}, {"boolean", `"full"`, false}, {"other", `"full"`, false},
+		{nil, `"full"`, false}, {"", `"full"`, false},
+	} {
+		s, backend := newConfigTestServer()
+		backend.fullAccess = tc.initial
+		body, _ := json.Marshal(map[string]any{"sessionId": "session-1", "configId": "full_access", "type": tc.kind, "value": json.RawMessage(tc.value)})
+		if _, failure := s.setConfigOption(body); failure == nil || failure.Code != -32602 || backend.fullAccess != tc.initial {
+			t.Errorf("type=%v value=%s: error=%v fullAccess=%v", tc.kind, tc.value, failure, backend.fullAccess)
+		}
+	}
+}

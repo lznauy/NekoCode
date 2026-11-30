@@ -9,19 +9,24 @@ import (
 	_ "image/png"
 	"os"
 	"path/filepath"
-	"regexp"
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/provider/types"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/fs"
 	textutil "nekocode/util/text"
 )
 
-var reImagePath = regexp.MustCompile(`(?:=>\s+)?(\S*(?:nekocode_img|/)\S*\.(?:png|jpg|jpeg|gif|webp))\b`)
-
 func DisplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
 	out, _ := displayMessagePage(messages, 0, -1)
+	return out
+}
+
+// ReplayMessages keeps public assistant statements and tool results in transcript
+// order for append-only clients. DisplayMessages groups the same items by turn.
+func ReplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
+	out, _ := displayMessagePageAt(messages, 0, -1, nil, true)
 	return out
 }
 
@@ -46,15 +51,15 @@ func DisplayMessagesPage(messages []types.Message, offset, limit int) (controlru
 // batch has a synthetic assistant header prepended by the history reader.
 func DisplayMessagesWindow(messages []types.Message, end int) []controlruntime.DisplayMessage {
 	base := end - len(messages)
-	out, _ := displayMessagePageAt(messages, 0, -1, &base)
+	out, _ := displayMessagePageAt(messages, 0, -1, &base, false)
 	return out
 }
 
 func displayMessagePage(messages []types.Message, offset, limit int) ([]controlruntime.DisplayMessage, int) {
-	return displayMessagePageAt(messages, offset, limit, nil)
+	return displayMessagePageAt(messages, offset, limit, nil, false)
 }
 
-func displayMessagePageAt(messages []types.Message, offset, limit int, base *int) ([]controlruntime.DisplayMessage, int) {
+func displayMessagePageAt(messages []types.Message, offset, limit int, base *int, replay bool) ([]controlruntime.DisplayMessage, int) {
 	var out []controlruntime.DisplayMessage
 	total := 0
 	for i := 0; i < len(messages); {
@@ -70,7 +75,15 @@ func displayMessagePageAt(messages []types.Message, offset, limit int, base *int
 			}
 			i++
 		case "assistant":
-			msg, i, visible = displayAssistantTurn(messages, i, materialize)
+			var emit func(controlruntime.DisplayMessage)
+			if replay {
+				roleID := textutil.NormalizeTerminalOutput(m.Actor.ID)
+				emit = func(part controlruntime.DisplayMessage) {
+					part.Role, part.RoleID = "assistant", roleID
+					out = append(out, part)
+				}
+			}
+			msg, i, visible = displayAssistantTurn(messages, i, materialize, emit)
 		case "system":
 			visible = !isInternalMessage(m)
 			if materialize && visible {
@@ -81,7 +94,7 @@ func displayMessagePageAt(messages []types.Message, offset, limit int, base *int
 			i++
 		}
 		if visible {
-			if materialize {
+			if materialize && !(replay && m.Role == "assistant") {
 				if base != nil {
 					msg.Sequence = *base + i
 				}
@@ -93,7 +106,7 @@ func displayMessagePageAt(messages []types.Message, offset, limit int, base *int
 	return out, total
 }
 
-func displayAssistantTurn(msgs []types.Message, idx int, materialize bool) (controlruntime.DisplayMessage, int, bool) {
+func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit func(controlruntime.DisplayMessage)) (controlruntime.DisplayMessage, int, bool) {
 	visible := false
 	var contentParts []string
 	var blocks []controlruntime.DisplayBlock
@@ -105,17 +118,19 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool) (cont
 	tasks := make(map[taskIdentity]types.Message)
 
 	next := idx
-	for next < len(msgs) && msgs[next].Role == "assistant" {
+	for next < len(msgs) && msgs[next].Role == "assistant" && msgs[next].Actor == msgs[idx].Actor {
 		m := msgs[next]
 		next++
 
-		if len(m.ToolCalls) == 0 {
-			if content := strings.TrimSpace(m.Content); content != "" && !isInternalMessage(m) {
-				visible = true
-				if materialize {
-					contentParts = append(contentParts, content)
-				}
+		if content := m.PublicAssistantText(); strings.TrimSpace(content) != "" {
+			visible = true
+			if emit != nil {
+				emit(controlruntime.DisplayMessage{Content: content})
+			} else if materialize {
+				contentParts = append(contentParts, strings.TrimSpace(content))
 			}
+		}
+		if len(m.ToolCalls) == 0 {
 			continue
 		}
 
@@ -150,14 +165,18 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool) (cont
 					tasks[identity] = result
 					partial := strings.HasPrefix(result.Content, "[Subagent returned a partial result]")
 					if partial {
-						blocks = append(blocks, controlruntime.DisplayBlock{ToolName: "子任务未完成", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
+						blocks = append(blocks, controlruntime.DisplayBlock{CallID: result.ToolCallID, ToolName: "子任务未完成", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
 					} else if result.IsError {
-						blocks = append(blocks, controlruntime.DisplayBlock{ToolName: "子任务失败", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
+						blocks = append(blocks, controlruntime.DisplayBlock{CallID: result.ToolCallID, ToolName: "子任务失败", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
 					}
 				}
 			}
 			if materialize {
 				blocks, images = appendDisplayToolResult(blocks, images, name, call.Arguments, msgs[next])
+				if emit != nil && (len(blocks) > 0 || len(images) > 0) {
+					emit(controlruntime.DisplayMessage{Blocks: blocks, Images: images})
+					blocks, images = nil, nil
+				}
 			} else if controlruntime.RetainsToolOutput(name) {
 				visible = true
 			} else if isImageTool(name) && len(imageRefs(msgs[next].Content, false)) > 0 {
@@ -186,11 +205,15 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool) (cont
 				parts = append(parts, fmt.Sprintf("%s %d", count.name, count.n))
 			}
 		}
-		blocks = append(blocks, controlruntime.DisplayBlock{ToolName: "子任务", Content: strings.Join(parts, " · ")})
+		blocks = append(blocks, controlruntime.DisplayBlock{Summary: true, ToolName: "子任务", Content: strings.Join(parts, " · ")})
+		if emit != nil {
+			emit(controlruntime.DisplayMessage{Blocks: blocks})
+		}
 	}
 
 	return controlruntime.DisplayMessage{
 		Role:    "assistant",
+		RoleID:  textutil.NormalizeTerminalOutput(msgs[idx].Actor.ID),
 		Content: strings.Join(contentParts, "\n\n"),
 		Blocks:  blocks,
 		Images:  images,
@@ -207,10 +230,10 @@ func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []cont
 			}
 		}
 		blocks = append(blocks, controlruntime.DisplayBlock{
-			ToolName: name,
-			Args:     args,
-			Content:  textutil.NormalizeTerminalOutput(text),
-			IsError:  msg.IsError,
+			ToolName: name, CallID: msg.ToolCallID,
+			Args:    args,
+			Content: textutil.NormalizeTerminalOutput(text),
+			IsError: msg.IsError,
 		})
 	}
 	if isImageTool(name) {
@@ -228,19 +251,23 @@ func extractImageRefs(output string) []controlruntime.ImageRef {
 }
 
 func imageRefs(output string, dimensions bool) []controlruntime.ImageRef {
-	matches := reImagePath.FindAllStringSubmatch(output, -1)
-	if len(matches) == 0 {
-		return nil
-	}
 	var refs []controlruntime.ImageRef
-	for _, m := range matches {
-		path := m[1]
+	for line := range strings.SplitSeq(output, "\n") {
+		path := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "=>"))
+		if strings.Contains(path, "://") {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp":
+		default:
+			continue
+		}
 		abs, err := filepath.Abs(path)
 		if err != nil {
 			continue
 		}
 		info, err := os.Stat(abs)
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		ref := controlruntime.ImageRef{Path: abs}
@@ -262,23 +289,8 @@ func isInternalMessage(msg types.Message) bool {
 	case types.MessageSourceHint, types.MessageSourceRuntimeEvent, types.MessageSourceRuntimeContext,
 		types.MessageSourceContextData, types.MessageSourceSkillWorkflow, types.MessageSourceVolatileTail:
 		return true
-	case "", "system":
-		// Older transcripts did not tag injected user/system records. Only
-		// recognize the entire envelope; quoted snippets are conversation.
-	default:
-		return false
 	}
-	if msg.Role != "system" && msg.Role != "user" {
-		return false
-	}
-	content := strings.TrimSpace(msg.Content)
-	for _, tag := range []string{"hints", "skill", "skill_content", "project-context", "project", "system-reminder"} {
-		if (strings.HasPrefix(content, "<"+tag+">") || strings.HasPrefix(content, "<"+tag+" ")) && strings.HasSuffix(content, "</"+tag+">") {
-			return true
-		}
-	}
-	return msg.Role == "system" && (strings.HasPrefix(content, "Current working directory: ") ||
-		strings.HasPrefix(content, "[Hook: ") && strings.Contains(content, "] "))
+	return false
 }
 
 func readImageDims(path string) []int {
@@ -286,7 +298,7 @@ func readImageDims(path string) []int {
 	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
 		return nil
 	}
-	f, err := os.Open(path)
+	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return nil
 	}

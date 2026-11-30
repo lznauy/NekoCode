@@ -27,6 +27,7 @@ const (
 	PostCompact       Point = "post_compact"
 	SubagentStart     Point = "subagent_start"
 	SubagentStop      Point = "subagent_stop"
+	FileChanged       Point = "file_changed"
 )
 
 type Action string
@@ -101,28 +102,8 @@ const (
 func (s StopReason) String() string { return string(s) }
 
 type Result struct {
-	Decision    *Decision    `json:"decision,omitempty"`
-	Hints       []Hint       `json:"hints,omitempty"`
-	StatePatch  *StatePatch  `json:"state_patch,omitempty"`
-	Err         error        `json:"-"`
-	Hint        *Hint        `json:"hint,omitempty"`
-	Stop        *StopReason  `json:"stop,omitempty"`
-	BlockTool   *BlockTool   `json:"block_tool,omitempty"`
-	RequireTool *RequireTool `json:"require_tool,omitempty"`
-	BlockFinal  *BlockFinal  `json:"block_final,omitempty"`
-}
-
-type BlockTool struct {
-	ReasonCode string `json:"-"`
-	Tool       string `json:"tool,omitempty"`
-	Reason     string `json:"reason"`
-}
-
-type RequireTool struct {
-	Tool   string `json:"tool,omitempty"`
-	Reason string `json:"reason"`
-}
-
-type BlockFinal struct {
-	Reason string `json:"reason"`
+	Decision   *Decision   `json:"decision,omitempty"`
+	Hints      []Hint      `json:"hints,omitempty"`
+	StatePatch *StatePatch `json:"state_patch,omitempty"`
+	Err        error       `json:"-"`
 }

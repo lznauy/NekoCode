@@ -60,7 +60,8 @@ func TestSessionSwitchDiscardsDeferredOldRunState(t *testing.T) {
 	stale := m.loadSessionWindow(0, 0)
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone, Payload: controlruntime.RunResult{Output: "PRIVATE OLD SESSION ANSWER"}})
 	m.sessionLoadNotices = []message.ChatMessage{{Role: "system", Content: "old session notice"}}
-	m.sessionPendingChat = &pendingSessionChat{text: "old session queued input"}
+	m.Input.SetValue("old session queued input")
+	m.enqueueDraft(nil, m.displayedSessionID())
 	b.history = []controlruntime.DisplayMessage{{Role: "user", Content: "new session question"}}
 	cmd := m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{ID: "new", Reason: "resume", CurrentChanged: true}})
 	next := m.applySessionLoaded(sessionLoadResult(t, cmd))
@@ -68,7 +69,7 @@ func TestSessionSwitchDiscardsDeferredOldRunState(t *testing.T) {
 		m.applySessionLoaded(sessionLoadResult(t, next))
 	}
 	m.applySessionLoaded(sessionLoadResult(t, stale))
-	if m.sessionLoadDone != nil || m.sessionPendingChat != nil || len(b.submitted) != 0 || m.state != stateReady {
+	if m.sessionLoadDone != nil || len(m.queue.items) != 0 || len(b.submitted) != 0 || m.state != stateReady {
 		t.Fatal("old run state or queued input crossed session boundary")
 	}
 	for _, item := range m.Messages.Items() {
@@ -81,8 +82,8 @@ func TestSessionSwitchDiscardsDeferredOldRunState(t *testing.T) {
 	}
 }
 
-func TestSessionChangeLegacyAndCurrentDeletionStillReload(t *testing.T) {
-	for _, payload := range []controlruntime.SessionPayload{{ID: "legacy"}, {ID: "new", Reason: "delete", ChangedID: "old", CurrentChanged: true}, {Reason: "delete"}} {
+func TestSessionNavigationAndCurrentDeletionReload(t *testing.T) {
+	for _, payload := range []controlruntime.SessionPayload{{ID: "resumed", Reason: "resume", CurrentChanged: true}, {ID: "new", Reason: "delete", ChangedID: "old", CurrentChanged: true}} {
 		m, err := NewModel(&completedTurnWindowRuntime{})
 		if err != nil {
 			t.Fatal(err)

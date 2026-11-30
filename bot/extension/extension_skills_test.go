@@ -45,12 +45,12 @@ func TestManualSkillsAndVisibleLoadErrors(t *testing.T) {
 		t.Fatal("automatic invocation allowed")
 	}
 	path := filepath.Join(dir, "broken", "SKILL.md")
-	if len(m.Snapshot().SkillErrors) != 2 {
-		t.Fatalf("snapshot errors: %v", m.Snapshot().SkillErrors)
+	if len(m.skills.LoadErrors()) != 2 {
+		t.Fatalf("snapshot errors: %v", m.skills.LoadErrors())
 	}
 	contextManager := ctxmgr.New(ctxmgr.Config{})
 	handler := command.New(command.Deps{CtxMgr: contextManager, ToolRegistry: m.tools})
-	m.RegisterCommands(handler, nil)
+	m.RegisterCommands(handler)
 	if registered, duringTask := handler.Parser().CommandAvailability("/skills"); !registered || !duringTask {
 		t.Fatal("read-only /skills command unavailable")
 	}

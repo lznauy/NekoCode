@@ -16,5 +16,11 @@ func signalProcessTree(process *os.Process, force bool) error {
 	if force {
 		signal = syscall.SIGKILL
 	}
-	return syscall.Kill(-process.Pid, signal)
+	err := syscall.Kill(-process.Pid, signal)
+	// The group can exit before Wait finishes draining output. There is
+	// nothing left to signal, and the owner still waits for its terminal state.
+	if err == syscall.ESRCH {
+		return nil
+	}
+	return err
 }

@@ -63,6 +63,12 @@ func (loop Loop) stepLimitReached() bool {
 	return loop.StepLimitReached != nil && loop.StepLimitReached()
 }
 
+// SteeringMessage keeps host-validated attachment references with the accepted text.
+type SteeringMessage struct {
+	Text           string
+	ToolImagePaths []string
+}
+
 // Lifecycle owns the current run and its replaceable model/tool attempt.
 // Steering cancels one attempt. Aborting a bound run cancels every attempt.
 type Lifecycle struct {
@@ -74,7 +80,7 @@ type Lifecycle struct {
 	stopOther     func() bool
 	curCtx        context.Context
 	cancelFn      context.CancelFunc
-	steering      chan string
+	steering      chan SteeringMessage
 	startTime     time.Time
 	endTime       time.Time
 	finished      atomic.Bool
@@ -89,7 +95,7 @@ func NewLifecycle(parent context.Context, steeringBuf int) *Lifecycle {
 		attemptParent: parent,
 		curCtx:        ctx,
 		cancelFn:      cancel,
-		steering:      make(chan string, steeringBuf),
+		steering:      make(chan SteeringMessage, steeringBuf),
 	}
 }
 
@@ -177,8 +183,14 @@ func (l *Lifecycle) Finished() *atomic.Bool {
 
 // Steering returns the steering mailbox: senders inject messages, the run
 // loop drains them.
-func (l *Lifecycle) Steering() chan string {
+func (l *Lifecycle) Steering() chan SteeringMessage {
 	return l.steering
+}
+
+// StartSteering gives the new run its own mailbox. The run owner serializes
+// this with admission, after the previous run has stopped draining messages.
+func (l *Lifecycle) StartSteering() {
+	l.steering = make(chan SteeringMessage, cap(l.steering))
 }
 
 // SetRunContext binds the caller for the duration of one owned run. Steering

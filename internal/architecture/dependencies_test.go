@@ -39,6 +39,9 @@ func TestDependencyBoundaries(t *testing.T) {
 		if err != nil {
 			return err
 		}
+		if under(pkg, "util") && parsed.Name.Name == "main" {
+			t.Errorf("%s: executable belongs in cmd or scripts", path)
+		}
 		for _, spec := range parsed.Imports {
 			dep, err := strconv.Unquote(spec.Path.Value)
 			if err != nil {
@@ -95,6 +98,8 @@ func forbiddenDependency(pkg, dep string) bool {
 	switch {
 	case pkg == "protocol", under(pkg, "bot/agent/internal/kernel"):
 		return true // standalone packages have no project imports
+	case under(pkg, "util"):
+		return under(dep, "bot") || under(dep, "runtime") || isAdapter(dep)
 	case under(pkg, "bot"):
 		if under(dep, "runtime") || isAdapter(dep) || (!under(pkg, "bot/core") && under(dep, "bot/core")) {
 			return true
@@ -107,6 +112,12 @@ func forbiddenDependency(pkg, dep string) bool {
 		case under(pkg, "bot/extension/tool/builtin/filesystem"):
 			return under(dep, "bot/policy")
 		}
+	case pkg == "runtime/api":
+		return dep != "protocol" && dep != "mode"
+	case pkg == "runtime/agentrunner" && under(dep, "runtime"):
+		return dep != "runtime/api"
+	case under(pkg, "runtime/internal") && (dep == "runtime" || dep == "runtime/internal/foreground" || dep == "runtime/internal/background"):
+		return true // Only the public composition root wires the controllers together.
 	case pkg == "runtime", under(pkg, "runtime/internal"):
 		return under(dep, "bot") || isAdapter(dep) || under(dep, "runtime/standard") || under(dep, "runtime/agentrunner")
 	case isAdapter(pkg):

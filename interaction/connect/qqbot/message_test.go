@@ -141,3 +141,17 @@ func TestFreshMsgID(t *testing.T) {
 		t.Fatalf("freshMsgID() = %q, want empty", got)
 	}
 }
+
+func TestGroupMenuSelectionBelongsToSenderAndChat(t *testing.T) {
+	if _, ok := messageFromEvent("GROUP_AT_MESSAGE_CREATE", []byte(`{"group_openid":"project","content":"1"}`)); ok {
+		t.Fatal("group event without an author has no menu owner")
+	}
+	a := inboundMessage{chatKind: "group", chatID: "project", authorID: "alice"}
+	b := a
+	b.authorID = "bob"
+	c := a
+	c.chatID = "other"
+	if a.menuScope() == b.menuScope() || a.menuScope() == c.menuScope() {
+		t.Fatal("numeric choices share an unrelated conversation")
+	}
+}

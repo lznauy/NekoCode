@@ -67,6 +67,12 @@ func (s Source) readEvidence(ctx context.Context, scope string, q Query, base in
 		if q.ID != "" {
 			out.Status = "missing"
 		}
+		if s.Visible != nil && !s.Visible(msg) {
+			if q.ID != "" {
+				break
+			}
+			continue
+		}
 		if msg.Role == "tool" && msg.ToolEvidence.Schema == 1 && len(msg.ToolEvidence.Executions) <= 2 {
 			for _, receipt := range msg.ToolEvidence.Executions {
 				item := evidenceItem(scope, sequence, msg.ToolEvidence, receipt)

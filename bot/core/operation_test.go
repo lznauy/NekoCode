@@ -7,8 +7,10 @@ import (
 
 func TestBotRejectsOverlappingOperationsBeforeBindingHost(t *testing.T) {
 	b := &Bot{}
-	b.operationMu.Lock()
-	defer b.operationMu.Unlock()
+	if err := b.operations.acquire(t.Context(), foregroundOperation); err != nil {
+		t.Fatal(err)
+	}
+	defer b.operations.release()
 	if _, err := b.Run(context.Background(), "", nil, nil); err == nil {
 		t.Fatal("concurrent Run accepted")
 	}

@@ -15,7 +15,7 @@ func (displayOnlyAssessor) Assess(map[string]any) CallAssessment {
 func TestDisplayTextCannotAuthorizeRiskyCall(t *testing.T) {
 	e := NewEngine(map[string]SpecifierMatcher{"custom": displayOnlyAssessor{}})
 	e.SetRules([]Rule{{Tool: "custom", Effect: EffectAllow, Source: "project"}})
-	d := e.Evaluate("custom", nil, EffectAsk)
+	d := e.EvaluateContext(t.Context(), "custom", nil, EffectAsk)
 	if d.Effect != EffectAsk || d.Assessment.Verdict != JudgeNotRun {
 		t.Fatalf("display text became authorization: %+v", d)
 	}
@@ -23,9 +23,9 @@ func TestDisplayTextCannotAuthorizeRiskyCall(t *testing.T) {
 
 func TestJudgeVerdictPreservedWithStructureSignals(t *testing.T) {
 	for _, allow := range []bool{false, true} {
-		e := newBashEngine()
+		e := newShellEngine()
 		e.SetAutoJudge(func(_ context.Context, _ string) (bool, bool) { return allow, true })
-		d := e.Evaluate("shell", bashCall(`unknown-tool > /tmp/result`), EffectAsk)
+		d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(`unknown-tool > /tmp/result`), EffectAsk)
 		want := JudgeDangerous
 		effect := EffectAsk
 		if allow {
@@ -46,19 +46,19 @@ func FuzzExplicitShellDenyWins(f *testing.F) {
 		if len(command) > 4096 {
 			t.Skip()
 		}
-		e := newBashEngine(Rule{Tool: "shell", Effect: EffectDeny, Source: "project"})
+		e := newShellEngine(Rule{Tool: "shell", Effect: EffectDeny, Source: "project"})
 		e.SetAutoJudge(func(context.Context, string) (bool, bool) { t.Fatal("judge bypassed explicit deny"); return true, true })
-		if d := e.Evaluate("shell", bashCall(command), EffectAllow); d.Effect != EffectDeny {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAllow); d.Effect != EffectDeny {
 			t.Fatalf("deny bypassed: %+v", d)
 		}
 	})
 }
 
 func TestDangerousJudgeCannotBeOverriddenByBuiltinAllow(t *testing.T) {
-	e := newBashEngine(BuiltinRules()...)
+	e := newShellEngine(BuiltinRules()...)
 	e.SetAutoJudge(func(context.Context, string) (bool, bool) { return false, true })
 	for _, command := range []string{"cat /etc/shadow", "cat /etc/shadow && date"} {
-		d := e.Evaluate("shell", bashCall(command), EffectAsk)
+		d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk)
 		if d.Effect != EffectAsk || d.Assessment.Verdict != JudgeDangerous {
 			t.Errorf("dangerous verdict bypassed by builtin allow: %q: %+v", command, d)
 		}
@@ -80,10 +80,10 @@ func TestCompoundCoverageUsesActualUserAuthority(t *testing.T) {
 			if tc.userSpec != "" {
 				rules = append(rules, Rule{Tool: "shell", Specifier: tc.userSpec, Effect: EffectAllow, Source: "project"})
 			}
-			e := newBashEngine(rules...)
+			e := newShellEngine(rules...)
 			called := false
 			e.SetAutoJudge(func(context.Context, string) (bool, bool) { called = true; return false, true })
-			d := e.Evaluate("shell", bashCall("cat /etc/shadow && date"), EffectAsk)
+			d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell("cat /etc/shadow && date"), EffectAsk)
 			if d.Effect != tc.effect || called != tc.judgeCalled {
 				t.Fatalf("effect=%v judge=%v; want effect=%v judge=%v", d.Effect, called, tc.effect, tc.judgeCalled)
 			}

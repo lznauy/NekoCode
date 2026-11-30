@@ -4,6 +4,8 @@ import (
 	"errors"
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/extension/tool/runtime/taskbridge"
+	"nekocode/bot/provider/types"
+	"nekocode/protocol"
 	"os"
 	"strings"
 	"testing"
@@ -25,14 +27,14 @@ func TestSubagentResultPagesAreCompleteUnicodeAndPinnedAcrossResume(t *testing.T
 	}
 	oldID := child.Snapshot().Subagent.CurrentAttemptID
 	child.Close()
-	first, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 97})
+	first, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 97})
 	if err != nil {
 		t.Fatal(err)
 	}
 	assembled := first.Content
 	page := first
 	for page.HasMore {
-		page, err = ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Offset: page.NextOffset, Limit: 97})
+		page, err = ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Offset: page.NextOffset, Limit: 97})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -54,27 +56,27 @@ func TestSubagentResultPagesAreCompleteUnicodeAndPinnedAcrossResume(t *testing.T
 	if err := resumed.Checkpoint(ctxmgr.ManagerSnapshot{}, "running", ""); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 20}); err == nil {
+	if _, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 20}); err == nil {
 		t.Fatal("running result exposed as final")
 	}
 	if err := resumed.Checkpoint(ctxmgr.ManagerSnapshot{}, "partial", "NEW_RESULT"); err != nil {
 		t.Fatal(err)
 	}
-	latest, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 20})
+	latest, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Limit: 20})
 	if err != nil || latest.AttemptID == oldID || latest.Status != "partial" {
 		t.Fatalf("wrong new result: %+v %v", latest, err)
 	}
-	old, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Limit: 97})
+	old, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Limit: 97})
 	if err != nil || old.Content != first.Content {
 		t.Fatal("resume changed pinned old result")
 	}
-	if _, err := ReadSubagentResult(t.Context(), "other", taskbridge.ResultQuery{Ref: first.Ref, Limit: 20}); err == nil {
+	if _, err := ReadSynchronousSubagentResult(t.Context(), "other", taskbridge.ResultQuery{Ref: first.Ref, Limit: 20}); err == nil {
 		t.Fatal("cross-parent reference accepted")
 	}
-	if _, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "../report", Limit: 20}); err == nil {
+	if _, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "../report", Limit: 20}); err == nil {
 		t.Fatal("path accepted as ID")
 	}
-	if _, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Offset: 1, Limit: 20}); err == nil {
+	if _, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "report", Offset: 1, Limit: 20}); err == nil {
 		t.Fatal("unpinned continuation accepted")
 	}
 	for i := range resumed.snapshot.Subagent.Attempts {
@@ -85,7 +87,7 @@ func TestSubagentResultPagesAreCompleteUnicodeAndPinnedAcrossResume(t *testing.T
 	if err := resumed.snapshot.saveAt(resumed.root); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Limit: 20}); err == nil {
+	if _, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Limit: 20}); err == nil {
 		t.Fatal("changed result silently reused old reference")
 	}
 	resumed.Close()
@@ -146,11 +148,11 @@ func TestSubagentResultIdentifiesWorkspaceIsolation(t *testing.T) {
 			t.Fatal(err)
 		}
 		child.Close()
-		page, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: isolation, Limit: 3})
+		page, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: isolation, Limit: 3})
 		if err != nil || page.Isolation != isolation {
 			t.Fatalf("workspace provenance missing: %+v %v", page, err)
 		}
-		page, err = ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: page.Ref, Offset: page.NextOffset, Limit: 3})
+		page, err = ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: page.Ref, Offset: page.NextOffset, Limit: 3})
 		if err != nil || page.Isolation != isolation {
 			t.Fatalf("next page lost workspace provenance: %+v %v", page, err)
 		}
@@ -181,7 +183,7 @@ func TestSubagentWorkspaceKindSurvivesRestartAndResultPaging(t *testing.T) {
 			t.Fatal(err)
 		}
 		child.Close()
-		page, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: kind, Limit: 20})
+		page, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: kind, Limit: 20})
 		if err != nil || page.WorkspaceKind != kind || page.Isolation != isolation {
 			t.Fatalf("workspace identity lost: %+v %v", page, err)
 		}
@@ -250,11 +252,11 @@ func TestWorkspaceBaselinePersistsAndIsExposedOnEveryResultPage(t *testing.T) {
 			t.Fatal(err)
 		}
 		child.Close()
-		first, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: kind, Limit: 3})
+		first, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: kind, Limit: 3})
 		if err != nil {
 			t.Fatal(err)
 		}
-		next, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Offset: first.NextOffset, Limit: 3})
+		next, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{Ref: first.Ref, Offset: first.NextOffset, Limit: 3})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -292,8 +294,48 @@ func TestForegroundWorkspaceCommitsWithFirstCheckpoint(t *testing.T) {
 	if err := child.Close(); err != nil {
 		t.Fatal(err)
 	}
-	page, err := ReadSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "private", Limit: 100})
+	page, err := ReadSynchronousSubagentResult(t.Context(), "parent", taskbridge.ResultQuery{ID: "private", Limit: 100})
 	if err != nil || page.WorkspaceKind != "head" || page.WorkspaceBase != base || page.Content != "finished" {
 		t.Fatalf("result=%+v, err=%v", page, err)
+	}
+}
+
+func TestLegacyAttemptOwnershipWhenResumingMixedChildHistory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	child, err := OpenSubagent("parent", "child", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if err := child.Begin("executor", "old job", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "old output"); err != nil {
+		t.Fatal(err)
+	}
+	legacy := child.Snapshot().Subagent.CurrentAttemptID
+	role := protocol.RoleIdentity{ID: "reviewer", Revision: "current"}
+	normal := protocol.TaskRoleScope{Role: role}
+	mixed := protocol.TaskRoleScope{Role: role, Mixed: true}
+	query := taskbridge.ResultQuery{ID: "child", AttemptID: legacy, Limit: 10}
+	if _, err := ReadSynchronousSubagentResult(protocol.WithTaskRole(t.Context(), normal), "parent", query); err == nil {
+		t.Fatal("role read an unattributed result")
+	}
+	if _, err := ReadSynchronousSubagentResult(protocol.WithTaskRole(t.Context(), mixed), "parent", query); err == nil {
+		t.Fatal("mixed session recovered legacy result")
+	}
+	child.SetDelegator(types.MessageActor{RoleIdentity: role, RunID: "next"})
+	if err := child.Begin("executor", "continue", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "new output"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadSubagentMetadata("parent", "child")
+	if err != nil || info.AllowsRole(normal) || info.AllowsRole(mixed) {
+		t.Fatalf("private child history ownership: %v", err)
+	}
+	if _, err := ReadSynchronousSubagentResult(protocol.WithTaskRole(t.Context(), mixed), "parent", taskbridge.ResultQuery{ID: "child", Limit: 10}); err != nil {
+		t.Fatal(err)
 	}
 }

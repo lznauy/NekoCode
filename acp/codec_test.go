@@ -261,6 +261,17 @@ type errorWriter struct{}
 
 func (errorWriter) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
 
+type shortFrameWriter struct{}
+
+func (shortFrameWriter) Write(p []byte) (int, error) { return len(p) - 1, nil }
+
+func TestNotificationRejectsTruncatedFrame(t *testing.T) {
+	c := newConnection(shortFrameWriter{})
+	if err := c.notify(t.Context(), "session/update", struct{}{}); err != io.ErrShortWrite {
+		t.Fatalf("truncated notification reported %v", err)
+	}
+}
+
 func TestExpiredPermissionQueuedBehindBlockedWriterIsDiscarded(t *testing.T) {
 	var wire bytes.Buffer
 	c := newConnection(&wire)

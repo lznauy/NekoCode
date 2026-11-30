@@ -35,7 +35,7 @@ func (m *Manager) RecordSkillWorkflows(names, contents []string) {
 }
 
 func (m *Manager) appendSkillAdmissionLocked(delivery types.SkillDelivery) {
-	m.state.transcript = append(m.state.transcript, types.Message{Role: "user", Source: types.MessageSourceRuntimeEvent, SkillDelivery: delivery})
+	m.state.transcript = append(m.state.transcript, types.Message{Role: "user", Actor: m.state.actor, Source: types.MessageSourceRuntimeEvent, SkillDelivery: delivery})
 	// Transcript metadata is deliberately absent from active model context.
 	m.state.revision++
 }

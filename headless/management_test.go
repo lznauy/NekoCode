@@ -72,6 +72,9 @@ func TestManagementModelPermissionsAndDiscovery(t *testing.T) {
 		t.Fatal(f)
 	}
 	f := rpc(t, h, "extensions.list", nil)
+	if _, ok := f["response"].(map[string]any)["plugins"]; ok {
+		t.Fatal("unexpected plugins field")
+	}
 	data, _ := json.Marshal(f)
 	if strings.Contains(string(data), "secret-token") || strings.Contains(string(data), "private-command") {
 		t.Fatal(string(data))
@@ -133,14 +136,16 @@ func TestManagementSessionsAndRewind(t *testing.T) {
 			CurrentSessionID: func() string { return session },
 			ResumeSession:    func(id string) error { session = id; return nil },
 			ListSessions:     func() []rt.SessionMeta { return []rt.SessionMeta{{ID: session}} },
-			SessionMessages:  func() []rt.DisplayMessage { return []rt.DisplayMessage{{Role: "user", Content: session}} },
-			DeleteSession:    func(string) error { return nil },
+			SessionMessagesPage: func(_, _ int) (rt.SessionMessagePage, error) {
+				return rt.SessionMessagePage{Messages: []rt.DisplayMessage{{Role: "user", Content: session}}, NextOffset: 1, Total: 1}, nil
+			},
+			DeleteSession: func(string) error { return nil },
 		},
 		Tools: rt.ToolsServices{
 			Checkpoints: func() ([]rt.CheckpointInfo, error) {
 				return []rt.CheckpointInfo{{ID: "checkpoint-1", Label: "First"}}, nil
 			},
-			Rewind: func(id string) (string, error) { rewound = id; return "restored", nil },
+			Rewind: func(_ context.Context, id string) (string, error) { rewound = id; return "restored", nil },
 		},
 	})
 	for _, method := range []string{"sessions.list", "session.history", "workspace.checkpoints"} {
@@ -171,7 +176,7 @@ func TestRunSummaryDenialsAndSubagentOutput(t *testing.T) {
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentText, SubAgentID: "child", Output: "pre"})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentMessage, SubAgentID: "child", Output: "child answer"})
-		host.Confirm(rt.ConfirmRequest{ToolName: "shell", CallID: "denied"})
+		host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "denied"})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionRunSummary, Summary: &protocol.RunSummary{StepCount: 150, StopReason: "step_limit"}})
 		return "partial", nil
 	}, Options{IncludePartialMessages: true})
@@ -226,8 +231,10 @@ func TestHistoryLimitsAndFailedResumeBinding(t *testing.T) {
 			NewSession:       func() (rt.SessionMeta, error) { session = "initial"; return rt.SessionMeta{ID: session}, nil },
 			CurrentSessionID: func() string { return session },
 			ResumeSession:    func(id string) error { session = id; return errors.New("checkpoint recovery failed") },
-			SessionMessages: func() []rt.DisplayMessage {
-				return []rt.DisplayMessage{{Content: strings.Repeat("x", 5<<20)}, {Content: strings.Repeat("y", 5<<20)}}
+			SessionMessagesPage: func(offset, limit int) (rt.SessionMessagePage, error) {
+				messages := []rt.DisplayMessage{{Content: strings.Repeat("x", 5<<20)}, {Content: strings.Repeat("y", 5<<20)}}
+				end := min(offset+limit, len(messages))
+				return rt.SessionMessagePage{Messages: messages[offset:end], NextOffset: end, HasMore: end < len(messages), Total: len(messages)}, nil
 			},
 		},
 	})
@@ -260,7 +267,7 @@ func TestInitializeVersion(t *testing.T) {
 
 func TestShutdownDrainKeepsInteractionsAlive(t *testing.T) {
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
-		if !host.Confirm(rt.ConfirmRequest{ToolName: "shell", CallID: "pending"}).Allowed {
+		if !host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "pending"}).Allowed {
 			return "", errors.New("approval rejected")
 		}
 		return "done", nil
@@ -321,7 +328,12 @@ func TestManagementCapabilitiesMatchIndividualServices(t *testing.T) {
 				ListSessions:     func() []rt.SessionMeta { return nil },
 				SessionMessages:  func() []rt.DisplayMessage { return nil },
 			},
-		}, []string{"sessions.list", "session.history"}},
+		}, []string{"sessions.list"}},
+		{"paged_history_only", rt.ServiceGroups{
+			Sessions: rt.SessionsServices{
+				SessionMessagesPage: func(int, int) (rt.SessionMessagePage, error) { return rt.SessionMessagePage{}, nil },
+			},
+		}, []string{"session.history"}},
 		{"session_create_only", rt.ServiceGroups{
 			Sessions: rt.SessionsServices{
 				NewSession: func() (rt.SessionMeta, error) { return rt.SessionMeta{}, nil },
@@ -479,7 +491,7 @@ func TestObserveUnavailableWithoutContext(t *testing.T) {
 func TestCheckpointsUnavailableReturnsError(t *testing.T) {
 	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{
 		Tools: rt.ToolsServices{
-			Rewind: func(string) (string, error) { return "ok", nil },
+			Rewind: func(context.Context, string) (string, error) { return "ok", nil },
 		},
 	})
 	if f := rpc(t, h, "workspace.checkpoints", nil); f["subtype"] != "error" {

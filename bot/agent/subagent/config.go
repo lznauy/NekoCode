@@ -6,7 +6,7 @@ import (
 	ctxmgr "nekocode/bot/contextmgr"
 	"time"
 
-	"nekocode/bot/extension/agentprofile"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/extension/tool/runtime/runner"
@@ -19,7 +19,7 @@ import (
 //go:embed prompts/subagent.md
 var builtinPrompt string
 
-type Profile = agentprofile.Profile
+type Profile = roles.Profile
 
 type ToolCallEvent struct {
 	NonExecution protocol.ToolNonExecution
@@ -77,6 +77,7 @@ type RunConfig struct {
 	Prompt        string
 	Profile       Profile
 	SkillContents []string
+	SkillList     string
 	// SkillNames are resolved by the owner in the same order as SkillContents.
 	SkillNames          []string
 	onRequestPrepared   func()

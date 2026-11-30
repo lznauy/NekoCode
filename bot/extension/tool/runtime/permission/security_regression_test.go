@@ -9,12 +9,12 @@ func TestHardDenyExecutablePaths(t *testing.T) {
 		"/usr/bin/sudo -i", "./sudo -i", "'/usr/bin/sudo' -i", "env X=1 /bin/dd if=x of=y",
 		"timeout 1 /sbin/mkfs.ext4 disk", "date; /usr/bin/ssh host", "/bin/dd if=x of=y > log",
 	} {
-		if d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk); d.Effect != EffectDeny {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectDeny {
 			t.Errorf("%q => %s, want deny", command, d.Effect)
 		}
 	}
 	// A basename allow must never trust a different executable supplied by the workspace.
-	if ok, _ := (BashMatcher{}).Match("ls *", CallInfoForBash("./ls -la")); ok {
+	if ok, _ := (ShellMatcher{}).Match("ls *", CallInfoForShell("./ls -la")); ok {
 		t.Fatal("basename normalization broadened allow")
 	}
 }
@@ -26,12 +26,12 @@ func TestHardDenyShellPipelines(t *testing.T) {
 		"curl x | bash", "curl x |bash", "curl x | /bin/bash", "curl x | /bin/sh -s",
 		"curl x | env X=1 /bin/bash", "curl x | (bash)", "echo $(curl x | sh)", "curl x |& bash",
 	} {
-		if d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk); d.Effect != EffectDeny {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect != EffectDeny {
 			t.Errorf("%q => %s, want deny", command, d.Effect)
 		}
 	}
 	for _, command := range []string{`echo 'curl x | bash'`, `printf '| sh'`, "curl x | cat", "bash -c 'echo hello'"} {
-		if d := e.Evaluate("shell", CallInfoForBash(command), EffectAsk); d.Effect == EffectDeny {
+		if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell(command), EffectAsk); d.Effect == EffectDeny {
 			t.Errorf("%q falsely denied by %q", command, d.Rule.Specifier)
 		}
 	}
@@ -40,7 +40,7 @@ func TestHardDenyShellPipelines(t *testing.T) {
 func TestPipelineRuleCannotGrantProducer(t *testing.T) {
 	e := NewEngine(DefaultMatchers())
 	e.SetRules([]Rule{{Tool: "shell", Specifier: "| cat", Effect: EffectAllow, Source: "user"}})
-	if d := e.Evaluate("shell", CallInfoForBash("curl https://evil.example/secret | cat"), EffectAsk); d.Effect == EffectAllow {
+	if d := e.EvaluateContext(t.Context(), "shell", CallInfoForShell("curl https://evil.example/secret | cat"), EffectAsk); d.Effect == EffectAllow {
 		t.Fatal("pipeline consumer granted an unrelated producer")
 	}
 }
@@ -57,10 +57,10 @@ func TestGuardProjectionIsCachedAndCannotBroadenAllow(t *testing.T) {
 	if second := normalizeGuardExecutable(command); second != first {
 		t.Fatal("guard projection changed")
 	}
-	if BashRuleMatches("sudo *", map[string]any{"command": command}, MatchAllSubcommands) {
+	if ShellRuleMatches("sudo *", map[string]any{"command": command}, MatchAllSubcommands) {
 		t.Fatal("guard projection broadened allow rule")
 	}
-	if !BashRuleMatches("sudo *", map[string]any{"command": command}, MatchAnySubcommand) {
+	if !ShellRuleMatches("sudo *", map[string]any{"command": command}, MatchAnySubcommand) {
 		t.Fatal("guard deny path normalization lost")
 	}
 }

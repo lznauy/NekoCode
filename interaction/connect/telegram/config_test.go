@@ -87,7 +87,7 @@ func TestHandleCommandExplicitConnectMatchesEmptyArgs(t *testing.T) {
 	}
 }
 
-func TestLoadConfigMigratesLegacySingleBot(t *testing.T) {
+func TestLoadConfigRejectsLegacySingleBot(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	dir := filepath.Join(home, ".nekocode")
@@ -96,6 +96,7 @@ func TestLoadConfigMigratesLegacySingleBot(t *testing.T) {
 	}
 	legacy := `{
   "telegram": {
+    "_revision": "test",
     "bot_token": "123:secret",
     "bot_username": "old_bot",
     "devices": [{"user_id": 9, "username": "alice", "chat_id": 90}],
@@ -106,18 +107,7 @@ func TestLoadConfigMigratesLegacySingleBot(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	cfg, err := loadConfig()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if cfg.ActiveProfile != "default" || len(cfg.Profiles) != 1 {
-		t.Fatalf("profiles not migrated: %#v", cfg)
-	}
-	p := cfg.Profiles[0]
-	if p.BotToken != "123:secret" || p.BotUsername != "old_bot" || p.UpdateOffset != 42 {
-		t.Fatalf("profile fields not migrated: %#v", p)
-	}
-	if p.Owner == nil || p.Owner.UserID != 9 || p.Owner.ChatID != 90 {
-		t.Fatalf("owner not migrated: %#v", p.Owner)
+	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "unknown field") {
+		t.Fatalf("expected incompatible single-bot configuration error, got %v", err)
 	}
 }

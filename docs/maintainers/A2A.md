@@ -1,6 +1,6 @@
 # A2A 适配器维护说明
 
-> **主要读者：** 修改 A2A、daemon 或 Runtime 的项目开发者与审查者。部署操作见 [使用者指南](../users/A2A_GUIDE.md)，对外消息契约见 [客户端接入协议](../developers/A2A.md)。
+> **主要读者：** 修改 A2A、daemon 或 Runtime 的项目开发者与审查者。部署操作见 [使用者指南](../users/integrations/A2A_GUIDE.md)，对外消息契约见 [客户端接入协议](../developers/A2A.md)。
 
 ## 修改入口与状态所有权
 
@@ -14,7 +14,7 @@
 | [`runtime/a2aapi/monitor.go`](../../runtime/a2aapi/monitor.go) | 等待输入后的后台跟踪、Task 更新和失败清理 |
 | [`runtime/a2aapi/task_store.go`](../../runtime/a2aapi/task_store.go) | 有界存储、版本检查、淘汰及变更通知 |
 | [`runtime/a2aapi/subscription.go`](../../runtime/a2aapi/subscription.go) | 订阅持久化后的 Task 快照 |
-| [`runtime/runtime_session_run.go`](../../runtime/runtime_session_run.go) | 原子选择会话、启动运行、恢复原会话和清理保护 |
+| [`runtime/internal/foreground/session_run.go`](../../runtime/internal/foreground/session_run.go) | 原子选择会话、启动运行、恢复原会话和清理保护 |
 
 daemon 默认关闭 A2A，启用后共享现有 Runtime。适配器通过公开 Runtime 能力执行任务和交互；Runtime 不依赖 A2A SDK。普通 `StartRun` 保留已有录制、排队、附件和后台调度路径，Session 专用检查只用于 `StartRunInSession`。共同约束见 [架构边界](ARCHITECTURE_BOUNDARIES.md)。
 

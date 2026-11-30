@@ -21,12 +21,12 @@ func TestPermissionConfirmDoesNotRepeatCommand(t *testing.T) {
 			"command": `echo "喵~ bash 命令测试成功！当前工作目录: $(pwd)" && date`,
 		},
 		Kind: controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Reason:       "command requests unsandboxed host execution",
 			Capabilities: []string{"process.host"},
 			Scope:        controlruntime.ApprovalScopeOnce,
 			Workspace:    "/repo",
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 
 	view := cb.View(100, 40)
@@ -54,12 +54,12 @@ func TestWorkspacePermissionConfirmShowsPath(t *testing.T) {
 			"requested_path": "/repo/other/src/a.go",
 		},
 		Kind: controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Reason:          "add read-only workspace for read",
 			Scope:           controlruntime.ApprovalScopeProject,
 			Workspace:       "/repo/other",
 			WorkspaceTarget: "directory",
-		},
+		}).WithDecisionOptions("workspace"),
 	}, nil)
 
 	view := cb.View(100, 40)
@@ -78,7 +78,7 @@ func TestUnifiedPermissionConfirmAllowsOnce(t *testing.T) {
 		ToolName: "shell",
 		Args:     map[string]any{"command": "go get example.com/pkg"},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce},
+		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce}).WithDecisionOptions("shell"),
 	}, func(ok, remember bool) {
 		ch <- controlruntime.ConfirmReply{Allowed: ok, Remember: ok && remember}
 	})
@@ -108,7 +108,7 @@ func TestUnifiedPermissionConfirmCanRemember(t *testing.T) {
 			"command": "go get example.com/pkg",
 		},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject},
+		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("shell"),
 	}, func(ok, remember bool) {
 		ch <- controlruntime.ConfirmReply{Allowed: ok, Remember: ok && remember}
 	})
@@ -174,7 +174,7 @@ func TestCombinedApprovalShowsCommandRiskAndCapabilities(t *testing.T) {
 			"command": `bash -c "$(cat task.txt)"`,
 		},
 		Kind: controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:            "dynamic shell execution",
 			Reason:          "command requests sandbox profile: net.outbound",
 			Capabilities:    []string{"net.outbound"},
@@ -183,7 +183,7 @@ func TestCombinedApprovalShowsCommandRiskAndCapabilities(t *testing.T) {
 			WritePaths:      []string{"/tmp/cache"},
 			OutboundDomains: []string{"registry.npmjs.org"},
 			Combined:        true,
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 
 	view := cb.View(100, 40)
@@ -204,12 +204,12 @@ func TestDynamicApprovalWithoutCapabilitiesShowsExecutionRisk(t *testing.T) {
 		ToolName: "shell",
 		Args:     map[string]any{"command": `env -S "bash -c echo"`},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:       "dynamic shell execution",
 			Reason:     "dynamic shell execution",
 			Scope:      controlruntime.ApprovalScopeProject,
 			Structures: []string{"dynamic_command"},
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 
 	view := cb.View(100, 40)
@@ -235,11 +235,11 @@ func TestJevJudgedApprovalShowsFooterNote(t *testing.T) {
 		ToolName: "shell",
 		Args:     map[string]any{"command": "rm -rf build"},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:   "jev: judged dangerous",
 			Reason: "jev: judged dangerous",
 			Scope:  controlruntime.ApprovalScopeProject,
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 
 	view := cb.View(100, 40)
@@ -257,11 +257,11 @@ func TestNonJevApprovalHasNoJevFooter(t *testing.T) {
 		ToolName: "shell",
 		Args:     map[string]any{"command": "rm -rf build"},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:   "dynamic shell execution",
 			Reason: "dynamic shell execution",
 			Scope:  controlruntime.ApprovalScopeProject,
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 
 	if view := cb.View(100, 40); strings.Contains(view, "经过 Jev 判定") {
@@ -272,11 +272,11 @@ func TestNonJevApprovalHasNoJevFooter(t *testing.T) {
 func TestPartialShellApprovalShowsOnlyNewGrants(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test && python report.py"}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test && python report.py"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
 		ApprovedRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "curl *"}},
 		RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "python *"}},
-	}}, nil)
+	}).WithDecisionOptions("shell")}, nil)
 	desc := cb.formatPermissionDesc()
 	if !strings.Contains(desc, "待确认: shell(python *)") || !strings.Contains(desc, "通过: shell(curl *)") {
 		t.Fatalf("misleading partial approval:\n%s", desc)
@@ -292,10 +292,10 @@ func TestPartialShellApprovalShowsOnlyNewGrants(t *testing.T) {
 func TestSessionOnlyApprovalOffersNoPersistentOption(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
 		RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: `curl https://a.test > out.json`, Lifetime: "session"}},
-	}}, nil)
+	}).WithDecisionOptions("shell")}, nil)
 	desc := cb.formatPermissionDesc()
 	if !strings.Contains(desc, "本会话: 整段脚本") || !strings.Contains(desc, "会话结束后失效") {
 		t.Fatalf("session grant not explained:\n%s", desc)
@@ -324,7 +324,7 @@ func hasOptionLabel(opts []confirmOption, label string) bool {
 func TestMandatoryAskExplainsWhyPermanentApprovalIsUnavailable(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test"}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce, Source: "user_rule", Reason: "explicit ask rule requires approval on every call"}}, nil)
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce, Source: "user_rule", Reason: "explicit ask rule requires approval on every call"}).WithDecisionOptions("shell")}, nil)
 	view := cb.View(100, 40)
 	if strings.Contains(view, "始终允许") || !strings.Contains(view, "每次确认") {
 		t.Fatalf("misleading mandatory approval:\n%s", view)
@@ -334,7 +334,7 @@ func TestMandatoryAskExplainsWhyPermanentApprovalIsUnavailable(t *testing.T) {
 func TestFailedJevApprovalDoesNotClaimACompletedJudgment(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "make all"}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{Risk: "jev: judgment failed", Reason: "jev: judgment failed", Scope: controlruntime.ApprovalScopeProject}}, nil)
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "make all"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Risk: "jev: judgment failed", Reason: "jev: judgment failed", Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("shell")}, nil)
 	view := cb.View(100, 40)
 	// Stated exactly once, and it must not read as a completed safe verdict.
 	if strings.Count(view, "风险判定失败") != 1 || strings.Contains(view, "安全") {
@@ -352,12 +352,12 @@ func TestApprovalHeaderStatesTheReasonOnce(t *testing.T) {
 		ToolName: "shell",
 		Args:     map[string]any{"command": "x=$(date)\necho \"$x\""},
 		Kind:     controlruntime.ConfirmKindPermission,
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:       "dynamic shell execution",
 			Reason:     "dynamic shell execution",
 			Scope:      controlruntime.ApprovalScopeProject,
 			Structures: []string{"command_substitution", "file_redirection"},
-		},
+		}).WithDecisionOptions("shell"),
 	}, nil)
 	desc := cb.formatPermissionDesc()
 	header := strings.SplitN(desc, "\n", 2)[0]
@@ -380,14 +380,14 @@ func TestApprovalHeaderStatesTheReasonOnce(t *testing.T) {
 func TestRememberButtonNamesEveryPersistentRule(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "npm install && go build"}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "npm install && go build"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:             controlruntime.ApprovalScopeProject,
 		RememberWorkspace: "/repo",
 		RememberRules: []protocol.ApprovalRememberRule{
 			{Tool: "shell", Specifier: "npm *"},
 			{Tool: "shell", Specifier: "go *"},
 		},
-	}}, nil)
+	}).WithDecisionOptions("shell")}, nil)
 	opts := cb.options()
 	if !hasOptionLabel(opts, "始终允许（记住 2 条规则）") {
 		t.Fatalf("multi-rule decision not summarized on the button: %+v", opts)
@@ -406,14 +406,14 @@ func TestRememberButtonNamesEveryPersistentRule(t *testing.T) {
 func TestMixedApprovalOffersPersistentScopeOnly(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `npm install && curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `npm install && curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:             controlruntime.ApprovalScopeProject,
 		RememberWorkspace: "/repo",
 		RememberRules: []protocol.ApprovalRememberRule{
 			{Tool: "shell", Specifier: "npm *"},
 			{Tool: "shell", Literal: `curl https://a.test > out.json`, Lifetime: "session"},
 		},
-	}}, nil)
+	}).WithDecisionOptions("shell")}, nil)
 	opts := cb.options()
 	if !hasOptionLabel(opts, "始终允许（记住 shell(npm *)），并在本会话允许精确脚本") {
 		t.Fatalf("persistent part must drive the button label: %+v", opts)
@@ -455,10 +455,10 @@ func TestSessionOnlyButtonSendsRemember(t *testing.T) {
 	sty := styles.DefaultStyles()
 	cb := NewConfirmBar(&sty)
 	replies := make(chan controlruntime.ConfirmReply, 1)
-	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{
+	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
 		RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: `curl https://a.test > out.json`, Lifetime: "session"}},
-	}}, func(ok, remember bool) {
+	}).WithDecisionOptions("shell")}, func(ok, remember bool) {
 		replies <- controlruntime.ConfirmReply{Allowed: ok, Remember: ok && remember}
 	})
 	// 0=仅本次允许, 1=本次会话允许, 2=拒绝
@@ -478,7 +478,7 @@ func TestConfirmCardSeparatesContentAndFitsTerminal(t *testing.T) {
 		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
 			sty := styles.DefaultStyles()
 			cb := NewConfirmBar(&sty)
-			cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `cd /home/lznauy/precode/NekoCode && git status --porcelain=v1 && git diff --stat && git log --oneline -5`}, Kind: controlruntime.ConfirmKindPermission, Approval: &controlruntime.ApprovalContext{Combined: true, Risk: "dynamic shell execution", Scope: controlruntime.ApprovalScopeProject, RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: "git status && git diff", Lifetime: "session"}}}}, nil)
+			cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `cd /home/lznauy/precode/NekoCode && git status --porcelain=v1 && git diff --stat && git log --oneline -5`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Combined: true, Risk: "dynamic shell execution", Scope: controlruntime.ApprovalScopeProject, RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: "git status && git diff", Lifetime: "session"}}}).WithDecisionOptions("shell")}, nil)
 			view := cb.View(size[0], size[1])
 			plain := ansi.Strip(view)
 			if !strings.HasPrefix(plain, "\n") || !strings.HasSuffix(plain, "\n") {
@@ -516,5 +516,21 @@ func TestDestructiveOptionCarriesExplicitDanger(t *testing.T) {
 	opts[0], opts[1] = opts[1], opts[0]
 	if !opts[0].Danger || opts[1].Danger {
 		t.Fatal("danger depends on position")
+	}
+}
+
+func TestCapabilityAndWorkspaceApprovalsShowProject(t *testing.T) {
+	sty := styles.DefaultStyles()
+	for _, approval := range []protocol.ApprovalContext{
+		{Source: "workspace", Workspace: "/reports"},
+		{Source: "capability", Capabilities: []string{"net.outbound"}},
+	} {
+		approval.Scope = protocol.ApprovalScopeProject
+		approval.RememberWorkspace = "/checkout"
+		cb := NewConfirmBar(&sty)
+		cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: approval.Source, Kind: controlruntime.ConfirmKindPermission, Approval: approval.WithDecisionOptions(approval.Source)}, nil)
+		if desc := cb.formatPermissionDesc(); !strings.Contains(desc, "长期授权生效项目: /checkout") {
+			t.Fatalf("%s approval omitted checkout: %s", approval.Source, desc)
+		}
 	}
 }

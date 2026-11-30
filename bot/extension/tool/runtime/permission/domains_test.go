@@ -9,7 +9,7 @@ import (
 )
 
 func domainRequest(domains []string) core.PermissionRequest {
-	r := core.PermissionRequest{Capabilities: []string{core.CapNetOutbound}, Details: map[string]any{}}
+	r := core.PermissionRequest{Scope: "project", Capabilities: []string{core.CapNetOutbound}, Details: map[string]any{}}
 	if domains != nil {
 		r.Details["outbound_domains"] = domains
 	}
@@ -24,7 +24,7 @@ func TestDomainGrantsDoNotWiden(t *testing.T) {
 		domains []string
 		allowed bool
 	}{{[]string{"example.com"}, true}, {[]string{}, true}, {[]string{"evil.com"}, false}, {nil, false}} {
-		_, ok := store.Match("shell", domainRequest(tc.domains))
+		ok := store.Decide("shell", domainRequest(tc.domains)).Allow
 		if ok != tc.allowed {
 			t.Errorf("%v: allowed=%v", tc.domains, ok)
 		}
@@ -32,14 +32,49 @@ func TestDomainGrantsDoNotWiden(t *testing.T) {
 	if err := store.Allow("shell", domainRequest(nil)); err != nil {
 		t.Fatal(err)
 	}
-	if _, ok := store.Match("shell", domainRequest(nil)); !ok {
-		t.Fatal("legacy broad grant lost")
+	if !store.Decide("shell", domainRequest(nil)).Allow {
+		t.Fatal("explicit unrestricted grant lost")
 	}
 	data, err := json.Marshal(Grant{OutboundDomains: []string{}})
 	if err != nil || !strings.Contains(string(data), `"outbound_domains":[]`) {
 		t.Fatalf("empty policy lost: %s %v", data, err)
 	}
 }
+func TestPersistedEmptyNetworkGrant(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+	if err := store.Allow("shell", domainRequest([]string{})); err != nil {
+		t.Fatal(err)
+	}
+	store = NewStore(root)
+	for _, domains := range [][]string{nil, {}, {"example.com"}} {
+		got := store.Decide("shell", domainRequest(domains))
+		if got.Err != nil || got.Allow != (domains != nil && len(domains) == 0) {
+			t.Errorf("empty persisted grant: request %#v, decision %+v", domains, got)
+		}
+	}
+}
+
+func TestScopedDenyMatchesEachRequestedCapability(t *testing.T) {
+	g := Grant{Capabilities: []string{core.CapNetOutbound, core.CapFsWritePath},
+		OutboundDomains: []string{"example.com"}, WritePaths: []string{t.TempDir()}}
+	for _, tc := range []struct {
+		domains []string
+		path    string
+		denied  bool
+	}{
+		{nil, t.TempDir(), true}, {[]string{}, t.TempDir(), false}, {[]string{"example.com"}, t.TempDir(), true},
+		{[]string{"other.com"}, t.TempDir(), false}, {[]string{"other.com"}, g.WritePaths[0], true},
+	} {
+		request := domainRequest(tc.domains)
+		request.Capabilities = append(request.Capabilities, core.CapFsWritePath)
+		request.WritePaths = []string{tc.path}
+		if got := grantDeniesRequest(g, request); got != tc.denied {
+			t.Errorf("domains %#v, path %q: denied %v", tc.domains, tc.path, got)
+		}
+	}
+}
+
 func TestSandboxDomainRulesIntersect(t *testing.T) {
 	engine, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
 		"shell": {OutboundDomains: []string{"example.com", "other.com"}}, "shell(curl *)": {Network: true, OutboundDomains: []string{"EXAMPLE.COM.", "third.com"}},
@@ -57,17 +92,18 @@ func TestSandboxDomainRulesIntersect(t *testing.T) {
 	}
 }
 
-func TestScopedGrantsAreNotBroadOnRollback(t *testing.T) {
+func TestScopedGrantsPersistRealNetworkCapability(t *testing.T) {
 	store := NewStore(t.TempDir())
 	if err := store.Allow("shell", domainRequest([]string{"example.com"})); err != nil {
 		t.Fatal(err)
 	}
-	grant, ok := store.Match("shell", domainRequest([]string{"example.com"}))
+	decision := store.Decide("shell", domainRequest([]string{"example.com"}))
+	grant, ok := decision.Grant, decision.Allow
 	if !ok {
 		t.Fatal("scoped grant missing")
 	}
-	if containsAllCapabilities(grant.Capabilities, []string{core.CapNetOutbound}) {
-		t.Fatal("old matcher would treat scoped grant as broad")
+	if !slices.Equal(grant.Capabilities, []string{core.CapNetOutbound}) || !slices.Equal(grant.OutboundDomains, []string{"example.com"}) {
+		t.Fatal("capability or domain scope changed")
 	}
 }
 

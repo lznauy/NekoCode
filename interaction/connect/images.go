@@ -1,10 +1,12 @@
 package connect
 
 import (
+	"cmp"
 	"context"
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,9 +20,16 @@ import (
 // carries, mirroring the runtime's inbound attachment limit.
 const maxOutboundImages = 8
 
-// imageTokenRe matches absolute paths of common image extensions as they
-// appear in model output (markdown links, backticks, or bare text).
-var imageTokenRe = regexp.MustCompile(`(/[^\s` + "`" + `'")\]]+\.(?:png|jpe?g|gif|webp|bmp|tiff?)\b)`)
+const imagePathStart = `(?:/|[A-Za-z]:[\\/])`
+
+// Backticks and Markdown angle brackets delimit paths containing spaces.
+// A bare path must start at a token boundary, so a relative path or URL
+// cannot be mistaken for a file on the connector's host.
+var imageTokenRe = regexp.MustCompile(
+	`\x60(` + imagePathStart + `[^\x60\r\n]+)\x60` +
+		`|<(` + imagePathStart + `[^<>\r\n]+)>` +
+		`|(?:^|[\s("'\[，。；：、])(` + imagePathStart + `[^\s\x60'"<>()[\]，。；、]+)`,
+)
 
 // LocalImagePaths extracts local image file paths mentioned in text: every
 // candidate path that exists as a regular file is kept (up to
@@ -28,18 +37,26 @@ var imageTokenRe = regexp.MustCompile(`(/[^\s` + "`" + `'")\]]+\.(?:png|jpe?g|gi
 // that references a generated image file sends the picture itself to
 // channels that can render images; the path stays in the text for the rest.
 func LocalImagePaths(text string) []string {
-	if !strings.Contains(text, "/") {
+	if !strings.ContainsAny(text, `/\`) {
 		return nil
 	}
 	var paths []string
 	seen := make(map[string]bool)
 	for _, match := range imageTokenRe.FindAllStringSubmatch(text, -1) {
-		path := match[1]
+		path := cmp.Or(match[1], match[2], strings.TrimRight(match[3], ".,;:!?"))
+		if !filepath.IsAbs(path) || strings.HasPrefix(path, "//") {
+			continue
+		}
+		switch strings.ToLower(filepath.Ext(path)) {
+		case ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".tif", ".tiff":
+		default:
+			continue
+		}
 		if seen[path] {
 			continue
 		}
 		info, err := os.Stat(path)
-		if err != nil || info.IsDir() {
+		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
 		seen[path] = true
@@ -115,6 +132,11 @@ func AppendMarker(text, marker string) string {
 		return marker
 	}
 	return text + "\n" + marker
+}
+
+// DownloadedImage gives an admitted run ownership of this one-shot download.
+func DownloadedImage(label, path string) controlruntime.ImageAttachment {
+	return controlruntime.ImageAttachment{Label: label, Path: path, Release: TemporaryImageRelease(path), DiscardOnReject: true}
 }
 
 // TemporaryImageRelease captures cleanup ownership of a newly downloaded file.

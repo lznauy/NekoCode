@@ -4,18 +4,16 @@
 
 ## 使用者（users）
 
-安装、配置和使用 NekoCode，以及处理本机数据和日常故障。
+第一次使用请从[用户指南](users/USER_GUIDE.md)开始，按步骤完成安装、接入模型并进行第一次对话。
 
-| 文档 | 内容 |
-| --- | --- |
-| [用户使用指南](users/USER_GUIDE.md) | 安装、模型配置、日常使用、IM 和 MCP 接入 |
-| [工作模式教学](users/INTERACTION_MODES.md) | Standard、Plan、Super Agent 的选择、操作和完整使用流程 |
-| [故障排查指南](users/TROUBLESHOOTING.md) | 启动、模型、扩展、权限与运行异常的定位步骤 |
-| [会话恢复、回退与备份](users/SESSION_GUIDE.md) | 恢复会话、检查点、导出、备份和清理 |
-| [A2A 使用指南](users/A2A_GUIDE.md) | 本地启用、反向代理部署、交互等待和故障排查 |
-| [数据目录](users/DATA_DIRECTORY.md) | 本机数据位置、磁盘布局和清理影响 |
-| [图片支持](users/IMAGES.md) | 各入口的图片能力和传输约定，含接入者可参考的处理链路 |
-| [更新日志](users/CHANGELOG.md) | 版本变化和升级影响，项目开发维护者也可查阅 |
+| 分类 | 可以做什么 | 文档 |
+| --- | --- | --- |
+| 日常对话与会话 | 发送消息、粘贴或生成图片、找回或备份对话 | [日常对话与命令](users/daily/CONVERSATION_GUIDE.md) · [图片支持](users/daily/IMAGES.md) · [会话恢复与备份](users/daily/SESSION_GUIDE.md) |
+| 工作模式与任务 | 选择执行模式、跟踪待办和子任务、审查工作树改动 | [工作模式](users/tasks/INTERACTION_MODES.md) · [待办、子任务与工作树](users/tasks/TASK_GUIDE.md) |
+| 配置与扩展 | 配置模型和项目权限、使用技能、切换角色、接入 MCP 工具 | [模型、项目与权限](users/configuration/CONFIGURATION_GUIDE.md) · [技能、角色与 MCP](users/configuration/EXTENSIONS_GUIDE.md) |
+| 外部接入 | 在聊天平台、脚本或编辑器中派任务，和远端 Agent 协作 | [聊天平台、脚本与编辑器](users/integrations/CONNECTION_GUIDE.md) · [A2A 协作](users/integrations/A2A_GUIDE.md) |
+| 故障排查与本机数据 | 按症状诊断错误、定位日志与会话文件、确认清理影响 | [按现象排查](users/support/TROUBLESHOOTING.md) · [数据目录](users/support/DATA_DIRECTORY.md) |
+| 版本与升级 | 查看各版本新增功能、行为变化和升级注意事项 | [更新日志](users/releases/CHANGELOG.md) |
 
 ## 二次开发者（developers）
 
@@ -24,19 +22,19 @@
 | 文档 | 内容 |
 | --- | --- |
 | [工作模式框架原理](developers/INTERACTION_MODES.md) | 模式定义、运行快照、提示词、工具限制、子任务与扩展接入 |
-| [自定义 Agent](developers/AGENT_GUIDE.md) | 定义工具范围、安装和委托子 Agent |
+| [自定义 Agent](developers/AGENT_GUIDE.md) | 编写角色包，为主 Agent 和受托子 Agent 选择工具、Skill 和 MCP |
 | [自定义 Skill](developers/SKILL_GUIDE.md) | 编写、调用和分享工作流 |
-| [自定义 Plugin](developers/PLUGIN_GUIDE.md) | 组合、安装、更新和分发扩展 |
-| [Hook 使用与开发](developers/HOOK_GUIDE.md) | 插件事件、JS 和命令动作、状态、诊断及 Go 接入 |
+| [Hook 使用与开发](developers/HOOK_GUIDE.md) | Go 宿主注册回调、加载 JS 和命令动作、查看诊断 |
 | [自定义工具开发](developers/TOOL_GUIDE.md) | 实现 Go 工具、编译接入宿主并验证 |
 | [Shell 网络域名限制](developers/NETWORK_EGRESS.md) | 出站域名配置、授权匹配、沙箱代理、支持边界与验证 |
 | [Runtime 应用开发](developers/RUNTIME_APP_GUIDE.md) | 组装自己的应用、UI 或消息渠道 |
+| [图片附件接入协议](developers/IMAGE_ATTACHMENTS.md) | Headless、ACP、HTTP 和 IM 的图片输入格式、存储与返回约定 |
 | [ACP 协议](developers/ACP.md) | 编辑器协议、能力协商与实现状态 |
 | [Headless 协议](developers/STREAM_JSON.md) | 双向 NDJSON 消息与控制契约（当前实现） |
 | [Runtime HTTP API](developers/RUNTIME_HTTP_API.md) | HTTP/SSE 对外接口与事件契约 |
 | [A2A 接入协议](developers/A2A.md) | Agent 发现、任务与 Context、审批回复、流式输出和订阅 |
 
-编写 Skill、Agent 或插件配置不要求修改 NekoCode 源码；编写 Go 工具或宿主应用需要相应的 Go 开发环境。各文档开头标注具体适用读者。
+编写 Skill 或角色配置不要求修改 NekoCode 源码；编写 Go 工具或宿主应用需要相应的 Go 开发环境。各文档开头标注具体适用读者。
 
 ## 项目开发维护者（maintainers）
 
@@ -63,7 +61,7 @@
 | [后台资源热替换](plan/SUPER_AGENT_ASYNC.md) | 扩展/MCP 破坏性变更的细粒度租约 |
 | [通用运行预算](plan/RUN_BUDGET.md) | 主 Agent 与子任务的步数、累计 token 预算和耗尽后的收尾行为 |
 
-当前行为以对应现状文档为准：Headless 见 [STREAM_JSON.md](developers/STREAM_JSON.md)，子任务见 [用户指南](users/USER_GUIDE.md#查看子任务) 和 [数据目录](users/DATA_DIRECTORY.md#subagents--子任务会话)。
+当前行为以对应现状文档为准：Headless 见 [STREAM_JSON.md](developers/STREAM_JSON.md)，子任务见 [任务指南](users/tasks/TASK_GUIDE.md#查看子任务) 和 [数据目录](users/support/DATA_DIRECTORY.md#subagents--子任务会话)。
 
 ## 共享政策（policy）
 

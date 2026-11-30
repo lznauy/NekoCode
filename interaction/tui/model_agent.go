@@ -5,12 +5,14 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/styles"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"nekocode/interaction"
+	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/components/message"
 	"nekocode/protocol"
@@ -19,27 +21,53 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+type sessionSelectionReader interface {
+	CurrentSessionID() string
+}
+
+type sessionRunRuntime interface {
+	sessionSelectionReader
+	StartRunIfCurrent(context.Context, string, controlruntime.Input) (controlruntime.RunID, error)
+}
+
 func (m *Model) startChat(value string, images []controlruntime.ImageAttachment) tea.Cmd {
-	if handled, cmd := m.tryLocalCommand(value); handled {
-		m.finishLocalCommandInput(value)
+	return m.startChatForSession(value, images, nil)
+}
+
+func (m *Model) startChatForSession(value string, images []controlruntime.ImageAttachment, sessionID *string) tea.Cmd {
+	if sessionID == nil {
+		sessionID = m.displayedSessionID()
+	}
+	submit := func() tea.Cmd { return m.submitForSession(value, images, sessionID) }
+	if m.confirmCommand(value, sessionID, submit) {
+		return nil
+	}
+	return submit()
+}
+
+func (m *Model) submitForSession(value string, images []controlruntime.ImageAttachment, sessionID *string) tea.Cmd {
+	if handled, cmd := m.tryLocalCommandForSession(value, sessionID); handled {
 		return cmd
 	}
 	if m.sessionHistoryPaging && m.sessionHistoryPage > 0 {
-		if len(images) > 0 {
-			// Loading the latest history page is asynchronous. The composer may be
-			// edited or cleared before admission, so transfer image ownership now.
-			if !m.enqueueInputDraft() {
-				return nil
-			}
-		} else {
-			m.sessionPendingChat = &pendingSessionChat{text: value}
+		if !m.enqueueDraft(m.menuSubmissionDraft(value, images), sessionID) {
+			return nil
 		}
 		return m.loadSessionWindow(0, 0)
 	}
-	return m.beginChat(value, images, false)
+	return m.beginChat(value, images, false, sessionID)
 }
 
-func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment, queued bool) tea.Cmd {
+// A menu can submit its own text while the composer still owns other content.
+// A nil override lets the caller transfer the full composer draft.
+func (m *Model) menuSubmissionDraft(value string, images []controlruntime.ImageAttachment) *components.InputDraft {
+	if len(images) == 0 && (value != m.Input.Value() || len(m.Input.ImageAttachments()) > 0) {
+		return components.NewTextDraft(value)
+	}
+	return nil
+}
+
+func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment, queued bool, sessionID *string) tea.Cmd {
 	m.transitionTo(stateProcessing)
 	m.Messages.SetSpinnerView(m.Spinner.View())
 	status := PhaseWaiting
@@ -62,12 +90,9 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 	ctx := protocol.WithCommandStatusDisplay(context.Background())
 	var err error
 	var id controlruntime.RunID
-	if queued {
-		if scoped, ok := m.Runtime.(interface {
-			CurrentSessionID() string
-			StartRunIfCurrent(context.Context, string, controlruntime.Input) (controlruntime.RunID, error)
-		}); ok {
-			id, err = scoped.StartRunIfCurrent(ctx, m.queue.session, input)
+	if sessionID != nil {
+		if scoped, ok := m.Runtime.(sessionRunRuntime); ok {
+			id, err = scoped.StartRunIfCurrent(ctx, *sessionID, input)
 		} else {
 			err = fmt.Errorf("当前运行时不支持按会话发送排队消息，草稿已保留")
 		}
@@ -76,26 +101,38 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 	}
 	if err != nil {
 		m.transitionTo(stateReady)
+		if m.showCommandResult(value, err.Error()) {
+			return nil
+		}
 		m.Messages.AddMessage(message.ChatMessage{
 			Role:    "error",
 			Content: err.Error(),
 		})
 		return nil
 	}
+	m.trackCommand(id, value)
+	// Admission can assign the first draft its session ID before RunStarted
+	// reaches the event loop. Bind subsequent drafts to that exact run.
+	if id != "" && m.displayedSession == "" && !m.sessionLoading {
+		if reader, ok := m.Runtime.(interface {
+			LookupRun(controlruntime.RunID) (controlruntime.RunSnapshot, bool)
+		}); ok {
+			if run, found := reader.LookupRun(id); found {
+				m.displayedSession = run.SessionID
+			}
+		}
+	}
+	m.queue.session = m.displayedSession
+	m.queue.awaitingRun = id
 	if queued {
 		m.queue.awaiting = m.queue.items[0]
-		m.queue.awaitingRun = id
 		return spinnerTick()
 	}
-	// Detach submitted images immediately. An acknowledgement belongs to the
-	// submitted draft, even if the composer already contains the next message.
+	// Keep the submitted draft until input preparation acknowledges it.
 	m.clipboardGeneration++
-	if len(images) > 0 {
+	m.queue.awaiting = m.menuSubmissionDraft(value, images)
+	if m.queue.awaiting == nil {
 		m.queue.awaiting = m.Input.CaptureDraft()
-		m.queue.awaitingRun = id
-		if owner, ok := m.Runtime.(interface{ CurrentSessionID() string }); ok {
-			m.queue.session = owner.CurrentSessionID()
-		}
 	}
 	if len(images) > 0 || len(m.Input.ImageAttachments()) == 0 {
 		m.Input.Reset()
@@ -110,13 +147,8 @@ func (m *Model) finishLocalCommandInput(value string) {
 		return
 	}
 	if !settingCommand(value) {
-		m.notifyImageDraftPreserved("图片未发送，草稿已保留。")
+		m.commandNotice = "图片未发送，草稿已保留。"
 	}
-}
-
-func (m *Model) notifyImageDraftPreserved(content string) {
-	m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: content, RenderedContent: content})
-	m.Messages.GotoBottom()
 }
 
 func isCompactCommand(value string) bool {
@@ -133,42 +165,76 @@ func isCompactCommand(value string) bool {
 // task is in progress. The returned command runs after the message lands
 // (e.g. copying an emitted authorization link to the clipboard).
 func (m *Model) tryLocalCommand(value string) (bool, tea.Cmd) {
-	if m.changeModelSetting(value) {
+	return m.tryLocalCommandForSession(value, m.displayedSessionID())
+}
+
+func (m *Model) tryLocalCommandForSession(value string, sessionID *string) (bool, tea.Cmd) {
+	if source, ok := m.Runtime.(sessionSelectionReader); sessionID != nil && ok && source.CurrentSessionID() != *sessionID {
+		m.commandNotice = "会话已切换，消息已保留在输入框中。"
 		return true, nil
 	}
-	if handled, cmd := m.backgroundCommand(value, nil); handled {
-		return true, cmd
+	var cmd tea.Cmd
+	handled := m.changeModelSetting(value)
+	if !handled {
+		handled, cmd = m.backgroundCommand(value, sessionID)
 	}
-	if handled, cmd := m.taskCommand(value); handled {
-		return true, cmd
+	if !handled {
+		handled, cmd = m.taskCommand(value)
 	}
-	out, status := m.Runtime.ExecuteLocalCommand(protocol.WithCommandStatusDisplay(context.Background()), value)
-	return m.showLocalCommandResult(value, out, status)
+	if !handled {
+		out, status, err := m.executeInteractiveCommand(value, sessionID)
+		if err != nil {
+			if !m.showCommandResult(value, err.Error()) {
+				m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: err.Error()})
+			}
+			return true, nil
+		}
+		handled, cmd = m.showLocalCommandResult(value, out, status)
+		if handled && status == controlruntime.LocalCommandRequiresIdle {
+			// A menu action can differ from the text in the composer.
+			// Keep the rejected command ready for retry or explicit queuing.
+			if m.Input.Value() != value && len(m.Input.ImageAttachments()) == 0 {
+				m.Input.SetValue(value)
+				m.Input.SetCursorEnd()
+			}
+			return true, cmd
+		}
+	}
+	if handled && !m.Suggestions.IsMenu() {
+		m.finishLocalCommandInput(value)
+	}
+	return handled, cmd
+}
+
+func (m *Model) executeInteractiveCommand(value string, sessionID *string) (string, controlruntime.LocalCommandResult, error) {
+	ctx := protocol.WithCommandStatusDisplay(context.Background())
+	if scoped, ok := m.Runtime.(interface {
+		ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error)
+	}); ok && sessionID != nil {
+		return scoped.ExecuteInteractiveCommandIfCurrent(ctx, *sessionID, value)
+	}
+	out, status := m.Runtime.ExecuteLocalCommand(ctx, value)
+	return out, status, nil
 }
 
 func (m *Model) showLocalCommandResult(value, out string, status controlruntime.LocalCommandResult) (bool, tea.Cmd) {
-	addSystem := func(content string) {
-		m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: content, RenderedContent: content})
-		m.Messages.GotoBottom()
-	}
 	switch status {
 	case controlruntime.LocalCommandExecuted:
 		if strings.TrimSpace(out) != "" {
-			addSystem(out)
+			m.showCommandResult(value, out)
+		} else if p := newCommandPanel(value); p != nil && (p.parent == "/mcp" || p.parent == "/a2a") && m.canOpenResultMenu(value) {
+			if m.openCommandMenu(p.parent) {
+				m.Input.SetValue(p.parent)
+				m.Suggestions.SelectValue(p.selection)
+			}
 		}
 		// Local commands emit no runtime events, so status fields they can
 		// change (e.g. the permission mode) must be refreshed here.
 		m.Input.SetPermissionMode(m.Runtime.PermissionMode())
-		// The TUI captures the mouse, so terminal hyperlinks are not
-		// clickable here: copy an emitted authorization link to the
-		// clipboard instead — paste it into the browser to authorize.
-		if url := message.LastBareURL(out); url != "" {
-			return true, tea.SetClipboard(url)
-		}
 		return true, nil
 	case controlruntime.LocalCommandRequiresIdle:
 		if m.state == stateProcessing {
-			addSystem("命令 " + value + " 需在任务结束后执行")
+			m.showCommandResult(value, "请在当前任务结束后执行此命令")
 			return true, nil
 		}
 	}
@@ -177,10 +243,6 @@ func (m *Model) showLocalCommandResult(value, out string, status controlruntime.
 
 func interactiveTool(toolName string) bool {
 	return toolName == "todo_write" || toolName == "question"
-}
-
-type pendingSessionChat struct {
-	text string
 }
 
 type completedTurn struct {
@@ -230,6 +292,8 @@ func (m *Model) retainCompletedTurn(assistant message.ChatMessage) {
 }
 
 type sessionLoadedMsg struct {
+	sessionID     string
+	staleSession  bool
 	pendingTurns  []*completedTurn
 	turn          *completedTurn
 	telemetry     *controlruntime.MetricsSnapshot
@@ -252,7 +316,6 @@ func (m *Model) loadSessionMessages() tea.Cmd {
 		m.transitionTo(stateReady)
 	}
 	m.sessionLoadDone = nil
-	m.sessionPendingChat = nil
 	m.clearQueue()
 	m.sessionLoadNotices = nil
 	m.sessionLoading = false
@@ -266,10 +329,18 @@ func (m *Model) loadSessionMessages() tea.Cmd {
 	m.sessionHistoryCursors = []int{0}
 	m.sessionHistoryPage = 0
 	m.sessionHistoryPaging = false
-	return m.loadSessionWindow(0, 0)
+	var id string
+	if source, ok := m.Runtime.(sessionSelectionReader); ok {
+		id = source.CurrentSessionID()
+	}
+	return m.loadSessionWindowFor(id, 0, 0)
 }
 
 func (m *Model) loadSessionWindow(before, pageIndex int) tea.Cmd {
+	return m.loadSessionWindowFor(m.displayedSession, before, pageIndex)
+}
+
+func (m *Model) loadSessionWindowFor(sessionID string, before, pageIndex int) tea.Cmd {
 	m.sessionLoadGeneration++
 	m.sessionLoadStarted = time.Now()
 	m.sessionLoadLabel = phaseSessionLoading
@@ -300,54 +371,65 @@ func (m *Model) loadSessionWindow(before, pageIndex int) tea.Cmd {
 		turn = nil
 	}
 	return func() (result tea.Msg) {
+		loaded := sessionLoadedMsg{generation: generation, sessionID: sessionID, requestBefore: before, pageIndex: pageIndex, width: width, height: height}
 		defer func() {
 			if failure := recover(); failure != nil {
-				result = sessionLoadedMsg{generation: generation, err: fmt.Errorf("加载会话失败：%v", failure)}
+				loaded.err = fmt.Errorf("加载会话失败：%v", failure)
+				result = loaded
 			}
 		}()
+		source, scoped := rt.(sessionSelectionReader)
+		if scoped && source.CurrentSessionID() != sessionID {
+			loaded.staleSession = true
+			return loaded
+		}
 		sty := styles.DefaultStyles()
 		var prepared *components.Messages
 		var pendingTurns []*completedTurn
 		var window *controlruntime.SessionHistoryWindow
-		if paged, ok := rt.(interface {
-			SessionHistoryWindow(int, int) (controlruntime.SessionHistoryWindow, error)
-		}); ok {
-			limit := 100
+		limit := 100
+		for {
+			cursor := before
+			var page controlruntime.SessionHistoryWindow
 			for {
-				cursor := before
-				var page controlruntime.SessionHistoryWindow
-				for {
-					var err error
-					page, err = paged.SessionHistoryWindow(cursor, limit)
-					if err != nil {
-						return sessionLoadedMsg{generation: generation, err: err}
-					}
-					if len(page.Messages) > 0 || !page.HasMore {
-						break
-					}
-					if page.Before < 1 || (cursor > 0 && page.Before >= cursor) {
-						return sessionLoadedMsg{generation: generation, err: fmt.Errorf("history cursor did not advance")}
-					}
-					cursor = page.Before
+				var err error
+				page, err = rt.SessionHistoryWindow(cursor, limit)
+				if err != nil {
+					loaded.err = err
+					return loaded
 				}
-				history, pending := withCompletedTurns(page, turns, turn, telemetry)
-				pendingTurns = pending
-				prepared = components.NewMessages(width, height, &sty)
-				prepared.ReplaceHistoryWindow(history, page.Before, page.End, page.Total, page.HasMore, pageIndex > 0)
-				if prepared.HistoryWindowBytes(history) <= 8<<20 || limit == 1 {
-					window = &page
+				if scoped && page.SessionID != nil && *page.SessionID != sessionID {
+					loaded.staleSession = true
+					return loaded
+				}
+				if len(page.Messages) > 0 || !page.HasMore {
 					break
 				}
-				limit = max(1, limit/2)
+				if page.Before < 1 || (cursor > 0 && page.Before >= cursor) {
+					loaded.err = fmt.Errorf("history cursor did not advance")
+					return loaded
+				}
+				cursor = page.Before
 			}
-		} else {
-			messages := rt.SessionMessages()
-			history, pending := withCompletedTurns(controlruntime.SessionHistoryWindow{Messages: messages, Before: 1, End: len(messages)}, turns, turn, telemetry)
+			for _, msg := range page.Messages {
+				if msg.Sequence <= 0 {
+					loaded.err = fmt.Errorf("session history message is missing its sequence")
+					return loaded
+				}
+			}
+			history, pending := withCompletedTurns(page, turns, turn, telemetry)
 			pendingTurns = pending
 			prepared = components.NewMessages(width, height, &sty)
-			prepared.ReplaceMessages(history)
+			prepared.ReplaceHistoryWindow(history, page.Before, page.End, page.Total, page.HasMore, pageIndex > 0)
+			if prepared.HistoryWindowBytes(history) <= 8<<20 || limit == 1 {
+				window = &page
+				break
+			}
+			limit = max(1, limit/2)
 		}
-		return sessionLoadedMsg{pendingTurns: pendingTurns, turn: turn, telemetry: telemetry, generation: generation, messages: prepared, window: window, pageIndex: pageIndex, requestBefore: before, status: readRuntimeViewStatus(rt), width: width, height: height}
+		loaded.pendingTurns, loaded.turn, loaded.telemetry = pendingTurns, turn, telemetry
+		loaded.messages, loaded.window, loaded.status = prepared, window, readRuntimeViewStatus(rt)
+		return loaded
 	}
 }
 
@@ -357,10 +439,15 @@ func (m *Model) applySessionLoaded(msg sessionLoadedMsg) tea.Cmd {
 	}
 	staleTelemetry := (msg.telemetry != nil && msg.telemetry != m.refreshTelemetry) ||
 		(msg.turn != nil && msg.turn != m.refreshTurn)
-	if msg.err == nil && (staleTelemetry || msg.width != m.Messages.Width() || msg.height != m.Messages.Height()) {
-		// Rebuild if a new run invalidated the captured footer or the viewport
-		// changed size. Keep the expensive layout off the event loop.
-		return m.loadSessionWindow(msg.requestBefore, msg.pageIndex)
+	source, scoped := m.Runtime.(sessionSelectionReader)
+	if scoped && msg.sessionID != source.CurrentSessionID() {
+		// Page cursors, queued input and pending turn overlays belong to the old conversation.
+		return m.loadSessionMessages()
+	}
+	resized := msg.width != m.Messages.Width() || msg.height != m.Messages.Height()
+	if msg.err == nil && (staleTelemetry || resized || msg.staleSession) {
+		// A changed selection, run footer or viewport invalidates the projection.
+		return m.loadSessionWindowFor(msg.sessionID, msg.requestBefore, msg.pageIndex)
 	}
 	m.sessionLoading = false
 	if msg.err != nil {
@@ -368,7 +455,6 @@ func (m *Model) applySessionLoaded(msg sessionLoadedMsg) tea.Cmd {
 			m.queue.selected = 0
 			m.queue.managing = true
 		}
-		m.sessionPendingChat = nil
 		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: msg.err.Error()})
 	} else {
 		movingNewer := msg.pageIndex < m.sessionHistoryPage
@@ -381,6 +467,7 @@ func (m *Model) applySessionLoaded(msg sessionLoadedMsg) tea.Cmd {
 			msg.messages.MoveProcessingFrom(m.Messages)
 		}
 		m.Messages = msg.messages
+		m.displayedSession = msg.sessionID
 		m.transientTurns = msg.pendingTurns
 		for _, notice := range m.sessionLoadNotices {
 			m.Messages.AddMessage(notice)
@@ -430,18 +517,9 @@ func (m *Model) applySessionLoaded(msg sessionLoadedMsg) tea.Cmd {
 		m.transitionTo(stateReady)
 	}
 	if completion != nil {
-		return m.continuePendingChat(completion)
+		return completion
 	}
-	return m.continuePendingChat(loadWorkspaceChanges(m.Runtime))
-}
-
-func (m *Model) continuePendingChat(cmd tea.Cmd) tea.Cmd {
-	if m.sessionPendingChat == nil || m.sessionLoading || m.state != stateReady {
-		return cmd
-	}
-	pending := m.sessionPendingChat
-	m.sessionPendingChat = nil
-	return tea.Batch(cmd, m.startChat(pending.text, nil))
+	return loadWorkspaceChanges(m.Runtime)
 }
 
 func (m *Model) requestHistoryPage(older bool) tea.Cmd {
@@ -470,11 +548,7 @@ func withCompletedTurns(page controlruntime.SessionHistoryWindow, turns []*compl
 		if i >= len(page.Messages) {
 			return page.End
 		}
-		if seq := page.Messages[i].Sequence; seq > 0 {
-			return seq
-		}
-		// Compatibility for custom runtimes whose display messages are ungrouped.
-		return max(page.Before, 1) + i
+		return page.Messages[i].Sequence
 	}
 	currentQueued := false
 	for _, turn := range turns {
@@ -617,6 +691,27 @@ func withTurnTelemetry(history []message.ChatMessage, telemetry *controlruntime.
 	return append(history, message.ChatMessage{Role: "telemetry", Telemetry: telemetry})
 }
 
+func historyRoleLabel(dm controlruntime.DisplayMessage) string {
+	if dm.Role != "assistant" {
+		return ""
+	}
+	if name := strings.TrimSpace(dm.RoleDisplayName); name != "" {
+		return name
+	}
+	if dm.RoleID == "" {
+		return "历史角色未知"
+	}
+	name := dm.RoleID[strings.LastIndexByte(dm.RoleID, '/')+1:]
+	if name == "" {
+		return dm.RoleID
+	}
+	if name == strings.ToLower(name) {
+		r, size := utf8.DecodeRuneInString(name)
+		return string(unicode.ToUpper(r)) + name[size:]
+	}
+	return name
+}
+
 func restoredChatMessages(history []controlruntime.DisplayMessage) []message.ChatMessage {
 	messages := make([]message.ChatMessage, 0, len(history))
 	for _, dm := range history {
@@ -638,6 +733,7 @@ func restoredChatMessages(history []controlruntime.DisplayMessage) []message.Cha
 		}
 		messages = append(messages, message.ChatMessage{
 			Role:            dm.Role,
+			Title:           historyRoleLabel(dm),
 			Content:         dm.Content,
 			Reasoning:       dm.Reasoning,
 			RenderedContent: dm.Content,

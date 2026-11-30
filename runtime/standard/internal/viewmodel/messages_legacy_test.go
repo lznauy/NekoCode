@@ -93,10 +93,10 @@ func legacyDisplayAssistantTurn(msgs []types.Message, idx int) (controlruntime.D
 		m := msgs[next]
 		next++
 
+		if content := strings.TrimSpace(m.Content); content != "" && !isInternalMessage(m) {
+			contentParts = append(contentParts, content)
+		}
 		if len(m.ToolCalls) == 0 {
-			if content := strings.TrimSpace(m.Content); content != "" && !isInternalMessage(m) {
-				contentParts = append(contentParts, content)
-			}
 			continue
 		}
 

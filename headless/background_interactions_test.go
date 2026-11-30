@@ -25,7 +25,7 @@ func TestBackgroundInteractionsAfterForegroundSettlement(t *testing.T) {
 			case <-ctx.Done():
 				return protocol.BackgroundResult{Text: ""}, ctx.Err()
 			}
-			reply := host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
+			reply := host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
 			if !reply.Allowed {
 				return protocol.BackgroundResult{Text: "denied"}, nil
 			}
@@ -71,7 +71,7 @@ func TestAutomaticCoordinatorInteractionsAndResult(t *testing.T) {
 	root := t.TempDir()
 	h := newHarnessWithServices(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
 		if protocol.CoordinationFromContext(ctx).Notification {
-			if !host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "coordinator-call", Args: map[string]any{"command": "pwd"}}).Allowed {
+			if !host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "coordinator-call", Args: map[string]any{"command": "pwd"}}).Allowed {
 				return "denied", nil
 			}
 			answer := host.Ask(protocol.QuestionRequest{Questions: []protocol.QuestionItem{{Header: "Choice", Question: "Continue?", Options: []protocol.QuestionOption{{Label: "yes"}}}}})
@@ -126,7 +126,7 @@ func TestAutomaticCoordinatorInterruptCancelsPendingApproval(t *testing.T) {
 	root := t.TempDir()
 	h := newHarnessWithServices(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
 		if protocol.CoordinationFromContext(ctx).Notification {
-			host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "coordinator-call"})
+			host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "coordinator-call"})
 			return "", ctx.Err()
 		}
 		_, err := host.(protocol.BackgroundSubmitter).SubmitBackground(ctx, protocol.BackgroundWork{ID: "worker", GroupID: "plan", SessionID: "session-test", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -208,7 +208,7 @@ func TestForegroundSettlementDoesNotRejectBackgroundApproval(t *testing.T) {
 			case <-ctx.Done():
 				return protocol.BackgroundResult{Text: ""}, ctx.Err()
 			}
-			reply := host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
+			reply := host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
 			decision <- reply.Allowed
 			return protocol.BackgroundResult{Text: "done"}, nil
 		}})
@@ -261,7 +261,7 @@ func TestForegroundInterruptDoesNotRejectBackgroundApproval(t *testing.T) {
 			case <-ctx.Done():
 				return protocol.BackgroundResult{Text: ""}, ctx.Err()
 			}
-			reply := host.Confirm(protocol.ConfirmRequest{ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
+			reply := host.Confirm(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "background-call", Args: map[string]any{"command": "pwd"}})
 			decision <- reply.Allowed
 			return protocol.BackgroundResult{Text: "done"}, nil
 		}})

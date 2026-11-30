@@ -3,6 +3,7 @@ package a2aapi
 import (
 	"context"
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -95,5 +96,38 @@ func TestStoredApprovalKeepsExactToolArguments(t *testing.T) {
 	data, err := json.Marshal(stored.Task.Status.Message)
 	if err != nil || !strings.Contains(string(data), `"id":9007199254740993`) {
 		t.Fatalf("approval changed the tool argument: %s (%v)", data, err)
+	}
+}
+
+func TestStructuredReplyAfterInteractionIDPart(t *testing.T) {
+	idPart := a2a.NewDataPart(map[string]any{"interactionId": "current"})
+	for _, kind := range []pendingKind{pendingQuestion, pendingApproval} {
+		t.Run(string(kind), func(t *testing.T) {
+			r := &fakeRuntime{}
+			message := a2a.NewMessage(a2a.MessageRoleUser, idPart, a2a.NewDataPart(map[string]any{
+				"allowed": true, "answers": [][]string{{"chosen"}},
+			}))
+			err := newExecutor(r).resolvePending(t.Context(), &pendingInteraction{kind: kind, id: "current", questions: 1}, message, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if kind == pendingApproval && !r.approval.Allowed || kind == pendingQuestion && !reflect.DeepEqual(r.question.Answers, [][]string{{"chosen"}}) {
+				t.Fatal("structured decision was lost")
+			}
+		})
+	}
+}
+
+func TestConflictingDecisionPartsLeaveInteractionPending(t *testing.T) {
+	for _, kind := range []pendingKind{pendingQuestion, pendingApproval} {
+		r := &fakeRuntime{}
+		message := interactionMessage("current",
+			a2a.NewDataPart(map[string]any{"allowed": true, "answers": [][]string{{"chosen"}}}),
+			a2a.NewDataPart(map[string]any{"allowed": false, "rejected": true}),
+		)
+		err := newExecutor(r).resolvePending(t.Context(), &pendingInteraction{kind: kind, id: "current", questions: 1}, message, "")
+		if err == nil || r.approvalID != "" || r.questionID != "" {
+			t.Fatalf("%s resolved conflicting decisions", kind)
+		}
 	}
 }

@@ -410,6 +410,7 @@ func TestSynthesisBudgetErrorIsReportedAsRunFailure(t *testing.T) {
 
 func TestSteeringDuringBudgetCompactionDoesNotLeaveFatalError(t *testing.T) {
 	a := newTestAgent()
+	a.setSteeringRun("test-run")
 	summaries := 0
 	m := contextmgr.New(contextmgr.Config{ContextWindow: 4000, Summarizer: func([]types.Message, string) (string, error) {
 		summaries++
@@ -464,8 +465,8 @@ func TestRunCompactsAtMostOnceBeforeInference(t *testing.T) {
 
 func TestSynthesisCannotBypassPreModelGuard(t *testing.T) {
 	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "must not generate"})
-	a.deps.gov.Register(policy.Hook{Name: "deny-model", Point: policy.PreModel, Guard: true, On: func(policy.State) *policy.Result {
-		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "model denied"}}
+	a.deps.gov.Register(policy.Hook{Name: "deny-model", Point: policy.PreModel, Guard: true, Run: func(context.Context, policy.State) (*policy.Result, error) {
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "model denied"}}, nil
 	}})
 	before := a.deps.ctxMgr.Len()
 	result := a.loopRunner.finishRun(nil)
@@ -476,11 +477,11 @@ func TestSynthesisCannotBypassPreModelGuard(t *testing.T) {
 
 func TestSynthesisCannotPublishRejectedFinal(t *testing.T) {
 	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "must not publish"})
-	a.deps.gov.Register(policy.Hook{Name: "deny-final", Point: policy.Stop, Guard: true, On: func(s policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "deny-final", Point: policy.Stop, Guard: true, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 		if s.Facts().Response.Text != "must not publish" {
 			t.Error("synthesis text missing from facts")
 		}
-		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "final denied"}}
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "final denied"}}, nil
 	}})
 	before := a.deps.ctxMgr.Len()
 	result := a.loopRunner.finishRun(nil)
@@ -491,11 +492,11 @@ func TestSynthesisCannotPublishRejectedFinal(t *testing.T) {
 
 func TestSynthesisFallbackStillPassesFinalGuard(t *testing.T) {
 	a, _ := newTestAgentWithLLM()
-	a.deps.gov.Register(policy.Hook{Name: "fallback-guard", Point: policy.Stop, Guard: true, On: func(s policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "fallback-guard", Point: policy.Stop, Guard: true, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 		if s.Facts().Response.Intent != policy.FinalIntentError || s.Facts().Response.Text != fallbackSynthesize {
 			t.Error("fallback facts not exposed")
 		}
-		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "no fallback"}}
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "no fallback"}}, nil
 	}})
 	if got := a.loopRunner.finishRun(nil); got.Error == nil || got.FinalOutput != "" {
 		t.Fatalf("fallback bypassed guard: %+v", got)
@@ -504,9 +505,9 @@ func TestSynthesisFallbackStillPassesFinalGuard(t *testing.T) {
 
 func TestSynthesisStopsWhenFinalHookInterrupts(t *testing.T) {
 	a, _ := newTestAgentWithLLM(types.StreamToken{Content: "interrupted"})
-	a.deps.gov.Register(policy.Hook{Name: "interrupt", Point: policy.Stop, On: func(policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "interrupt", Point: policy.Stop, Run: func(context.Context, policy.State) (*policy.Result, error) {
 		reason := policy.StopInterrupted
-		return &policy.Result{Stop: &reason}
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: reason}}, nil
 	}})
 	if got := a.loopRunner.finishRun(nil); !got.Interrupted || a.run.finalPersisted {
 		t.Fatalf("synthesis ignored interruption: %+v", got)
@@ -515,6 +516,7 @@ func TestSynthesisStopsWhenFinalHookInterrupts(t *testing.T) {
 
 func TestSteeringDuringPreModelDoesNotBecomeGuardRejection(t *testing.T) {
 	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "continued"})
+	a.setSteeringRun("test-run")
 	calls := 0
 	a.deps.gov.Register(policy.Hook{Name: "steer", Point: policy.PreModel, Run: func(ctx context.Context, _ policy.State) (*policy.Result, error) {
 		calls++
@@ -592,6 +594,7 @@ data: [DONE]
 
 func TestInterruptedTurnKeepsPreviouslyDrainedSteering(t *testing.T) {
 	a, _ := newTestAgentWithLLM(types.StreamToken{Content: "continued"})
+	a.setSteeringRun("test-run")
 	if err := a.TrySteer("preserve the original"); err != nil {
 		t.Fatal(err)
 	}
@@ -644,9 +647,9 @@ func TestReasoningWithoutDeliveryEndsIncomplete(t *testing.T) {
 
 func TestExplicitPreModelInterruptStopsWithoutProvider(t *testing.T) {
 	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "unused"})
-	a.deps.gov.Register(policy.Hook{Name: "explicit-interrupt", Point: policy.PreModel, On: func(policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "explicit-interrupt", Point: policy.PreModel, Run: func(context.Context, policy.State) (*policy.Result, error) {
 		reason := policy.StopInterrupted
-		return &policy.Result{Stop: &reason}
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: reason}}, nil
 	}})
 	r := a.Run("request", nil, nil)
 	if llm.calls != 0 || r.StopReason != "cancelled" || !r.Interrupted {
@@ -656,10 +659,10 @@ func TestExplicitPreModelInterruptStopsWithoutProvider(t *testing.T) {
 
 func TestAbortFlagBeforeContextCancellationEndsInterrupted(t *testing.T) {
 	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "unused"})
-	a.deps.gov.Register(policy.Hook{Name: "abort-window", Point: policy.PreModel, On: func(policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "abort-window", Point: policy.PreModel, Run: func(context.Context, policy.State) (*policy.Result, error) {
 		// Hold Abort between publishing Finished and cancelling the context.
 		a.life.Finished().Store(true)
-		return nil
+		return nil, nil
 	}})
 	result := a.Run("inspect", nil, nil)
 	if llm.calls != 1 || !result.Interrupted || result.Error != nil || result.StopReason != "cancelled" {
@@ -680,9 +683,9 @@ func TestCancellationDuringPartialSynthesis(t *testing.T) {
 			a.life.Finished().Store(true)
 			a.run.partialCloseout = true
 			if tc.abort {
-				a.deps.gov.Register(policy.Hook{Name: "abort-summary", Point: policy.PreModel, On: func(policy.State) *policy.Result {
+				a.deps.gov.Register(policy.Hook{Name: "abort-summary", Point: policy.PreModel, Run: func(context.Context, policy.State) (*policy.Result, error) {
 					a.Abort()
-					return nil
+					return nil, nil
 				}})
 			}
 			result := a.loopRunner.finishRun(nil)

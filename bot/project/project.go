@@ -3,15 +3,22 @@
 package project
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"unicode/utf8"
 
+	"nekocode/bot/config"
+	"nekocode/bot/internal/mcpconfig"
+	"nekocode/protocol"
+	"nekocode/util/fs"
 	utilhttp "nekocode/util/http"
 )
 
@@ -42,6 +49,7 @@ type Project struct {
 	Instructions string
 	Servers      map[string]Server
 	Diagnostics  []string
+	MCPError     error
 }
 
 func New(root string) (*Project, error) {
@@ -65,6 +73,11 @@ func (p *Project) MCPPath() string          { return filepath.Join(p.Root, ".nek
 // Refresh retains the last valid value on read/parse failure. Missing files
 // explicitly clear their value. Failures in one file do not block the other.
 func (p *Project) Refresh() []error {
+	return p.RefreshWithMCP(config.ReadMCPFiles(p.MCPPath(), false))
+}
+
+// RefreshWithMCP uses the same captured manifest as a caller loading user MCP.
+func (p *Project) RefreshWithMCP(files config.MCPFiles) []error {
 	var diagnostics []error
 	data, err := readOptional(p.InstructionsPath(), MaxInstructionsBytes)
 	if err == nil && !utf8.Valid(data) {
@@ -75,10 +88,16 @@ func (p *Project) Refresh() []error {
 	} else {
 		p.Instructions = strings.TrimSpace(strings.TrimPrefix(string(data), "\ufeff"))
 	}
-	servers, err := readServers(p.MCPPath(), p.Root)
+	var servers map[string]Server
+	err = files.ProjectErr
+	if err == nil && files.Project != nil {
+		servers, err = parseServers(p.MCPPath(), p.Root, files.Project)
+	}
+	p.MCPError = err
 	if err != nil {
 		diagnostics = append(diagnostics, err)
 	} else {
+		registerServerCredentials(servers)
 		p.Servers = servers
 	}
 	p.Diagnostics = nil
@@ -86,6 +105,12 @@ func (p *Project) Refresh() []error {
 		p.Diagnostics = append(p.Diagnostics, err.Error())
 	}
 	return diagnostics
+}
+
+func registerServerCredentials(servers map[string]Server) {
+	for name, server := range servers {
+		config.RegisterMCPCredentials(name, server.OAuthClientSecret, server.Env, server.Headers)
+	}
 }
 
 func readOptional(path string, limit int64) ([]byte, error) {
@@ -114,47 +139,33 @@ func readOptional(path string, limit int64) ([]byte, error) {
 	return data, nil
 }
 
-func readServers(path, root string) (map[string]Server, error) {
-	data, err := readOptional(path, maxMCPBytes)
-	if err != nil || data == nil {
-		return nil, err
-	}
-	var document struct {
-		Servers map[string]struct {
-			URL                    string            `json:"url,omitempty"`
-			AllowInsecureHTTP      bool              `json:"allow_insecure_http,omitempty"`
-			Headers                map[string]string `json:"headers,omitempty"`
-			OAuthClientID          string            `json:"oauth_client_id,omitempty"`
-			OAuthClientSecret      string            `json:"oauth_client_secret,omitempty"`
-			OAuthClientMetadataURL string            `json:"oauth_client_metadata_url,omitempty"`
-			OAuthCallbackPort      int               `json:"oauth_callback_port,omitempty"`
-
-			Command string            `json:"command"`
-			Args    []string          `json:"args"`
-			Env     map[string]string `json:"env"`
-			CWD     string            `json:"cwd"`
-			Enabled *bool             `json:"enabled"`
-		} `json:"mcpServers"`
-	}
-	if err := json.Unmarshal(data, &document); err != nil {
+func parseServers(path, root string, data []byte) (map[string]Server, error) {
+	entries, err := mcpconfig.Entries(data)
+	if err != nil {
 		return nil, fmt.Errorf("%s: %w", path, err)
 	}
-	if document.Servers == nil {
-		return nil, fmt.Errorf("%s: expected an mcpServers object (use {\"mcpServers\": {}} for no servers)", path)
-	}
 	// Validate in a stable order so diagnostics do not depend on map iteration.
-	names := make([]string, 0, len(document.Servers))
-	for name := range document.Servers {
+	names := make([]string, 0, len(entries))
+	for name := range entries {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	servers := make(map[string]Server, len(document.Servers))
+	servers := make(map[string]Server, len(entries))
 	for _, name := range names {
-		raw := document.Servers[name]
+		var raw struct {
+			protocol.MCPServerConfig
+			CWD string `json:"cwd"`
+		}
+		raw.Enabled = true
+		decoder := json.NewDecoder(bytes.NewReader(entries[name]))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(&raw); err != nil {
+			return nil, fmt.Errorf("%s: server %q: %w", path, name, err)
+		}
 		if name == "" || strings.TrimSpace(name) != name {
 			return nil, fmt.Errorf("%s: invalid server name %q", path, name)
 		}
-		enabled := raw.Enabled == nil || *raw.Enabled
+		enabled := raw.Enabled
 		raw.Command = strings.TrimSpace(raw.Command)
 		var err error
 		raw.URL, err = utilhttp.NormalizeServiceURL(raw.URL, raw.AllowInsecureHTTP)
@@ -208,4 +219,72 @@ func readServers(path, root string) (map[string]Server, error) {
 			CWD: filepath.Clean(cwd), Enabled: enabled}
 	}
 	return servers, nil
+}
+
+// UpdateMCPEnabled preserves other entries, relative launch paths and arguments. A change in ownership or launch settings requires a workspace reload.
+func (p *Project) UpdateMCPEnabled(ctx context.Context, name string, enabled bool, expectedTarget string) error {
+	path := p.MCPPath()
+	expected, owned := p.Servers[name]
+	resolved, err := filepath.EvalSymlinks(path)
+	if os.IsNotExist(err) && !owned {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	unlock, err := config.LockProjectMCP(ctx, resolved)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	currentTarget, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	if currentTarget != resolved || (owned && expectedTarget != "" && currentTarget != expectedTarget) {
+		return fmt.Errorf("MCP %q 的配置来源已变化，请执行 /workspace reload 后重试", name)
+	}
+	data, err := readOptional(resolved, maxMCPBytes)
+	if err != nil {
+		return err
+	}
+	servers, err := parseServers(path, p.Root, data)
+	if err != nil {
+		return err
+	}
+	current, exists := servers[name]
+	if exists != owned || (owned && !reflect.DeepEqual(current, expected)) {
+		return fmt.Errorf("MCP %q 的项目配置已变化，请执行 /workspace reload 后重试", name)
+	}
+	if !owned || current.Enabled == enabled {
+		return nil
+	}
+	entries, err := mcpconfig.Entries(data)
+	if err != nil {
+		return err
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(entries[name], &fields); err != nil {
+		return err
+	}
+	fields["enabled"], _ = json.Marshal(enabled)
+	entries[name], err = json.Marshal(fields)
+	if err != nil {
+		return err
+	}
+	data, err = fs.MarshalBoundedJSON(map[string]any{"mcpServers": entries}, maxMCPBytes)
+	if err != nil {
+		return err
+	}
+	servers, err = parseServers(path, p.Root, data)
+	if err != nil {
+		return err
+	}
+	if err = fs.WritePrivateAtomic(resolved, data); err != nil {
+		return err
+	}
+	registerServerCredentials(servers)
+	// Only the selected definition was approved by this menu operation.
+	p.Servers[name] = servers[name]
+	return nil
 }

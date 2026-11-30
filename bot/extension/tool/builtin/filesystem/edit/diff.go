@@ -5,6 +5,7 @@ import (
 	"strings"
 
 	"nekocode/bot/extension/tool/builtin/diff"
+	"nekocode/util/secrets"
 )
 
 var editTextChangeOptions = diff.TextChangeOptions{
@@ -18,7 +19,7 @@ func formatEditResult(path string, oldText, newText string, hunks []editHunk, ne
 	fmt.Fprintf(&sb, "%s\n", diff.TagHeader(path, newTag))
 	sb.WriteString(diff.RenderTextChange(oldText, newText, editTextChangeOptions))
 
-	newLines := diff.SplitLines(newText)
+	newLines := diff.SplitLines(secrets.RedactPreservingLines(newText))
 	if len(newLines) == 0 {
 		return sb.String()
 	}

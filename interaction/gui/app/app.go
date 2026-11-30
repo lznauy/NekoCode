@@ -8,22 +8,22 @@
 //	agent:phase         { phase }                             — Agent phase 变化
 //	agent:tool_start    { id, toolName, args, preview }       — 工具开始 (含 _preview)
 //	agent:tool_blocked  { id, toolName, args, reason }       — 工具被钩子/策略阻塞
-//	agent:tool_preview  { toolName, preview }                — edit 等的格式化预览替换
-//	agent:tool_done     { toolName, args, output, isError }  — 工具完成
-//	agent:subagent_start { id, subType, colorIdx }            — 子代理开始
+//	agent:tool_preview  { id, toolName, preview }                — edit 等的格式化预览替换
+//	agent:tool_done     { id, toolName, args, output, isError }  — 工具完成
+//	agent:subagent_start { id, profile, colorIdx }            — 子代理开始
 //	agent:subagent_end   { id }                               — 子代理结束
 //	agent:todos         { items }                             — Todo 列表更新
 //	agent:metrics       { prompt, completion, cacheHit, ... } — Run 结束时的统计
 //	agent:status        { status }                            — UI 顶层状态 (idle/thinking/running)
 //	agent:done          { output, error }                    — Run 完结
 //	agent:question      { id, questions }                     — 用户问题请求
-//	agent:step          {...}                                  — 兜底: 未分发的 action
 package app
 
 import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,14 +31,16 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"nekocode/interaction"
 	"nekocode/mode"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/standard"
 	"nekocode/util/attachment"
+	"nekocode/util/fs"
 
-	"github.com/google/uuid"
 	wailsruntime "github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
@@ -56,7 +58,12 @@ type App struct {
 }
 
 type runtimeClient interface {
-	MCPAuthorizationAction(string, string) error
+	InteractionMode() controlruntime.InteractionMode
+	SessionSelectionSequence() uint64
+	CommandMenuIfCurrent(context.Context, string, string) (controlruntime.CommandMenu, bool)
+	StartRunIfCurrent(context.Context, string, controlruntime.Input) (controlruntime.RunID, error)
+	LookupRun(controlruntime.RunID) (controlruntime.RunSnapshot, bool)
+	MCPAuthorizationAction(string, string, string) error
 	controlruntime.Interaction
 	CurrentModel() controlruntime.ModelSelection
 	SwitchModel(string) (controlruntime.ModelSelection, error)
@@ -65,16 +72,18 @@ type runtimeClient interface {
 	SkillManagementView() controlruntime.SkillManagementView
 	SelectSkill(string) error
 	ClearSelectedSkill() error
+	SetSelectedSkillIfCurrent(string, string) error
+	SetInteractionModeIfCurrent(string, mode.ID) error
 	RefreshSkillManagement() (controlruntime.SkillManagementView, error)
-	SetPluginEnabled(string, bool) (controlruntime.SkillManagementView, error)
 	ConfigView() controlruntime.ConfigView
 	ResolveModelProfile(controlruntime.ModelSpec) controlruntime.ModelProfile
-	ApplyConfig(controlruntime.ConfigView) (controlruntime.ConfigView, error)
+	ApplyConfigChanges(base, draft controlruntime.ConfigView) (controlruntime.ConfigView, error)
 	CurrentSessionID() string
 	ImageAttachmentsEnabled() bool
 	ListSessions() []controlruntime.SessionMeta
 	SessionMessages() []controlruntime.DisplayMessage
 	ResumeSession(string) error
+	ResumeSessionIfCurrent(string, string) error
 	NewSession() (controlruntime.SessionMeta, error)
 	DeleteSession(string) error
 	Close() error
@@ -162,31 +171,37 @@ func compactConfirmArgs(req controlruntime.ConfirmRequest) map[string]any {
 		if p, ok := req.Args["path"].(string); ok {
 			m["path"] = p
 		}
-		if c, ok := req.Args["content"].(string); ok && len(c) > 200 {
-			m["content"] = c[:200] + "..."
-		} else {
-			m["content"] = c
+		if content, ok := req.Args["content"].(string); ok {
+			m["content"] = truncateConfirmString(content)
 		}
 	default:
-		for k, v := range req.Args {
-			if k == "_preview" {
-				continue
-			}
-			if s, ok := v.(string); ok && len(s) > 200 {
-				m[k] = s[:200] + "..."
-			} else if k == "content" || k == "path" || k == "command" {
-				m[k] = v
+		args := protocol.ToolInputArgs(req.Args)
+		for key, value := range args {
+			switch value.(type) {
+			case string, bool, nil:
+			default:
+				// Format structured and numeric fields before the WebView can round their numbers.
+				display, err := json.MarshalIndent(value, "", "  ")
+				if err == nil {
+					args[key] = string(display)
+				}
 			}
 		}
+		return args
 	}
 	return m
 }
 
 func truncateConfirmString(s string) string {
-	if len(s) > 200 {
-		return s[:200] + "..."
+	const maxBytes = 200
+	if len(s) <= maxBytes {
+		return s
 	}
-	return s
+	end := maxBytes
+	for end > 0 && !utf8.RuneStart(s[end]) {
+		end--
+	}
+	return s[:end] + "..."
 }
 
 func confirmPreview(req controlruntime.ConfirmRequest) string {
@@ -208,26 +223,27 @@ func (a *App) CommandMenu(input string) *controlruntime.CommandMenu {
 	return &menu
 }
 
-// SendMessage 发送一条用户消息并启动 Agent 循环。
-func (a *App) SendMessage(input string, images []controlruntime.ImageAttachment) error {
-	return a.startMessage(input, images)
+func (a *App) CommandMenuIfCurrent(input, sessionID string) *controlruntime.CommandMenu {
+	menu, ok := a.rt.CommandMenuIfCurrent(a.ctx, sessionID, input)
+	if !ok {
+		return nil
+	}
+	return &menu
 }
 
-func (a *App) startMessage(input string, images []controlruntime.ImageAttachment) error {
+func (a *App) SendMessageIfCurrent(input string, images []controlruntime.ImageAttachment, sessionID, submissionID string) error {
 	a.attachmentMu.Lock()
 	defer a.attachmentMu.Unlock()
 	if a.attachmentsClosed {
 		return fmt.Errorf("application is shutting down")
 	}
-	_, err := a.rt.StartRun(a.ctx, controlruntime.Input{
-		Source: controlruntime.SourceRef{Kind: "gui"},
+	request := controlruntime.Input{
+		Source: controlruntime.SourceRef{Kind: "gui", ID: submissionID},
 		Text:   input,
 		Images: images,
-	})
-	if err != nil {
-		return err
 	}
-	return nil
+	_, err := a.rt.StartRunIfCurrent(a.ctx, sessionID, request)
+	return err
 }
 
 func (a *App) commitAcceptedImages(images []controlruntime.ImageAttachment) {
@@ -406,7 +422,7 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 				}
 			}
 			wailsruntime.EventsEmit(a.ctx, "session:changed", map[string]any{
-				"id": p.ID, "messages": messages, "attachmentDraft": attachmentDraft,
+				"id": p.ID, "sequence": ev.Sequence, "messages": messages, "attachmentDraft": attachmentDraft,
 				"reason": p.Reason, "changedId": p.ChangedID, "currentChanged": p.CurrentChanged,
 			})
 		}
@@ -418,30 +434,16 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 				"compactCount": metrics.CompactCount,
 			})
 		}
-	case controlruntime.EventToolStarted:
+	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked, controlruntime.EventToolPreview, controlruntime.EventToolCompleted:
 		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
-			a.dispatchToolEvent(ev.Type, p)
-		}
-	case controlruntime.EventToolBlocked:
-		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
-			a.dispatchToolEvent(ev.Type, p)
-		}
-	case controlruntime.EventToolPreview:
-		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
-			a.dispatchToolEvent(ev.Type, p)
-		}
-	case controlruntime.EventToolCompleted:
-		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
-			a.dispatchToolEvent(ev.Type, p)
+			if name, payload := guiToolEvent(ev.Type, p); name != "" {
+				wailsruntime.EventsEmit(a.ctx, name, payload)
+			}
 		}
 	case controlruntime.EventSubAgentStarted:
 		if p, ok := ev.Payload.(controlruntime.SubAgentPayload); ok {
-			profile := p.Profile
-			if profile == "" {
-				profile = p.Type
-			}
 			wailsruntime.EventsEmit(a.ctx, "agent:subagent_start", map[string]any{
-				"id": p.ID, "subType": profile, "profile": profile,
+				"id": p.ID, "profile": p.Profile,
 				"skills": p.Skills, "colorIdx": p.Color,
 			})
 		}
@@ -453,12 +455,12 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 		if p, ok := ev.Payload.(controlruntime.ApprovalView); ok {
 			req := p.ToConfirmRequest()
 			wailsruntime.EventsEmit(a.ctx, "agent:confirm", map[string]any{
+				"runID":      ev.RunID,
 				"id":         p.ID,
 				"toolName":   req.ToolName,
 				"subAgentID": req.SubAgentID,
 				"args":       compactConfirmArgs(req),
 				"preview":    confirmPreview(req),
-				"kind":       string(req.Kind),
 				"approval":   req.Approval,
 			})
 		}
@@ -469,6 +471,7 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 	case controlruntime.EventQuestionRequested:
 		if p, ok := ev.Payload.(controlruntime.QuestionView); ok {
 			wailsruntime.EventsEmit(a.ctx, "agent:question", map[string]any{
+				"runID":      ev.RunID,
 				"id":         p.ID,
 				"questions":  p.Questions,
 				"subAgentID": p.SubAgentID,
@@ -480,7 +483,7 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 		}
 	case controlruntime.EventRunDone:
 		payload, _ := ev.Payload.(controlruntime.RunResult)
-		a.emitRunDone(payload)
+		a.emitRunDone(ev.RunID, payload)
 	case controlruntime.EventSystemMessage:
 		// Command output (e.g. /connect, /model) reaches the UI as a
 		// system message so the user sees the command's reply.
@@ -491,19 +494,12 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 		}
 	case controlruntime.EventRunFailed:
 		payload, _ := ev.Payload.(controlruntime.RunResult)
-		a.emitRunDone(payload)
+		a.emitRunDone(ev.RunID, payload)
 	case controlruntime.EventRunCancelled:
 		payload, _ := ev.Payload.(controlruntime.RunResult)
 		payload.Error = "cancelled"
-		a.emitRunDone(payload)
-	case controlruntime.EventConnectorStatus:
-		if p, ok := ev.Payload.(controlruntime.ConnectorStatusPayload); ok {
-			wailsruntime.EventsEmit(a.ctx, "agent:step", map[string]string{
-				"action":   "connector_status",
-				"toolName": p.Name,
-				"output":   p.Message,
-			})
-		}
+		a.emitRunDone(ev.RunID, payload)
+
 	}
 }
 
@@ -512,20 +508,33 @@ func (a *App) dispatchRuntimeEvent(ev controlruntime.Event) {
 func (a *App) sessionChangeMessages(id string) ([]controlruntime.DisplayMessage, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	if a.rt.CurrentSessionID() != id {
-		return nil, false
-	}
-	messages := a.rt.SessionMessages()
-	return messages, a.rt.CurrentSessionID() == id
+	messages, _, current := a.readSessionHistory(id)
+	return messages, current
 }
 
-func (a *App) emitRunDone(result controlruntime.RunResult) {
+type guiRunResult struct {
+	controlruntime.RunResult
+	RunID              controlruntime.RunID `json:"runID,omitempty"`
+	RejectedSubmission string               `json:"rejectedSubmission,omitempty"`
+}
+
+func (a *App) guiRunResult(id controlruntime.RunID, result controlruntime.RunResult) guiRunResult {
+	done := guiRunResult{RunID: id, RunResult: result}
+	if result.Error != "" {
+		if run, ok := a.rt.LookupRun(id); ok && !run.InputAccepted && run.Source.Kind == "gui" {
+			done.RejectedSubmission = run.Source.ID
+		}
+	}
+	return done
+}
+
+func (a *App) emitRunDone(id controlruntime.RunID, result controlruntime.RunResult) {
 	wailsruntime.EventsEmit(a.ctx, "agent:delta", map[string]any{
 		"id":    a.runNumber(),
 		"delta": "",
 		"done":  true,
 	})
-	wailsruntime.EventsEmit(a.ctx, "agent:done", result)
+	wailsruntime.EventsEmit(a.ctx, "agent:done", a.guiRunResult(id, result))
 	wailsruntime.EventsEmit(a.ctx, "agent:status", map[string]string{
 		"status": "idle",
 	})
@@ -546,53 +555,30 @@ func (a *App) startTime() time.Time {
 	return a.start
 }
 
-func (a *App) dispatchToolEvent(eventType controlruntime.EventType, p controlruntime.ToolPayload) {
+func guiToolEvent(eventType controlruntime.EventType, p controlruntime.ToolPayload) (string, map[string]any) {
+	if p.CallID == "" {
+		return "", nil
+	}
+	payload := map[string]any{"id": p.CallID, "subAgentId": p.SubAgentID, "toolName": p.ToolName}
 	switch eventType {
-	case controlruntime.EventToolStarted:
-		wailsruntime.EventsEmit(a.ctx, "agent:tool_start", map[string]any{
-			"id":            toolEventID(p),
-			"toolName":      p.ToolName,
-			"args":          p.Args,
-			"preview":       p.Preview,
-			"blocked":       false,
-			"subAgentId":    p.SubAgentID,
-			"subAgentColor": p.SubAgentColor,
-		})
-	case controlruntime.EventToolBlocked:
-		wailsruntime.EventsEmit(a.ctx, "agent:tool_start", map[string]any{
-			"id":       toolEventID(p),
-			"toolName": p.ToolName,
-			"args":     p.Args,
-			"preview":  p.Output,
-			"blocked":  true,
-			"reason":   p.Output,
-		})
+	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked:
+		blocked := eventType == controlruntime.EventToolBlocked
+		payload["args"], payload["preview"], payload["blocked"] = p.Args, p.Preview, blocked
+		payload["subAgentColor"] = p.SubAgentColor
+		if blocked {
+			payload["preview"], payload["reason"] = p.Output, p.Output
+		}
+		return "agent:tool_start", payload
 	case controlruntime.EventToolPreview:
-		wailsruntime.EventsEmit(a.ctx, "agent:tool_preview", map[string]any{
-			"id":       p.CallID,
-			"toolName": p.ToolName,
-			"preview":  p.Preview,
-		})
+		payload["preview"] = p.Preview
+		return "agent:tool_preview", payload
 	case controlruntime.EventToolCompleted:
-		wailsruntime.EventsEmit(a.ctx, "agent:tool_done", map[string]any{
-			"toolName":      p.ToolName,
-			"args":          p.Args,
-			"output":        p.Output,
-			"isError":       p.IsError,
-			"id":            toolEventID(p),
-			"subAgentId":    p.SubAgentID,
-			"subAgentColor": p.SubAgentColor,
-		})
+		payload["args"], payload["output"], payload["isError"] = p.Args, p.Output, p.IsError
+		payload["subAgentColor"] = p.SubAgentColor
+		return "agent:tool_done", payload
+	default:
+		return "", nil
 	}
-}
-
-// toolEventID returns the tool call ID carried by the event, falling back to a
-// fresh UUID for events that legitimately lack one (e.g. previews).
-func toolEventID(p controlruntime.ToolPayload) string {
-	if p.CallID != "" {
-		return p.CallID
-	}
-	return uuid.NewString()
 }
 
 func (a *App) Abort() error {
@@ -633,6 +619,15 @@ func (a *App) ClearSelectedSkill() error {
 	return a.rt.ClearSelectedSkill()
 }
 
+func (a *App) SetSelectedSkillIfCurrent(sessionID, name string) error {
+	return a.rt.SetSelectedSkillIfCurrent(sessionID, name)
+}
+
+func (a *App) SetInteractionModeIfCurrent(sessionID, id string) (controlruntime.InteractionMode, error) {
+	err := a.rt.SetInteractionModeIfCurrent(sessionID, mode.ID(id))
+	return a.InteractionMode(), err
+}
+
 func (a *App) GetConfig() controlruntime.ConfigView {
 	return a.rt.ConfigView()
 }
@@ -641,12 +636,8 @@ func (a *App) ResolveModelProfile(model controlruntime.ModelSpec) controlruntime
 	return a.rt.ResolveModelProfile(model)
 }
 
-func (a *App) SaveConfig(cfg controlruntime.ConfigView) (controlruntime.ConfigView, error) {
-	next, err := a.rt.ApplyConfig(cfg)
-	if err != nil {
-		return controlruntime.ConfigView{}, err
-	}
-	return next, nil
+func (a *App) SaveConfig(draft, base controlruntime.ConfigView) (controlruntime.ConfigView, error) {
+	return a.rt.ApplyConfigChanges(base, draft)
 }
 
 func (a *App) GetSkillManagement() controlruntime.SkillManagementView {
@@ -657,14 +648,6 @@ func (a *App) RefreshSkillManagement() (controlruntime.SkillManagementView, erro
 	return a.rt.RefreshSkillManagement()
 }
 
-func (a *App) SetPluginEnabled(name string, enabled bool) (controlruntime.SkillManagementView, error) {
-	next, err := a.rt.SetPluginEnabled(name, enabled)
-	if err != nil {
-		return controlruntime.SkillManagementView{}, err
-	}
-	return next, nil
-}
-
 // ---------- Session 管理 ----------
 
 // ListSessions 返回所有已落盘的会话元数据。
@@ -672,6 +655,37 @@ func (a *App) ListSessions() []controlruntime.SessionMeta {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	return a.rt.ListSessions()
+}
+
+func (a *App) CurrentSessionID() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.rt.CurrentSessionID()
+}
+
+// CurrentSessionHistory repairs a missed session event without selecting a
+// session. The cursor lets the frontend discard events older than this view.
+func (a *App) CurrentSessionHistory() (map[string]any, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	id := a.rt.CurrentSessionID()
+	messages, cursor, current := a.readSessionHistory(id)
+	if !current {
+		return nil, fmt.Errorf("session changed while reading its history")
+	}
+	return map[string]any{"id": id, "sequence": cursor, "reason": "resume", "messages": messages}, nil
+}
+
+func (a *App) readSessionHistory(id string) ([]controlruntime.DisplayMessage, uint64, bool) {
+	cursor := a.rt.SessionSelectionSequence()
+	if a.rt.CurrentSessionID() != id {
+		return nil, 0, false
+	}
+	messages := a.rt.SessionMessages()
+	if a.rt.CurrentSessionID() != id || a.rt.SessionSelectionSequence() != cursor {
+		return nil, 0, false
+	}
+	return messages, cursor, true
 }
 
 // NewSession 创建一个新会话并将其设为当前会话，返回会话元数据。
@@ -690,17 +704,9 @@ func (a *App) NewSession() (controlruntime.SessionMeta, error) {
 	return meta, nil
 }
 
-func (a *App) LoadSession(id string) ([]controlruntime.DisplayMessage, error) {
-	return a.loadSession(id, false)
-}
-
 // SelectSession returns history directly for initial hydration. Switching
 // sessions delivers history through the ordered session:changed event.
-func (a *App) SelectSession(id string) ([]controlruntime.DisplayMessage, error) {
-	return a.loadSession(id, true)
-}
-
-func (a *App) loadSession(id string, eventDriven bool) ([]controlruntime.DisplayMessage, error) {
+func (a *App) SelectSession(id string, initial bool) ([]controlruntime.DisplayMessage, error) {
 	a.attachmentMu.Lock()
 	defer a.attachmentMu.Unlock()
 	if err := a.ensureAttachmentsOpenLocked(); err != nil {
@@ -709,16 +715,32 @@ func (a *App) loadSession(id string, eventDriven bool) ([]controlruntime.Display
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	if eventDriven && id != "" && id == a.rt.CurrentSessionID() {
-		return a.rt.SessionMessages(), nil
+	if id != "" && id == a.rt.CurrentSessionID() {
+		messages, _, current := a.readSessionHistory(id)
+		if !current {
+			return nil, fmt.Errorf("selected session changed while loading history")
+		}
+		if messages == nil {
+			// The frontend reserves null for a switch awaiting its history event.
+			messages = []controlruntime.DisplayMessage{}
+		}
+		return messages, nil
 	}
-	if err := a.rt.ResumeSession(id); err != nil {
+	var err error
+	if initial {
+		err = a.rt.ResumeSessionIfCurrent("", id)
+		var conflict *controlruntime.ProtocolError
+		if errors.As(err, &conflict) && conflict.Code == controlruntime.ErrorConflict {
+			// The frontend will observe the winning event or recover its current history.
+			return nil, nil
+		}
+	} else {
+		err = a.rt.ResumeSession(id)
+	}
+	if err != nil {
 		return nil, err
 	}
-	if eventDriven {
-		return nil, nil
-	}
-	return a.rt.SessionMessages(), nil
+	return nil, nil
 }
 
 // DeleteSession 删除指定会话。若删除的是当前会话，会清空上下文并等待下一次真实对话再创建会话。
@@ -758,7 +780,7 @@ func (a *App) ReadImageBase64(path string) (string, error) {
 		return "", fmt.Errorf("unsupported image type: %s", ext)
 	}
 
-	f, err := os.Open(abs)
+	f, err := fs.OpenRegularFile(abs)
 	if err != nil {
 		return "", fmt.Errorf("open: %w", err)
 	}
@@ -776,18 +798,22 @@ func (a *App) ReadImageBase64(path string) (string, error) {
 	if err != nil || !os.SameFile(info, realInfo) {
 		return "", fmt.Errorf("image target changed while opening: %s", abs)
 	}
-	if !info.Mode().IsRegular() {
-		return "", fmt.Errorf("image is not a regular file: %s", abs)
-	}
 	if !pathWithin(cwd, realPath) && !pathWithin(nekocodeDir, realPath) {
 		return "", fmt.Errorf("path outside allowed directories: %s", abs)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, 20<<20))
+	const maxImageBytes = 20 << 20
+	if info.Size() > maxImageBytes {
+		return "", fs.ErrFileTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxImageBytes+1))
 	if err != nil {
 		return "", fmt.Errorf("read: %w", err)
 	}
 
+	if len(data) > maxImageBytes {
+		return "", fs.ErrFileTooLarge
+	}
 	encoded := base64.StdEncoding.EncodeToString(data)
 	return fmt.Sprintf("data:%s;base64,%s", mime, encoded), nil
 }
@@ -840,25 +866,11 @@ func (a *App) ReplyQuestion(id string, answersJSON string, rejected bool) error 
 	return a.rt.AnswerQuestion(a.ctx, id, controlruntime.QuestionReply{Answers: answers, Rejected: rejected})
 }
 
-func (a *App) MCPAuthorizationAction(name, action string) error {
-	return a.rt.MCPAuthorizationAction(name, action)
+func (a *App) MCPAuthorizationAction(name, action, revision string) error {
+	return a.rt.MCPAuthorizationAction(name, action, revision)
 }
 
-// Mode selection is optional for older/custom runtimes. The standard runtime
-// owns synchronization and persistence; the GUI never changes executor flags.
+// InteractionMode returns the runtime's selected mode.
 func (a *App) InteractionMode() controlruntime.InteractionMode {
-	if source, ok := a.rt.(interface {
-		InteractionMode() controlruntime.InteractionMode
-	}); ok {
-		return source.InteractionMode()
-	}
-	return controlruntime.InteractionMode{Selected: mode.Standard}
-}
-func (a *App) SetInteractionMode(id string) (controlruntime.InteractionMode, error) {
-	source, ok := a.rt.(interface{ SetInteractionMode(mode.ID) error })
-	if !ok {
-		return a.InteractionMode(), fmt.Errorf("interaction modes unavailable")
-	}
-	err := source.SetInteractionMode(mode.ID(id))
-	return a.InteractionMode(), err
+	return a.rt.InteractionMode()
 }

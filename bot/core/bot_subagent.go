@@ -5,16 +5,21 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
+	"time"
 
 	"github.com/google/uuid"
+
 	agentcore "nekocode/bot/agent"
 	"nekocode/bot/agent/subagent"
 	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
+	"nekocode/bot/core/internal/delegation"
+	"nekocode/bot/extension/skill"
 	"nekocode/bot/extension/tool/builtin/catalog"
 	"nekocode/bot/extension/tool/runtime/runner"
 	"nekocode/bot/extension/tool/runtime/taskbridge"
-	"nekocode/bot/extension/tool/runtime/workspace"
 	"nekocode/bot/policy"
 	"nekocode/bot/prompt"
 	"nekocode/bot/provider"
@@ -22,8 +27,9 @@ import (
 	"nekocode/bot/worktree"
 	interactionmode "nekocode/mode"
 	"nekocode/protocol"
+	"nekocode/util/filelock"
+	"nekocode/util/fs"
 	"nekocode/util/modelbudget"
-	"time"
 )
 
 func (b *Bot) WireTaskLister(list taskbridge.TaskLister) {
@@ -35,12 +41,12 @@ func (b *Bot) WireTaskLister(list taskbridge.TaskLister) {
 
 func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provider.LLM, ag *agentcore.Agent) {
 	b.toolbox.WireTaskResultReader(func(ctx context.Context, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
-		return readTaskResult(ctx, b.sess.CurrentID(), q)
+		return delegation.ReadResult(ctx, b.sess.CurrentID(), q)
 	})
 	registry := b.toolbox.Registry
 	ctxMgr := b.ctxMgr
 	modelConfig := b.cfg.Clone()
-	compactionWindow := effectiveModelWindow(b.cfg.ResolveModel(b.cfg.CompactionModel))
+	compactionWindow := effectiveModelWindow(compactionModelConfig(b.cfg, parentModel))
 	autoCompactPercent := b.cfg.EffectiveAutoCompactPercent()
 
 	b.toolbox.WireTaskRunner(func(ctx context.Context, spec taskbridge.TaskSpec) (taskResult *taskbridge.TaskResult, runErr error) {
@@ -69,7 +75,13 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 				}
 				return nil, err
 			}
+			if !metadata.AllowsRole(protocol.TaskRoleFromContext(ctx)) {
+				return nil, fmt.Errorf("task unavailable in the current role")
+			}
 			savedProfile = metadata.Profile
+			if spec.Skills == nil {
+				spec.Skills = metadata.Skills
+			}
 			if metadata.Isolation != "" {
 				savedIsolation = metadata.Isolation
 			}
@@ -81,7 +93,7 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		if err != nil {
 			return nil, err
 		}
-		profile, err = resolveTaskStepBudget(profile, spec, 0, modelbudget.ParallelStepLimit(ctx))
+		profile, err = delegation.ApplyStepBudget(profile, spec, 0, modelbudget.ParallelStepLimit(ctx))
 		if err != nil {
 			return nil, err
 		}
@@ -89,7 +101,7 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 			return nil, err
 		}
 		if spec.ResumeID != "" && savedProfile != profile.Name {
-			return nil, fmt.Errorf("cannot change subagent profile on resume")
+			return nil, fmt.Errorf("cannot change subagent profile on resume: saved %q, resolved %q", savedProfile, profile.Name)
 		}
 		mode := spec.Isolation
 		if spec.ResumeID != "" {
@@ -111,9 +123,17 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		if profile.Isolation == "worktree" && mode != "worktree" {
 			return nil, fmt.Errorf("profile requires worktree isolation")
 		}
-		selectedModel, err := resolveSubagentModel(&modelConfig, parentModel, profile.Model)
+		selectedModel, err := delegation.ResolveModel(&modelConfig, parentModel, profile.Model)
 		if err != nil {
 			return nil, err
+		}
+		if mode == "worktree" {
+			probe := catalog.NewToolboxWithConfig(catalog.ToolboxConfig{
+				ImageGenModels: modelConfig.ImageGenModels, ImageUnderstandModels: modelConfig.ImageUnderstandModels,
+			})
+			if err := errors.Join(checkWorktreeRole(profile, probe.Registry), probe.Close()); err != nil {
+				return nil, err
+			}
 		}
 		if id == "" {
 			id = uuid.NewString()
@@ -125,24 +145,52 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 			return nil, fmt.Errorf("open subagent session: %w", err)
 		}
 		defer child.Close()
-		var restored *ctxmgr.ManagerSnapshot
-		if spec.ResumeID != "" {
-			snapshot := child.Snapshot()
-			if spec.Skills == nil {
-				spec.Skills = snapshot.Subagent.Skills
+		confirm := ag.ConfirmFn()
+		if confirm != nil {
+			hostConfirm := confirm
+			confirm = func(request protocol.ConfirmRequest) protocol.ConfirmReply {
+				request.SubAgentID = id
+				return hostConfirm(request)
 			}
-			contextSnapshot := snapshot.ContextSnapshot()
-			restored = &contextSnapshot
 		}
-		skillNames, skillContents, err := b.delegatedSkills(append(profile.Skills, spec.Skills...))
+		bound, err := bindRoleFromDisk(ctx, profile, b.cwd, "delegated", confirm)
 		if err != nil {
 			return nil, err
 		}
-		runRegistry := registry
+		defer bound.Close()
+		profile = bound.Profile
+		var additional []string
+		for _, name := range spec.Skills {
+			if slices.Contains(profile.Skills, name) {
+				continue
+			}
+			if !profile.Package.AllowTaskSkills {
+				return nil, fmt.Errorf("role %s does not permit adding workflow %q", profile.Name, name)
+			}
+			additional = append(additional, name)
+		}
+		names, contents, err := b.delegatedSkills(additional)
+		if err != nil {
+			return nil, err
+		}
+		skillNames := slices.Concat(profile.Skills, names)
+		skillContents := slices.Concat(bound.Always, contents)
+
+		runRegistry := registry.Select(profile.Tools)
 		var isolated *catalog.Toolbox
 		var workInfo worktree.Info
 		if mode == "worktree" {
-			lease, err := worktree.Acquire(parentID, id)
+			checkout, err := fs.WorktreeCheckoutPath(parentID, id)
+			if err != nil {
+				return nil, err
+			}
+			var release func()
+			ctx, release, err = filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(parentID), []string{checkout})
+			if err != nil {
+				return nil, err
+			}
+			defer release()
+			lease, err := acquireTaskWorktree(parentID, id, spec.ResumeID != "")
 			if err != nil {
 				return nil, err
 			}
@@ -151,8 +199,15 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 			if err != nil {
 				return nil, fmt.Errorf("open isolated worktree: %w", err)
 			}
+			workerWorkspace, err := worktreeWorkspace(workInfo.Cwd)
+			if err != nil {
+				return nil, err
+			}
+			if err := reserveWorktreeRoots(ctx, workerWorkspace); err != nil {
+				return nil, err
+			}
 			isolated = catalog.NewToolboxWithConfig(catalog.ToolboxConfig{
-				Workspace: workspace.New(workInfo.Cwd, nil), ImageGenModels: modelConfig.ImageGenModels, ImageUnderstandModels: modelConfig.ImageUnderstandModels,
+				Workspace: workerWorkspace, ImageGenModels: modelConfig.ImageGenModels, ImageUnderstandModels: modelConfig.ImageUnderstandModels,
 			})
 			defer func() {
 				if err := isolated.Close(); err != nil {
@@ -161,16 +216,79 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 			}()
 			isolated.WireInteraction(ag.ToolInteraction())
 			isolated.SetSessionID(id)
-			// Extensions may capture parent state; do not silently reuse them in another cwd.
-			for _, name := range profile.Tools {
-				if _, err := isolated.Registry.Get(name); err != nil {
-					return nil, fmt.Errorf("tool %q does not support isolated worktrees", name)
-				}
+			runRegistry = isolated.Registry.Select(profile.Tools)
+		} else {
+			outputs := ag.ToolExecutionState().OutputStore
+			if outputs == nil {
+				return nil, fmt.Errorf("worker output store is unavailable")
 			}
-			runRegistry = isolated.Registry
+			parentDir, err := outputs.Directory()
+			if err != nil {
+				return nil, err
+			}
+			output, err := outputs.Child("subagents").Child(id).Directory()
+			if err != nil {
+				return nil, err
+			}
+			cache, err := os.UserCacheDir()
+			if err != nil {
+				return nil, err
+			}
+			manager, err := registry.Workspace().Delegate(id, output, fs.NekocodeDataDir("sessions"), fs.NekocodeDataDir("images"), filepath.Join(fs.NekocodeHome(), "tmp", "images"), filepath.Join(cache, "nekocode", "shell"), parentDir)
+			if err != nil {
+				return nil, err
+			}
+			runRegistry.SetWorkspace(manager)
 		}
+		selected := skill.NewWithDirs(nil, runRegistry, effectiveModelWindow(selectedModel), nil)
+		bound.Install(runRegistry, selected)
 		if err := child.SetIsolation(mode); err != nil {
 			return nil, err
+		}
+		// Check the saved workspace and execution binding before creating an
+		// attempt, attaching reference readers or restoring model-visible state.
+		if isolated != nil {
+			if err := child.PrepareHeadWorkspace(workInfo.Base, workInfo.SourceHead); err != nil {
+				return nil, err
+			}
+		}
+		binding := delegation.ExecutionBinding(subagent.RunConfig{Profile: profile, SkillNames: skillNames, SkillContents: skillContents}, runRegistry, bound.OnDemand, selectedModel, compactionModelConfig(&modelConfig, parentModel), &modelConfig)
+		fingerprint := func(access protocol.AccessObservation) string {
+			return delegation.WorkerScope(binding, access, bound.MCP)
+		}
+		prefix := "shared-workspace/v2:"
+		if isolated != nil {
+			prefix = "isolated-workspace/v2:"
+		}
+		var current string
+		configureWorker := func(executor *runner.Executor) {
+			ag.Executor().ConfigureChildPermissions(executor)
+			if isolated != nil {
+				executor.SetWorkspace(workInfo.Cwd, b.home)
+			} else {
+				executor.LimitPermissionMode()
+			}
+		}
+		worker := runner.NewExecutor(runRegistry)
+		configureWorker(worker)
+		admittedAccess := worker.AccessObservation()
+		if digest := fingerprint(admittedAccess); digest != "" {
+			current = prefix + digest
+		}
+		if err := child.BindExecution(current, protocol.TaskRoleFromContext(ctx), nil); err != nil {
+			return nil, err
+		}
+		if current != "" {
+			runRegistry.Workspace().BindAdditionalGrants(func(hash string) error {
+				access := admittedAccess
+				access.WorkspaceHash = hash
+				return child.ExpandExecutionBinding(prefix + fingerprint(access))
+			})
+		}
+		var restored *ctxmgr.ManagerSnapshot
+		if spec.ResumeID != "" {
+			snapshot := child.Snapshot().ContextSnapshot()
+			restored = &snapshot
 		}
 		subLLM := provider.New(provider.Config{
 			APIKey: selectedModel.APIKey, BaseURL: selectedModel.BaseURL, Model: selectedModel.Model, Protocol: selectedModel.Protocol,
@@ -179,6 +297,8 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		engine := subagent.New(subagent.Config{
 			LLM: subLLM, Tools: runRegistry, CompactionModel: compactionModel,
 		})
+		actor, _ := b.ctxMgr.RoleState()
+		child.SetDelegator(actor)
 		if err := child.Begin(profile.Name, spec.Prompt, skillNames, spec.Title); err != nil {
 			return nil, err
 		}
@@ -186,22 +306,26 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		if attempt == nil {
 			return nil, fmt.Errorf("subagent attempt was not initialized")
 		}
-		cfg := buildSubagentRunConfig(ctx, spec, profile, skillContents, effectiveModelWindow(selectedModel), autoCompactPercent, ag, parentID, b.environment, attempt.ID, attempt.Seq)
+		cfg := delegation.RunConfig(ctx, spec, profile, skillContents, effectiveModelWindow(selectedModel), autoCompactPercent, ag, parentID, b.environment, attempt.ID, attempt.Seq)
 		cfg.ForegroundInterval = subagent.DefaultForegroundInterval
+		cfg.ConfigurePermissions = configureWorker
 		cfg.SkillNames = skillNames
-		if isolated != nil {
-			if err := child.PrepareHeadWorkspace(workInfo.Base, workInfo.SourceHead); err != nil {
-				return nil, err
+		cfg.SkillList = selected.Summary()
+		cfg.Environment = func() prompt.Environment {
+			env := workerEnvironment(runRegistry.Workspace(), b.toolbox.ManagedProcessSummaryFor(id))
+			if bound.MCP != nil {
+				env.MCPCapabilities = bound.MCP.ListCapabilities()
 			}
+			return env
+		}
+		if isolated != nil {
 			cfg.IsolatedWorkspace = true
-			home, _ := os.UserHomeDir()
 			cfg.ConfigurePermissions = func(executor *runner.Executor) {
-				ag.Executor().ConfigureChildPermissions(executor)
-				executor.SetWorkspace(workInfo.Cwd, home)
+				configureWorker(executor)
 				isolated.SetSandboxEngine(executor.SandboxEngine())
 			}
 			cfg.Environment = func() prompt.Environment {
-				return prompt.Environment{Cwd: workInfo.Cwd, Roots: []prompt.Root{{Path: workInfo.Cwd, Access: "read-write"}}, ManagedProcesses: isolated.ManagedProcessSummary()}
+				return workerEnvironment(isolated.Workspace(), isolated.ManagedProcessSummary())
 			}
 			cfg.Prompt += "\n[Worktree isolation] Work only in " + workInfo.Cwd + ". This checkout starts at " + workInfo.Base + "; parent uncommitted files are excluded. Leave results here for review. Do not apply or remove this worktree yourself."
 		}
@@ -213,9 +337,9 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		if cb, ok := taskbridge.TaskCallbackFromCtx(ctx); ok {
 			cfg.OnStarted = func() {
 				cb(protocol.StepEvent{
-					Action:       protocol.StepActionSubAgentStart,
-					SubAgentType: profile.Name, SubAgentProfile: profile.Name,
-					SubAgentSkills: skillNames, SubAgentPrompt: spec.Prompt, SubAgentStatus: "running",
+					Action:          protocol.StepActionSubAgentStart,
+					SubAgentProfile: profile.Name,
+					SubAgentSkills:  skillNames, SubAgentPrompt: spec.Prompt, SubAgentStatus: "running",
 					SubAgentAttemptID: attempt.ID, SubAgentAttemptSeq: attempt.Seq,
 				})
 			}
@@ -224,7 +348,7 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		cfg.SubagentID = id
 		cfg.ResumeContext = restored
 		cfg.References = child.ReferenceSource()
-		cfg.References.Skill = b.referenceSkill
+		cfg.References.Skill = bound.SkillContent
 		cfg.SaveContext = func(snapshot ctxmgr.ManagerSnapshot, status, output string, usage subagent.AttemptUsage) error {
 			return child.Checkpoint(snapshot, status, output, session.SubagentAttemptUsage{
 				Summary: usage.Summary, TotalTokens: usage.TotalTokens, CacheHitTokens: usage.CacheHitTokens, CacheMissTokens: usage.CacheMissTokens,
@@ -259,7 +383,7 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		if result != nil {
 			ctxMgr.RecordSubagent(result.TotalTokens, result.CacheHitTokens, result.CacheMissTokens)
 		}
-		converted := subagentTaskResult(result)
+		converted := delegation.TaskResult(result)
 		if converted != nil {
 			converted.ID = id
 			if result.Handoff != nil && len(result.Handoff.EvidenceIDs) > 0 {
@@ -271,70 +395,6 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		}
 		return converted, err
 	})
-}
-
-func buildSubagentRunConfig(
-	ctx context.Context,
-	spec taskbridge.TaskSpec,
-	profile subagent.Profile,
-	skillContents []string,
-	contextWindow, autoCompactPercent int,
-	ag *agentcore.Agent,
-	sessionID string,
-	environment prompt.EnvironmentProvider,
-	attemptID string,
-	attemptSeq int,
-) subagent.RunConfig {
-	cfg := subagent.RunConfig{
-		AttemptID:            attemptID,
-		Prompt:               spec.Prompt,
-		Profile:              profile,
-		SkillContents:        skillContents,
-		ContextWindow:        contextWindow,
-		AutoCompactPercent:   autoCompactPercent,
-		ConfirmFn:            ag.ConfirmFn(),
-		FullAccess:           ag.Executor().FullAccess,
-		ConfigurePermissions: ag.Executor().ConfigureChildPermissions,
-		ToolState:            ag.ToolExecutionState(),
-		AddTokens: func(_ int, completion int) {
-			ag.AddCompletionTokens(completion)
-		},
-		RecordLLMUsage: ag.RecordLLMUsage,
-		SessionID:      sessionID,
-		Policy:         ag.Governance(),
-		Environment:    environment,
-	}
-	if confirm := cfg.ConfirmFn; confirm != nil {
-		cfg.ConfirmFn = func(request protocol.ConfirmRequest) protocol.ConfirmReply {
-			request.SubAgentID = taskbridge.TaskIDFromCtx(ctx)
-			return confirm(request)
-		}
-	}
-	if subCB, ok := taskbridge.TaskCallbackFromCtx(ctx); ok {
-		emit := func(ev protocol.StepEvent) {
-			ev.SubAgentAttemptID, ev.SubAgentAttemptSeq = attemptID, attemptSeq
-			subCB(ev)
-		}
-		cfg.OnOutput = func(output subagent.OutputEvent) {
-			emit(protocol.StepEvent{Action: output.Action, Output: output.Text, SubAgentReasoning: output.Reasoning, SubAgentMessageSeq: output.MessageSeq})
-		}
-
-		cfg.OnToolCall = func(ev subagent.ToolCallEvent) {
-			emit(protocol.StepEvent{
-				Action:   ev.Action,
-				CallID:   ev.CallID,
-				ToolName: ev.ToolName,
-				ToolArgs: ev.ToolArgs, ToolInput: ev.ToolInput, Evidence: ev.Evidence, NonExecution: ev.NonExecution,
-				Output:   ev.Output,
-				Decision: ev.Decision,
-				IsError:  ev.IsError,
-			})
-		}
-		cfg.OnPhase = func(phase string) {
-			emit(protocol.StepEvent{Action: protocol.StepActionSubAgentUpdate, SubAgentStatus: "running", SubAgentPhase: phase})
-		}
-	}
-	return cfg
 }
 
 func (b *Bot) delegatedSkills(names []string) ([]string, []string, error) {
@@ -357,35 +417,4 @@ func (b *Bot) delegatedSkills(names []string) ([]string, []string, error) {
 		contents = append(contents, command.Context)
 	}
 	return resolved, contents, nil
-}
-
-func subagentTaskResult(result *subagent.Result) *taskbridge.TaskResult {
-	if result == nil {
-		return nil
-	}
-	status := taskbridge.TaskStatusCompleted
-	switch result.Status {
-	case subagent.StatusFailed:
-		status = taskbridge.TaskStatusFailed
-	case subagent.StatusPartial:
-		status = taskbridge.TaskStatusPartial
-	}
-	return &taskbridge.TaskResult{
-		Summary: result.Summary,
-		Status:  status,
-		Content: subagent.FormatResult(result),
-	}
-}
-
-// resolveSubagentModel requires an explicit configured reference. Unknown
-// profile references must never become raw provider model IDs.
-func resolveSubagentModel(cfg *config.Config, parent config.ModelConfig, name string) (config.ModelConfig, error) {
-	if name == "" {
-		return parent, nil
-	}
-	model, ok := cfg.LookupModelConfig(name)
-	if !ok {
-		return config.ModelConfig{}, fmt.Errorf("unknown subagent model %q: use a configured providers[].models (provider/model)", name)
-	}
-	return model, nil
 }

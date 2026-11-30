@@ -57,7 +57,7 @@ func TestRewindCommandDelegatesOptionalTurn(t *testing.T) {
 	handler := New(Deps{
 		CtxMgr: manager, ToolRegistry: tools.New(),
 		GetConfigFn: func() config.ModelConfig { return config.ModelConfig{} },
-		Rewind: func(turn string) (string, error) {
+		Rewind: func(_ context.Context, turn string) (string, error) {
 			got = turn
 			return "rewound", nil
 		},

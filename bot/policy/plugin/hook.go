@@ -58,14 +58,14 @@ func runPluginActions(pluginRoot, eventType string, event Event, actions []hookA
 			output, truncated, err = runPluginCommandEvent(pluginRoot, event, action)
 			if err == nil {
 				trimmed := strings.TrimSpace(output)
-				if truncated && action.OutputFormat == "json" {
+				if truncated && action.OutputFormat != "text" {
 					err = fmt.Errorf("command output exceeds %d bytes", maxPluginOutputBytes)
 				} else if trimmed != "" {
 					if err = validatePluginOutput(action.OutputSchema, trimmed); err == nil {
-						if action.OutputFormat == "json" {
+						if action.OutputFormat != "text" {
 							result, err = decodeStructuredResult([]byte(trimmed))
 						} else {
-							result = &Result{Hint: &Hint{Type: "plugin_output", Severity: "info", Content: formatPluginOutput(eventType, action.Command, trimmed, truncated)}}
+							result = &Result{Hints: []Hint{{Type: "plugin_output", Severity: "info", Content: formatPluginOutput(eventType, action.Command, trimmed, truncated)}}}
 						}
 					}
 				}
@@ -82,15 +82,13 @@ func runPluginActions(pluginRoot, eventType string, event Event, actions []hookA
 			if err := contract.Validate(event.Point, result); err != nil {
 				return &Result{Err: err}
 			}
-			normalized := contract.Normalize(event.Point, event.Tool, *result)
-			results = append(results, normalized)
+			results = append(results, *result)
 		}
 	}
 	switch len(results) {
 	case 0:
 		return nil
 	case 1:
-		// Each action was validated above; preserve its legacy projection.
 		return &results[0]
 	}
 	merged, err := contract.Merge(results)

@@ -124,3 +124,35 @@ func TestAssistantMessagePreservesWrappedTableColumnIndentation(t *testing.T) {
 		t.Fatalf("wrapped table cell shifted from column %d to %d:\n%s", headerColumn, wrappedColumn, clean)
 	}
 }
+
+func TestRoleHeadingAndToolTablesFitTerminal(t *testing.T) {
+	sty := styles.DefaultStyles()
+	m := NewAssistantMessageItem(&sty, "工具如下。\n\n| 工具 | 用途 |\n|---|---|\n| `read` | 读取文件 │ 带行号 |\n\n外部工具\n\n| 工具 | 用途 |\n|---|---|\n| `git_recent_commits` | 查询近期提交记录 |")
+	m.SetRoleLabel("调试助手")
+	for _, width := range []int{42, 148} {
+		lines := strings.Split(ansi.Strip(m.Render(width)), "\n")
+		if !strings.HasPrefix(lines[0], "    调试助手 ─") || ansi.StringWidth(lines[0]) != width || strings.TrimSpace(lines[1]) != "" || !strings.HasPrefix(lines[2], "  • 工具如下。") {
+			t.Fatalf("role and reply at width %d: %q", width, lines[:3])
+		}
+		var columns []int
+		for _, line := range lines {
+			if ansi.StringWidth(line) > width {
+				t.Fatalf("row exceeds %d cells: %q", width, line)
+			}
+			if left, _, ok := strings.Cut(line, "│"); ok && strings.Contains(left, "工具") {
+				columns = append(columns, ansi.StringWidth(left))
+			}
+		}
+		if len(columns) != 2 || width == 148 && (columns[0] != columns[1] || columns[0] > 26) {
+			t.Fatalf("table columns at width %d: %v", width, columns)
+		}
+		if !strings.Contains(strings.Join(lines, "\n"), "│ 带行号") && width == 148 {
+			t.Fatal("literal vertical bar lost from the description")
+		}
+	}
+	m.SetRoleLabel(strings.Repeat("调试", 30))
+	header, _, _ := strings.Cut(ansi.Strip(m.Render(20)), "\n")
+	if ansi.StringWidth(header) != 20 || !strings.Contains(header, "…") {
+		t.Fatalf("long role header: %q", header)
+	}
+}

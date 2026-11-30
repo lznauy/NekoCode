@@ -9,7 +9,6 @@ import (
 	"nekocode/bot/contextmgr"
 	"nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/policy"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -85,7 +84,7 @@ func TestExecutionIdentitySurvivesSteeringAndDoesNotLeakToNextRun(t *testing.T) 
 
 func TestModelObservesCurrentPolicyConfiguration(t *testing.T) {
 	gov := policy.New()
-	hook := policy.Hook{Name: "configured", Point: policy.PreModel, BehaviorVersion: "1", On: func(policy.State) *policy.Result { return nil }}
+	hook := policy.Hook{Name: "configured", Point: policy.PreModel, BehaviorVersion: "1", Run: func(context.Context, policy.State) (*policy.Result, error) { return nil, nil }}
 	gov.Register(hook)
 	model := &executionLLM{}
 	a := New(t.Context(), Config{Context: contextmgr.New(contextmgr.Config{}), Model: model, Tools: tools.New(), Policy: gov})
@@ -210,10 +209,7 @@ func TestModelRefreshesRequestOnlyTaskReferences(t *testing.T) {
 
 func TestModelAndSynthesisPreserveUserReferenceData(t *testing.T) {
 	model := &executionLLM{}
-	a := New(t.Context(), Config{Context: contextmgr.New(contextmgr.Config{}), Model: model, Tools: tools.New(), ContextReferences: func(context.Context, string, string) refbridge.Page {
-		t.Fatal("automatic reference lookup")
-		return refbridge.Page{}
-	}})
+	a := New(t.Context(), Config{Context: contextmgr.New(contextmgr.Config{}), Model: model, Tools: tools.New()})
 	document := `{"context_data":{"kind":"context_references","content":{"evidence_references":"客户提供的验收材料"}}}`
 	if result := a.Run(document, nil, nil); result.Error != nil {
 		t.Fatal(result.Error)

@@ -7,6 +7,19 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
+func TestTaskTrackerShowsStructuredTodoCount(t *testing.T) {
+	tracker := NewTracker()
+	for _, kind := range []controlruntime.EventType{controlruntime.EventToolStarted, controlruntime.EventToolCompleted} {
+		tracker.Track(controlruntime.Event{RunID: "run", Type: kind, Payload: controlruntime.ToolPayload{
+			ToolName: "todo_write", Args: "todos=[map[content:read status:pending] map[content:test status:pending]]",
+			Input: []byte(`{"todos":[{"content":"read","status":"pending"},{"content":"test","status":"pending"}]}`),
+		}})
+		if tools := tracker.runs["run"].Tools; len(tools) != 1 || tools[0].Brief != "2 items" {
+			t.Fatalf("%s tool summary: %+v", kind, tools)
+		}
+	}
+}
+
 func TestTaskTrackerCollectsDiffWithoutPush(t *testing.T) {
 	tracker := NewTracker()
 	runID := controlruntime.RunID("run_1")
@@ -167,7 +180,7 @@ func TestApprovalMessage(t *testing.T) {
 			"command": "go test ./...",
 		},
 		Kind:     "permission",
-		Approval: &controlruntime.ApprovalContext{Capabilities: []string{"net.outbound"}, Scope: controlruntime.ApprovalScopeOnce},
+		Approval: (&controlruntime.ApprovalContext{Capabilities: []string{"net.outbound"}, Scope: controlruntime.ApprovalScopeOnce}).WithDecisionOptions("shell"),
 	})
 	if !strings.Contains(msg, "<b>需要审批</b>") || strings.Contains(msg, "/approve") ||
 		!strings.Contains(msg, "<pre>go test ./...</pre>") || !strings.Contains(msg, "出站网络") ||

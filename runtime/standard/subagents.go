@@ -6,6 +6,7 @@ import (
 	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
+	"nekocode/protocol"
 	"time"
 
 	controlruntime "nekocode/runtime"
@@ -18,7 +19,7 @@ func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
 			return taskbridge.TaskPage{}, ctx.Err()
 		default:
 		}
-		page, err := rt.Subagents(controlruntime.SubagentFilter{SessionID: filter.SessionID, PrioritizeActive: filter.PrioritizeActive, Query: filter.Query, Status: filter.Status, Offset: filter.Offset, Limit: filter.Limit})
+		page, err := rt.Subagents(controlruntime.SubagentFilter{RoleScope: protocol.TaskRoleFromContext(ctx), SessionID: filter.SessionID, PrioritizeActive: filter.PrioritizeActive, Query: filter.Query, Status: filter.Status, Offset: filter.Offset, Limit: filter.Limit})
 		if err != nil {
 			return taskbridge.TaskPage{}, err
 		}
@@ -39,7 +40,14 @@ func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
 // Read with an explicit parent identity so delayed requests cannot switch
 // conversations when the user navigates to another session.
 func (a *adapter) Subagents(parentID string) ([]controlruntime.SubagentSummary, error) {
-	infos, err := session.ListSubagents(parentID)
+	return subagentSummaries(session.ListSubagents(parentID))
+}
+
+func (a *adapter) subagentsForAuthorization(parentID string) ([]controlruntime.SubagentSummary, error) {
+	return subagentSummaries(session.ListSubagentsForAuthorization(parentID))
+}
+
+func subagentSummaries(infos []session.SubagentInfo, err error) ([]controlruntime.SubagentSummary, error) {
 	if err != nil {
 		return nil, err
 	}
@@ -49,12 +57,14 @@ func (a *adapter) Subagents(parentID string) ([]controlruntime.SubagentSummary, 
 		if info.UpdatedAtNano > 0 {
 			updated = time.Unix(0, info.UpdatedAtNano)
 		}
+		var owner protocol.RoleIdentity
 		var latest *controlruntime.SubagentAttemptSummary
 		if info.LatestAttempt != nil {
+			owner = info.LatestAttempt.Delegator.RoleIdentity
 			converted := convertSubagentAttempt(*info.LatestAttempt)
 			latest = &converted
 		}
-		out = append(out, controlruntime.SubagentSummary{WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: time.Unix(info.CreatedAt, 0), UpdatedAt: updated, LatestAttempt: latest})
+		out = append(out, controlruntime.SubagentSummary{Owner: owner, WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: time.Unix(info.CreatedAt, 0), UpdatedAt: updated, LatestAttempt: latest})
 	}
 	return out, nil
 }

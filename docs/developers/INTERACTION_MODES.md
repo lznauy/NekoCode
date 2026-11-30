@@ -1,6 +1,6 @@
 # 工作模式框架原理
 
-**主要读者：** 修改 NekoCode 模式框架、接入运行宿主或审查权限边界的开发者。本文描述当前实现。操作方法见第一部分：[工作模式教学](../users/INTERACTION_MODES.md)。
+**主要读者：** 修改 NekoCode 模式框架、接入运行宿主或审查权限边界的开发者。本文描述当前实现。操作方法见第一部分：[工作模式教学](../users/tasks/INTERACTION_MODES.md)。
 
 ## 1. 框架负责什么
 
@@ -26,7 +26,7 @@ flowchart TD
 | --- | --- | --- |
 | 模式定义 | ID、版本、角色、策略、工具范围和提示词 | [mode.go](../../mode/mode.go) |
 | 会话选择 | 读取、切换、保存模式，拒绝并发切换 | [bot_mode.go](../../bot/core/bot_mode.go) |
-| Runtime 接入 | 对外模式服务、运行边界、变更事件 | [interaction_mode.go](../../runtime/interaction_mode.go) |
+| Runtime 接入 | 对外模式服务、运行边界、变更事件 | [interaction_mode.go](../../runtime/internal/foreground/interaction_mode.go) |
 | 执行宿主 | 安装单轮策略、运行与清理 | [bot_run.go](../../bot/core/bot_run.go)、[bot_strategy.go](../../bot/core/bot_strategy.go) |
 | 上下文 | 将模式提示词投影到动态运行状态 | [contextmgr_context.go](../../bot/contextmgr/contextmgr_context.go) |
 | 工具策略 | 模型可见性和调用硬限制 | [tool_policy.go](../../bot/extension/tool/runtime/runner/tool_policy.go) |
@@ -166,14 +166,14 @@ Super Agent 的模型请求还会过滤工具描述，使协调者只看到编�
 
 ## 6. 子任务如何执行和返回
 
-Super Agent 调用 `task_submit` 后，由 Runtime 的后台服务接管独立执行。跨轮次共用 8 个执行槽位和有界队列，任务组轮转；共享工作区写任务串行，隔离 worktree 可独立调度。Standard 的 `task` 仍同步等待结果。任务 ID 标识可继续的子会话，attempt ID 标识其中一次执行，两者不可互换。历史容量检查仅针对新增任务 ID；恢复已有 ID 不增加条目。需要新增空间时清理足量已消费且无未读追加的终态记录，不能淘汰未处理结果。后台最终状态在短时状态锁内判定；结算开始前的取消优先于部分完成结果，结算开始后不再改写该 attempt 的结果。存储操作在状态锁外执行，运行取消不等待持久化写入。
+Super Agent 调用 `task_submit` 后，由 Runtime 的后台服务接管独立执行。跨轮次共用 `max_concurrent_subagents` 指定的并发名额（默认 8 个）和有界队列，任务组轮转；共享工作区写任务串行，隔离 worktree 可独立调度。Standard 的 `task` 仍同步等待结果。任务 ID 标识可继续的子会话，attempt ID 标识其中一次执行，两者不可互换。历史容量检查仅针对新增任务 ID；恢复已有 ID 不增加条目。需要新增空间时清理足量已消费且无未读追加的终态记录，不能淘汰未处理结果。后台最终状态在短时状态锁内判定；结算开始前的取消优先于部分完成结果，结算开始后不再改写该 attempt 的结果。存储操作在状态锁外执行，运行取消不等待持久化写入。
 
 ```mermaid
 sequenceDiagram
     participant C as 协调者
     participant T as task 调度器
     participant W as 子 Agent
-    C->>T: 目标、上下文、约束、可选 read_only
+    C->>T: 目标、上下文、约束、可选 tool_scope
     T-->>C: 已接收，任务 ID（结束当前协调轮次）
     T->>T: 预留任务身份，排队或准入
     T->>W: 固定 executor，装配模型、技能、工作区与权限
@@ -195,7 +195,7 @@ TUI 子任务浮层使用独立、按浮层 generation 隔离的 100 ms 动画�
 
 后台任务拥有独立 context、工具箱、输出与审批路由。前台回复结束或取消不会取消已经受理的后台任务。`task_cancel` 和 Runtime `CancelBackgroundTask` 取消指定任务；程序关闭会取消全部后台执行并等待收尾。每次后台执行拥有独立的私有交互作用域；审批、提问和取消回调按该作用域清理，避免旧执行收尾拒绝同一任务新轮次的请求。对外事件仍使用 `task_<id>` 作为 RunID，保留现有订阅和归档兼容性。前台请求的作用域仍等于其 RunID。旧宿主回调还会检查当前条目归属，不能改写新执行的状态或追加队列。
 
-`runtime/background.go` 管理受理、调度和状态，`background_coordinator.go` 管理输入队列、完成通知和自动协调轮次。后台完成先保存结果，再发通知；同组就绪通知最多 16 条合并处理。通知以 runtime event 进入 Agent 历史，不伪造旧工具返回。主对话始终只有一个历史写入者。
+`runtime/internal/background/service.go` 管理任务受理和调度，`internal/background/store.go` 读写后台状态快照，`internal/background/coordinator.go` 管理输入队列、完成通知和自动协调轮次。后台完成先保存结果，再发通知；同组就绪通知最多 16 条合并处理。通知以 runtime event 进入 Agent 历史，不伪造旧工具返回。主对话始终只有一个历史写入者。
 
 每个会话的 `background.json` 保存版本化接收记录与通知投递状态。领取通知后先持久化 claimed，再启动协调轮次；成功标记 delivered，中断或崩溃后标记 failed，不自动重放可能产生副作用的验收。未开始处理的完成通知可以在恢复该会话并进入 Super Agent 运行后处理。未结束执行标记 interrupted，不恢复可执行闭包。排队需求保存在同一 sidecar 的 v2 `demands` 字段；读取兼容 v1。受理前保存 queued，启动前保存 claimed，协调轮次结束后保存 done 或 interrupted。重启时 queued 转为 pending，claimed 转为 interrupted，均不自动执行；只有 pending 可通过显式恢复重新入队。继续操作在 mutation 锁内校验会话与 Super Agent 模式，所有存储失败均返回错误或保留诊断。
 
@@ -211,11 +211,11 @@ GUI 后台面板通过 Wails 绑定调用同一组 Runtime 接口，按会话 ID
 
 需求收件箱每会话最多保留 256 条，正文最多 64 KiB，活动队列最多 128 条。容量不足时只淘汰 done/cancelled 回执，不丢弃尚未处理或中断的需求。序列化后仍受统一 32 MiB 上限约束，避免转义膨胀后写出无法读取的状态。停止全部同步标记排队、已认领及恢复待处理需求为 cancelled。GUI 的 queued 受理标识按 RunID 投影，不依赖最初来自哪个客户端，保留原 Source 和 Sender。
 
-前台空闲时可切换会话、模式、模型和推理深度。资源快照变更不替换旧 worker 的捕获值，破坏性扩展/MCP/config/session 删除仍由后台资源屏障阻止。协调者启动 context 绑定父会话，在 admission 前若会话或模式变化，则保留未启动回执，切回后处理。审批 authority 按父会话 ID 保存，生命周期不随 Agent 重建而变化；同一会话内的手动/AUTO/FULL 调整实时传给已派发 worker，epoch 只用于使旧审批快照失效，不冻结审批模式。会话切换选择各自的 authority，其他会话的权限变化不会提升或收紧原任务的模式。后台 Profile 只绑定可信的独立工具能力，不复用可能捕获父状态的扩展闭包。
+前台空闲时可切换会话、模式、模型和推理深度。资源快照变更不替换旧 worker 的捕获值，全量配置更新、扩展重载和 MCP 替换受后台活动限制。删除会话时检查目标会话的活动状态，其他空闲会话仍可删除。协调者启动 context 绑定父会话，在 admission 前若会话或模式变化，则保留未启动回执，切回后处理。审批 authority 按父会话 ID 保存，生命周期不随 Agent 重建而变化；同一会话内的手动/AUTO/FULL 调整实时传给已派发 worker，epoch 只用于使旧审批快照失效，不冻结审批模式。会话切换选择各自的 authority，其他会话的权限变化不会提升或收紧原任务的模式。后台 Profile 只绑定可信的独立工具能力，不复用可能捕获父状态的扩展闭包。
 
-todo 是 Standard、Plan、Super 共用的轻量交付清单，执行不要求关联工具或 subagent。计划按需求 ID 隔离并随会话快照保存；新需求不自动继续旧计划。todo_write 返回稳定的 plan_id 和步骤 ID，旧的 content/status 调用仍可匹配同名步骤；更名应携带 ID。提供 plan_id 且不提供 todos 会显式激活已有计划并返回完整清单，旧无 ID 项在激活时保存稳定 ID；只能选择本会话的计划，后台验收不能切换到其他需求。
+todo 是 Standard、Plan、Super 共用的轻量交付清单，执行不要求关联工具或 subagent。计划按需求 ID 隔离并随会话快照保存；新需求不自动继续旧计划。`todo_write` 返回稳定的计划和步骤 ID。`todos` 接受对象数组。创建步骤时省略 `id`，更新或更名时携带该步骤的 ID。只提供 `plan_id` 可激活本会话的已有计划并返回完整清单。如果已保存的步骤缺少 ID，激活会返回错误。后台验收只能使用所属需求的计划。
 
-todo_write 更新按单写者流程校验、保存，再发布 UI 事件；保存失败只回滚计划并返回错误。未完成项不能静默省略，completed 需简短 result，blocked/cancelled 需 reason，始终至多一项 in_progress。所有模式共用结束检查：仍有可推进项时要求继续执行、分析或验证；已有同组后台任务时允许让出轮次；受阻/取消项保留并在收尾明确列出。连续三次纠正仍无完成进展时报告剩余项，用户中断不会触发自动重做。
+todo_write 更新按单写者流程校验、保存，再发布 UI 事件；保存失败只回滚计划并返回错误。未完成项不能静默省略，completed 需简短 result，blocked/cancelled 需 reason，独立步骤同时执行时可分别标为 in_progress，仍在排队的步骤保持 pending。所有模式共用结束检查：仍有可推进项时要求继续执行、分析或验证；已有同组后台任务时允许让出轮次；受阻/取消项保留并在收尾明确列出。连续三次纠正仍无完成进展时报告剩余项，用户中断不会触发自动重做。
 
 后台任务持有服务租约时，项目重载记录为待处理；最后一个租约释放后，在与前台执行互斥的安全边界自动补做。关闭 Bot 后不再补做重载。
 
@@ -229,19 +229,19 @@ todo_write 更新按单写者流程校验、保存，再发布 UI 事件；保�
 
 偏移和长度按 Unicode 码点计数，每页默认 1000、最多 2000，工具再校验 JSON 序列化字节不超过 16 KiB 的统一输出预算。非零偏移必须带 result_ref，超范围、引用不匹配、正文变更、非终态及缺失结果均明确报错，不静默转向摘要或最新轮次。
 
-主工具注册 CoordinatorAllowed/PlanAllowed，不设置全局 DelegationAllowed。新任务使用 inputs 或 after 时必须显式指定 isolation，否则在受理前报错；验收上游实际代码应 resume_id 原任务以沿用其工作区。task_submit 的 inputs 接受最多 8 个结果引用；装配层在受理前验证父会话、版本与状态，捕获精确白名单，注入有界预览，只为该执行者装配受限 task_result。子工具拒绝没有被分享的引用和按任意任务 ID 查询。这个绑定独立于父 Agent 对象，read_only 任务也能读取显式证据。
+主工具注册 CoordinatorAllowed/PlanAllowed，不设置全局 DelegationAllowed。新任务使用 inputs 或 after 时必须显式指定 isolation，否则在受理前报错；验收上游实际代码应 resume_id 原任务以沿用其工作区。task_submit 的 inputs 接受最多 8 个结果引用；装配层在受理前验证父会话、版本与状态，捕获精确白名单，注入有界预览，只为该执行者装配受限 task_result。子工具拒绝没有被分享的引用和按任意任务 ID 查询。这个绑定独立于父 Agent 对象，只读任务也能读取显式分享的证据。
 
-SubagentMetadata.result_inputs 保存引用范围，快照克隆会复制切片，恢复从规范元数据读取。恢复时省略 inputs 表示继承，显式列表仅可收窄；工具范围仍受原 tool_ceiling 限制。inputs 不建立运行中的依赖队列，也不授权重放上游工具。Runtime 完成通知保留 attempt_id/attempt_seq，便于协调者选择准确的结果版本。
+SubagentMetadata.result_inputs 保存引用范围，快照克隆会复制切片，恢复从规范元数据读取。恢复时省略 inputs 表示继承；显式列表须匹配原有的固定版本引用。变更输入集合需要新建任务，既有私有历史可能包含此前分享的报告。inputs 不建立运行中的依赖队列，也不授权重放上游工具。Runtime 完成通知保留 attempt_id/attempt_seq，便于协调者选择准确的结果版本。
 
 ### 通用执行者 executor
 
-`explore`、`coder` 及自定义 Profile 仅供 Standard 的同步 task 使用。Super Agent 的 task_submit 不暴露 profile 参数，显式传入该参数会报错；装配层还会拒绝非 executor 和旧 Profile 恢复，不能通过直接构造 TaskSpec 绕过。agent_profiles 在 Super Agent 中只展示 executor。`executor` 由宿主动态解析，声明 `RequiredRole: coordinator`，在当前模式中仅 Super Agent 可委派；它不是插件 frontmatter 可继承的 `base`。
+`explore`、`coder` 及自定义 Profile 仅供 Standard 的同步 task 使用。Super Agent 的 task_submit 不暴露 profile 参数，显式传入该参数会报错；装配层还会拒绝非 executor 和旧 Profile 恢复，不能通过直接构造 TaskSpec 绕过。agent_profiles 在 Super Agent 中只展示 executor。`executor` 由宿主动态解析，声明 `RequiredRole: coordinator`，在当前模式中仅 Super Agent 可委派；它不是旧版角色可继承的 `base`。
 
 `agent_profiles` 根据可信运行快照过滤受限 Profile。创建及恢复入口还会调用 `Profile.CheckSource` 校验完整快照，不能通过手写 Profile 名称、恢复 ID 或改写工具策略绕过。源角色被纳入 Profile 配置哈希。
 
 可信注册处以 `DelegationAllowed` 明确标记可交给执行者的工具。动态能力不是“所有已注册工具”：派发时取父注册表声明和独立工具箱支持范围的交集，加入捕获的具体 MCP 目标，排除委派、模式/会话管理等控制能力。配置媒体模型后，相应工具才进入范围；原有 permission planner、预览和沙箱仍有效。
 
-`read_only=true` 是同一 executor 的任务级能力约束，不是另一种 Profile。SubmitTool 严格校验布尔值，装配层将工具白名单与可信注册项的 PlanAllowed 标记取交集，因此 shell、写入和 MCP 不进入只读执行者。默认能力仍支持命令。恢复始终与保存的 tool_ceiling 取交集；后续省略 read_only 也不能放大已经收窄的任务。只读任务以 ReadOnly 身份参与 Runtime 调度，共享工作区写任务仍串行。
+`tool_scope="read_tools_only"` 为同一个 executor 选择只读工具，默认范围为 `general`。SubmitTool 会拒绝旧的 `read_only` 参数。装配层将工具白名单与可信注册项的 PlanAllowed 标记取交集，因此 shell、写入和 MCP 不进入只读执行者。默认能力仍支持命令。恢复先与保存的 tool_ceiling 取交集，再核对私有历史的执行绑定。只读任务省略 tool_scope 后仍可按原权限继续；改变实际工具范围需新建任务。只读任务以 ReadOnly 身份参与 Runtime 调度，共享工作区写任务仍串行。
 
 MCP 的 `ToolSnapshot` 捕获就绪工具的 schema、具体 server/tool 身份和原连接。后台的 `capability` 使用该受限快照，list、inspect、call 均不能扩展范围。真正的调用仍以转义后的 `mcp__server__tool` 身份参与权限校验；FULL 不绕过 deny。服务关闭或同名替换后，旧绑定拒绝执行，不重定向至新连接。连接生命周期由现有 MCP Manager 管理，Runtime 的后台资源变更屏障负责保持资源有效。
 
@@ -275,7 +275,7 @@ TUI、GUI 和命令菜单从同一注册表获取选项，不需要为新模式�
 | executor 的 MCP、媒体、审批和原任务恢复 | [executor_test.go](../../runtime/standard/executor_test.go) |
 | MCP 固定连接、目标范围与撤销 | [snapshot_test.go](../../bot/extension/mcp/snapshot_test.go) |
 | 异步委派、真实读取与自动验收 | [background_test.go](../../runtime/standard/background_test.go) |
-| 排队、取消、审批隔离和重启恢复 | [Runtime 后台测试](../../runtime/background_test.go) |
+| 排队、取消、审批隔离和重启恢复 | [Runtime 后台测试](../../runtime/internal/background/background_test.go) |
 | HTTP 参数验证和运行边界 | [HTTP 测试](../../runtime/httpapi/interaction_mode_test.go) |
 
 涉及模式变更时，除测试模式选择外，还应覆盖真正执行工具的链路，尤其是错误、取消和清理路径。

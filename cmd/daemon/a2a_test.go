@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
+	"nekocode/bot/extension/roles"
 
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/httpapi"
@@ -21,7 +22,7 @@ func TestA2AMigrationPreservesExistingDaemonAPI(t *testing.T) {
 	options := httpapi.Options{Token: "secret", AllowOrigin: "https://dashboard.example"}
 	baseline := httpapi.WithOptions(httpapi.New(rt).Handler(), options)
 	for _, enabled := range []bool{false, true} {
-		handler, err := newDaemonHandler(rt, "0.0.0.0:8765", options, enabled, "")
+		handler, err := newDaemonHandler(rt, "0.0.0.0:8765", options, enabled, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,7 +77,7 @@ func TestA2AUsesMasterRuntimeAndRestoresMainSession(t *testing.T) {
 		return "answer", nil
 	}), services)
 	t.Cleanup(func() { _ = rt.Close() })
-	handler, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{Token: "secret"}, true, "")
+	handler, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{Token: "secret"}, true, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -111,7 +112,7 @@ func TestA2ARequiresExplicitEnablement(t *testing.T) {
 	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) { return "done", nil }), controlruntime.ServiceGroups{})
 	t.Cleanup(func() { _ = rt.Close() })
 	for _, enabled := range []bool{false, true} {
-		handler, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{Token: "secret"}, enabled, "")
+		handler, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{Token: "secret"}, enabled, "", nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,10 +131,29 @@ func TestA2ARequiresExplicitEnablement(t *testing.T) {
 			}
 		}
 	}
-	if _, err := newDaemonHandler(rt, "0.0.0.0:8765", httpapi.Options{}, false, ""); err != nil {
+	if _, err := newDaemonHandler(rt, "0.0.0.0:8765", httpapi.Options{}, false, "", nil); err != nil {
 		t.Fatalf("default listener behavior changed: %v", err)
 	}
-	if _, err := newDaemonHandler(rt, "0.0.0.0:8765", httpapi.Options{}, true, ""); err == nil {
+	if _, err := newDaemonHandler(rt, "0.0.0.0:8765", httpapi.Options{}, true, "", nil); err == nil {
 		t.Fatal("unauthenticated network A2A listener allowed")
+	}
+}
+
+func TestA2AAdvertisesOnlyRolePublicMetadata(t *testing.T) {
+	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) { return "", nil }), controlruntime.ServiceGroups{})
+	defer rt.Close()
+	p := &roles.Profile{Name: "reviewer", DisplayName: "Reviewer", Description: "Reviews code", SystemPrompt: "private-instructions", Model: "private-model", Tools: []string{"private-tool"}, PublicSkills: []roles.PublicSkill{{ID: "review", Name: "Review", Description: "Review changes", Tags: []string{"coding"}}}}
+	h, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{}, true, "", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest("GET", "/.well-known/agent-card.json", nil))
+	var card a2a.AgentCard
+	if err := json.Unmarshal(rec.Body.Bytes(), &card); err != nil {
+		t.Fatal(err)
+	}
+	if card.Name != p.DisplayName || len(card.Skills) != 1 || card.Skills[0].ID != "review" || strings.Contains(rec.Body.String(), "private-") {
+		t.Fatalf("unexpected card %s", rec.Body)
 	}
 }

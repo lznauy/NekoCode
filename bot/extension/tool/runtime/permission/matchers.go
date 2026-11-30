@@ -12,31 +12,30 @@ import (
 	"mvdan.cc/sh/v3/syntax"
 )
 
-// BashMatcher matches bash command rules. Specifier semantics (claude-code):
+// ShellMatcher matches command patterns for the shell tool.
 //
 //	"npm run *"   matches commands starting with "npm run " (* = any suffix)
 //	"npm run"     exact match (command is exactly "npm run")
-//	"npm run:*"   same as "npm run *" (trailing :* form)
 //	"*"           matches every command
 //
 // Compound commands (cmd1 && cmd2) are split on &&, ||, ;, |, & and newlines;
 // the rule must match EVERY subcommand for the call to match (so an allow
 // rule can't be bypassed by chaining with a disallowed command). A bare
 // process wrapper (timeout/time/nice/nohup) is stripped before matching.
-type BashMatcher struct{}
+type ShellMatcher struct{}
 
-func (BashMatcher) Assess(info map[string]any) CallAssessment {
+func (ShellMatcher) Assess(info map[string]any) CallAssessment {
 	command, _ := info["command"].(string)
 	return assessShellUnits(command, nil)
 }
 
-func (BashMatcher) MatchLiteral(literal string, info map[string]any) bool {
+func (ShellMatcher) MatchLiteral(literal string, info map[string]any) bool {
 	command, _ := info["command"].(string)
 	return strings.TrimSpace(literal) != "" && strings.TrimSpace(literal) == strings.TrimSpace(command)
 }
 
-func (BashMatcher) Match(spec string, info map[string]any) (bool, error) {
-	return BashRuleMatches(spec, info, MatchAllSubcommands), nil
+func (ShellMatcher) Match(spec string, info map[string]any) (bool, error) {
+	return ShellRuleMatches(spec, info, MatchAllSubcommands), nil
 }
 
 // MatchForEffect implements EffectAwareMatcher: allow rules must cover EVERY
@@ -44,30 +43,29 @@ func (BashMatcher) Match(spec string, info map[string]any) (bool, error) {
 // chaining a disallowed command), while deny/ask rules fire when ANY
 // subcommand matches (a denied or guarded subcommand must not slip through
 // inside a chain).
-func (BashMatcher) MatchForEffect(spec string, info map[string]any, effect Effect) (bool, error) {
+func (ShellMatcher) MatchForEffect(spec string, info map[string]any, effect Effect) (bool, error) {
 	mode := MatchAllSubcommands
 	if effect == EffectDeny || effect == EffectAsk {
 		mode = MatchAnySubcommand
 	}
-	return BashRuleMatches(spec, info, mode), nil
+	return ShellRuleMatches(spec, info, mode), nil
 }
 
-type BashMatchMode int
+type ShellMatchMode int
 
 const (
-	MatchAllSubcommands BashMatchMode = iota
+	MatchAllSubcommands ShellMatchMode = iota
 	MatchAnySubcommand
 )
 
-func BashRuleMatches(spec string, info map[string]any, mode BashMatchMode) bool {
+func ShellRuleMatches(pattern string, info map[string]any, mode ShellMatchMode) bool {
 	cmd, _ := info["command"].(string)
-	if cmd == "" || spec == "" {
+	if cmd == "" || pattern == "" {
 		return false
 	}
-	if spec == "*" {
+	if pattern == "*" {
 		return true
 	}
-	pattern := normalizeBashSpec(spec)
 	trimmedCmd := strings.TrimSpace(cmd)
 	if strings.HasPrefix(pattern, "| ") {
 		return mode == MatchAnySubcommand && shellPipelineMatches(strings.TrimSpace(strings.TrimPrefix(pattern, "| ")), cmd)
@@ -130,14 +128,6 @@ func shellPipelineMatches(pattern, command string) bool {
 
 func hasBashWildcard(pattern string) bool {
 	return pattern == "*" || strings.HasSuffix(pattern, "*")
-}
-
-// normalizeBashSpec turns "npm run:*" into "npm run *".
-func normalizeBashSpec(spec string) string {
-	if strings.HasSuffix(spec, ":*") {
-		return strings.TrimSuffix(spec, ":*") + " *"
-	}
-	return spec
 }
 
 // matchBashPattern checks whether a single (sub)command matches a pattern.
@@ -537,6 +527,9 @@ func (MCPMatcher) Match(spec string, info map[string]any) (bool, error) {
 	if tool == "" || spec == "" {
 		return false, nil
 	}
+	if strings.HasPrefix(spec, "=mcp__") {
+		return spec[1:] == tool, nil
+	}
 	if spec == tool {
 		return true, nil
 	}
@@ -555,8 +548,7 @@ func (MCPMatcher) Match(spec string, info map[string]any) (bool, error) {
 // DefaultMatchers returns the standard matcher set keyed by tool name.
 func DefaultMatchers() map[string]SpecifierMatcher {
 	return map[string]SpecifierMatcher{
-		"bash":             BashMatcher{},
-		"shell":            BashMatcher{},
+		"shell":            ShellMatcher{},
 		"write":            FilePathMatcher{},
 		"edit":             FilePathMatcher{},
 		"read":             FilePathMatcher{},
@@ -568,7 +560,6 @@ func DefaultMatchers() map[string]SpecifierMatcher {
 		"image_gen":        FilePathMatcher{},
 		"image_understand": FilePathMatcher{},
 		"web_fetch":        DomainMatcher{},
-		"webfetch":         DomainMatcher{},
 		"web_extract":      DomainMatcher{},
 		"mcp":              MCPMatcher{},
 	}

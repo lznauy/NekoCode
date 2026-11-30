@@ -77,7 +77,7 @@ func (t *Tracker) Track(ev controlruntime.Event) {
 	case controlruntime.EventToolStarted:
 		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
 			card := t.card(ev.RunID)
-			tool := toolCard{Name: p.ToolName, Brief: interaction.ToolBrief(p.ToolName, p.Args), Status: "running"}
+			tool := toolCard{Name: p.ToolName, Brief: interaction.ToolBrief(p.ToolName, p.DisplayArguments()), Status: "running"}
 			card.Tools = append(card.Tools, tool)
 		}
 	case controlruntime.EventToolPreview:
@@ -206,7 +206,7 @@ func (t *Tracker) card(id controlruntime.RunID) *taskCard {
 }
 
 func (t *Tracker) finishTool(card *taskCard, p controlruntime.ToolPayload, status string) {
-	brief := interaction.ToolBrief(p.ToolName, p.Args)
+	brief := interaction.ToolBrief(p.ToolName, p.DisplayArguments())
 	for i := len(card.Tools) - 1; i >= 0; i-- {
 		if card.Tools[i].Name == p.ToolName && card.Tools[i].Status == "running" {
 			card.Tools[i].Brief = brief

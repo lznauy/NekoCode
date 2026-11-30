@@ -96,7 +96,7 @@ func superviseRestrictedCommand(profile Profile, command string, env []string) e
 	return nil
 }
 
-func restrictEgressCommand() error {
+func dropNamespacePrivileges() error {
 	// Drop namespace capabilities and their bounding set before executing user
 	// code; no_new_privs prevents setuid/file capabilities restoring them.
 	for capability := 0; capability <= unix.CAP_LAST_CAP; capability++ {
@@ -110,6 +110,13 @@ func restrictEgressCommand() error {
 		return err
 	}
 	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
+		return err
+	}
+	return nil
+}
+
+func restrictEgressCommand() error {
+	if err := dropNamespacePrivileges(); err != nil {
 		return err
 	}
 	var auditArch uint32

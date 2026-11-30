@@ -2,6 +2,7 @@ package acp
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 
 	controlruntime "nekocode/runtime"
@@ -13,6 +14,68 @@ import (
 // runners that return text without emitting canonical message events.
 type turnUpdates struct {
 	lastMessage string
+	activeCalls map[[2]string]liveCall
+	nextCall    int
+}
+
+type liveCall struct {
+	id      string
+	started bool
+}
+
+// ACP IDs identify invocations, while a provider call ID only identifies a
+// tool within its model batch. Keep the association until the invocation ends.
+func (t *turnUpdates) projectToolIdentity(event *controlruntime.Event) error {
+	var raw, owner string
+	switch p := event.Payload.(type) {
+	case controlruntime.ToolPayload:
+		raw, owner = p.CallID, p.SubAgentID
+	case controlruntime.ApprovalView:
+		if event.Type != controlruntime.EventApprovalRequested {
+			return nil
+		}
+		raw, owner = p.CallID, p.SubAgentID
+	default:
+		return nil
+	}
+	if raw == "" {
+		return fmt.Errorf("runtime %s is missing its tool call ID", event.Type)
+	}
+	key := [2]string{owner, raw}
+	call, open := t.activeCalls[key]
+	switch event.Type {
+	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked:
+		if call.started {
+			return fmt.Errorf("tool call %q is already active for task %q", raw, owner)
+		}
+		call.started = true
+	case controlruntime.EventApprovalRequested:
+		// A standalone runtime approval can be the first event for a call.
+	default:
+		if !open {
+			return fmt.Errorf("tool call %q has no active invocation for task %q", raw, owner)
+		}
+	}
+	if !open {
+		t.nextCall++
+		call.id = fmt.Sprintf("live:%s:%d", event.RunID, t.nextCall)
+		if t.activeCalls == nil {
+			t.activeCalls = make(map[[2]string]liveCall)
+		}
+	}
+	t.activeCalls[key] = call
+	switch p := event.Payload.(type) {
+	case controlruntime.ToolPayload:
+		p.CallID = call.id
+		event.Payload = p
+	case controlruntime.ApprovalView:
+		p.CallID = call.id
+		event.Payload = p
+	}
+	if event.Type == controlruntime.EventToolCompleted || event.Type == controlruntime.EventToolBlocked {
+		delete(t.activeCalls, key)
+	}
+	return nil
 }
 
 func (t *turnUpdates) update(event controlruntime.Event) ([]map[string]any, bool) {
@@ -37,12 +100,15 @@ func (t *turnUpdates) update(event controlruntime.Event) ([]map[string]any, bool
 	}
 }
 
+func textChunk(kind, text string) map[string]any {
+	return map[string]any{"sessionUpdate": kind, "content": map[string]any{"type": "text", "text": text}}
+}
+
 func assistantText(text string) ([]map[string]any, bool) {
 	if text == "" {
 		return nil, false
 	}
-	return []map[string]any{{"sessionUpdate": "agent_message_chunk",
-		"content": map[string]any{"type": "text", "text": text}}}, true
+	return []map[string]any{textChunk("agent_message_chunk", text)}, true
 }
 
 func eventUpdate(event controlruntime.Event) ([]map[string]any, bool) {
@@ -52,49 +118,38 @@ func eventUpdate(event controlruntime.Event) ([]map[string]any, bool) {
 		if !ok || payload.Content == "" {
 			return nil, false
 		}
-		return []map[string]any{{
-			"sessionUpdate": "agent_message_chunk",
-			"content":       map[string]any{"type": "text", "text": payload.Content},
-		}}, true
+		return assistantText(payload.Content)
 	case controlruntime.EventReasoningDelta:
 		payload, ok := event.Payload.(controlruntime.DeltaPayload)
 		if !ok || payload.Delta == "" {
 			return nil, false
 		}
-		return []map[string]any{{
-			"sessionUpdate": "agent_thought_chunk",
-			"content":       map[string]any{"type": "text", "text": payload.Delta},
-		}}, true
-	case controlruntime.EventToolStarted:
-		payload, ok := event.Payload.(controlruntime.ToolPayload)
+		return []map[string]any{textChunk("agent_thought_chunk", payload.Delta)}, true
+	case controlruntime.EventToolStarted, controlruntime.EventToolPreview, controlruntime.EventToolCompleted, controlruntime.EventToolBlocked:
+		p, ok := event.Payload.(controlruntime.ToolPayload)
 		if !ok {
 			return nil, false
 		}
-		return []map[string]any{toolCall(event, payload)}, true
-	case controlruntime.EventToolPreview:
-		payload, ok := event.Payload.(controlruntime.ToolPayload)
-		if !ok {
-			return nil, false
+		if event.Type == controlruntime.EventToolStarted {
+			return []map[string]any{toolCall(p.CallID, p.ToolName, p.Args, "pending")}, true
 		}
-		return []map[string]any{toolUpdate(event, payload, "in_progress", payload.Preview)}, true
-	case controlruntime.EventToolCompleted:
-		payload, ok := event.Payload.(controlruntime.ToolPayload)
-		if !ok {
-			return nil, false
-		}
-		status := "completed"
-		if payload.IsError {
+		status, output := "completed", p.Output
+		if event.Type == controlruntime.EventToolPreview {
+			status, output = "in_progress", p.Preview
+		} else if event.Type == controlruntime.EventToolBlocked || p.IsError {
 			status = "failed"
 		}
-		return []map[string]any{toolUpdate(event, payload, status, payload.Output)}, true
-	case controlruntime.EventToolBlocked:
-		payload, ok := event.Payload.(controlruntime.ToolPayload)
-		if !ok {
-			return nil, false
+		update := toolUpdateByID(p.CallID, status, output)
+		if event.Type == controlruntime.EventToolCompleted && p.Evidence.Schema != 0 {
+			update["_meta"] = map[string]any{"nekocode/evidence": p.Evidence}
 		}
-		// Blocked tools never emitted a tool_call event, so the update must
-		// be preceded by the tool_call it refers to.
-		return []map[string]any{toolCall(event, payload), toolUpdate(event, payload, "failed", payload.Output)}, true
+		if p.NonExecution.Schema != 0 {
+			update["_meta"] = map[string]any{"nekocode/non_execution": p.NonExecution}
+		}
+		if event.Type == controlruntime.EventToolBlocked {
+			return []map[string]any{toolCall(p.CallID, p.ToolName, p.Args, "pending"), update}, true
+		}
+		return []map[string]any{update}, true
 	case controlruntime.EventTodosUpdated:
 		items, ok := event.Payload.([]controlruntime.TodoItem)
 		if !ok {
@@ -134,26 +189,12 @@ func usageUpdate(metrics controlruntime.MetricsSnapshot) map[string]any {
 	}
 }
 
-func toolCall(event controlruntime.Event, payload controlruntime.ToolPayload) map[string]any {
-	return map[string]any{
-		"sessionUpdate": "tool_call",
-		"toolCallId":    toolCallID(event, payload),
-		"title":         toolTitle(payload),
-		"kind":          toolKind(payload.ToolName),
-		"status":        "pending",
-		"rawInput":      rawValue(payload.Args),
+func toolCall(callID, name, args, status string) map[string]any {
+	title := name
+	if title == "" {
+		title = "Tool call"
 	}
-}
-
-func toolUpdate(event controlruntime.Event, payload controlruntime.ToolPayload, status, output string) map[string]any {
-	update := toolUpdateByID(toolCallID(event, payload), status, output)
-	if event.Type == controlruntime.EventToolCompleted && payload.Evidence.Schema != 0 {
-		update["_meta"] = map[string]any{"nekocode/evidence": payload.Evidence}
-	}
-	if payload.NonExecution.Schema != 0 {
-		update["_meta"] = map[string]any{"nekocode/non_execution": payload.NonExecution}
-	}
-	return update
+	return map[string]any{"sessionUpdate": "tool_call", "toolCallId": callID, "title": title, "kind": toolKind(name), "status": status, "rawInput": rawValue(args)}
 }
 
 func toolUpdateByID(callID, status, output string) map[string]any {
@@ -169,20 +210,6 @@ func toolUpdateByID(callID, status, output string) map[string]any {
 		update["rawOutput"] = output
 	}
 	return update
-}
-
-func toolCallID(event controlruntime.Event, payload controlruntime.ToolPayload) string {
-	if payload.CallID != "" {
-		return payload.CallID
-	}
-	return event.ID
-}
-
-func toolTitle(payload controlruntime.ToolPayload) string {
-	if payload.ToolName == "" {
-		return "Tool call"
-	}
-	return payload.ToolName
 }
 
 func toolKind(name string) string {

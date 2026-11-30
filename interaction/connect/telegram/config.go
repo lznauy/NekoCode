@@ -22,16 +22,6 @@ type Config struct {
 	snapshot      *connect.SectionVersion
 	ActiveProfile string       `json:"active_profile,omitempty"`
 	Profiles      []BotProfile `json:"profiles,omitempty"`
-
-	// Legacy single-bot fields. loadConfig migrates these into Profiles and
-	// saveConfig writes only the profile format.
-	BotToken       string   `json:"bot_token,omitempty"`
-	BotUsername    string   `json:"bot_username,omitempty"`
-	AllowedUsers   []int64  `json:"allowed_users,omitempty"`
-	Devices        []Device `json:"devices,omitempty"`
-	UpdateOffset   int      `json:"update_offset,omitempty"`
-	PairingNonce   string   `json:"pairing_nonce,omitempty"`
-	PairingExpires int64    `json:"pairing_expires,omitempty"`
 }
 
 type BotProfile struct {
@@ -63,7 +53,9 @@ func loadConfigLocked() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	cfg.normalize()
+	if err := cfg.normalize(); err != nil {
+		return Config{}, err
+	}
 	cfg.snapshot = version
 	return cfg, nil
 }
@@ -75,35 +67,23 @@ func saveConfig(cfg Config) error {
 }
 
 func saveConfigLocked(cfg Config) error {
-	cfg.normalize() // includes clearLegacy
+	if err := cfg.normalize(); err != nil {
+		return err
+	}
 	return connect.DefaultFileStore().SaveVersioned(section, cfg, cfg.snapshot)
 }
 
-func (c *Config) normalize() {
-	if len(c.Profiles) == 0 && strings.TrimSpace(c.BotToken) != "" {
-		p := BotProfile{
-			Name:         "default",
-			BotToken:     strings.TrimSpace(c.BotToken),
-			BotUsername:  strings.TrimSpace(c.BotUsername),
-			UpdateOffset: c.UpdateOffset,
-			Pairing: connect.Pairing{
-				Nonce:   c.PairingNonce,
-				Expires: c.PairingExpires,
-			},
-		}
-		if len(c.Devices) > 0 {
-			owner := c.Devices[0]
-			p.Owner = &owner
-		} else if len(c.AllowedUsers) > 0 {
-			p.Owner = &Device{UserID: c.AllowedUsers[0]}
-		}
-		c.Profiles = append(c.Profiles, p)
-	}
+func (c *Config) normalize() error {
+	names := make(map[string]bool, len(c.Profiles))
 	for i := range c.Profiles {
 		c.Profiles[i].Name = normalizeProfileName(c.Profiles[i].Name)
 		if c.Profiles[i].Name == "" {
-			c.Profiles[i].Name = fmt.Sprintf("profile-%d", i+1)
+			return fmt.Errorf("telegram profile %d requires a name", i+1)
 		}
+		if names[c.Profiles[i].Name] {
+			return fmt.Errorf("duplicate telegram profile %q", c.Profiles[i].Name)
+		}
+		names[c.Profiles[i].Name] = true
 		c.Profiles[i].BotToken = strings.TrimSpace(c.Profiles[i].BotToken)
 		c.Profiles[i].BotUsername = strings.TrimPrefix(strings.TrimSpace(c.Profiles[i].BotUsername), "@")
 	}
@@ -111,20 +91,10 @@ func (c *Config) normalize() {
 	if c.ActiveProfile == "" && len(c.Profiles) > 0 {
 		c.ActiveProfile = c.Profiles[0].Name
 	}
-	if c.ActiveProfile != "" && c.profileIndex(c.ActiveProfile) < 0 && len(c.Profiles) > 0 {
-		c.ActiveProfile = c.Profiles[0].Name
+	if c.ActiveProfile != "" && !names[c.ActiveProfile] {
+		return fmt.Errorf("unknown telegram active_profile %q", c.ActiveProfile)
 	}
-	c.clearLegacy()
-}
-
-func (c *Config) clearLegacy() {
-	c.BotToken = ""
-	c.BotUsername = ""
-	c.AllowedUsers = nil
-	c.Devices = nil
-	c.UpdateOffset = 0
-	c.PairingNonce = ""
-	c.PairingExpires = 0
+	return nil
 }
 
 func normalizeProfileName(name string) string {

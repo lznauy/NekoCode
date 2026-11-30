@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -40,9 +41,10 @@ func Register(values ...string) {
 }
 
 type Filter struct {
-	buckets [256][]string
-	pending []byte
-	version uint64
+	buckets        [256][]string
+	pending        []byte
+	version        uint64
+	keepLineBreaks bool
 }
 
 // NewFilter follows loaded credentials for one output stream. A filter must
@@ -56,7 +58,10 @@ func NewFilter() *Filter {
 
 func (f *Filter) Transform(p []byte, final bool) []byte {
 	f.refresh()
-	data := append(f.pending, p...)
+	data := p
+	if len(f.pending) > 0 {
+		data = append(f.pending, p...)
+	}
 	f.pending = nil
 	out := make([]byte, 0, len(data))
 	marker := []byte(Replacement)
@@ -79,6 +84,13 @@ func (f *Filter) Transform(p []byte, final bool) []byte {
 			}
 			if bytes.HasPrefix(remaining, []byte(s)) {
 				out = append(out, Replacement...)
+				if f.keepLineBreaks {
+					for j := range len(s) {
+						if s[j] == '\n' {
+							out = append(out, '\n')
+						}
+					}
+				}
 				i += len(s)
 				matched = true
 				break
@@ -102,6 +114,16 @@ func (f *Filter) Transform(p []byte, final bool) []byte {
 
 func Redact(text string) string { return string(NewFilter().Transform([]byte(text), true)) }
 
+// RedactPreservingLines keeps source line numbers intact for file previews.
+func RedactPreservingLines(text string) string {
+	f := &Filter{keepLineBreaks: true}
+	f.refresh()
+	if f.version == 0 {
+		return text
+	}
+	return string(f.Transform([]byte(text), true))
+}
+
 func (f *Filter) refresh() {
 	registry.RLock()
 	defer registry.RUnlock()
@@ -111,6 +133,11 @@ func (f *Filter) refresh() {
 	f.buckets = [256][]string{}
 	for s := range registry.values {
 		f.buckets[s[0]] = append(f.buckets[s[0]], s)
+		if f.keepLineBreaks && strings.ContainsRune(s, '\r') {
+			// File editing normalizes CRLF and bare CR to LF before diffing.
+			normalized := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+			f.buckets[normalized[0]] = append(f.buckets[normalized[0]], normalized)
+		}
 	}
 	for i := range f.buckets {
 		sort.Slice(f.buckets[i], func(a, b int) bool { return len(f.buckets[i][a]) > len(f.buckets[i][b]) })

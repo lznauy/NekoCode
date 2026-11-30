@@ -19,5 +19,6 @@
 | [Headless 协议剩余差距](STREAM_JSON_GAPS.md) | `nekocode-headless/2` 尚未暴露的能力与暂缓项 | 未开始 |
 | [后台资源热替换](SUPER_AGENT_ASYNC.md) | 扩展/MCP 等破坏性变更的细粒度资源租约 | 未开始 |
 | [通用运行预算](RUN_BUDGET.md) | 主 Agent/sub-agent 步数与累计 token 预算、逐轮提醒和耗尽收尾 | 未开始 |
+| [用第三方扩展组合角色](ROLE_COMPOSITION.md) | 主用与受托共用角色包、独立扩展与作用域、同会话换角色续聊、旧插件迁移及分期验收 | 进行中 |
 
 “状态”只区分“未开始 / 进行中”。已完成的条目不在本目录保留：先写进对应现状文档，再从这里删除。

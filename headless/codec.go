@@ -24,14 +24,15 @@ type transport struct {
 	ctx         context.Context
 	reads       chan readResult
 	writes      chan writeItem
-	errors      chan error
+	writeFailed chan struct{}
+	writeErr    error // published by closing writeFailed
 	mu          sync.Mutex
 	queuedBytes int
 	wg          sync.WaitGroup
 }
 
 func newTransport(ctx context.Context, in io.Reader, out io.Writer) *transport {
-	t := &transport{ctx: ctx, reads: make(chan readResult), writes: make(chan writeItem, 128), errors: make(chan error, 1)}
+	t := &transport{ctx: ctx, reads: make(chan readResult), writes: make(chan writeItem, 128), writeFailed: make(chan struct{})}
 	t.wg.Add(2)
 	go func() {
 		defer t.wg.Done()
@@ -78,9 +79,12 @@ func newTransport(ctx context.Context, in io.Reader, out io.Writer) *transport {
 				}
 				t.mu.Lock()
 				t.queuedBytes -= len(item.data)
+				if err != nil {
+					t.writeErr = err
+					close(t.writeFailed)
+				}
 				t.mu.Unlock()
 				if err != nil {
-					t.errors <- err
 					return
 				}
 			}
@@ -106,15 +110,15 @@ func (t *transport) sendEncoded(data []byte) error {
 	data = append(data, '\n')
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if t.queuedBytes+len(data) > 16<<20 {
-		return errors.New("output byte queue overflow")
-	}
 	select {
 	case <-t.ctx.Done():
 		return t.ctx.Err()
-	case err := <-t.errors:
-		return err
+	case <-t.writeFailed:
+		return t.writeErr
 	default:
+	}
+	if t.queuedBytes+len(data) > 16<<20 {
+		return errors.New("output byte queue overflow")
 	}
 	select {
 	case t.writes <- writeItem{data: data}:
@@ -129,16 +133,16 @@ func (t *transport) flush(ctx context.Context) error {
 	done := make(chan struct{})
 	select {
 	case t.writes <- writeItem{barrier: done}:
-	case err := <-t.errors:
-		return err
+	case <-t.writeFailed:
+		return t.writeErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}
 	select {
 	case <-done:
 		return nil
-	case err := <-t.errors:
-		return err
+	case <-t.writeFailed:
+		return t.writeErr
 	case <-ctx.Done():
 		return ctx.Err()
 	}

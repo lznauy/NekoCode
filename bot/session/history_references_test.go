@@ -17,7 +17,7 @@ import (
 	"nekocode/protocol"
 )
 
-func TestReferenceReadCancelsWhileAnotherWriterHoldsLock(t *testing.T) {
+func TestHistoryReadsCancelWhileAnotherWriterHoldsLock(t *testing.T) {
 	isolateSaveTestHome(t)
 	manager := New(t.TempDir())
 	unlock, err := lockSession(manager.CurrentID())
@@ -25,20 +25,26 @@ func TestReferenceReadCancelsWhileAnotherWriterHoldsLock(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer unlock()
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
-	defer cancel()
-	done := make(chan error, 1)
-	go func() {
-		_, _, err := manager.ReferenceRecord(ctx, 1, 1)
-		done <- err
-	}()
-	select {
-	case err := <-done:
-		if !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("reference read: %v", err)
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("reference read ignored cancellation while waiting for the session lock")
+	for name, read := range map[string]func(context.Context) error{
+		"reference": func(ctx context.Context) error { _, _, err := manager.ReferenceRecord(ctx, 1, 1); return err },
+		"walk": func(ctx context.Context) error {
+			return manager.WalkHistoryContext(ctx, 1, func(types.Message) error { return nil })
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
+			defer cancel()
+			done := make(chan error, 1)
+			go func() { done <- read(ctx) }()
+			select {
+			case err := <-done:
+				if !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("read: %v", err)
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("read ignored cancellation while waiting for the session lock")
+			}
+		})
 	}
 }
 

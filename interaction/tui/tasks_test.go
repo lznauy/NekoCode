@@ -606,7 +606,7 @@ func TestSavedDetailRefreshesSameAttemptOnReopen(t *testing.T) {
 	}
 }
 
-func TestLegacyDetailCanEnterFirstAttempt(t *testing.T) {
+func TestPendingDetailCanEnterFirstAttempt(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
 	d := m.tasks.detail
@@ -754,7 +754,7 @@ func TestTaskAttemptsFailureIsVisibleAndRetriesSamePage(t *testing.T) {
 	}
 }
 
-func TestSlashAttemptListHandlesLegacyAndFirstAttempt(t *testing.T) {
+func TestSlashAttemptListHandlesPendingAndFirstAttempt(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
 	d := m.tasks.detail
@@ -762,7 +762,7 @@ func TestSlashAttemptListHandlesLegacyAndFirstAttempt(t *testing.T) {
 	d.info.LatestAttempt = nil
 	d.attempts.Attempts = nil
 	m.handleTaskKey(tea.KeyPressMsg{Code: '/', Text: "/"})
-	if !strings.Contains(ansi.Strip(m.taskPanelView(80, 24)), "旧版记录，没有独立执行轮次") {
+	if !strings.Contains(ansi.Strip(m.taskPanelView(80, 24)), "尚无已保存的执行轮次") {
 		t.Fatal("legacy attempt list did not explain missing rounds")
 	}
 	d.info.LatestAttempt = &controlruntime.SubagentAttemptSummary{ID: "first", Seq: 1, Status: "completed", TranscriptStart: 1, TranscriptEnd: 4}
@@ -898,7 +898,7 @@ func TestTaskMetricsAndTokenFormatting(t *testing.T) {
 	if got := taskMetrics(info); got != "轮次 2 · 缓存 80% · 上下文 1.5K/200K · 工具 7" {
 		t.Fatalf("metrics = %q", got)
 	}
-	if got := taskMetrics(controlruntime.SubagentSummary{RunCount: 2}); got != "轮次 2 · 旧版无明细" {
+	if got := taskMetrics(controlruntime.SubagentSummary{RunCount: 2}); got != "轮次 2" {
 		t.Fatalf("legacy metrics = %q", got)
 	}
 	if formatTaskTokens(1000) != "1K" || formatTaskTokens(1500) != "1.5K" || formatTaskTokens(2000000) != "2M" {

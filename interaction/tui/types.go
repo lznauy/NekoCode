@@ -15,6 +15,7 @@ const (
 )
 
 type doneMsg struct {
+	runID              controlruntime.RunID
 	evidenceIncomplete bool
 	content            string
 	metrics            controlruntime.MetricsSnapshot

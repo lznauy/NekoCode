@@ -1,8 +1,18 @@
 package contextmgr
 
 import (
+	"nekocode/bot/contextmgr/internal/prefix"
 	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/provider/types"
+)
+
+const clearedMarker = "[Old tool result cleared]"
+
+type (
+	PrefixMiss      = prefix.Miss
+	PrefixCallStats = prefix.CallStats
+	PrefixTurnStats = prefix.TurnStats
+	PrefixBaseline  = prefix.Baseline
 )
 
 type ContextReport struct {
@@ -32,9 +42,6 @@ type ContextReport struct {
 	SubCacheHit         int
 	SubCacheMiss        int
 	PrefixTurn          PrefixTurnStats
-	// ArchiveUnavailable reports that the archive is the placeholder left when
-	// a summary could not be produced, so it must not be shown as a normal one.
-	ArchiveUnavailable bool
 	// SavedTurn carries the previous process's last turn, and is only populated
 	// while PrefixTurn is still empty (no request yet in this process).
 	SavedTurn PrefixTurnStats
@@ -69,10 +76,9 @@ func (m *Manager) Report() ContextReport {
 	}
 	r.Messages = token.EstimateModelTokens(m.state.ctx.Messages, m.state.reasoning, m.state.vision)
 	r.HasArchive = m.state.ctx.Archive != ""
-	r.ArchiveUnavailable = m.state.ctx.Archive == archiveUnavailable
 	r.Archived = m.state.trimCount
 	r.CompactCount = m.state.compactCount
-	r.CompactionThreshold = m.state.compressor.compactionThreshold(m.state.contextWindow)
+	r.CompactionThreshold = m.state.compressor.Threshold(m.state.contextWindow)
 	r.TrimCount = m.state.trimCount
 	r.Budget = m.state.contextWindow
 	r.CacheHitTokens, r.CacheMissTokens = m.state.tracker.CacheStats()
@@ -84,7 +90,7 @@ func (m *Manager) Report() ContextReport {
 	r.SubCacheMiss = sub.CacheMissTokens
 	r.PrefixTurn = m.state.prefix.TurnStats()
 	if r.PrefixTurn.Requests == 0 {
-		r.SavedTurn = cloneTurnStats(m.state.restoredTurn)
+		r.SavedTurn = m.state.restoredTurn.Clone()
 	}
 	return r
 }

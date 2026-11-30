@@ -265,6 +265,36 @@ func TestQueueRestoresUnacceptedMessageWithoutOverwritingEdit(t *testing.T) {
 	}
 }
 
+func TestDirectTextFailureOnlyRestoresUnacknowledgedInput(t *testing.T) {
+	for _, accepted := range []bool{false, true} {
+		t.Setenv("HOME", t.TempDir())
+		m, err := NewModel(&tickFakeBot{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.Input.SetValue("first draft")
+		queueKey(m, tea.KeyEnter, 0)
+		id := m.queue.awaitingRun
+		if accepted {
+			m.Update(runtimeEventMsg{event: controlruntime.Event{RunID: id, Type: controlruntime.EventInputAccepted,
+				Payload: controlruntime.MessagePayload{Content: "first draft", Source: controlruntime.SourceRef{Kind: "tui"}}}})
+		}
+		m.Update(tea.PasteMsg{Content: "next draft"})
+		m.Update(runtimeEventMsg{event: controlruntime.Event{RunID: id, Type: controlruntime.EventRunFailed,
+			Payload: controlruntime.RunResult{Error: "run failed"}}})
+		if m.Input.Value() != "next draft" {
+			t.Fatalf("next draft changed to %q", m.Input.Value())
+		}
+		if accepted {
+			if len(m.queue.items) != 0 {
+				t.Fatal("accepted draft offered for resend")
+			}
+		} else if !m.queue.managing || len(m.queue.items) != 1 || m.queue.items[0].Value() != "first draft" {
+			t.Fatal("unaccepted draft missing from paused queue")
+		}
+	}
+}
+
 func TestQueueHintTracksAvailableTabAfterLocalCommand(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	m, err := NewModel(&localFakeBot{})
@@ -275,6 +305,7 @@ func TestQueueHintTracksAvailableTabAfterLocalCommand(t *testing.T) {
 	m.transitionTo(stateProcessing)
 	m.Input.SetValue("/local")
 	queueKey(m, tea.KeyEnter, 0)
+	queueKey(m, tea.KeyEsc, 0)
 	m.Input.SetValue("queued after command")
 	visible := strings.Contains(ansi.Strip(m.View().Content), "Tab 排队")
 	queueKey(m, tea.KeyTab, 0)
@@ -447,9 +478,16 @@ func TestQueuedLocalCommandPinsOwnerAndRetainsUnsentImages(t *testing.T) {
 		m.transitionTo(stateReady)
 		r.afterCheck = "other"
 		m.dispatchQueued()
-		if r.session != "owner" || !r.allStopped {
-			t.Fatalf("stop routed to %q", r.session)
+		if m.panel == nil || r.allStopped {
+			t.Fatal("queued stop skipped confirmation")
 		}
+		m.handlePanelKey(tea.KeyPressMsg{Code: 'y', Text: "y"})
+		if r.allStopped {
+			t.Fatal("confirmed stop crossed sessions")
+		}
+		// Display the new session before composing the next, independent draft.
+		reload := m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{ID: "other", Reason: "resume", CurrentChanged: true}})
+		m.Update(reload())
 		m.transitionTo(stateProcessing)
 		m.Input.SetValue("/task-stop missing ")
 		path := addQueueTestImage(t, m)

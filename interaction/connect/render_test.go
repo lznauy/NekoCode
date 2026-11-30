@@ -14,12 +14,12 @@ func TestApprovalTextShowsCombinedSecurityDetails(t *testing.T) {
 		Args: map[string]any{
 			"command": `echo "$(date)"`,
 		},
-		Approval: &controlruntime.ApprovalContext{
+		Approval: (&controlruntime.ApprovalContext{
 			Risk:         "dynamic shell execution",
 			Structures:   []string{"command_substitution"},
 			Capabilities: []string{"net.outbound"},
 			Scope:        controlruntime.ApprovalScopeOnce,
-		},
+		}).WithDecisionOptions("shell"),
 	})
 	for _, want := range []string{"命令替换", "出站网络", "仅当前调用"} {
 		if !strings.Contains(text, want) {
@@ -35,7 +35,7 @@ func TestWorkspaceApprovalDetailsShowTargetExtent(t *testing.T) {
 	for kind, label := range map[string]string{"file": "仅此文件", "directory": "目录及其子项", "": "工作区"} {
 		text := ApprovalText(controlruntime.ApprovalView{
 			ToolName: "workspace",
-			Approval: &controlruntime.ApprovalContext{Workspace: "/outside", WorkspaceTarget: kind, WritePaths: []string{"/outside"}},
+			Approval: (&controlruntime.ApprovalContext{Workspace: "/outside", WorkspaceTarget: kind, WritePaths: []string{"/outside"}}).WithDecisionOptions("workspace"),
 		})
 		if !strings.Contains(text, label+": /outside") || !strings.Contains(text, "可写路径: /outside") {
 			t.Fatalf("workspace target %q: %s", kind, text)

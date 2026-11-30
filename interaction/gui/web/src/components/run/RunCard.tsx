@@ -3,8 +3,8 @@
 // 运行态只让 13px 状态图标旋转, 避免整块卡片参与持续重绘。
 import { memo } from 'react'
 import type { ReactNode } from 'react'
-import type { Msg } from '../../types/events'
-import { MarkdownBody } from '../MarkdownBody'
+import type { Msg, ToggleToolStep } from '../../types/events'
+import { MarkdownBody } from '../shared/MarkdownBody'
 import { ActivityRow } from './ActivityRow'
 import { ImageGrid } from './ImageGrid'
 import { TasksList } from './TasksList'
@@ -14,7 +14,7 @@ import { persistentTool } from '../../lib/toolPolicy'
 
 interface RunCardProps {
   msg: Msg
-  toggleStep: (stepId: string) => void
+  toggleStep: ToggleToolStep
 }
 
 const PHASE_LABEL: Record<NonNullable<Msg['phase']>, string> = {
@@ -28,12 +28,11 @@ const PHASE_LABEL: Record<NonNullable<Msg['phase']>, string> = {
 export const RunCard = memo(function RunCard({ msg, toggleStep }: RunCardProps) {
   const streaming = msg.streaming
   const phase = msg.phase ?? (streaming ? 'thinking' : 'ready')
-  // 流式中显示全部工具步骤；结束后只保留持久化工具，与 session view 一致。
+  // 运行结束后显示保留的工具结果和错误。
   const allSteps = msg.steps ?? []
-  const persistentSteps = allSteps.filter((s) => persistentTool(s.toolName))
-  const steps = streaming ? allSteps : persistentSteps
+  const steps = streaming ? allSteps : allSteps.filter(s => persistentTool(s.toolName) || s.isError)
   const toolCount = allSteps.length
-  const persistCount = persistentSteps.filter((s) => s.toolName !== 'task_batch').length
+  const persistCount = allSteps.filter((s) => persistentTool(s.toolName) && s.toolName !== 'task_batch').length
   const visibleToolCount = steps.length
   const hiddenToolCount = Math.max(0, toolCount - visibleToolCount)
   const activity = msg.activity
@@ -97,8 +96,8 @@ export const RunCard = memo(function RunCard({ msg, toggleStep }: RunCardProps) 
             {hiddenToolCount > 0 && <span className="ml-auto font-mono tabular-nums">已归档 {hiddenToolCount}</span>}
           </div>
           <div className="flex w-full min-w-0 flex-col gap-2 p-2">
-            {steps.map((s) => (
-              <ActivityRow key={s.id} step={s} toggleStep={toggleStep} />
+            {steps.map((s, index) => (
+              <ActivityRow key={JSON.stringify([s.subAgentId ?? '', s.id, index])} messageId={msg.id} step={s} toggleStep={toggleStep} />
             ))}
           </div>
         </section>

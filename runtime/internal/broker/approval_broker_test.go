@@ -24,6 +24,7 @@ func TestApprovalBrokerDecideUnblocksRequest(t *testing.T) {
 	result := make(chan protocol.ConfirmReply, 1)
 	go func() {
 		req := protocol.ConfirmRequest{
+			Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"),
 			ToolName: "shell",
 			Args:     map[string]any{"command": "go test ./..."},
 			Kind:     protocol.ConfirmKindPermission,
@@ -85,7 +86,7 @@ func TestApprovalBrokerRejectsRememberForOnceScope(t *testing.T) {
 	wait := broker.Register(protocol.ConfirmRequest{
 		ToolName: "shell",
 		Kind:     protocol.ConfirmKindPermission,
-		Approval: &protocol.ApprovalContext{Scope: protocol.ApprovalScopeOnce},
+		Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeOnce}).WithDecisionOptions("shell"),
 	})
 	pending := broker.Pending()
 	if len(pending) != 1 {
@@ -114,7 +115,7 @@ func TestCancelledApprovalDiscardsGrant(t *testing.T) {
 				}
 			})
 			b := NewApprovalBroker(bus, core.SourceRef{}, nil)
-			wait := b.Register(protocol.ConfirmRequest{Approval: &protocol.ApprovalContext{Scope: scope}})
+			wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: scope}).WithDecisionOptions("shell")})
 			if err := b.Decide(b.Pending()[0].ID, core.ApprovalDecision{Cancelled: true, Allowed: true, Remember: true}); err != nil {
 				t.Fatal(err)
 			}
@@ -129,7 +130,7 @@ func TestApprovalBrokerRequestAfterCloseIsRejected(t *testing.T) {
 	broker := NewApprovalBroker(nil, core.SourceRef{Kind: "test"}, nil)
 	broker.Close()
 
-	reply := broker.Request(protocol.ConfirmRequest{ToolName: "shell"})
+	reply := broker.Request(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"})
 	if reply.Allowed {
 		t.Fatal("approval request was allowed after broker close")
 	}
@@ -144,7 +145,7 @@ func TestApprovalHashesIgnoreDisplayPreview(t *testing.T) {
 	defer b.RejectAll()
 	register := func(preview, command string) core.ApprovalView {
 		t.Helper()
-		b.Register(protocol.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": command, "_preview": preview}})
+		b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", Args: map[string]any{"command": command, "_preview": preview}})
 		for _, v := range b.Pending() {
 			if v.Args["_preview"] == preview {
 				return v
@@ -168,7 +169,7 @@ func TestApprovalBrokerCancellationProvenance(t *testing.T) {
 	for _, mode := range []string{"deny", "cancel", "close"} {
 		t.Run(mode, func(t *testing.T) {
 			b := NewApprovalBroker(nil, core.SourceRef{}, nil)
-			wait := b.Register(protocol.ConfirmRequest{ToolName: "shell"})
+			wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"})
 			switch mode {
 			case "deny":
 				if err := b.Decide(b.Pending()[0].ID, core.ApprovalDecision{}); err != nil {
@@ -183,7 +184,7 @@ func TestApprovalBrokerCancellationProvenance(t *testing.T) {
 			if reply.Allowed || reply.Cancelled != (mode != "deny") {
 				t.Fatalf("%s reply=%+v", mode, reply)
 			}
-			if mode == "close" && !b.Request(protocol.ConfirmRequest{}).Cancelled {
+			if mode == "close" && !b.Request(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell")}).Cancelled {
 				t.Fatal("closed broker fabricated a decision")
 			}
 		})
@@ -194,7 +195,7 @@ func TestApprovalBrokerDecisionAfterToolCancellation(t *testing.T) {
 	bus := eventbus.NewEventBus()
 	b := NewApprovalBroker(bus, core.SourceRef{}, nil)
 	done := make(chan struct{})
-	wait := b.Register(protocol.ConfirmRequest{Done: done})
+	wait := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell"), Done: done})
 	id := b.Pending()[0].ID
 	close(done)
 	if err := b.Decide(id, core.ApprovalDecision{Allowed: true, Remember: true}); err == nil {
@@ -206,5 +207,20 @@ func TestApprovalBrokerDecisionAfterToolCancellation(t *testing.T) {
 	events := bus.History(core.EventFilter{Types: []core.EventType{core.EventApprovalResolved}})
 	if len(events) != 1 || events[0].Payload.(core.ApprovalView).Status != core.ApprovalExpired {
 		t.Fatalf("expected one expired approval, got %+v", events)
+	}
+}
+
+func TestApprovalWithoutOptionsCanOnlyBeRejected(t *testing.T) {
+	b := NewApprovalBroker(nil, core.SourceRef{}, nil)
+	wait := b.Register(protocol.ConfirmRequest{ToolName: "shell"})
+	id := b.Pending()[0].ID
+	if err := b.Decide(id, core.ApprovalDecision{Allowed: true}); err == nil {
+		t.Fatal("accepted an unadvertised decision")
+	}
+	if err := b.Decide(id, core.ApprovalDecision{}); err != nil {
+		t.Fatal(err)
+	}
+	if wait().Allowed {
+		t.Fatal("request was granted")
 	}
 }

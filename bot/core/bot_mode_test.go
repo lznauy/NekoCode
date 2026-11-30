@@ -62,9 +62,11 @@ func TestInteractionModeOneShotAndBusyBoundary(t *testing.T) {
 	if err != nil || snapshot.ID != mode.Plan || b.InteractionMode() != mode.Standard {
 		t.Fatalf("one-shot changed selection: %+v %v", snapshot, err)
 	}
-	b.operationMu.Lock()
+	if err := b.operations.acquire(t.Context(), foregroundOperation); err != nil {
+		t.Fatal(err)
+	}
 	err = b.SetInteractionMode(mode.Plan)
-	b.operationMu.Unlock()
+	b.operations.release()
 	if err == nil || b.InteractionMode() != mode.Standard {
 		t.Fatal("mode switch raced a running operation")
 	}

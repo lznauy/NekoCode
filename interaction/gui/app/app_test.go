@@ -3,12 +3,17 @@ package app
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 )
 
@@ -150,14 +155,42 @@ func TestSendMessageReturnsStartErrorAndKeepsPendingDraft(t *testing.T) {
 		rt:            rt,
 		pendingImages: map[string]struct{}{`/tmp/draft.png`: {}},
 	}
-	err := app.startMessage("inspect [Image #1]", []controlruntime.ImageAttachment{{
+	err := app.SendMessageIfCurrent("inspect [Image #1]", []controlruntime.ImageAttachment{{
 		Label: "[Image #1]", Path: `/tmp/draft.png`,
-	}})
+	}}, rt.CurrentSessionID(), "draft")
 	if err == nil || !strings.Contains(err.Error(), "image attachments require") {
 		t.Fatalf("SendMessage error = %v", err)
 	}
 	if _, ok := app.pendingImages[`/tmp/draft.png`]; !ok {
 		t.Fatal("failed run start committed the pending image draft")
+	}
+}
+
+func TestMenuSubmissionRequiresDisplayedSession(t *testing.T) {
+	runner := &imageSessionRunner{cwd: t.TempDir()}
+	rt := controlruntime.New(runner, controlruntime.ServiceGroups{
+		Sessions: controlruntime.SessionsServices{
+			CurrentSessionID: runner.CurrentSessionID,
+			ListSessions:     runner.ListSessions,
+			SessionMessages:  runner.SessionMessages,
+		},
+	})
+	defer rt.Close()
+	app := &App{ctx: t.Context(), rt: rt}
+	for _, displayed := range []string{"previous", ""} {
+		if menu := app.CommandMenuIfCurrent("/", displayed); menu != nil {
+			t.Fatalf("displayed session %q received current choices", displayed)
+		}
+		err := app.SendMessageIfCurrent("/a2a disable writer", nil, displayed, "draft")
+		if err == nil || rt.Status().RunStatus != controlruntime.RunIdle {
+			t.Fatalf("command from %q: %v, runtime status %s", displayed, err, rt.Status().RunStatus)
+		}
+	}
+	if menu := app.CommandMenuIfCurrent("/", runner.CurrentSessionID()); menu == nil {
+		t.Fatal("current session menu unavailable")
+	}
+	if err := app.SendMessageIfCurrent("/a2a check writer", nil, runner.CurrentSessionID(), "draft"); err != nil {
+		t.Fatalf("current session command: %v", err)
 	}
 }
 
@@ -191,7 +224,7 @@ func (r *imageSessionRunner) ListSessions() []controlruntime.SessionMeta {
 
 func (*imageSessionRunner) SessionMessages() []controlruntime.DisplayMessage { return nil }
 
-func TestReadImageBase64RejectsSymlinkOutsideSession(t *testing.T) {
+func TestReadImageBase64RejectsOutsideOrOversizedFiles(t *testing.T) {
 	cwd := t.TempDir()
 	outside := filepath.Join(t.TempDir(), "secret.png")
 	if err := os.WriteFile(outside, []byte("not really an image"), 0o600); err != nil {
@@ -213,6 +246,16 @@ func TestReadImageBase64RejectsSymlinkOutsideSession(t *testing.T) {
 	app := &App{ctx: context.Background(), rt: rt}
 	if _, err := app.ReadImageBase64(link); err == nil || !strings.Contains(err.Error(), "outside allowed") {
 		t.Fatalf("ReadImageBase64 error = %v, want path rejection", err)
+	}
+	large := filepath.Join(cwd, "large.png")
+	if err := os.WriteFile(large, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(large, (20<<20)+1); err != nil {
+		t.Fatal(err)
+	}
+	if uri, err := app.ReadImageBase64(large); err == nil || uri != "" {
+		t.Fatal("oversized image was returned as a truncated data URI")
 	}
 }
 
@@ -279,11 +322,8 @@ type approvalBot struct {
 }
 
 func (b *approvalBot) Run(_ context.Context, _ string, host controlruntime.RunHost) (string, error) {
-	req := controlruntime.ConfirmRequest{
-		ToolName: "shell",
-		Args:     map[string]any{"command": "go get example.com/pkg"},
-		Kind:     controlruntime.ConfirmKindPermission,
-	}
+	req := protocol.NewApprovalRequest("shell", map[string]any{"command": "go get example.com/pkg"},
+		protocol.ConfirmKindPermission, &protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject})
 	reply := host.Confirm(req)
 	b.replies <- reply
 	return "", nil
@@ -357,6 +397,85 @@ func TestWorkspaceApprovalIncludesRequestedAccess(t *testing.T) {
 	}
 }
 
+func TestInitialSessionSelectionYieldsToNewerSelection(t *testing.T) {
+	for _, concurrent := range []bool{false, true} {
+		current := ""
+		runner := &imageSessionRunner{}
+		rt := controlruntime.New(runner, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+			CurrentSessionID: func() string { return current }, SessionMessages: runner.SessionMessages,
+			ListSessions: runner.ListSessions, ResumeSession: func(id string) error { current = id; return nil },
+		}})
+		t.Cleanup(func() { rt.Close() })
+		app := &App{ctx: t.Context(), rt: rt}
+		snapshot, err := app.CurrentSessionHistory()
+		if err != nil || snapshot["id"] != "" {
+			t.Fatalf("initial history %v, %v", snapshot, err)
+		}
+		want := "archive"
+		if concurrent {
+			want = "live"
+			if err := rt.ResumeSession(want); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := app.SelectSession("archive", true); err != nil || current != want {
+			t.Fatalf("startup selected %q, want %q, err %v", current, want, err)
+		}
+		if _, err := app.SelectSession("archive", false); err != nil || current != "archive" {
+			t.Fatalf("manual selection %q, %v", current, err)
+		}
+	}
+}
+
+type submissionFailureRunner struct {
+	imageSessionRunner
+	reject bool
+}
+
+func (r *submissionFailureRunner) BeginSubmission(ctx context.Context, _ string) (context.Context, func(), error) {
+	if r.reject {
+		return ctx, nil, errors.New("admission failed")
+	}
+	return ctx, func() {}, nil
+}
+
+func (*submissionFailureRunner) Run(context.Context, string, controlruntime.RunHost) (string, error) {
+	return "", errors.New("model failed")
+}
+
+func TestRunFailureIdentifiesOnlyUnacceptedDraft(t *testing.T) {
+	for _, reject := range []bool{true, false} {
+		r := &submissionFailureRunner{reject: reject}
+		rt := controlruntime.New(r, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+			CurrentSessionID: r.CurrentSessionID, ListSessions: r.ListSessions, SessionMessages: r.SessionMessages,
+		}})
+		t.Cleanup(func() { rt.Close() })
+		a := &App{ctx: t.Context(), rt: rt}
+		if err := a.SendMessageIfCurrent("test draft", nil, r.CurrentSessionID(), "draft-id"); err != nil {
+			t.Fatal(err)
+		}
+		run, ok := rt.CurrentRun()
+		if !ok {
+			t.Fatal("missing submitted run")
+		}
+		if err := rt.WaitRun(t.Context(), run.ID); err != nil {
+			t.Fatal(err)
+		}
+		run, ok = rt.LookupRun(run.ID)
+		if !ok || run.Status != controlruntime.RunFailed || run.InputAccepted == reject {
+			t.Fatalf("run state %+v", run)
+		}
+		done := a.guiRunResult(run.ID, controlruntime.RunResult{Error: run.Error})
+		want := ""
+		if reject {
+			want = "draft-id"
+		}
+		if done.RejectedSubmission != want {
+			t.Fatalf("rejected submission %q, want %q", done.RejectedSubmission, want)
+		}
+	}
+}
+
 func TestSelectSessionHydrationAndEventOwnedHistory(t *testing.T) {
 	current := "first"
 	reads, resumes := 0, 0
@@ -372,11 +491,11 @@ func TestSelectSessionHydrationAndEventOwnedHistory(t *testing.T) {
 	}})
 	defer rt.Close()
 	a := &App{ctx: t.Context(), rt: rt}
-	history, err := a.SelectSession("first")
+	history, err := a.SelectSession("first", false)
 	if err != nil || len(history) != 1 || resumes != 0 || reads != 1 {
 		t.Fatalf("hydrate: %v %v reads=%d resumes=%d", history, err, reads, resumes)
 	}
-	history, err = a.SelectSession("second")
+	history, err = a.SelectSession("second", false)
 	if err != nil || history != nil || current != "second" || resumes != 1 || reads != 1 {
 		t.Fatalf("switch: %v %v reads=%d resumes=%d", history, err, reads, resumes)
 	}
@@ -386,8 +505,184 @@ func TestSelectSessionHydrationAndEventOwnedHistory(t *testing.T) {
 	if snapshot, current := a.sessionChangeMessages("second"); !current || len(snapshot) != 1 || reads != 2 {
 		t.Fatalf("committed event: %v current=%v reads=%d", snapshot, current, reads)
 	}
-	history, err = a.LoadSession("second")
+	history, err = a.SelectSession("second", false)
 	if err != nil || len(history) != 1 || reads != 3 {
 		t.Fatalf("snapshot RPC: %v %v reads=%d", history, err, reads)
+	}
+}
+
+func TestSelectSessionReturnsEmptyCurrentHistoryAndRejectsAChangedSnapshot(t *testing.T) {
+	current := "first"
+	switchDuringRead := false
+	runner := &imageSessionRunner{}
+	rt := controlruntime.New(runner, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+		ListSessions:     runner.ListSessions,
+		ResumeSession:    func(id string) error { current = id; return nil },
+		CurrentSessionID: func() string { return current },
+		SessionMessages: func() []controlruntime.DisplayMessage {
+			if switchDuringRead {
+				current = "second"
+				return []controlruntime.DisplayMessage{{Content: current}}
+			}
+			return nil
+		},
+	}})
+	defer rt.Close()
+	a := &App{ctx: t.Context(), rt: rt}
+	history, err := a.SelectSession("first", false)
+	if err != nil || history == nil || len(history) != 0 {
+		t.Fatalf("empty current history must resolve immediately: %#v, %v", history, err)
+	}
+	switchDuringRead = true
+	if history, err = a.SelectSession("first", false); err == nil || history != nil {
+		t.Fatalf("another session's history was returned as first: %#v, %v", history, err)
+	}
+}
+
+func TestCurrentSessionHistoryUsesTheCommittedSelectionCursor(t *testing.T) {
+	current := "first"
+	runner := &imageSessionRunner{}
+	switchDuringRead := false
+	resumes := 0
+	rt := controlruntime.New(runner, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+		ListSessions:     runner.ListSessions,
+		CurrentSessionID: func() string { return current },
+		ResumeSession:    func(id string) error { current = id; resumes++; return nil },
+		SessionMessages: func() []controlruntime.DisplayMessage {
+			if switchDuringRead {
+				current = "third"
+			}
+			return []controlruntime.DisplayMessage{{Content: current}}
+		},
+	}})
+	defer rt.Close()
+	a := &App{ctx: t.Context(), rt: rt}
+	if _, err := a.SelectSession("second", false); err != nil {
+		t.Fatal(err)
+	}
+	changes := rt.EventHistory(controlruntime.EventFilter{Types: []controlruntime.EventType{controlruntime.EventSessionChanged}})
+	recovered, err := a.CurrentSessionHistory()
+	if err != nil || len(changes) != 1 || recovered["id"] != current || recovered["sequence"] != changes[0].Sequence ||
+		recovered["messages"].([]controlruntime.DisplayMessage)[0].Content != "second" || resumes != 1 {
+		t.Fatalf("snapshot=%v changes=%v resumes=%d err=%v", recovered, changes, resumes, err)
+	}
+	switchDuringRead = true
+	if mixed, err := a.CurrentSessionHistory(); err == nil || mixed != nil {
+		t.Fatalf("accepted history replaced during read: %v %v", mixed, err)
+	}
+}
+
+func TestGUIToolEventsPreserveCallerAndCallID(t *testing.T) {
+	for event, name := range map[controlruntime.EventType]string{
+		controlruntime.EventToolStarted:   "agent:tool_start",
+		controlruntime.EventToolBlocked:   "agent:tool_start",
+		controlruntime.EventToolPreview:   "agent:tool_preview",
+		controlruntime.EventToolCompleted: "agent:tool_done",
+	} {
+		for _, owner := range []string{"", "left", "right"} {
+			got, payload := guiToolEvent(event, controlruntime.ToolPayload{SubAgentID: owner, CallID: "repeat", ToolName: "edit"})
+			if got != name || payload["id"] != "repeat" || payload["subAgentId"] != owner {
+				t.Errorf("event %s for %q: got %s %+v", event, owner, got, payload)
+			}
+		}
+		if got, _ := guiToolEvent(event, controlruntime.ToolPayload{SubAgentID: "worker"}); got != "" {
+			t.Errorf("unexpected event %s without a call ID", got)
+		}
+	}
+}
+
+func TestApprovalPreservesGenericArgumentsAndFullCommand(t *testing.T) {
+	command := "echo " + strings.Repeat("alpha ", 60)
+	req := controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{
+		"command": command, "timeout": 45, "workdir": "/example", "_preview": "preview", "_sub_callback": func() {},
+	}}
+	if got, want := compactConfirmArgs(req), map[string]any{"command": command, "timeout": "45", "workdir": "/example"}; !reflect.DeepEqual(got, want) {
+		t.Fatalf("displayed arguments differ from the actual call: %#v", got)
+	}
+}
+
+func TestFileApprovalPreviewTruncatesOnCharacterBoundary(t *testing.T) {
+	value := strings.Repeat("文", 100)
+	for name, field := range map[string]string{"edit": "newString", "write": "content"} {
+		got := compactConfirmArgs(controlruntime.ConfirmRequest{ToolName: name, Args: map[string]any{field: value}})[field].(string)
+		if !utf8.ValidString(got) || !strings.HasSuffix(got, "...") || !strings.HasPrefix(value, strings.TrimSuffix(got, "...")) {
+			t.Fatalf("%s has broken text: %q", name, got)
+		}
+	}
+}
+
+// Model the Wails JSON round trip through a JavaScript number before rendering.
+func TestApprovalDisplaysExactNumericIdentifiers(t *testing.T) {
+	req := controlruntime.ConfirmRequest{ToolName: "lookup", Args: map[string]any{
+		"filter": map[string]any{"id": json.Number("9007199254740993")},
+	}}
+	wire, err := json.Marshal(compactConfirmArgs(req))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var browser map[string]any
+	if err := json.Unmarshal(wire, &browser); err != nil {
+		t.Fatal(err)
+	}
+	display, err := json.Marshal(browser["filter"])
+	if err != nil || !strings.Contains(string(display), "9007199254740993") {
+		t.Fatalf("identifier changed in browser: %s (%v)", display, err)
+	}
+}
+
+func TestUnrelatedRuntimeEventsDoNotInvalidateCurrentSessionHistory(t *testing.T) {
+	var rt *controlruntime.Runtime
+	runner := &imageSessionRunner{}
+	rt = controlruntime.New(runner, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+		CurrentSessionID: runner.CurrentSessionID, ListSessions: runner.ListSessions,
+		SessionMessages: func() []controlruntime.DisplayMessage {
+			rt.Notify("background notification")
+			return []controlruntime.DisplayMessage{{Content: "saved answer"}}
+		},
+	}})
+	defer rt.Close()
+	a := &App{ctx: t.Context(), rt: rt}
+	got, err := a.CurrentSessionHistory()
+	if err != nil || got["messages"].([]controlruntime.DisplayMessage)[0].Content != "saved answer" {
+		t.Fatalf("ordinary background event invalidated history: %+v, %v", got, err)
+	}
+}
+
+func TestRepeatedSessionIDCannotReturnIntermediateHistory(t *testing.T) {
+	for _, surface := range []string{"select", "event", "snapshot"} {
+		t.Run(surface, func(t *testing.T) {
+			current := "original"
+			var rt *controlruntime.Runtime
+			rt = controlruntime.New(&imageSessionRunner{}, controlruntime.ServiceGroups{Sessions: controlruntime.SessionsServices{
+				CurrentSessionID: func() string { return current }, ListSessions: func() []controlruntime.SessionMeta { return nil },
+				ResumeSession: func(id string) error { current = id; return nil },
+				SessionMessages: func() []controlruntime.DisplayMessage {
+					if err := rt.ResumeSession("intermediate"); err != nil {
+						t.Fatal(err)
+					}
+					messages := []controlruntime.DisplayMessage{{Content: current}}
+					if err := rt.ResumeSession("original"); err != nil {
+						t.Fatal(err)
+					}
+					return messages
+				},
+			}})
+			defer rt.Close()
+			a := &App{ctx: t.Context(), rt: rt}
+			switch surface {
+			case "select":
+				if got, err := a.SelectSession(current, false); err == nil || got != nil {
+					t.Fatalf("mixed selection history: %+v, %v", got, err)
+				}
+			case "event":
+				if got, valid := a.sessionChangeMessages(current); valid || got != nil {
+					t.Fatalf("mixed event history: %+v", got)
+				}
+			case "snapshot":
+				if got, err := a.CurrentSessionHistory(); err == nil || got != nil {
+					t.Fatalf("mixed history snapshot: %+v, %v", got, err)
+				}
+			}
+		})
 	}
 }

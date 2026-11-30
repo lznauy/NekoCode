@@ -164,7 +164,7 @@ func TestArtifactCheckpointCanAvoidSummaryModelCall(t *testing.T) {
 	}
 	m.ConfigureModel(ModelContext{Window: 60000, AutoCompactPercent: 80})
 	summaries := 0
-	m.state.compressor.summarizer = func([]types.Message, string) (string, error) {
+	m.state.compressor.Summarizer = func([]types.Message, string) (string, error) {
 		summaries++
 		return "", fmt.Errorf("unexpected summary inference")
 	}

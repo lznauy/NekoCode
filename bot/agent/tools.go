@@ -181,7 +181,7 @@ func (r *toolRunner) filterToolCalls(calls []core.ToolCallItem) filteredCalls {
 		BlockStages: make(map[int]string),
 	}
 	for i, c := range calls {
-		if err := r.agent.deps.toolExecutor.CheckToolPolicy(c.Name); err != nil {
+		if err := r.agent.deps.toolExecutor.CheckCallPolicy(c); err != nil {
 			out.Blocked[i] = err.Error()
 			out.BlockStages[i] = "mode"
 			if _, lookupErr := r.agent.deps.toolRegistry.Lookup(c.Name); lookupErr != nil {
@@ -375,9 +375,6 @@ func (r *toolRunner) prepareSubagentCallbacks(allowed []core.ToolCallItem, allow
 			continue
 		}
 		subProfile, _ := c.Args["profile"].(string)
-		if subProfile == "" {
-			subProfile = "coder"
-		}
 		subID := uuid.New().String()
 		resumeID, _ := c.Args["resume_id"].(string)
 		if resumeID != "" {
@@ -394,11 +391,11 @@ func (r *toolRunner) prepareSubagentCallbacks(allowed []core.ToolCallItem, allow
 		var cid atomic.Int64
 		cid.Store(-1)
 		fallback := protocol.StepEvent{
-			Action:       protocol.StepActionSubAgentStart,
-			SubAgentType: subProfile, SubAgentProfile: subProfile,
-			SubAgentSkills: stringSliceValue(c.Args["skills"]),
-			SubAgentPrompt: stringArgValue(c.Args["prompt"]),
-			SubAgentStatus: "running",
+			Action:          protocol.StepActionSubAgentStart,
+			SubAgentProfile: subProfile,
+			SubAgentSkills:  stringSliceValue(c.Args["skills"]),
+			SubAgentPrompt:  stringArgValue(c.Args["prompt"]),
+			SubAgentStatus:  "running",
 		}
 		if callback != nil {
 			queued := fallback

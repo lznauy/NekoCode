@@ -8,6 +8,7 @@ export function NewSessionButton({ onClick, collapsed }: NewSessionButtonProps) 
     <button
       type="button"
       onClick={onClick}
+      aria-label={collapsed ? '新建会话' : undefined}
       data-tooltip="新建会话"
       className="tooltip-anchor flex items-center justify-center gap-1.5 pill-radius bg-primary/10 px-2.5 py-1.5 text-[12px] font-medium text-primary transition-all hover:bg-primary hover:text-black"
     >

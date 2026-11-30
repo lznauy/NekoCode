@@ -2,12 +2,12 @@
 // for all tools — inspired by Claude Code's `allow`/`ask`/`deny` model.
 //
 // Rules follow the shape  Tool(specifier)  where the specifier is matched by
-// a tool-specific SpecifierMatcher (bash parses command globs, edit matches
+// a tool-specific SpecifierMatcher (shell parses command globs, edit matches
 // gitignore path patterns, web_fetch matches domains, ...). The engine itself
 // is tool-agnostic: it only knows Effect (deny/ask/allow) and the evaluation
 // order deny → ask → allow, first match wins.
 //
-// Sandbox (OS isolation) is a separate, bash-only layer; this permission
+// Sandbox (OS isolation) is a separate, shell-only layer; this permission
 // layer is the universal "can the tool run at all / should we prompt" gate
 // that applies to every tool call before execution.
 
@@ -16,6 +16,8 @@ package permission
 import (
 	"context"
 	"fmt"
+	"maps"
+	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/netpolicy"
 	"strings"
 	"time"
@@ -66,20 +68,21 @@ func (r Rule) Persistent() bool {
 // Rule is a single permission rule: "tool(specifier)" with an effect.
 // An empty specifier matches every call of the tool (bare "Tool" form).
 type Rule struct {
-	Tool      string       `json:"tool"`
-	Specifier string       `json:"specifier,omitempty"` // raw specifier text (e.g. "npm run *", "/src/**", "domain:github.com")
-	Literal   string       `json:"literal,omitempty"`   // exact call text; never persisted (session-scoped only)
-	Effect    Effect       `json:"effect"`
-	Source    string       `json:"source,omitempty"`    // "builtin" | "user" | "project" | "remembered" | "session"
-	Lifetime  RuleLifetime `json:"lifetime,omitempty"`  // empty → persistent
-	Workspace string       `json:"workspace,omitempty"` // project root scope; empty → global (legacy)
-	CreatedAt time.Time    `json:"createdAt,omitempty"` // set when persisted
+	MCPBinding string       `json:"mcp_binding,omitempty"` // host fingerprint for remembered method approvals
+	Tool       string       `json:"tool"`
+	Specifier  string       `json:"specifier,omitempty"` // raw specifier text (e.g. "npm run *", "/src/**", "domain:github.com")
+	Literal    string       `json:"literal,omitempty"`   // exact call text; never persisted (session-scoped only)
+	Effect     Effect       `json:"effect"`
+	Source     string       `json:"source,omitempty"`    // "builtin" | "user" | "project" | "remembered" | "session"
+	Lifetime   RuleLifetime `json:"lifetime,omitempty"`  // empty → persistent
+	Workspace  string       `json:"workspace,omitempty"` // required project root for remembered rules
+	CreatedAt  time.Time    `json:"createdAt,omitempty"` // set when persisted
 }
 
 // SpecifierMatcher decodes a rule's specifier and decides whether a concrete
 // tool call matches it. Each tool registers one matcher; the engine looks it
 // up by tool name. The call descriptor is tool-specific (command string for
-// bash, path for edit, domain for web_fetch, ...).
+// shell, path for edit, domain for web_fetch, ...).
 type SpecifierMatcher interface {
 	// Match reports whether the call (described by callInfo) matches the rule
 	// specifier. callInfo keys are tool-defined (e.g. {"command":"rm -rf /"}).
@@ -236,7 +239,7 @@ type Decision struct {
 // DenyRule checks hard rules without running the judge or assessing approval.
 // Read-only previews use this same deny boundary as execution.
 func (e *Engine) DenyRule(toolName string, callInfo map[string]any) (Rule, bool) {
-	if strings.EqualFold(toolName, "shell") || strings.EqualFold(toolName, "bash") {
+	if strings.EqualFold(toolName, "shell") {
 		command, _ := callInfo["command"].(string)
 		for _, structure := range ClassifyShellStructure(command).Structures {
 			if structure == ShellUnsupportedIndirect {
@@ -250,13 +253,6 @@ func (e *Engine) DenyRule(toolName string, callInfo map[string]any) (Rule, bool)
 		}
 	}
 	return Rule{}, false
-}
-
-// Evaluate decides what to do with a tool call without cancellation support.
-// It is retained for API compatibility; runtime callers should use
-// EvaluateContext so remote judges inherit the tool call's context.
-func (e *Engine) Evaluate(toolName string, callInfo map[string]any, defaultEffect Effect) Decision {
-	return e.EvaluateContext(context.Background(), toolName, callInfo, defaultEffect)
 }
 
 // EvaluateContext decides what to do with a tool call. Precedence (highest first):
@@ -273,8 +269,7 @@ func (e *Engine) Evaluate(toolName string, callInfo map[string]any, defaultEffec
 //  6. builtin allow
 //  7. defaultEffect (no rule matched)
 //
-// Tool names are compared case-insensitively so users can write "Bash(...)"
-// (claude-code style) while the engine keys on the lowercase canonical name.
+// Builtin tool names are compared case-insensitively.
 func (e *Engine) EvaluateContext(ctx context.Context, toolName string, callInfo map[string]any, defaultEffect Effect) (decision Decision) {
 	judgeReason := ""
 	defer func() {
@@ -362,7 +357,7 @@ func (e *Engine) applyAssessment(toolName string, callInfo map[string]any, decis
 	}
 	var assessment CallAssessment
 	switch assessor.(type) {
-	case BashMatcher, *BashMatcher:
+	case ShellMatcher, *ShellMatcher:
 		assessment = e.assessShellWithRules(toolName, callInfo)
 	default:
 		assessment = assessor.Assess(callInfo)
@@ -390,7 +385,7 @@ func (e *Engine) applyAssessment(toolName string, callInfo map[string]any, decis
 // units as structure assessment. Other tools use ordinary per-rule matching.
 func (e *Engine) evaluateAllowCoverage(toolName string, callInfo map[string]any, builtinOnly bool) (Decision, bool) {
 	switch e.matcherFor(toolName).(type) {
-	case BashMatcher, *BashMatcher:
+	case ShellMatcher, *ShellMatcher:
 		return e.evaluateShellAllowCoverage(toolName, callInfo, builtinOnly)
 	default:
 		return Decision{}, false
@@ -404,9 +399,38 @@ func (r Rule) isBuiltin() bool { return r.Source == "builtin" }
 // must match (case-insensitive, or "*" wildcard), and if the rule has a
 // specifier, the tool's matcher must accept it. Matchers implementing
 // EffectAwareMatcher get the rule's effect so they can pick effect-dependent
-// semantics themselves (e.g. bash all- vs any-subcommand).
+// semantics themselves (e.g. shell all- vs any-subcommand).
 func (e *Engine) ruleApplies(r Rule, toolName string, callInfo map[string]any) bool {
-	if !toolNameMatches(r.Tool, toolName) {
+	if r.Source == "remembered" && strings.HasPrefix(r.Tool, "mcp__") {
+		// Old name-only records remain readable but no longer grant authority.
+		binding, _ := callInfo["mcp_binding"].(string)
+		if binding == "" || binding != r.MCPBinding || r.Tool != toolName {
+			return false
+		}
+	}
+	if e.ruleMatchesTarget(r, toolName, callInfo) {
+		return true
+	}
+	// Existing restrictions on a server still apply to its qualified role
+	// binding. Allows and remembered approvals stay with the exact source.
+	if r.Effect != EffectAsk && r.Effect != EffectDeny || !strings.HasPrefix(toolName, "mcp__") {
+		return false
+	}
+	for _, alias := range core.MCPRestrictionAliases(toolName) {
+		info := maps.Clone(callInfo)
+		if info == nil {
+			info = map[string]any{}
+		}
+		info["tool"] = alias
+		if e.ruleMatchesTarget(r, alias, info) {
+			return true
+		}
+	}
+	return false
+}
+
+func (e *Engine) ruleMatchesTarget(r Rule, toolName string, callInfo map[string]any) bool {
+	if !ruleToolMatches(r, toolName) {
 		return false
 	}
 	if r.Literal != "" {
@@ -461,51 +485,75 @@ func (e *Engine) matcherFor(toolName string) SpecifierMatcher {
 }
 
 func toolNameMatches(ruleTool, callTool string) bool {
-	if ruleTool == "*" {
-		return true
+	return namePatternMatches(strings.ToLower(ruleTool), strings.ToLower(callTool))
+}
+
+func ruleToolMatches(r Rule, name string) bool {
+	const prefix = "mcp__"
+	if r.Effect == EffectAllow && strings.HasPrefix(name, prefix) && len(r.Tool) >= len(prefix) && strings.EqualFold(r.Tool[:len(prefix)], prefix) {
+		// Servers publish case-sensitive identifiers. A restriction may keep
+		// its historical broader coverage, but approval names one spelling.
+		return namePatternMatches(r.Tool[len(prefix):], name[len(prefix):])
 	}
-	rule := strings.ToLower(ruleTool)
-	call := strings.ToLower(callTool)
-	if rule == call {
-		return true
-	}
-	if strings.HasSuffix(rule, "*") {
-		return strings.HasPrefix(call, strings.TrimSuffix(rule, "*"))
-	}
-	return false
+	return toolNameMatches(r.Tool, name)
+}
+
+func namePatternMatches(pattern, name string) bool {
+	return pattern == name || (strings.HasSuffix(pattern, "*") && strings.HasPrefix(name, strings.TrimSuffix(pattern, "*")))
 }
 
 // ParseRule parses a "Tool(specifier)" string into a Rule with the given
 // effect. "Tool" (no parens) parses to an empty specifier (match-all).
 // Examples:
 //
-//	"Bash(npm run *)"   → {Tool:"bash", Specifier:"npm run *"}
-//	"Read(./.env)"      → {Tool:"read", Specifier:"./.env"}
-//	"Bash"              → {Tool:"bash", Specifier:""}  (match-all)
+//	"shell(npm run *)"   → {Tool:"shell", Specifier:"npm run *"}
+//	"read(./.env)"      → {Tool:"read", Specifier:"./.env"}
+//	"shell"             → {Tool:"shell", Specifier:""}  (match-all)
 //	"mcp__github__*"    → {Tool:"mcp__github__*"}      (bare, match-all)
 func ParseRule(s string, effect Effect, source string) (Rule, error) {
 	s = strings.TrimSpace(s)
 	if s == "" {
 		return Rule{}, fmt.Errorf("empty rule")
 	}
-	// Bare tool name (no parentheses) — match-all for that tool.
-	// Reject anything that contains a stray ')' to keep the grammar tight.
-	if !strings.Contains(s, "(") {
-		if strings.ContainsAny(s, ")") || strings.ContainsAny(s, " \t") {
-			return Rule{}, fmt.Errorf("malformed rule %q: unexpected character", s)
+	// The configured MCP server key can include spaces and parentheses.
+	// A rule's optional specifier starts after the server/method separator.
+	nameStart := 0
+	if len(s) > len("mcp__") && strings.EqualFold(s[:len("mcp__")], "mcp__") {
+		if server, _, ok := strings.Cut(s[len("mcp__"):], "__"); ok && server != "" {
+			prefix, _, bracket := strings.Cut(server, "(")
+			// A wildcard target can have a scoped rule without naming a
+			// server, e.g. mcp__*(mcp__Docs__lookup).
+			if !(bracket && strings.HasSuffix(prefix, "*") && strings.HasSuffix(s, ")")) {
+				nameStart = len("mcp__") + len(server) + len("__")
+			}
 		}
-		return Rule{Tool: s, Effect: effect, Source: source}, nil
 	}
-	open := strings.IndexByte(s, '(')
-	close := strings.LastIndexByte(s, ')')
-	if open <= 0 || close != len(s)-1 {
-		return Rule{}, fmt.Errorf("malformed rule %q: expected Tool(specifier)", s)
+	tool, spec := s, ""
+	if offset := strings.IndexByte(s[nameStart:], '('); offset >= 0 {
+		open := nameStart + offset
+		if open == 0 || !strings.HasSuffix(s, ")") {
+			return Rule{}, fmt.Errorf("malformed rule %q: expected Tool(specifier)", s)
+		}
+		tool, spec = s[:open], strings.TrimSpace(s[open+1:len(s)-1])
 	}
-	tool := s[:open]
-	spec := s[open+1 : close]
-	if tool == "" {
-		return Rule{}, fmt.Errorf("malformed rule %q: empty tool name", s)
+	if strings.Contains(tool[nameStart:], ")") || (nameStart == 0 && strings.ContainsAny(tool, " \t")) {
+		return Rule{}, fmt.Errorf("malformed rule %q: unexpected character", s)
 	}
-	spec = strings.TrimSpace(spec)
+	if err := validateRuleTool(tool); err != nil {
+		return Rule{}, err
+	}
+	if strings.EqualFold(tool, "shell") && strings.HasSuffix(spec, ":*") {
+		return Rule{}, fmt.Errorf("unsupported shell pattern %q; use %q", spec, strings.TrimSuffix(spec, ":*")+" *")
+	}
 	return Rule{Tool: tool, Specifier: spec, Effect: effect, Source: source}, nil
+}
+
+func validateRuleTool(tool string) error {
+	switch strings.ToLower(tool) {
+	case "bash":
+		return fmt.Errorf("unsupported tool name %q; use shell", tool)
+	case "webfetch":
+		return fmt.Errorf("unsupported tool name %q; use web_fetch", tool)
+	}
+	return nil
 }

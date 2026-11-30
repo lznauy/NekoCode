@@ -4,7 +4,7 @@
 
 本文档讲述 ACP v1 的协议标准、拓展性设计，以及 NekoCode 的实现现状。
 包内部的实现细节（文件职责、边界行为、错误码全集）见 [`acp/README.md`](../../acp/README.md)，
-端到端测试工具见 [`util/acp-probe`](../../util/acp-probe/main.go)。
+端到端测试工具见 [`scripts/acp-probe`](../../scripts/acp-probe/main.go)。
 
 ## 什么是 ACP
 
@@ -154,7 +154,7 @@ NekoCode 以 `nekocode-tui --acp` 启动即为 ACP v1 Agent（`acp.RunStdio`）�
   不写入全局配置；连接关闭后恢复启动时配置
 - **客户端 MCP 安全边界**：默认禁用；`--allow-client-mcp` 显式开启后，每次最多
   16 个 server、配置总计最多 64 KiB，替换失败保留当前集合
-- **测试**：`acp` 包单元测试（假后端）+ `util/acp-probe` 端到端一致性回归
+- **测试**：`acp` 包单元测试（假后端）+ `scripts/acp-probe` 端到端一致性回归
   （spawn 真实进程，覆盖全部方法、错误码、MCP 握手、真实模型对话与回放）
 
 ### 未实现

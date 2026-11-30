@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 
 	toolcore "nekocode/bot/extension/tool/runtime/core"
@@ -45,11 +46,38 @@ func (s Source) Read(ctx context.Context, sessionID string, q Query, base int, t
 		out.Before, out.HasMore, out.Scanned = page.Before, page.HasMore, len(page.Records)
 		for _, record := range page.Records {
 			msg := record.Message
+			if s.Visible != nil && !s.Visible(msg) {
+				continue
+			}
 			if msg.Role == "tool" && msg.ToolOutput.Path != "" {
 				out.Items = append(out.Items, ArtifactReference(sessionID, record.Sequence, msg.ToolOutput))
 			}
 			if ref, ok := SkillReference(sessionID, record.Sequence, msg); ok {
 				out.Items = append(out.Items, ref)
+			}
+		}
+		return out, nil
+	}
+	if raw, ok := strings.CutPrefix(q.ID, "message."); ok && s.Conversation != nil {
+		seq, err := strconv.Atoi(raw)
+		if err != nil || seq < 1 || strconv.Itoa(seq) != raw {
+			return out, fmt.Errorf("invalid conversation reference")
+		}
+		out.Status = "missing"
+		if seq > base+len(tail) {
+			return out, nil
+		}
+		msg, found, err := s.record(ctx, seq, base, tail)
+		if cancelErr := ctx.Err(); cancelErr != nil {
+			return out, cancelErr
+		}
+		if err != nil {
+			return out, fmt.Errorf("reference history unavailable")
+		}
+		if found {
+			out.Excerpt = s.Conversation(msg, seq)
+			if out.Excerpt != "" {
+				out.Status, out.Before = "available", seq
 			}
 		}
 		return out, nil
@@ -73,6 +101,16 @@ func (s Source) Read(ctx context.Context, sessionID string, q Query, base int, t
 	out.Status = "missing"
 	if !found {
 		return out, nil
+	}
+	if s.Visible != nil && !s.Visible(msg) {
+		// A known skill alias may still be compared with the caller's current
+		// definition. This reveals neither the original body nor any artifact.
+		if !strings.HasPrefix(q.ID, "skill.") || s.Skill == nil {
+			return out, nil
+		}
+		if _, exists := s.Skill(msg.SkillDelivery.Name); !exists {
+			return out, nil
+		}
 	}
 	if strings.HasPrefix(q.ID, "skill.") {
 		ref, ok := SkillReference(sessionID, sequence, msg)

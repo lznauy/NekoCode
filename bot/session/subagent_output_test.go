@@ -7,6 +7,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
+	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 )
@@ -24,7 +25,7 @@ func seedToolArtifact(t *testing.T, path, content string) {
 
 func TestSubagentToolOutputPagesUTF8WithoutLosingContent(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	root, _ := ToolOutputDir("parent")
+	root, _ := RoleOutputDir("parent", types.RoleIdentity{})
 	path := filepath.Join(root, "subagents", "child", "result.txt")
 	content := strings.Repeat("猫与测试日志\n", 12000)
 	seedToolArtifact(t, path, content)
@@ -59,7 +60,7 @@ func TestSubagentToolOutputPagesUTF8WithoutLosingContent(t *testing.T) {
 
 func TestSubagentToolOutputInvalidUTF8StillAdvances(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	root, _ := ToolOutputDir("parent")
+	root, _ := RoleOutputDir("parent", types.RoleIdentity{})
 	path := filepath.Join(root, "subagents", "child", "result.txt")
 	seedToolArtifact(t, path, strings.Repeat(string([]byte{0x80}), SubagentOutputBytes*2))
 	page, err := SubagentToolOutput("parent", "child", 2, 0)
@@ -72,7 +73,7 @@ func TestSubagentToolOutputRejectsOtherActorAndSymlinks(t *testing.T) {
 	for _, mode := range []string{"other_actor", "file_symlink", "directory_symlink"} {
 		t.Run(mode, func(t *testing.T) {
 			t.Setenv("HOME", t.TempDir())
-			root, _ := ToolOutputDir("parent")
+			root, _ := RoleOutputDir("parent", types.RoleIdentity{})
 			path := filepath.Join(root, "subagents", "child", "result.txt")
 			if mode == "other_actor" {
 				path = filepath.Join(root, "subagents", "other", "result.txt")
@@ -105,5 +106,46 @@ func TestSubagentToolOutputRejectsOtherActorAndSymlinks(t *testing.T) {
 				t.Fatalf("read forbidden artifact: %s", mode)
 			}
 		})
+	}
+}
+
+func TestRoleOwnedTaskOutputCanBeReadAndDeleted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	owner := types.RoleIdentity{ID: "planner", Revision: "r1"}
+	base, err := RoleOutputDir("parent", owner)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(base, "subagents", "child")
+	if err = os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "report.txt")
+	if err = os.WriteFile(path, []byte("completed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	child, err := OpenSubagent("parent", "child", t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	child.SetDelegator(types.MessageActor{RoleIdentity: owner, RunID: "one"})
+	if err = child.Begin("executor", "Write report", nil); err != nil {
+		t.Fatal(err)
+	}
+	result := types.Message{Role: "tool", Content: "preview", ToolOutput: protocol.ToolOutputArtifact{Path: path}}
+	if err = child.Checkpoint(ctxmgr.ManagerSnapshot{Messages: []types.Message{result}, Transcript: []types.Message{result}}, "completed", "ok"); err != nil {
+		t.Fatal(err)
+	}
+	child.Close()
+	page, err := SubagentToolOutput("parent", "child", 1, 0)
+	if err != nil || page.Content != "completed" {
+		t.Fatalf("role-owned output: %+v, %v", page, err)
+	}
+	if err = DeleteSubagent("parent", "child"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("deleted task left role-owned output: %v", err)
 	}
 }

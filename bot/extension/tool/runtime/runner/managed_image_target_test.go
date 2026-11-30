@@ -147,7 +147,7 @@ func TestManagedImageRetryKeepsOriginalTargetBeforeRemembering(t *testing.T) {
 	if !strings.Contains(result.Error, "file target changed") || tool.privilegedCalls != 0 || len(result.Evidence.Executions) != 1 {
 		t.Fatalf("retry forgot original managed target: %+v", result)
 	}
-	if d := e.permStore.Decide([]string{"image_gen"}, req); d.Err != nil || d.Allow {
+	if d := e.permStore.Decide("image_gen", req); d.Err != nil || d.Allow {
 		t.Fatalf("changed target left remembered capability: %+v", d)
 	}
 }

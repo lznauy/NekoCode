@@ -17,15 +17,16 @@ type stubRunRuntime struct {
 	started []controlruntime.Input
 }
 
-func (s *stubRunRuntime) CommandMenu(context.Context, string) (protocol.CommandMenu, bool) {
+func (s *stubRunRuntime) CommandMenuIfCurrent(context.Context, string, string) (protocol.CommandMenu, bool) {
 	return protocol.CommandMenu{}, false
 }
 
-func (s *stubRunRuntime) ExecuteLocalCommand(context.Context, string) (string, controlruntime.LocalCommandResult) {
-	return "", controlruntime.LocalCommandNotCommand
+func (s *stubRunRuntime) CurrentSessionID() string { return "session" }
+func (s *stubRunRuntime) ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error) {
+	return "", controlruntime.LocalCommandNotCommand, nil
 }
 
-func (s *stubRunRuntime) StartRun(_ context.Context, in controlruntime.Input) (controlruntime.RunID, error) {
+func (s *stubRunRuntime) StartConnectorRun(_ context.Context, _ string, in controlruntime.Input) (controlruntime.RunID, error) {
 	s.started = append(s.started, in)
 	return controlruntime.RunID("run_1"), nil
 }

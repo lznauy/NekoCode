@@ -1,11 +1,13 @@
 package runner
 
 import (
+	"context"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/permission"
 	"nekocode/protocol"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -36,7 +38,8 @@ func TestMCPRememberHasEffect(t *testing.T) {
 	e.SetProjectStore(root)
 	e.SetPermissionPolicy(permission.PermissionsDecl{}, root, root)
 	c := core.ToolCallItem{Name: "capability", Args: map[string]any{}, EffectiveName: "mcp__server__search", EffectiveArgs: map[string]any{"query": "foo"}}
-	d := e.evaluatePermission(t.Context(), c, nil)
+	ctx := context.WithValue(t.Context(), mcpBindingKey{}, strings.Repeat("a", 64))
+	d := e.evaluatePermission(ctx, c, nil)
 	reply, ok := e.promptConfirm(c, func(req protocol.ConfirmRequest) protocol.ConfirmReply { return protocol.AllowRemembered() }, nil, d)
 	if !ok {
 		t.Fatal("approval failed")
@@ -44,7 +47,7 @@ func TestMCPRememberHasEffect(t *testing.T) {
 	if err := e.rememberApprovedRules(reply.policy, reply.rules); err != nil {
 		t.Fatal(err)
 	}
-	if next := e.evaluatePermission(t.Context(), c, nil); next.prompt || next.block {
+	if next := e.evaluatePermission(ctx, c, nil); next.prompt || next.block {
 		t.Errorf("remember was offered but remained ask: rules=%+v", reply.rules)
 	}
 }

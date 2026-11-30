@@ -22,6 +22,8 @@ import (
 	"nekocode/util/fs"
 )
 
+var sessionTestActor = types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "builtin/default", Revision: "test"}}
+
 func TestSyncSessionGrantsReadOnlyAccessToItsImageDirectory(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cwd := t.TempDir()
@@ -70,6 +72,13 @@ func TestRewindMenuShowsUserMessagesAndChangedFiles(t *testing.T) {
 	manager := session.New(cwd)
 	cp := checkpoint.New(t.TempDir())
 	cp.Activate(manager.CurrentID(), nil, 0)
+	empty, err := cp.BeginMessage(manager.CurrentID(), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cp.Finish(manager.CurrentID()); err != nil {
+		t.Fatal(err)
+	}
 	turn, err := cp.BeginMessage(manager.CurrentID(), "Update the main entrypoint")
 	if err != nil {
 		t.Fatal(err)
@@ -103,12 +112,13 @@ func TestRewindMenuShowsUserMessagesAndChangedFiles(t *testing.T) {
 	parser.Register("rewind", func(context.Context, *command.Command) (string, bool) { return "", true })
 	b.registerCommandMenus(parser)
 	menu, ok := parser.Menu(context.Background(), "/rewind")
-	if !ok || len(menu.Items) != 2 || menu.Items[0].Label != "Review the result" ||
+	if !ok || len(menu.Items) != 3 || menu.Items[0].Label != "Review the result" ||
 		!strings.Contains(menu.Items[0].Description, "Latest message") ||
 		!strings.Contains(menu.Items[0].Description, "0 files") ||
 		menu.Items[1].Value != "/rewind "+turn || menu.Items[1].Label != "Update the main entrypoint" ||
 		!menu.Items[1].Submit || !strings.Contains(menu.Items[1].Description, "1 messages ago") ||
-		!strings.Contains(menu.Items[1].Description, "1 files · +0 ~1 -0") {
+		!strings.Contains(menu.Items[1].Description, "1 files · +0 ~1 -0") ||
+		menu.Items[2].Label != "Checkpoint "+empty || !strings.Contains(menu.Items[2].Description, "2 messages ago") {
 		t.Fatalf("rewind menu = %+v, %v", menu, ok)
 	}
 	points, err := b.Checkpoints()
@@ -121,7 +131,7 @@ func TestRewindMenuShowsUserMessagesAndChangedFiles(t *testing.T) {
 		}
 	}
 
-	message, err := b.rewindCheckpoint(turn)
+	message, err := b.rewindCheckpoint(t.Context(), turn)
 	if err != nil || !strings.Contains(message, `Rewound to "Update the main entrypoint"`) || !strings.Contains(message, "1 files across 1 directories") {
 		t.Fatalf("rewind = %q, %v", message, err)
 	}
@@ -154,7 +164,7 @@ func TestInitSessionBacksUpSnapshotBeforeCompaction(t *testing.T) {
 	if applied, err := b.ctxMgr.Summarize(context.Background()); err != nil || !applied {
 		t.Fatalf("compact = %v, %v", applied, err)
 	}
-	backups, err := filepath.Glob(filepath.Join(fs.NekocodeHome(), "sessions", b.sess.CurrentID(), "backups", "pre-compact-*.session.json"))
+	backups, err := filepath.Glob(filepath.Join(fs.NekocodeHome(), "sessions", b.sess.CurrentID(), "backups", "pre-compact-*", "messages.*.json"))
 	if err != nil || len(backups) != 1 {
 		t.Fatalf("backups = %v, %v", backups, err)
 	}
@@ -210,7 +220,8 @@ func sessionWithPendingRewind(t *testing.T) (*session.Manager, string, string, c
 		t.Fatal(err)
 	}
 	snapshot := manager.Current()
-	snapshot.Messages = []types.Message{{Role: "user", Content: "change state"}}
+	snapshot.ContextRole = sessionTestActor.RoleIdentity
+	snapshot.Messages = []types.Message{{Role: "user", Actor: sessionTestActor, Content: "change state"}}
 	snapshot.CheckpointTurns = cp.Index(sessionID)
 	snapshot.CheckpointNext = cp.Next(sessionID)
 	if err := manager.Save(snapshot); err != nil {
@@ -225,6 +236,52 @@ func sessionWithPendingRewind(t *testing.T) (*session.Manager, string, string, c
 	}
 
 	return manager, cwd, checkpointRoot, result
+}
+
+func TestRecoveredRewindRetriesSessionSaveBeforeAcknowledging(t *testing.T) {
+	manager, cwd, root, result := sessionWithPendingRewind(t)
+	id := manager.CurrentID()
+	cp := checkpoint.New(root)
+	snap := manager.Current()
+	if err := cp.ActivateForWrite(id, snap.CheckpointTurns, snap.CheckpointNext); err != nil {
+		t.Fatal(err)
+	}
+	b := &Bot{cwd: cwd, sess: manager, checkpoints: cp, ctxMgr: ctxmgr.New(ctxmgr.Config{})}
+	b.ctxMgr.Restore(snap.ContextSnapshot())
+
+	directory := filepath.Join(fs.NekocodeDataDir("sessions"), id)
+	original := directory + ".saved"
+	if err := os.Rename(directory, original); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(directory, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.recoverCheckpointEvents(id); err == nil || len(cp.Recovered(id)) != 1 {
+		t.Fatalf("failed save returned %v, pending = %v", err, cp.Recovered(id))
+	}
+	if err := os.Remove(directory); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(original, directory); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.recoverCheckpointEvents(id); err != nil {
+		t.Fatal(err)
+	}
+	persisted, err := manager.Load(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	count := 0
+	for _, message := range persisted.Transcript {
+		if message.Source == types.MessageSourceRuntimeEvent && strings.Contains(message.Content, result.RewindID) {
+			count++
+		}
+	}
+	if count != 1 || len(cp.Recovered(id)) != 0 {
+		t.Fatalf("durable events = %d, pending = %v", count, cp.Recovered(id))
+	}
 }
 
 func TestResumePersistsCommittedRewindEventBeforeAcknowledgingJournal(t *testing.T) {
@@ -260,7 +317,8 @@ func TestSessionCommandResumesDirectManager(t *testing.T) {
 
 	seed := session.New(cwd)
 	target := seed.Current()
-	target.Messages = []types.Message{{Role: "user", Content: "hello"}}
+	target.ContextRole = sessionTestActor.RoleIdentity
+	target.Messages = []types.Message{{Role: "user", Actor: sessionTestActor, Content: "hello"}}
 	if err := seed.Save(target); err != nil {
 		t.Fatal(err)
 	}
@@ -422,7 +480,7 @@ func TestSessionOutputAccessSurvivesReloadAndSwitchesWithSession(t *testing.T) {
 	cwd := t.TempDir()
 	manager := session.New(cwd)
 	firstID := manager.CurrentID()
-	dir, err := session.ToolOutputDir(firstID)
+	dir, err := session.RoleOutputDir(firstID, types.RoleIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -491,13 +549,15 @@ func TestSessionCompletionUsageIsRestoredRatherThanAccumulated(t *testing.T) {
 	cwd := t.TempDir()
 	manager := session.New(cwd)
 	first := manager.Current()
-	first.Messages = []types.Message{{Role: "user", Content: "first task"}}
+	first.ContextRole = sessionTestActor.RoleIdentity
+	first.Messages = []types.Message{{Role: "user", Actor: sessionTestActor, Content: "first task"}}
 	first.CompletionTokens = 17
 	if err := manager.Save(first); err != nil {
 		t.Fatal(err)
 	}
 	second := manager.StartNew()
-	second.Messages = []types.Message{{Role: "user", Content: "second task"}}
+	second.ContextRole = sessionTestActor.RoleIdentity
+	second.Messages = []types.Message{{Role: "user", Actor: sessionTestActor, Content: "second task"}}
 	second.CompletionTokens = 41
 	if err := manager.Save(second); err != nil {
 		t.Fatal(err)

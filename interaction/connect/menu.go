@@ -2,6 +2,7 @@ package connect
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"sort"
 	"strconv"
@@ -26,6 +27,7 @@ type MenuChoice struct {
 	Token       string
 	Label       string
 	Description string
+	Group       string // adjacent actions for the same menu row
 }
 
 type MenuPrompt struct {
@@ -34,9 +36,22 @@ type MenuPrompt struct {
 	Choices []MenuChoice
 }
 
+func (p *MenuPrompt) Rows() [][]MenuChoice {
+	var rows [][]MenuChoice
+	for _, choice := range p.Choices {
+		if n := len(rows); n > 0 && choice.Group != "" && rows[n-1][0].Group == choice.Group {
+			rows[n-1] = append(rows[n-1], choice)
+		} else {
+			rows = append(rows, []MenuChoice{choice})
+		}
+	}
+	return rows
+}
+
 // MenuResult describes the one action a connector should take after command
 // menu handling. At most one of Prompt, Command, and Message is populated.
 type MenuResult struct {
+	session string
 	Prompt  *MenuPrompt
 	Command string
 	Message string
@@ -44,6 +59,7 @@ type MenuResult struct {
 }
 
 type pendingCommandMenu struct {
+	session string
 	scope   string
 	title   string
 	empty   string
@@ -61,10 +77,10 @@ type menuPosition struct {
 // transports. Runtime menu discovery remains stateless; only presentation
 // tokens and numeric replies live here.
 type CommandMenus struct {
-	mu      sync.Mutex
-	next    uint64
-	pending map[string]pendingCommandMenu
-	latest  map[string]menuPosition
+	mu         sync.Mutex
+	generation uint64
+	pending    map[string]pendingCommandMenu
+	latest     map[string]menuPosition
 }
 
 func NewCommandMenus() *CommandMenus {
@@ -74,6 +90,7 @@ func NewCommandMenus() *CommandMenus {
 // Clear drops all pending menu callbacks when a connector identity changes.
 func (m *CommandMenus) Clear() {
 	m.mu.Lock()
+	m.generation++
 	clear(m.pending)
 	clear(m.latest)
 	m.mu.Unlock()
@@ -83,9 +100,10 @@ func (m *CommandMenus) Clear() {
 // most recent menu in this conversation. Non-menu text is left untouched.
 func (m *CommandMenus) HandleText(ctx context.Context, rt controlruntime.ConnectorRuntime, scope, text string) MenuResult {
 	text = strings.TrimSpace(text)
-	if text == "" || rt == nil {
-		return MenuResult{}
+	if rt == nil || ctx.Err() != nil {
+		return MenuResult{Handled: true}
 	}
+	session := rt.CurrentSessionID()
 	if index, err := strconv.Atoi(text); err == nil {
 		if token, pending := m.numericToken(scope, index); token != "" {
 			return m.Select(ctx, rt, scope, token)
@@ -93,55 +111,98 @@ func (m *CommandMenus) HandleText(ctx context.Context, rt controlruntime.Connect
 			return MenuResult{Handled: true, Message: "请输入菜单中的有效序号。"}
 		}
 	}
-	query := text
+	if !strings.HasPrefix(text, "/") {
+		return MenuResult{session: session}
+	}
 	if text == "/help" {
-		query = "/"
+		text = "/"
 	}
-	menu, ok := rt.CommandMenu(ctx, query)
-	if !ok {
-		return MenuResult{}
-	}
-	return MenuResult{Prompt: m.open(scope, menu), Handled: true}
+	m.mu.Lock()
+	id := m.beginQueryLocked(scope)
+	generation := m.generation
+	m.mu.Unlock()
+	return m.query(ctx, rt, scope, id, text, false, generation, session)
 }
 
 // Select resolves one callback token and either opens the next menu or returns
 // the complete command that should be submitted through the normal run path.
 func (m *CommandMenus) Select(ctx context.Context, rt controlruntime.ConnectorRuntime, scope, token string) MenuResult {
+	if rt == nil || ctx.Err() != nil {
+		return MenuResult{Handled: true}
+	}
+	current := rt.CurrentSessionID()
 	if strings.HasPrefix(token, "cmdp:") {
-		prompt, ok := m.page(scope, token)
+		prompt, ok := m.page(scope, token, current)
 		if !ok {
 			return MenuResult{Handled: true, Message: "菜单已失效，请重新打开命令。"}
 		}
 		return MenuResult{Handled: true, Prompt: prompt}
 	}
-	item, ok := m.resolve(scope, token)
+	item, id, session, ok := m.resolve(scope, token, current)
 	if !ok {
 		return MenuResult{Handled: true, Message: "菜单已失效，请重新打开命令。"}
 	}
 	if item.Submit {
-		return MenuResult{Handled: true, Command: item.Value}
+		return MenuResult{Handled: true, Command: item.Value, session: session}
 	}
-	menu, ok := rt.CommandMenu(ctx, item.Value)
-	if !ok {
-		return MenuResult{Handled: true, Message: "请发送 " + item.Value + " 并补充所需参数。"}
-	}
-	return MenuResult{Handled: true, Prompt: m.open(scope, menu)}
+	return m.query(ctx, rt, scope, id, item.Value, true, 0, session)
 }
 
-func (m *CommandMenus) open(scope string, menu protocol.CommandMenu) *MenuPrompt {
+// Reserve the conversation before discovery. The runtime can block on disk
+// while a newer message, another callback, or a disconnect supersedes it.
+func (m *CommandMenus) beginQueryLocked(scope string) string {
 	now := time.Now()
+	m.cleanupLocked(now)
+	delete(m.pending, m.latest[scope].id)
+	m.makeRoomLocked()
+	// Old cards remain visible after connector and process restarts.
+	id := rand.Text()
+	m.pending[id] = pendingCommandMenu{scope: scope, created: now, expires: now.Add(commandMenuTTL)}
+	m.latest[scope] = menuPosition{id: id}
+	return id
+}
+
+func (m *CommandMenus) query(ctx context.Context, rt controlruntime.ConnectorRuntime, scope, id, input string, nested bool, generation uint64, session string) MenuResult {
+	menu, ok := rt.CommandMenuIfCurrent(ctx, session, input)
+	changed := session != rt.CurrentSessionID()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.cleanupLocked(now)
-	m.next++
-	id := strconv.FormatUint(m.next, 36)
-	items := append([]protocol.CommandMenuItem(nil), menu.Items...)
-	m.pending[id] = pendingCommandMenu{
-		scope: scope, title: menu.Title, empty: menu.Empty,
-		created: now, expires: now.Add(commandMenuTTL), items: items,
+	m.cleanupLocked(time.Now())
+	if m.latest[scope].id != id {
+		// A directly typed non-menu command still belongs to its sender.
+		// A disconnect revokes it; another menu arriving does not.
+		return MenuResult{Handled: ok || nested || changed || ctx.Err() != nil || generation != m.generation, session: session}
 	}
-	m.latest[scope] = menuPosition{id: id}
-	return m.promptLocked(id, 0)
+	if !ok || changed || ctx.Err() != nil {
+		delete(m.pending, id)
+		delete(m.latest, scope)
+		if ctx.Err() != nil {
+			return MenuResult{Handled: true}
+		}
+		if changed {
+			return MenuResult{Handled: true, Message: "会话已切换，请确认当前会话后重新发送命令。"}
+		}
+		if nested {
+			return MenuResult{Handled: true, Message: "请发送 " + input + " 并补充所需参数。"}
+		}
+		return MenuResult{session: session}
+	}
+	if menu.BrowseRoot != "" && len(menu.Items) > 0 && menu.Items[0].Value == "" {
+		// Chat transports display informational rows as text, without callbacks.
+		var body strings.Builder
+		body.WriteString(menu.Title)
+		for _, row := range menu.Items {
+			fmt.Fprintf(&body, "\n%s  %s", row.Label, row.Description)
+		}
+		delete(m.pending, id)
+		delete(m.latest, scope)
+		return MenuResult{Handled: true, Message: body.String()}
+	}
+	state := m.pending[id]
+	state.title, state.empty, state.session = menu.Title, menu.Empty, session
+	state.items = append([]protocol.CommandMenuItem(nil), menu.Items...)
+	m.pending[id] = state
+	return MenuResult{Prompt: m.promptLocked(id, 0), Handled: true}
 }
 
 func (m *CommandMenus) promptLocked(id string, page int) *MenuPrompt {
@@ -153,12 +214,27 @@ func (m *CommandMenus) promptLocked(id string, page int) *MenuPrompt {
 	choices := make([]MenuChoice, 0, end-start+2)
 	for i := start; i < end; i++ {
 		item := menu.items[i]
+		token := "cmd:" + id + ":" + strconv.Itoa(i)
+		if len(item.Actions) != 0 {
+			for j, action := range item.Actions {
+				choice := MenuChoice{Token: token + ":" + strconv.Itoa(j), Label: action.Label, Group: token}
+				if j == 0 {
+					choice.Label += " · " + item.Label
+					if item.Tag != "" {
+						choice.Label += " · " + item.Tag
+					}
+					choice.Description = item.Description
+				}
+				choices = append(choices, choice)
+			}
+			continue
+		}
 		label := item.Label
 		if label == "" {
 			label = item.Value
 		}
 		choices = append(choices, MenuChoice{
-			Token: "cmd:" + id + ":" + strconv.Itoa(i), Label: label, Description: item.Description,
+			Token: token, Label: label, Description: item.Description,
 		})
 	}
 	if page > 0 {
@@ -195,7 +271,7 @@ func (m *CommandMenus) numericToken(scope string, index int) (string, bool) {
 	return prompt.Choices[index-1].Token, true
 }
 
-func (m *CommandMenus) page(scope, token string) (*MenuPrompt, bool) {
+func (m *CommandMenus) page(scope, token string, current string) (*MenuPrompt, bool) {
 	parts := strings.Split(token, ":")
 	if len(parts) != 3 || parts[0] != "cmdp" {
 		return nil, false
@@ -207,38 +283,94 @@ func (m *CommandMenus) page(scope, token string) (*MenuPrompt, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(time.Now())
-	menu, ok := m.pending[parts[1]]
-	if !ok || menu.scope != scope || page*menuPageSize >= max(1, len(menu.items)) {
+	menu, ok := m.menuForSessionLocked(scope, parts[1], current)
+	if !ok || page > max(0, len(menu.items)-1)/menuPageSize {
 		return nil, false
 	}
-	m.latest[scope] = menuPosition{id: parts[1], page: page}
-	return m.promptLocked(parts[1], page), true
+	// Text pagination sends a new card. Invalidate the old card's action
+	// and navigation buttons even if the user later returns to its page.
+	delete(m.pending, parts[1])
+	id := rand.Text()
+	m.pending[id] = menu
+	m.latest[scope] = menuPosition{id: id, page: page}
+	return m.promptLocked(id, page), true
 }
 
-func (m *CommandMenus) resolve(scope, token string) (protocol.CommandMenuItem, bool) {
+func (m *CommandMenus) resolve(scope, token string, current string) (protocol.CommandMenuItem, string, string, bool) {
 	parts := strings.Split(token, ":")
-	if len(parts) != 3 || parts[0] != "cmd" {
-		return protocol.CommandMenuItem{}, false
+	if (len(parts) != 3 && len(parts) != 4) || parts[0] != "cmd" {
+		return protocol.CommandMenuItem{}, "", "", false
 	}
 	index, err := strconv.Atoi(parts[2])
 	if err != nil {
-		return protocol.CommandMenuItem{}, false
+		return protocol.CommandMenuItem{}, "", "", false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(time.Now())
-	menu, ok := m.pending[parts[1]]
-	if !ok || menu.scope != scope || index < 0 || index >= len(menu.items) {
-		return protocol.CommandMenuItem{}, false
+	menu, ok := m.menuForSessionLocked(scope, parts[1], current)
+	if !ok || index < 0 || index >= len(menu.items) {
+		return protocol.CommandMenuItem{}, "", "", false
 	}
 	item := menu.items[index]
+	if len(parts) == 4 {
+		action, err := strconv.Atoi(parts[3])
+		if err != nil || action < 0 || action >= len(item.Actions) {
+			return protocol.CommandMenuItem{}, "", "", false
+		}
+		item = item.Actions[action].Item()
+	}
 	if item.Submit {
 		delete(m.pending, parts[1])
-		if m.latest[scope].id == parts[1] {
-			delete(m.latest, scope)
-		}
+		delete(m.latest, scope)
+		return item, "", menu.session, true
 	}
-	return item, true
+	return item, m.beginQueryLocked(scope), menu.session, true
+}
+
+func (m *CommandMenus) menuForSessionLocked(scope, id string, current string) (pendingCommandMenu, bool) {
+	menu, ok := m.pending[id]
+	if !ok || menu.scope != scope {
+		return pendingCommandMenu{}, false
+	}
+	if menu.session != current {
+		delete(m.pending, id)
+		delete(m.latest, scope)
+		return pendingCommandMenu{}, false
+	}
+	return menu, true
+}
+
+// PrepareCommand executes a local menu choice or returns its foreground
+// admission so transports can install their event route when the run starts.
+func (r MenuResult) PrepareCommand(ctx context.Context, rt controlruntime.ConnectorRuntime, input controlruntime.Input) (string, func() (controlruntime.RunID, error), error) {
+	input.Text = r.Command
+	out, start, err := r.PrepareInput(ctx, rt, r.Command)
+	if err != nil || start == nil {
+		return out, nil, err
+	}
+	return "", func() (controlruntime.RunID, error) { return start(input) }, nil
+}
+
+// PrepareInput runs local commands before attachment downloads. A foreground
+// submission checks the same session again once its complete input is ready.
+func (r MenuResult) PrepareInput(ctx context.Context, rt controlruntime.ConnectorRuntime, text string) (string, func(controlruntime.Input) (controlruntime.RunID, error), error) {
+	out, status, err := rt.ExecuteInteractiveCommandIfCurrent(ctx, r.session, text)
+	if err != nil || status == controlruntime.LocalCommandExecuted {
+		return out, nil, err
+	}
+	return "", func(input controlruntime.Input) (controlruntime.RunID, error) {
+		return rt.StartConnectorRun(controlruntime.WithDetachedRun(ctx), r.session, input)
+	}, nil
+}
+
+func (r MenuResult) Submit(ctx context.Context, rt controlruntime.ConnectorRuntime, input controlruntime.Input) (output string, local bool, err error) {
+	output, start, err := r.PrepareCommand(ctx, rt, input)
+	if err != nil || start == nil {
+		return output, start == nil && err == nil, err
+	}
+	_, err = start()
+	return "", false, err
 }
 
 func (m *CommandMenus) cleanupLocked(now time.Time) {
@@ -250,6 +382,9 @@ func (m *CommandMenus) cleanupLocked(now time.Time) {
 			}
 		}
 	}
+}
+
+func (m *CommandMenus) makeRoomLocked() {
 	if len(m.pending) < maxCommandMenus {
 		return
 	}
@@ -324,6 +459,7 @@ var connectorMenuActions = map[string][]connectorMenuAction{
 	},
 	"qqbot": {
 		{name: "add", description: "Save app credentials: <appid> <appsecret>", input: true},
+		{name: "reset", description: "Reset QQBot credentials and settings"},
 		{name: "sandbox", description: "Select sandbox or production", choices: []string{"on", "off"}},
 		{name: "start", description: "Start the connector"},
 		{name: "stop", description: "Stop the connector"},
@@ -397,11 +533,19 @@ func FormatMenu(prompt *MenuPrompt) string {
 	}
 	var b strings.Builder
 	b.WriteString(title)
-	for i, choice := range prompt.Choices {
-		fmt.Fprintf(&b, "\n\n%d. %s", i+1, choice.Label)
-		if choice.Description != "" {
+	number := 0
+	for _, row := range prompt.Rows() {
+		b.WriteString("\n\n")
+		for i, choice := range row {
+			if i > 0 {
+				b.WriteString("    ")
+			}
+			number++
+			fmt.Fprintf(&b, "%d. %s", number, choice.Label)
+		}
+		if row[0].Description != "" {
 			b.WriteString(" — ")
-			b.WriteString(choice.Description)
+			b.WriteString(row[0].Description)
 		}
 	}
 	b.WriteString("\n\n回复序号进行选择。")

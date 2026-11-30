@@ -140,6 +140,9 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 			}
 		}
 	}
+	if os.IsNotExist(readErr) || existing != content {
+		output.ChangedPath = safePath
+	}
 	return execution.MutationOutput(ctx, safePath, []byte(content), output), nil
 }
 

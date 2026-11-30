@@ -11,6 +11,7 @@ import (
 	"syscall"
 
 	"nekocode/acp"
+	"nekocode/cmd/internal/offline"
 	"nekocode/headless"
 	"nekocode/interaction/tui"
 )
@@ -21,6 +22,13 @@ func main() {
 	}
 	if _, err := utilfs.UserHomeDir(); err != nil {
 		log.Fatal(err)
+	}
+	if handled, err := offline.Run(context.Background(), os.Args[1:], os.Stdout); handled {
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
 	}
 	catalogCtx, cancelCatalog := context.WithCancel(context.Background())
 	defer cancelCatalog()
@@ -54,7 +62,7 @@ func main() {
 		}
 		return
 	}
-	if err := tui.Run(); err != nil {
+	if err := tui.RunWithRole(options.RolePath); err != nil {
 		log.Fatal(err)
 	}
 }

@@ -1,8 +1,14 @@
-// Msg types — assistant 消息承载结构化 Run 数据，user/tool 沿用纯文本。
-export type Role = 'user' | 'assistant' | 'tool' | 'system'
+// Msg types — assistant 消息承载结构化 Run 数据，user/system 使用文本。
+export type Role = 'user' | 'assistant' | 'system'
 
-export interface ToolStep {
+export interface ToolCallRef {
   id: string
+  subAgentId?: string
+}
+
+export type ToggleToolStep = (messageId: string, step: ToolStep) => void
+
+export interface ToolStep extends ToolCallRef {
   toolName: string
   args: string
   preview?: string
@@ -14,7 +20,7 @@ export interface ToolStep {
 
 export interface SubAgent {
   id: string
-  subType: string
+  profile: string
   colorIdx: number
 }
 
@@ -35,6 +41,8 @@ export interface UIImageRef {
 }
 
 export interface Msg {
+  roleId?: string
+  roleDisplayName?: string
   compaction?: CompactionEvent
   id: string
   role: Role
@@ -90,8 +98,7 @@ export interface PhaseEvent {
   phase: string
 }
 
-export interface ToolStartPayload {
-  id: string
+export interface ToolStartPayload extends ToolCallRef {
   toolName: string
   args: string
   preview: string
@@ -99,14 +106,12 @@ export interface ToolStartPayload {
   reason?: string
 }
 
-export interface ToolPreviewPayload {
-  id?: string
+export interface ToolPreviewPayload extends ToolCallRef {
   toolName: string
   preview: string
 }
 
-export interface ToolDonePayload {
-  id: string
+export interface ToolDonePayload extends ToolCallRef {
   toolName: string
   args: string
   output: string
@@ -115,7 +120,7 @@ export interface ToolDonePayload {
 
 export interface SubAgentStartPayload {
   id: string
-  subType: string
+  profile: string
   colorIdx: number
 }
 
@@ -135,6 +140,8 @@ export interface MetricsPayload {
 }
 
 export interface DoneEvent {
+  runID?: string
+  rejectedSubmission?: string
   output?: string
   error?: string
   evidence_incomplete?: boolean
@@ -166,12 +173,12 @@ export interface StatusEvent {
 }
 
 export interface ConfirmEvent {
+  runID?: string
   subAgentID?: string
   id: string
   toolName: string
   args: Record<string, unknown>
   preview?: string
-  kind?: string
   approval?: ApprovalContext
 }
 
@@ -209,15 +216,8 @@ export interface QuestionItem {
 }
 
 export interface QuestionEvent {
+  runID?: string
   subAgentID?: string
   id: string
   questions: QuestionItem[]
-}
-
-// 向后兼容: 旧的 agent:step 事件仍保留以兜底未分发的 action。
-export interface StepEvent {
-  action: string
-  toolName: string
-  toolArgs: string
-  output: string
 }

@@ -56,34 +56,26 @@ func (m *Manager) Rename(id, name string) error {
 	if err != nil {
 		return err
 	}
-	var oldHeader snapshotHeader
-	if err := json.Unmarshal(data, &oldHeader); err != nil {
-		return err
-	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(data, &fields); err != nil {
-		return err
-	}
-	var storedID string
-	if err := json.Unmarshal(fields["id"], &storedID); err != nil || storedID != id {
-		return fmt.Errorf("invalid session manifest: %s", id)
-	}
-	if name == "" {
-		delete(fields, "name")
-	} else {
-		fields["name"], _ = json.Marshal(name)
-	}
-	data, err = json.MarshalIndent(fields, "", "  ")
+	stored, err := decodeManifest(data, id)
 	if err != nil {
 		return err
 	}
-	if _, err := commitManifest(root, oldHeader, data); err != nil {
+	if _, _, err := readMessageSlot(root.FS(), stored.Messages); err != nil {
 		return err
 	}
-	m.mu.Lock()
-	if m.sess != nil && m.sess.ID == id {
-		m.sess.Name = name
+	previous := stored.header()
+	stored.Name = name
+	data, err = json.MarshalIndent(stored, "", "  ")
+	if err != nil {
+		return err
 	}
-	m.mu.Unlock()
-	return nil
+	committed, err := commitManifest(root, previous, stored.header(), data)
+	if committed {
+		m.mu.Lock()
+		if m.sess != nil && m.sess.ID == id {
+			m.sess.Name = name
+		}
+		m.mu.Unlock()
+	}
+	return err
 }

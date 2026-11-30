@@ -2,14 +2,25 @@ package tui
 
 import (
 	"context"
+
+	"nekocode/interaction/tui/components/message"
 	controlruntime "nekocode/runtime"
 )
 
 // Runtime approvals and questions share one FIFO so concurrent tasks never
 // replace a prompt the user is reading. The active prompt stays at index zero.
 type runtimePrompt struct {
+	runID    controlruntime.RunID
 	approval *controlruntime.ApprovalView
 	question *controlruntime.QuestionView
+}
+
+func (p runtimePrompt) survivesRun(finished controlruntime.RunID) bool {
+	if p.runID != "" && finished != "" {
+		return p.runID != finished
+	}
+	// Older event sources may omit ownership. Keep their worker prompts.
+	return p.approval != nil && p.approval.SubAgentID != "" || p.question != nil && p.question.SubAgentID != ""
 }
 
 func (p runtimePrompt) identity() (string, bool) {
@@ -41,19 +52,27 @@ func (m *Model) showRuntimePrompt() {
 	if p.approval != nil {
 		view := p.approval
 		req := view.ToConfirmRequest()
-		m.ConfirmBar.SetRequest(&req, func(ok, remember bool) {
-			_ = m.Runtime.DecideApproval(context.Background(), view.ID, controlruntime.ApprovalDecision{Allowed: ok, Remember: ok && remember})
+		m.ConfirmBar.SetRequestWithResult(&req, func(ok, remember bool) bool {
+			return m.promptSubmitted(m.Runtime.DecideApproval(context.Background(), view.ID, controlruntime.ApprovalDecision{Allowed: ok, Remember: ok && remember}))
 		})
 		m.state = stateConfirming
 	} else {
 		view := p.question
 		req := view.ToQuestionRequest()
-		m.QuestionBar.SetRequest(&req, func(reply controlruntime.QuestionReply) {
-			_ = m.Runtime.AnswerQuestion(context.Background(), view.ID, reply)
+		m.QuestionBar.SetRequestWithResult(&req, func(reply controlruntime.QuestionReply) bool {
+			return m.promptSubmitted(m.Runtime.AnswerQuestion(context.Background(), view.ID, reply))
 		})
 		m.state = stateQuestioning
 	}
 	m.resizeMessages()
+}
+
+func (m *Model) promptSubmitted(err error) bool {
+	if err != nil {
+		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "提交失败：" + err.Error()})
+		return false
+	}
+	return true
 }
 
 func (m *Model) resolveRuntimePrompt(id string, approval bool) {

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -127,9 +128,6 @@ func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.
 			_ = b.Decide(id, core.ApprovalDecision{Cancelled: true})
 			reply = <-rec.reply
 		}
-		if !rec.view.Approval.CanRemember() {
-			reply.Remember = false
-		}
 		return reply
 	}
 }
@@ -153,9 +151,11 @@ func (b *ApprovalBroker) Decide(id string, decision core.ApprovalDecision) error
 		reply = protocol.ConfirmReply{Cancelled: true}
 	default:
 	}
-	if reply.Remember && !rec.view.Approval.CanRemember() {
+	if !reply.Cancelled && !slices.ContainsFunc(rec.view.Approval.DecisionOptions(), func(option protocol.ApprovalOption) bool {
+		return option.Allowed == reply.Allowed && option.Remember == reply.Remember
+	}) {
 		b.mu.Unlock()
-		return fmt.Errorf("runtime: approval %s only supports a one-time decision", id)
+		return fmt.Errorf("runtime: approval %s does not offer that decision", id)
 	}
 	resolvedAt := time.Now()
 	rec.view.ResolvedAt = &resolvedAt

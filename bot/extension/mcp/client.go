@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -21,6 +22,8 @@ import (
 // defaultRequestTimeout bounds a single JSON-RPC round trip.
 const defaultRequestTimeout = 15 * time.Second
 
+var errStdioRebind = errors.New("MCP program changed or needs a fresh launch; reload the service")
+
 // client is a connection handle to one MCP server process: it owns the child
 // process and the stdio pipes that JSON-RPC messages flow through. The wire
 // protocol itself lives in protocol.go.
@@ -28,6 +31,10 @@ type client struct {
 	remote *remoteClient
 	name   string
 	config ServerConfig
+	// Set on the first successful stdio start, before discovery is published.
+	// A live registration may reconnect only to the same known implementation.
+	implementation string
+	launchInstance string
 
 	cmd        *exec.Cmd
 	stdin      io.WriteCloser
@@ -96,7 +103,31 @@ func (c *client) Start(ctx context.Context) error {
 		return err
 	}
 
-	cmd := exec.Command(c.config.Command, c.config.Args...)
+	var def launchDefinition
+	if launch := c.config.launch; launch != nil {
+		if _, err := launch.checkExecutable(ctx, c.config); err != nil {
+			return err
+		}
+		def = launch.launchDefinition
+	} else {
+		var err error
+		def, err = (RoleLaunch{}).inspect(ctx, c.config)
+		if err != nil {
+			// Execute-only programs can still be used. Bind their methods to
+			// this launch since we cannot verify their contents on a restart.
+			if !errors.Is(err, os.ErrPermission) {
+				return err
+			}
+			def = launchDefinition{executable: c.config.Command, implementation: "unreadable", singleUse: true}
+		}
+	}
+	if c.implementation != "" && (c.implementation != def.implementation || c.launchInstance != "") {
+		return errStdioRebind
+	}
+	cmd := exec.Command(def.executable, c.config.Args...)
+	if c.config.launch == nil {
+		cmd.Args[0] = c.config.Command
+	}
 	cmd.Dir = c.config.CWD
 	configureProcess(cmd)
 	cmd.Env = os.Environ()
@@ -124,6 +155,12 @@ func (c *client) Start(ctx context.Context) error {
 
 	if err := c.initialize(ctx); err != nil {
 		return errors.Join(fmt.Errorf("initialize: %w", err), c.stopLocked(2*time.Second))
+	}
+	if c.implementation == "" {
+		c.implementation = def.implementation
+		if def.singleUse {
+			c.launchInstance = rand.Text()
+		}
 	}
 	return nil
 }

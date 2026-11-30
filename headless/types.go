@@ -35,6 +35,7 @@ type Backend interface {
 var _ Backend = (*rt.Runtime)(nil)
 
 type Options struct {
+	RolePath               string
 	OutputFormat           string
 	OutputSchema           string
 	once                   bool
@@ -42,6 +43,7 @@ type Options struct {
 	InputFormat            string
 	Prompt                 string
 	Resume                 string
+	NewIfMissing           bool
 	IncludePartialMessages bool
 }
 
@@ -137,13 +139,13 @@ type Management interface {
 	SwitchSessionModel(string) (rt.ModelSelection, error)
 	SetFullAccess(bool) error
 	ListSessions() []rt.SessionMeta
-	SessionMessages() []rt.DisplayMessage
+	SessionMessagesPage(int, int) (rt.SessionMessagePage, error)
 	DeleteSession(string) error
 	SkillManagementView() rt.SkillManagementView
 	ToolNames() []string
 	CommandMenu(context.Context, string) (rt.CommandMenu, bool)
 	WorkspaceChanges() rt.WorkspaceChanges
-	Rewind(string) (string, error)
+	Rewind(context.Context, string) (string, error)
 	SteerRun(context.Context, rt.RunID, rt.Input) error
 	// ContextSnapshot reports the active context window's composition. It is
 	// read-only, so hosts may poll it while the turn is running.

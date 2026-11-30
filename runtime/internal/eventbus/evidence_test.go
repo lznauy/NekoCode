@@ -59,7 +59,7 @@ func TestEvidenceDetachedForImportedAndRecordedReplay(t *testing.T) {
 	bus := NewEventBus()
 	defer bus.Close()
 	original := evidenceEvent()
-	bus.ImportHistory([]core.Event{original})
+	bus.ImportHistory([]core.Event{original}, 0)
 	mutateReceipt(original)
 	assertReceipt(t, bus.History(core.EventFilter{})[0])
 	recorded := []core.Event{evidenceEvent()}

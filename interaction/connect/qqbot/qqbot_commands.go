@@ -18,6 +18,7 @@ const usage = `Usage: /connect qqbot <command>
 Commands:
   add <appid> <appsecret>  保存 QQ 机器人开放平台凭证并启动连接
   sandbox on|off           切换沙箱 / 生产环境
+  reset                    停用 QQ 连接并清除该渠道的凭据和设置
   start                    启动连接
   stop | disconnect        断开连接
   status                   查看状态
@@ -35,6 +36,18 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 			return c.add(ctx, args[1:])
 		case "sandbox":
 			return c.setSandbox(ctx, args[1:])
+		case "reset":
+			if err := c.Stop(); err != nil {
+				return "", err
+			}
+			if err := saveConfig(Config{}); err != nil {
+				return "", err
+			}
+			c.mu.Lock()
+			c.questions.Clear()
+			clear(c.chats)
+			c.mu.Unlock()
+			return "QQBot configuration reset.", nil
 		case "start":
 			if err := c.Start(ctx); err != nil {
 				return "", err
@@ -50,7 +63,10 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 		}
 	}
 	// 无参数：用法 + 当前状态。
-	status, _ := c.status()
+	status, err := c.status()
+	if err != nil {
+		return "", err
+	}
 	return usage + "\n\n" + status, nil
 }
 

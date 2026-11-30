@@ -15,11 +15,10 @@ import (
 	"time"
 
 	"nekocode/util/filelock"
+	"nekocode/util/fs"
 )
 
 var validBase = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
-
-var validID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
 
 type Info struct {
 	Snapshot   bool   `json:"snapshot,omitempty"`
@@ -34,25 +33,39 @@ type Info struct {
 	Removed    bool   `json:"removed,omitempty"`
 }
 
-type Lease struct {
-	dir  string
-	lock *os.File
-	Info Info
+// Git starts a snapshot checkout at the source commit and stores its
+// synthetic content baseline separately for patch comparisons.
+func (i Info) initialHEAD() string {
+	if i.Snapshot {
+		return i.SourceHead
+	}
+	return i.Base
 }
 
-// Acquire also works for orphaned creations with no saved task transcript.
-// Lock files are permanent so cleanup cannot create a second lock identity.
-func Acquire(parent, id string) (*Lease, error) {
-	if !validID.MatchString(parent) || !validID.MatchString(id) {
-		return nil, fmt.Errorf("invalid session or task ID")
-	}
-	home, err := os.UserHomeDir()
+type Lease struct {
+	dir            string
+	workspaceState string
+	lock           *os.File
+	Info           Info
+}
+
+// Acquire reserves a task directory for a new checkout.
+func Acquire(parent, id string) (*Lease, error) { return acquire(parent, id, true) }
+
+// AcquireExisting takes the same permanent lock for inspection or resume.
+// A missing task must not create a checkout directory or a lock.
+func AcquireExisting(parent, id string) (*Lease, error) { return acquire(parent, id, false) }
+
+func acquire(parent, id string, create bool) (*Lease, error) {
+	checkout, err := fs.WorktreeCheckoutPath(parent, id)
 	if err != nil {
 		return nil, err
 	}
-	dir := filepath.Join(home, ".nekocode", "worktrees", parent, id)
-	if err = os.MkdirAll(dir, 0700); err != nil {
-		return nil, err
+	dir := filepath.Dir(checkout)
+	if create {
+		if err = os.MkdirAll(dir, 0700); err != nil {
+			return nil, err
+		}
 	}
 	f, err := os.OpenFile(filepath.Join(dir, "active.lock"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -66,7 +79,7 @@ func Acquire(parent, id string) (*Lease, error) {
 		}
 		return nil, err
 	}
-	return &Lease{dir: dir, lock: f}, nil
+	return &Lease{dir: dir, workspaceState: filepath.Join(fs.NekocodeDataDir("sessions"), parent, "background.json"), lock: f}, nil
 }
 func (l *Lease) Close() error {
 	if l.lock == nil {
@@ -84,24 +97,20 @@ func canonical(path string) (string, error) {
 	return filepath.EvalSymlinks(p)
 }
 func output(ctx context.Context, cwd string, args ...string) (string, error) {
-	b, e := git(ctx, cwd, nil, nil, args...)
-	return strings.TrimSuffix(string(b), "\n"), e
-}
-func repository(ctx context.Context, cwd string) (root, common string, err error) {
-	root, err = output(ctx, cwd, "rev-parse", "--show-toplevel")
+	repo, err := openGit(ctx, cwd)
 	if err != nil {
-		return
+		return "", err
 	}
-	root, err = canonical(root)
-	if err != nil {
-		return
-	}
-	common, err = output(ctx, root, "rev-parse", "--path-format=absolute", "--git-common-dir")
-	if err == nil {
-		common, err = canonical(common)
-	}
-	return
+	return repo.output(ctx, args...)
 }
+func repository(ctx context.Context, cwd string) (string, string, error) {
+	repo, err := openGit(ctx, cwd)
+	if err != nil {
+		return "", "", err
+	}
+	return repo.repository(ctx)
+}
+
 func (l *Lease) save() error {
 	b, e := json.MarshalIndent(l.Info, "", "  ")
 	if e != nil {
@@ -283,14 +292,14 @@ type ApplyCheckpoint interface {
 // Diff uses a temporary index: new files are included without changing the
 // task's staging state. The saved base includes any commits made in the task.
 func (l *Lease) Diff(ctx context.Context) ([]byte, error) {
-	patch, _, err := l.diff(ctx)
+	patch, _, err := l.diff(ctx, false)
 	return patch, err
 }
 
 // diff builds both representations from one temporary index. The raw plan is
 // deliberately independent of patch text parsing, including for binary files
 // and paths containing whitespace or newlines.
-func (l *Lease) diff(ctx context.Context) (patch, raw []byte, err error) {
+func (l *Lease) diff(ctx context.Context, forRemoval bool) (patch, raw []byte, err error) {
 	if !validBase.MatchString(l.Info.Base) {
 		return nil, nil, fmt.Errorf("invalid worktree base commit")
 	}
@@ -307,6 +316,11 @@ func (l *Lease) diff(ctx context.Context) (patch, raw []byte, err error) {
 	entries, err := git(ctx, l.Info.Path, nil, nil, "ls-files", "--stage", "--full-name", "-z")
 	if err != nil {
 		return nil, nil, err
+	}
+	if forRemoval {
+		if err := checkRemovableSubmodules(l.Info.Path, entries); err != nil {
+			return nil, nil, err
+		}
 	}
 	env := []string{"GIT_INDEX_FILE=" + p}
 	if _, err = git(ctx, l.Info.Path, entries, env, "update-index", "-z", "--index-info"); err != nil {
@@ -327,7 +341,29 @@ func (l *Lease) diff(ctx context.Context) (patch, raw []byte, err error) {
 	return patch, raw, nil
 }
 
-func checkpointPaths(root string, raw []byte) ([]string, error) {
+// Parent status cannot see ignored files or detached history inside a populated
+// submodule. Keep its checkout accessible for review until explicit discard.
+func checkRemovableSubmodules(root string, entries []byte) error {
+	for entry := range bytes.SplitSeq(entries, []byte{0}) {
+		if !bytes.HasPrefix(entry, []byte("160000 ")) {
+			continue
+		}
+		_, path, _ := bytes.Cut(entry, []byte{'\t'})
+		contents, err := os.ReadDir(filepath.Join(root, string(path)))
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		if len(contents) != 0 {
+			return fmt.Errorf("worktree contains a populated submodule; review before remove <id> --discard")
+		}
+	}
+	return nil
+}
+
+func applyPaths(root string, raw []byte, checkpoint bool) ([]string, error) {
 	fields := bytes.Split(raw, []byte{0})
 	paths := make([]string, 0, len(fields)/2)
 	for i := 0; i < len(fields); i++ {
@@ -340,13 +376,15 @@ func checkpointPaths(root string, raw []byte) ([]string, error) {
 		}
 		i++
 		name := string(fields[i])
-		for _, mode := range []string{strings.TrimPrefix(meta[0], ":"), meta[1]} {
-			if mode == "000000" {
-				continue
-			}
-			value, err := strconv.ParseUint(mode, 8, 32)
-			if err != nil || value&0170000 != 0100000 {
-				return nil, fmt.Errorf("checkpoint does not support worktree path %q with mode %s", name, mode)
+		if checkpoint {
+			for _, mode := range []string{strings.TrimPrefix(meta[0], ":"), meta[1]} {
+				if mode == "000000" {
+					continue
+				}
+				value, err := strconv.ParseUint(mode, 8, 32)
+				if err != nil || value&0170000 != 0100000 {
+					return nil, fmt.Errorf("checkpoint does not support worktree path %q with mode %s", name, mode)
+				}
 			}
 		}
 		rel := filepath.FromSlash(name)
@@ -386,7 +424,7 @@ func (l *Lease) Apply(ctx context.Context, checkpoints ...ApplyCheckpoint) (chan
 		}
 	}
 
-	patch, raw, err := l.diff(ctx)
+	patch, raw, err := l.diff(ctx, false)
 	if err != nil {
 		return false, err
 	}
@@ -397,13 +435,21 @@ func (l *Lease) Apply(ctx context.Context, checkpoints ...ApplyCheckpoint) (chan
 	if len(checkpoints) > 0 {
 		cp = checkpoints[0]
 	}
-	var paths []string
-	if cp != nil {
-		paths, err = checkpointPaths(l.Info.Repository, raw)
-		if err != nil {
-			return false, err
-		}
+	paths, err := applyPaths(l.Info.Repository, raw, cp != nil)
+	if err != nil {
+		return false, err
 	}
+	// Git can create, unlink or replace a directory entry (including a symlink).
+	// Reserve each containing directory from the same frozen index as the patch.
+	dirs := make([]string, 0, len(paths))
+	for _, path := range paths {
+		dirs = append(dirs, filepath.Dir(path))
+	}
+	ctx, release, err := filelock.UseWorkspaceWriter(ctx, l.workspaceState, dirs)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 	if _, err = git(ctx, l.Info.Repository, patch, nil, "apply", "--check", "--whitespace=nowarn", "--binary", "-"); err != nil {
 		return false, err
 	}
@@ -472,14 +518,14 @@ func (l *Lease) Remove(ctx context.Context, discard bool) error {
 		return pathErr
 	}
 	if !discard && !(l.Info.Removing && errors.Is(pathErr, os.ErrNotExist)) {
-		status, err := git(ctx, l.Info.Path, nil, nil, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all", "-z")
+		status, err := git(ctx, l.Info.Path, nil, nil, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z")
 		if err != nil {
 			return err
 		}
 		if len(status) > 0 {
 			return fmt.Errorf("worktree contains modified, untracked or ignored files; review before remove <id> --discard")
 		}
-		patch, err := l.Diff(ctx)
+		patch, _, err := l.diff(ctx, true)
 		if err != nil {
 			return err
 		}
@@ -491,13 +537,46 @@ func (l *Lease) Remove(ctx context.Context, discard bool) error {
 	if err != nil {
 		return err
 	}
-	registered := false
-	for _, record := range bytes.Split(listed, []byte{0}) {
-		if string(record) == "worktree "+l.Info.Path {
-			registered = true
+	// Git keeps HEAD in the registration even if an interrupted operation
+	// left no checkout on disk. Recheck it on every non-discard retry.
+	var head, mainHead string
+	var registered bool
+	// The first record is the main worktree, which Git cannot remove.
+	// Other linked worktrees can be removed or pruned independently.
+	for i, entry := range bytes.Split(listed, []byte{0, 0}) {
+		path, fields, _ := bytes.Cut(entry, []byte{0})
+		if i != 0 && string(path) != "worktree "+l.Info.Path {
+			continue
+		}
+		var oid string
+		for field := range bytes.SplitSeq(fields, []byte{0}) {
+			if value, ok := bytes.CutPrefix(field, []byte("HEAD ")); ok {
+				oid = string(value)
+				break
+			}
+		}
+		if i == 0 {
+			mainHead = oid
+			continue
+		}
+		registered, head = true, oid
+		break
+	}
+	if !discard && registered && (head == "" || head != mainHead) {
+		if !validBase.MatchString(head) {
+			return fmt.Errorf("cannot verify worktree HEAD; inspect before removal")
+		}
+		// Saved branches or tags protect HEAD even when the final patch is
+		// empty. The synthetic snapshot ref is deleted by this operation.
+		ref, err := output(ctx, l.Info.Repository, "for-each-ref", "--count=1", "--format=%(refname)", "--contains="+head, "refs/heads", "refs/tags", "refs/remotes")
+		if err != nil {
+			return err
+		}
+		if ref == "" {
+			return fmt.Errorf("worktree contains commits without a branch or tag; save its HEAD or explicitly remove <id> --discard")
 		}
 	}
-	if !registered && !discard && !l.Info.Removing {
+	if !registered && !discard && (!l.Info.Removing || pathErr == nil) {
 		return fmt.Errorf("worktree registration missing; review before explicit discard")
 	}
 	if !l.Info.Removing {
@@ -508,7 +587,13 @@ func (l *Lease) Remove(ctx context.Context, discard bool) error {
 		}
 	}
 	if registered {
-		if _, err := git(ctx, l.Info.Repository, nil, nil, "worktree", "remove", "--force", "--", l.Info.Path); err != nil {
+		args := []string{"worktree", "remove"}
+		// Git checks for populated submodules even when the parent patch and
+		// status are empty. Only explicit discard may bypass that check.
+		if discard {
+			args = append(args, "--force")
+		}
+		if _, err := git(ctx, l.Info.Repository, nil, nil, append(args, "--", l.Info.Path)...); err != nil {
 			return err
 		}
 	}
@@ -537,7 +622,7 @@ func (l *Lease) Remove(ctx context.Context, discard bool) error {
 }
 
 func List(parent string) ([]Info, error) {
-	if !validID.MatchString(parent) {
+	if !fs.ValidWorktreeID(parent) {
 		return nil, fmt.Errorf("invalid session ID")
 	}
 	home, err := os.UserHomeDir()
@@ -554,7 +639,7 @@ func List(parent string) ([]Info, error) {
 	}
 	var result []Info
 	for _, entry := range entries {
-		if !entry.IsDir() || !validID.MatchString(entry.Name()) {
+		if !entry.IsDir() || !fs.ValidWorktreeID(entry.Name()) {
 			continue
 		}
 		b, e := os.ReadFile(filepath.Join(dir, entry.Name(), "meta.json"))

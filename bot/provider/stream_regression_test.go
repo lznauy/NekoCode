@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"nekocode/bot/internal/modelretry"
 	"nekocode/bot/provider/anthropic"
 	"nekocode/bot/provider/openai"
 	"nekocode/bot/provider/types"
@@ -57,8 +58,8 @@ func TestStreamCompletionAndErrors(t *testing.T) {
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("error=%v, wantErr=%v", err, tc.wantErr)
 			}
-			if tc.wantErr && IsRetryable(err) != tc.retry {
-				t.Errorf("retryable=%v error=%v", IsRetryable(err), err)
+			if tc.wantErr && modelretry.IsRetryable(err) != tc.retry {
+				t.Errorf("retryable=%v error=%v", modelretry.IsRetryable(err), err)
 			}
 			if tc.status != 0 {
 				var he *utilhttp.HTTPError

@@ -8,7 +8,7 @@ import (
 
 func TestPluginEntriesWithSameMatcherAllRun(t *testing.T) {
 	root := t.TempDir()
-	config := `{"PreToolUse":[{"matcher":"write","hooks":[{"type":"js","code":"({hint:{content:'first'}})"}]},{"matcher":"write","hooks":[{"type":"js","code":"({hint:{content:'second'}})"}]}]}`
+	config := `{"version":1,"PreToolUse":[{"matcher":"write","hooks":[{"type":"js","code":"({hints:[{content:'first'}]})"}]},{"matcher":"write","hooks":[{"type":"js","code":"({hints:[{content:'second'}]})"}]}]}`
 	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -21,14 +21,14 @@ func TestPluginEntriesWithSameMatcherAllRun(t *testing.T) {
 		p.Register(h)
 	}
 	got := p.BeforeTool(ToolRequest{Name: "write"})
-	if len(got) != 2 || got[0].Hint.Content != "first" || got[1].Hint.Content != "second" {
+	if len(got) != 2 || got[0].Hints[0].Content != "first" || got[1].Hints[0].Content != "second" {
 		t.Fatalf("results = %+v; want both entries in order", got)
 	}
 }
 
 func TestPluginJSReadsPreviousStateAndEvent(t *testing.T) {
 	root := t.TempDir()
-	config := `{"PreToolUse":[{"matcher":"write","hooks":[{"type":"js","code":"hook = function(e) { var n = (e.state.ints.count || 0) + 1; return {state_patch:{ints:{count:n}},hint:{content:e.args.path + ':' + n + ':' + e.pluginRoot}}; }"}]}]}`
+	config := `{"version":1,"PreToolUse":[{"matcher":"write","hooks":[{"type":"js","code":"hook = function(e) { var n = (e.state.ints.count || 0) + 1; return {state_patch:{ints:{count:n}},hints:[{content:e.args.path + ':' + n + ':' + e.pluginRoot}]}; }"}]}]}`
 	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -42,20 +42,20 @@ func TestPluginJSReadsPreviousStateAndEvent(t *testing.T) {
 	}
 	for _, want := range []string{"main.go:1:" + root, "main.go:2:" + root} {
 		got := p.BeforeTool(ToolRequest{Name: "write", Args: map[string]any{"path": "main.go"}})
-		if len(got) != 1 || got[0].Hint == nil || got[0].Hint.Content != want {
+		if len(got) != 1 || len(got[0].Hints) == 0 || got[0].Hints[0].Content != want {
 			t.Fatalf("results = %+v; want %q", got, want)
 		}
 	}
 	p.ResetRun()
 	got := p.BeforeTool(ToolRequest{Name: "write", Args: map[string]any{"path": "main.go"}})
-	if len(got) != 1 || got[0].Hint == nil || got[0].Hint.Content != "main.go:1:"+root {
+	if len(got) != 1 || len(got[0].Hints) == 0 || got[0].Hints[0].Content != "main.go:1:"+root {
 		t.Fatal("state did not reset")
 	}
 }
 
 func TestPluginExposesModelAndBatchEvents(t *testing.T) {
 	root := t.TempDir()
-	config := `{"PreModel":[{"hooks":[{"type":"js","code":"({hint:{content:'model'}})"}]}],"PostToolBatch":[{"hooks":[{"type":"js","code":"({hint:{content:'batch'}})"}]}]}`
+	config := `{"version":1,"PreModel":[{"hooks":[{"type":"js","code":"({hints:[{content:'model'}]})"}]}],"PostToolBatch":[{"hooks":[{"type":"js","code":"({hints:[{content:'batch'}]})"}]}]}`
 	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -67,17 +67,17 @@ func TestPluginExposesModelAndBatchEvents(t *testing.T) {
 	for _, h := range hooks {
 		p.Register(h)
 	}
-	if got := p.BeforeModel(); len(got) != 1 || got[0].Hint.Content != "model" {
+	if got := p.BeforeModel(); len(got) != 1 || got[0].Hints[0].Content != "model" {
 		t.Fatalf("model results: %+v", got)
 	}
-	if got := p.RecordTools(nil); len(got) != 1 || got[0].Hint.Content != "batch" {
+	if got := p.RecordTools(nil); len(got) != 1 || got[0].Hints[0].Content != "batch" {
 		t.Fatalf("batch results: %+v", got)
 	}
 }
 
 func TestPluginLifecyclePreservesActorIdentity(t *testing.T) {
 	root := t.TempDir()
-	config := `{"SubagentStart":[{"hooks":[{"type":"js","code":"hook = function(e) { return {hint:{content:e.actor_id}} }"}]}]}`
+	config := `{"version":1,"SubagentStart":[{"hooks":[{"type":"js","code":"hook = function(e) { return {hints:[{content:e.actor_id}]} }"}]}]}`
 	if err := os.WriteFile(filepath.Join(root, "hooks.json"), []byte(config), 0600); err != nil {
 		t.Fatal(err)
 	}

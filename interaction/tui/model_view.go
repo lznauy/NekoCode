@@ -17,6 +17,10 @@ func (m *Model) View() tea.View {
 		return tea.NewView("Loading...")
 	}
 
+	if m.panel != nil && m.state != stateConfirming && m.state != stateQuestioning {
+		return m.panelView()
+	}
+
 	overlay := m.tasks != nil && m.tasks.open && m.state != stateConfirming && m.state != stateQuestioning
 	if overlay && m.tasks.background != "" && m.tasks.backgroundWidth == m.Width && m.tasks.backgroundHeight == m.Height {
 		m.Messages.SetRenderingSuspended(true)
@@ -78,6 +82,9 @@ func (m *Model) View() tea.View {
 		}
 	}
 
+	if m.commandNotice != "" && !m.sessionLoading {
+		historyHint = styles.MutedStyle.Render(ansi.Truncate(strings.Join(strings.Fields(m.commandNotice), " "), max(1, m.Width), "…"))
+	}
 	parts = append(parts, historyHint)
 	var queueCursor *tea.Cursor
 	if queue, c := m.queueView(); queue != "" {
@@ -137,7 +144,7 @@ func (m *Model) View() tea.View {
 	if m.queue.managing && m.state != stateQuestioning {
 		c = queueCursor
 	}
-	if m.sessionNameFocused() || m.state == stateConfirming {
+	if m.sessionNameFocused() || m.state == stateConfirming || (m.Suggestions.BrowseRoot() != "" && m.state != stateQuestioning) {
 		c = nil
 	}
 	v.Cursor = c

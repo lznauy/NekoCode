@@ -8,6 +8,22 @@ import (
 
 const MaxTodoItems = 64
 
+// StatusIcon returns the compact marker used in textual checklists.
+func (item TodoItem) StatusIcon() string {
+	switch item.Status {
+	case "in_progress":
+		return "▸"
+	case "completed":
+		return "✓"
+	case "blocked":
+		return "!"
+	case "cancelled":
+		return "–"
+	default:
+		return "·"
+	}
+}
+
 func TodoActionable(item TodoItem) bool {
 	return item.Status != "completed" && item.Status != "blocked" && item.Status != "cancelled"
 }
@@ -16,7 +32,7 @@ func TodoActionable(item TodoItem) bool {
 // New steps omit ID and still require content/status. Settled transitions keep
 // ReconcileTodos' requirement for fresh completion/reopening evidence.
 func PatchTodos(previous, updates []TodoItem) ([]TodoItem, error) {
-	old := EnsureTodoIDs(previous)
+	old := previous
 	next := append([]TodoItem(nil), old...)
 	seen := map[string]bool{}
 	for _, item := range updates {
@@ -51,16 +67,23 @@ func PatchTodos(previous, updates []TodoItem) ([]TodoItem, error) {
 }
 
 // ReconcileTodos validates one replacement without losing unfinished steps.
-// Missing IDs remain compatible with older callers when content matches exactly.
 func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 	if len(proposed) > MaxTodoItems {
 		return nil, fmt.Errorf("at most %d todo items are allowed", MaxTodoItems)
 	}
-	old := EnsureTodoIDs(previous)
+	old := previous
 	used := make(map[string]bool, len(proposed))
 	contents := make(map[string]string, len(proposed))
+	byID := make(map[string]TodoItem, len(old))
 	oldContents := make(map[string]string, len(old))
 	for _, item := range old {
+		if item.ID == "" {
+			return nil, fmt.Errorf("saved todo has no ID")
+		}
+		if _, ok := byID[item.ID]; ok {
+			return nil, fmt.Errorf("duplicate saved todo ID %q", item.ID)
+		}
+		byID[item.ID] = item
 		oldContents[item.ID] = item.Content
 	}
 	next := make([]TodoItem, 0, len(proposed))
@@ -71,17 +94,8 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 		if item.Content == "" || len(item.Content) > 4096 || len(item.Result) > 4096 || len(item.Reason) > 2048 {
 			return nil, fmt.Errorf("todo content must be nonempty and within limits (content/result 4096, reason 2048 bytes)")
 		}
-		var prior *TodoItem
-		for i := range old {
-			matches := item.ID != "" && item.ID == old[i].ID || item.ID == "" && item.Content == old[i].Content && !used[old[i].ID]
-			if matches {
-				if prior != nil {
-					return nil, fmt.Errorf("ambiguous todo %q; activate the plan with plan_id and no todos to obtain stable IDs first", item.Content)
-				}
-				prior = &old[i]
-			}
-		}
-		if prior == nil {
+		prior, exists := byID[item.ID]
+		if !exists {
 			if item.ID != "" {
 				return nil, fmt.Errorf("unknown todo id %q; omit id to create a new step", item.ID)
 			}
@@ -114,7 +128,7 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 		case "pending":
 		case "in_progress":
 		case "completed":
-			if item.Result == "" && (prior == nil || prior.Status != "completed") {
+			if item.Result == "" && (!exists || prior.Status != "completed") {
 				return nil, fmt.Errorf("completed todo %s requires a brief result", item.ID)
 			}
 		case "blocked", "cancelled":
@@ -132,15 +146,4 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 		}
 	}
 	return next, nil
-}
-
-// EnsureTodoIDs upgrades legacy records before returning them to a model.
-func EnsureTodoIDs(items []TodoItem) []TodoItem {
-	out := append([]TodoItem(nil), items...)
-	for i := range out {
-		if out[i].ID == "" {
-			out[i].ID = "todo_" + rand.Text()
-		}
-	}
-	return out
 }

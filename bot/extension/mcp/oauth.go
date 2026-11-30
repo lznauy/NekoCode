@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"nekocode/logger"
+	"nekocode/util/fs"
 	utilhttp "nekocode/util/http"
 
 	"github.com/modelcontextprotocol/go-sdk/auth"
@@ -25,7 +26,10 @@ import (
 
 var errOAuthRequiresSecureEndpoint = errors.New("MCP OAuth requires HTTPS or a literal loopback IP")
 
-var errAuthorizationRequired = errors.New("MCP requires authorization; use the Authorize button or /mcp-login <name>")
+var errAuthorizationRequired = errors.New("MCP requires authorization")
+var errLoginSuperseded = errors.New("MCP login superseded by a logout or newer login")
+
+func RequiresAuthorization(err error) bool { return errors.Is(err, errAuthorizationRequired) }
 
 type oauthHandler struct {
 	ctx         context.Context
@@ -33,7 +37,9 @@ type oauthHandler struct {
 	name        string
 	mu          sync.Mutex
 	authorizeMu sync.Mutex
+	superseded  bool // guarded by authorizeMu across transport retries
 	source      oauth2.TokenSource
+	loginID     string
 	loaded      bool
 	status      string
 	authURL     string
@@ -48,6 +54,66 @@ type oauthHandler struct {
 	// still in flight must not persist credentials for a logout that is
 	// about to (or already did) remove them.
 	closed bool
+}
+
+// LoginPrivate signs in to a role-private HTTP service.
+func LoginPrivate(ctx context.Context, name string, cfg ServerConfig, scope, metadata string, showURL func(string)) error {
+	if !cfg.privateCredential {
+		return fmt.Errorf("private OAuth login requires a role-private service")
+	}
+	return LoginRoleService(ctx, name, cfg, scope, metadata, showURL)
+}
+
+// LoginRoleService uses the same scoped credential store as a bound role without
+// starting the role, its other services or a model session.
+func LoginRoleService(ctx context.Context, name string, cfg ServerConfig, scope, metadata string, showURL func(string)) error {
+	if cfg.credentialName == "" || cfg.URL == "" || cfg.Command != "" {
+		return fmt.Errorf("role OAuth login requires a scoped HTTP service")
+	}
+	cfg.authorizationScopes = strings.Fields(scope)
+	if metadata != "" {
+		if err := utilhttp.ValidateSecureURL(metadata); err != nil {
+			return err
+		}
+	}
+	cfg.interactive = true
+	remote := newRemoteClient(name, cfg)
+	defer remote.Close()
+	if showURL != nil {
+		remote.auth.openBrowser = func(url string) error {
+			showURL(url)
+			return nil
+		}
+	}
+	h := remote.auth
+	if metadata == "" {
+		if _, err := remote.ListTools(ctx); err != nil {
+			return err
+		}
+		h.mu.Lock()
+		authorized := h.source != nil
+		h.mu.Unlock()
+		if authorized {
+			return nil
+		}
+	} else if err := h.load(ctx); err != nil {
+		return err
+	}
+	// A public tool list can coexist with protected methods. Explicit login
+	// must obtain a grant even when the service requests no named scope.
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.URL, nil)
+	if err != nil {
+		return err
+	}
+	header := make(http.Header)
+	if metadata != "" {
+		header.Set("WWW-Authenticate", "Bearer resource_metadata="+strconv.Quote(metadata))
+	}
+	if err := h.Authorize(ctx, req, &http.Response{StatusCode: http.StatusUnauthorized, Header: header, Body: http.NoBody}); err != nil {
+		return err
+	}
+	_, err = remote.ListTools(ctx)
+	return err
 }
 
 func newOAuthHandler(ctx context.Context, name string, cfg ServerConfig) *oauthHandler {
@@ -78,20 +144,48 @@ func (h *oauthHandler) shutdown() {
 	h.mu.Unlock()
 }
 
-func (h *oauthHandler) isClosed() bool {
+func (h *oauthHandler) load(ctx context.Context) error {
 	h.mu.Lock()
-	defer h.mu.Unlock()
-	return h.closed
+	done := h.loaded || h.oauthClient == nil
+	reserve := h.interactive && h.cfg.credentialName != ""
+	h.mu.Unlock()
+	if done {
+		return nil
+	}
+	if reserve {
+		path, err := credentialPath(h.name, h.cfg)
+		if err != nil {
+			return err
+		}
+		// A peer may be refreshing or publishing credentials. Keep state and
+		// shutdown accessible while the caller waits for this cross-process lock.
+		return withCredentialLock(ctx, path, func() error { return h.loadCredentials(ctx, path) })
+	}
+	return h.loadCredentials(ctx, "")
 }
-func (h *oauthHandler) load() error {
+
+func (h *oauthHandler) loadCredentials(ctx context.Context, reservationPath string) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	// Only secure endpoints may load locally stored OAuth credentials.
-	if h.oauthClient == nil || h.loaded {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if h.closed {
+		return context.Canceled
+	}
+	if h.loaded {
 		return nil
 	}
 	// Explicit login must work even when persisted credentials are unusable.
 	if h.interactive {
+		// Publish the attempt before discovery. The CLI and default manager
+		// can sign in or out independently, including across processes.
+		if reservationPath != "" {
+			h.loginID = rand.Text()
+			if err := fs.WritePrivateAtomic(reservationPath+".login", []byte(h.loginID)); err != nil {
+				return err
+			}
+		}
 		h.restoreScopesLocked()
 		h.loaded = true
 		return nil
@@ -105,6 +199,7 @@ func (h *oauthHandler) load() error {
 		return err
 	}
 	if saved != nil {
+		saved.registerSecrets()
 		h.scopes = unionOAuthScopes(h.scopes, saved.Config.Scopes)
 		ctx := context.WithValue(h.ctx, oauth2.HTTPClient, h.oauthClient)
 		h.source = &persistentTokenSource{source: saved.Config.TokenSource(ctx, &saved.Token), cfg: saved.Config, token: saved.Token, path: path, ctx: ctx, generation: saved.Generation}
@@ -161,6 +256,10 @@ func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *h
 	h.rememberChallengeScopes(resp)
 	h.authorizeMu.Lock()
 	defer h.authorizeMu.Unlock()
+	if h.superseded {
+		resp.Body.Close()
+		return errLoginSuperseded
+	}
 	h.mu.Lock()
 	interactive := h.interactive
 	h.interactive = false
@@ -168,7 +267,22 @@ func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *h
 	if !interactive {
 		resp.Body.Close()
 		h.setState(StatusAuthRequired, "")
-		return errAuthorizationRequired
+		if h.cfg.credentialName != "" && h.name == h.cfg.credentialName {
+			scopes := strings.Join(h.authorizationScopes(), " ")
+			hint := "use role mcp-login"
+			if scopes != "" {
+				hint += fmt.Sprintf(" --scope %q", scopes)
+			}
+			challenges, _ := oauthex.ParseWWWAuthenticate(resp.Header.Values("WWW-Authenticate"))
+			for _, ch := range challenges {
+				if uri := ch.Params["resource_metadata"]; ch.Scheme == "bearer" && uri != "" && utilhttp.ValidateSecureURL(uri) == nil {
+					hint += fmt.Sprintf(" --resource-metadata %q", uri)
+					break
+				}
+			}
+			return fmt.Errorf("%w: %s", errAuthorizationRequired, hint)
+		}
+		return fmt.Errorf("%w; use the Authorize button or /mcp-login <name>", errAuthorizationRequired)
 	}
 	defer func() {
 		status, _ := h.state()
@@ -212,29 +326,36 @@ func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *h
 		return h.receiveCode(ctx, listener, args.URL)
 	}
 	config.NewTokenSource = func(_ context.Context, cfg *oauth2.Config, token *oauth2.Token) (oauth2.TokenSource, error) {
-		if h.isClosed() {
-			return nil, fmt.Errorf("MCP connection closed during authorization")
-		}
 		path, err := credentialPath(h.name, h.cfg)
 		if err != nil {
 			return nil, err
 		}
-		generation := rand.Text()
-		if err := writeCredential(path, credentialRecord{Config: *cfg, Token: *token, Generation: generation}); err != nil {
+		refreshCtx := context.WithValue(h.ctx, oauth2.HTTPClient, h.oauthClient)
+		source := &persistentTokenSource{source: cfg.TokenSource(refreshCtx, token), cfg: *cfg, token: *token, path: path, ctx: refreshCtx, generation: rand.Text()}
+		err = withCredentialLock(ctx, path, func() error {
+			if h.cfg.credentialName != "" {
+				current, err := os.ReadFile(path + ".login")
+				if os.IsNotExist(err) || (err == nil && string(current) != h.loginID) {
+					return errLoginSuperseded
+				}
+				if err != nil {
+					return err
+				}
+			}
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			if h.closed {
+				return fmt.Errorf("MCP connection closed during authorization")
+			}
+			if err := writeCredentialLocked(path, credentialRecord{Config: *cfg, Token: *token, Generation: source.generation}); err != nil {
+				return err
+			}
+			h.source = source
+			return nil
+		})
+		if err != nil {
 			return nil, err
 		}
-		if h.isClosed() {
-			// The connection was torn down while the token exchange finished.
-			// Drop the credential this callback just wrote so the concurrent
-			// logout cannot be silently resurrected by a later reconnect.
-			_ = forgetCredential(h.name, h.cfg)
-			return nil, fmt.Errorf("MCP connection closed during authorization")
-		}
-		refreshCtx := context.WithValue(h.ctx, oauth2.HTTPClient, h.oauthClient)
-		source := &persistentTokenSource{source: cfg.TokenSource(refreshCtx, token), cfg: *cfg, token: *token, path: path, ctx: refreshCtx, generation: generation}
-		h.mu.Lock()
-		h.source = source
-		h.mu.Unlock()
 		return source, nil
 	}
 	handler, err := auth.NewAuthorizationCodeHandler(config)
@@ -245,9 +366,11 @@ func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *h
 	}
 	h.setState(StatusAuthorizing, "")
 	if err := handler.Authorize(ctx, req, h.withAuthorizationScopes(resp)); err != nil {
-		// SDK errors may include token exchange response bodies. Record only the
-		// concrete error class; health and logs must not expose that body.
 		logger.Log("%s", authorizationFailureLog(h.name, err))
+		if errors.Is(err, errLoginSuperseded) {
+			h.superseded = true
+			return errLoginSuperseded
+		}
 		// SDK errors can include token exchange bodies. Keep them out of health/model output.
 		if ctx.Err() != nil {
 			return fmt.Errorf("MCP authorization cancelled or timed out")
@@ -259,19 +382,12 @@ func (h *oauthHandler) Authorize(ctx context.Context, req *http.Request, resp *h
 }
 
 func authorizationFailureLog(name string, err error) string {
-	// Keep the concrete error chain for diagnosis, but redact credential
-	// fragments that OAuth endpoints may echo in error bodies.
-	message := err.Error()
-	redacted := redactSecrets(message)
-	return fmt.Sprintf("mcp %s authorize failed (error_type=%T): %s", name, err, redacted)
-}
-
-// secretPattern masks credential-bearing fragments that OAuth endpoints may
-// echo in error bodies before the message reaches the debug log.
-var secretPattern = regexp.MustCompile(`(?i)(access_token|refresh_token|id_token|client_secret|code_verifier|authorization_code|code)["':= ]+[^&"\s,}]+`)
-
-func redactSecrets(message string) string {
-	return secretPattern.ReplaceAllString(message, "$1=REDACTED")
+	// The SDK can include arbitrary token endpoint response text in err.Error().
+	var response *oauth2.RetrieveError
+	if errors.As(err, &response) && response.Response != nil {
+		return fmt.Sprintf("mcp %s authorize failed (error_type=%T, HTTP %d)", name, response, response.Response.StatusCode)
+	}
+	return fmt.Sprintf("mcp %s authorize failed (error_type=%T)", name, err)
 }
 func (h *oauthHandler) receiveCode(ctx context.Context, listener net.Listener, authorizationURL string) (*auth.AuthorizationResult, error) {
 	parsed, err := url.Parse(authorizationURL)
@@ -333,6 +449,23 @@ func (h *oauthHandler) receiveCode(ctx context.Context, listener net.Listener, a
 		return nil, ctx.Err()
 	}
 }
+
+// LogoutPrivate signs out of a role-private HTTP service.
+func LogoutPrivate(name string, cfg ServerConfig) error {
+	if !cfg.privateCredential {
+		return fmt.Errorf("private logout requires a role-private service")
+	}
+	return LogoutRoleService(name, cfg)
+}
+
+// LogoutRoleService clears only the selected connection's local login, even offline.
+func LogoutRoleService(name string, cfg ServerConfig) error {
+	if cfg.credentialName == "" || cfg.URL == "" || cfg.Command != "" {
+		return fmt.Errorf("role logout requires a scoped HTTP service")
+	}
+	return forgetCredential(name, cfg)
+}
+
 func forgetCredential(name string, cfg ServerConfig) error {
 	path, err := credentialPath(name, cfg)
 	if err != nil {
@@ -341,6 +474,11 @@ func forgetCredential(name string, cfg ServerConfig) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	return withCredentialLock(ctx, path, func() error {
+		if cfg.credentialName != "" {
+			if err := os.Remove(path + ".login"); err != nil && !os.IsNotExist(err) {
+				return err
+			}
+		}
 		err := os.Remove(path)
 		if os.IsNotExist(err) {
 			return nil

@@ -36,13 +36,7 @@ type Input struct {
 	Images []ImageAttachment `json:"images,omitempty"`
 }
 
-type ImageAttachment struct {
-	Label string `json:"label"`
-	Path  string `json:"path"`
-	// Release transfers cleanup of a connector-owned download after successful adoption.
-	// It is process-local and is never restored from protocol or session data.
-	Release func() `json:"-"`
-}
+type ImageAttachment = protocol.ImageAttachment
 
 type RunStatus string
 
@@ -167,6 +161,14 @@ type ToolPayload struct {
 	AttemptSeq    int                       `json:"attempt_seq,omitempty"`
 }
 
+// DisplayArguments prefers the structured tool input. Events without it carry a text preview.
+func (p ToolPayload) DisplayArguments() string {
+	if len(p.Input) > 0 {
+		return string(p.Input)
+	}
+	return p.Args
+}
+
 // InteractionQueuePayload identifies one foreground child blocked on the shared interaction slot.
 type InteractionQueuePayload struct {
 	ID         uint64 `json:"id"`
@@ -182,7 +184,6 @@ type SubAgentPayload struct {
 	Prompt    string              `json:"prompt,omitempty"`
 
 	ID         string   `json:"id"`
-	Type       string   `json:"type,omitempty"` // compatibility alias for Profile
 	Profile    string   `json:"profile,omitempty"`
 	Skills     []string `json:"skills,omitempty"`
 	Color      int      `json:"color,omitempty"`
@@ -208,12 +209,13 @@ type RunResult struct {
 
 // ConnectorRuntime is the narrow host contract supplied to IM connectors.
 type ConnectorRuntime interface {
-	StartRun(ctx context.Context, input Input) (RunID, error)
+	CurrentSessionID() string
+	StartConnectorRun(ctx context.Context, sessionID string, input Input) (RunID, error)
 	CancelRun(ctx context.Context, runID RunID) error
 	DecideApproval(ctx context.Context, approvalID string, decision ApprovalDecision) error
 	AnswerQuestion(ctx context.Context, questionID string, reply protocol.QuestionReply) error
-	CommandMenu(ctx context.Context, input string) (protocol.CommandMenu, bool)
-	ExecuteLocalCommand(ctx context.Context, input string) (string, protocol.LocalCommandResult)
+	CommandMenuIfCurrent(ctx context.Context, sessionID, input string) (protocol.CommandMenu, bool)
+	ExecuteInteractiveCommandIfCurrent(ctx context.Context, sessionID, input string) (string, protocol.LocalCommandResult, error)
 	Events(ctx context.Context, filter EventFilter) (<-chan Event, error)
 	ReportConnectorStatus(payload ConnectorStatusPayload)
 }

@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"context"
 	"errors"
 	"nekocode/protocol"
 	"os"
@@ -168,12 +169,12 @@ func TestPreservedFileOnHookCloseout(t *testing.T) {
 			if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := a.deps.gov.Register(policy.Hook{Name: "closeout", Point: policy.Stop, On: func(policy.State) *policy.Result {
+			if err := a.deps.gov.Register(policy.Hook{Name: "closeout", Point: policy.Stop, Run: func(context.Context, policy.State) (*policy.Result, error) {
 				if end == "hint limit" {
-					return &policy.Result{Hint: &policy.Hint{Content: "review"}}
+					return &policy.Result{Hints: []policy.Hint{{Content: "review"}}}, nil
 				}
 				stop := policy.StopCompleted
-				return &policy.Result{Stop: &stop}
+				return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: stop}}, nil
 			}}); err != nil {
 				t.Fatal(err)
 			}

@@ -47,7 +47,7 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 		}
 		cancelled := []string{}
 		if request.Mode == "cancel" {
-			if _, err := s.backend.CancelRunWithResult(ctx, ""); err != nil {
+			if _, err := s.cancelCurrentTurn(ctx, true); err != nil {
 				return s.respond(f.RequestID, nil, err)
 			}
 			var err error
@@ -154,18 +154,8 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 				var page rt.SessionMessagePage
 				if request.Offset < 0 || limit < 1 || limit > 1000 {
 					err = errors.New("offset must be within history; limit must be 1..1000")
-				} else if paged, ok := s.backend.(interface {
-					SessionMessagesPage(int, int) (rt.SessionMessagePage, error)
-				}); ok {
-					page, err = paged.SessionMessagesPage(request.Offset, limit)
 				} else {
-					messages := m.SessionMessages()
-					if request.Offset > len(messages) {
-						err = errors.New("offset must be within history; limit must be 1..1000")
-					} else {
-						end := request.Offset + min(limit, len(messages)-request.Offset)
-						page = rt.SessionMessagePage{Messages: messages[request.Offset:end], NextOffset: end, HasMore: end < len(messages), Total: len(messages)}
-					}
+					page, err = m.SessionMessagesPage(request.Offset, limit)
 				}
 				if err == nil {
 					result = map[string]any{"session_id": s.sessionID, "messages": page.Messages, "next_offset": page.NextOffset, "has_more": page.HasMore, "total": page.Total}
@@ -205,7 +195,7 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 				err = errors.New("checkpoint_id is required")
 			} else {
 				var message string
-				message, err = m.Rewind(request.CheckpointID)
+				message, err = m.Rewind(ctx, request.CheckpointID)
 				result = map[string]any{"message": message, "workspace": m.WorkspaceChanges()}
 			}
 		default:

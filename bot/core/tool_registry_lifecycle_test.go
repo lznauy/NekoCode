@@ -16,6 +16,7 @@ import (
 	"nekocode/bot/extension/tool/builtin/capability"
 	"nekocode/bot/extension/tool/builtin/deliver"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
+	"nekocode/mode"
 )
 
 func TestExtraToolsPreserveExtensionRegistryAcrossRebuilds(t *testing.T) {
@@ -99,7 +100,7 @@ func TestExtraToolsReachActualProviderRequest(t *testing.T) {
 		for _, tool := range tools {
 			names[tool.Function.Name] = true
 		}
-		for _, name := range []string{"capability", "agent_profiles", "skill", "deliver_file"} {
+		for _, name := range []string{"capability", "agent_profiles", "a2a_agents", "a2a_task", "skill", "deliver_file"} {
 			if !names[name] {
 				t.Errorf("provider request missing %s", name)
 			}
@@ -188,5 +189,29 @@ func TestExtraToolsReachActualProviderRequest(t *testing.T) {
 			}
 		}
 		previous = current
+	}
+}
+
+func TestA2AToolVisibilityMatchesMode(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	executor := b.ag.Executor()
+	for _, id := range []mode.ID{mode.Plan, mode.Standard} {
+		def, err := mode.Resolve(id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := executor.SetInteractionMode(def.Snapshot); err != nil {
+			t.Fatal(err)
+		}
+		visible := map[string]bool{}
+		for _, desc := range executor.ToolDescriptors() {
+			visible[desc.Name] = true
+		}
+		for name, want := range map[string]bool{"a2a_agents": true, "a2a_task": id == mode.Standard} {
+			if allowed := executor.CheckToolPolicy(name) == nil; visible[name] != want || allowed != want {
+				t.Errorf("%s: %s visible=%v allowed=%v, want %v", id, name, visible[name], allowed, want)
+			}
+		}
 	}
 }

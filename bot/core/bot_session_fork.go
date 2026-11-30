@@ -10,19 +10,32 @@ import (
 
 // ForkSession must run within the caller's idle mutation lifecycle, like resume.
 func (b *Bot) ForkSession(ctx context.Context) (*session.Snapshot, error) {
+	ctx, release, err := b.beginCurrentWrite(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
 	b.historyMu.Lock()
 	defer b.historyMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	snap := b.ctxMgr.Snapshot()
-	if len(snap.Messages) == 0 && len(snap.Transcript) == 0 && snap.TranscriptBase == 0 {
+	live := b.captureCurrentSession()
+	if len(live.Messages) == 0 && len(live.Transcript) == 0 && live.TranscriptBase == 0 {
 		return nil, fmt.Errorf("cannot fork an empty conversation")
 	}
-	if err := b.saveSession(); err != nil {
-		return nil, fmt.Errorf("save source session: %w", err)
+	// Give a new conversation its first durable record so the user can
+	// return to it. Existing parents keep their committed working context.
+	exists, err := b.sess.Exists(live.ID)
+	if err != nil {
+		return nil, err
 	}
-	fork, err := b.sess.Fork(ctx, b.sess.CurrentID())
+	if !exists {
+		if err := b.persistSession(live); err != nil {
+			return nil, fmt.Errorf("save source session: %w", err)
+		}
+	}
+	fork, err := b.sess.ForkCurrent(ctx, live)
 	if err != nil {
 		return nil, err
 	}

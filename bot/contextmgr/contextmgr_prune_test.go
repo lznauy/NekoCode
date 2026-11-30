@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/contextmgr/internal/compaction"
 	"nekocode/bot/decision"
 	"nekocode/bot/provider/types"
 )
@@ -42,8 +43,8 @@ func prunerTestHistory() []types.Message {
 	}
 }
 
-func pruneTestPrefix(m *Manager, history []types.Message, compressor *replacementCompactor) []types.Message {
-	cut := compressor.recentStart(history, 100000)
+func pruneTestPrefix(m *Manager, history []types.Message, compressor *compaction.Compactor) []types.Message {
+	cut := compressor.RecentStart(history, 100000)
 	prefix := m.pruneStaleToolResults(context.Background(), history, cut)
 	out := append([]types.Message(nil), prefix...)
 	return append(out, history[cut:]...)
@@ -52,7 +53,7 @@ func pruneTestPrefix(m *Manager, history []types.Message, compressor *replacemen
 func TestPruneStaleToolResultsReplacesLowRelevance(t *testing.T) {
 	pruner := &fakePruner{ok: true, pruned: []bool{true}}
 	m := &Manager{toolPruner: pruner}
-	compressor := newReplacementCompactor(nil, 80)
+	compressor := compaction.New(nil, 80)
 	history := prunerTestHistory()
 
 	out := pruneTestPrefix(m, history, compressor)
@@ -79,7 +80,7 @@ func TestPruneStaleToolResultsReplacesLowRelevance(t *testing.T) {
 func TestPruneStaleToolResultsFailsOpen(t *testing.T) {
 	pruner := &fakePruner{ok: false, pruned: []bool{true}}
 	m := &Manager{toolPruner: pruner}
-	compressor := newReplacementCompactor(nil, 80)
+	compressor := compaction.New(nil, 80)
 	history := prunerTestHistory()
 
 	out := pruneTestPrefix(m, history, compressor)
@@ -96,7 +97,7 @@ func TestPruneStaleToolResultsFailsOpen(t *testing.T) {
 
 func TestPruneStaleToolResultsNilPrunerIsNoop(t *testing.T) {
 	m := &Manager{}
-	compressor := newReplacementCompactor(nil, 80)
+	compressor := compaction.New(nil, 80)
 	history := prunerTestHistory()
 	out := pruneTestPrefix(m, history, compressor)
 	if len(out) != len(history) {
@@ -120,7 +121,7 @@ func TestPruneStaleAssistantMessages(t *testing.T) {
 	}
 	pruner := &fakePruner{ok: true, pruned: []bool{true, true}}
 	m := &Manager{toolPruner: pruner}
-	compressor := newReplacementCompactor(nil, 80)
+	compressor := compaction.New(nil, 80)
 
 	out := pruneTestPrefix(m, history, compressor)
 
@@ -141,7 +142,7 @@ func TestPruneStaleAssistantMessages(t *testing.T) {
 func TestGoalIncludesRecentToolResults(t *testing.T) {
 	pruner := &fakePruner{ok: true, pruned: []bool{true}}
 	m := &Manager{toolPruner: pruner}
-	compressor := newReplacementCompactor(nil, 80)
+	compressor := compaction.New(nil, 80)
 	pruneTestPrefix(m, prunerTestHistory(), compressor)
 
 	if !strings.Contains(pruner.goal, "Recent tool results:") {
@@ -162,7 +163,7 @@ func TestPruningDoesNotChangeRecentRetentionBoundary(t *testing.T) {
 		m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{ToolCallID: id, Content: strings.Repeat("a", 2000)}}})
 	}
 	before, compressor := m.compactionInput()
-	cut := compressor.recentStart(before.history, before.budget)
+	cut := compressor.RecentStart(before.history, before.budget)
 	for _, msg := range before.history[:cut] {
 		if msg.Role == "tool" {
 			pruner.pruned = append(pruner.pruned, true)

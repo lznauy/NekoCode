@@ -33,3 +33,19 @@ func TestTodoWriteTool(t *testing.T) {
 		t.Error("expected error for missing todos")
 	}
 }
+
+func TestTodoWriteRejectsMalformedItemsBeforeApplying(t *testing.T) {
+	tool := &TodoWriteTool{}
+	tool.SetApplyFn(func(protocol.TodoUpdate) (protocol.TodoPlan, error) {
+		t.Fatal("invalid todos reached plan storage")
+		return protocol.TodoPlan{}, nil
+	})
+	for _, value := range []any{
+		`[{"content":"old","status":"pending"}]`, nil, []any{nil},
+		[]any{map[string]any{"ID": "step"}}, []any{map[string]any{"status": nil}},
+	} {
+		if _, err := tool.Execute(t.Context(), map[string]any{"todos": value}); err == nil {
+			t.Fatalf("accepted invalid todos: %#v", value)
+		}
+	}
+}

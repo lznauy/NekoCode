@@ -95,6 +95,8 @@ var builtinRules = []Rule{
 	// Image understanding uploads a local file to the configured external
 	// model, so require an explicit decision unless the user adds an allow rule.
 	{Tool: "image_understand", Effect: EffectAsk, Source: "builtin"},
+	{Tool: "a2a_agents", Effect: EffectAllow, Source: "builtin"},
+	{Tool: "a2a_task", Effect: EffectAsk, Source: "builtin"},
 	{Tool: "question", Effect: EffectAllow, Source: "builtin"},
 }
 

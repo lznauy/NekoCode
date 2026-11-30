@@ -2,6 +2,7 @@ package provider
 
 import (
 	"fmt"
+	"nekocode/bot/internal/modelretry"
 	"testing"
 
 	"nekocode/bot/provider/anthropic"
@@ -83,7 +84,7 @@ func TestRequestMetaReportsRequestedAndEffectiveReasoning(t *testing.T) {
 }
 
 func TestRetryable(t *testing.T) {
-	if !IsRetryable(fmt.Errorf("connection refused")) {
+	if !modelretry.IsRetryable(fmt.Errorf("connection refused")) {
 		t.Error("connection refused should be retryable")
 	}
 }

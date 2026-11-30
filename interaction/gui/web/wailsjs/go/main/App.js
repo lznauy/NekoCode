@@ -34,6 +34,10 @@ export function CommandMenu(arg1) {
   return window['go']['main']['App']['CommandMenu'](arg1);
 }
 
+export function CommandMenuIfCurrent(arg1, arg2) {
+  return window['go']['main']['App']['CommandMenuIfCurrent'](arg1, arg2);
+}
+
 export function ContextSnapshot() {
   return window['go']['main']['App']['ContextSnapshot']();
 }
@@ -74,6 +78,14 @@ export function InteractionMode() {
   return window['go']['main']['App']['InteractionMode']();
 }
 
+export function CurrentSessionID() {
+  return window['go']['main']['App']['CurrentSessionID']();
+}
+
+export function CurrentSessionHistory() {
+  return window['go']['main']['App']['CurrentSessionHistory']();
+}
+
 export function ListSessions() {
   return window['go']['main']['App']['ListSessions']();
 }
@@ -82,12 +94,8 @@ export function ListTasks(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['ListTasks'](arg1, arg2, arg3, arg4);
 }
 
-export function LoadSession(arg1) {
-  return window['go']['main']['App']['LoadSession'](arg1);
-}
-
-export function MCPAuthorizationAction(arg1, arg2) {
-  return window['go']['main']['App']['MCPAuthorizationAction'](arg1, arg2);
+export function MCPAuthorizationAction(arg1, arg2, arg3) {
+  return window['go']['main']['App']['MCPAuthorizationAction'](arg1, arg2, arg3);
 }
 
 export function MemoryView(arg1) {
@@ -134,8 +142,8 @@ export function SaveClipboardImage(arg1) {
   return window['go']['main']['App']['SaveClipboardImage'](arg1);
 }
 
-export function SaveConfig(arg1) {
-  return window['go']['main']['App']['SaveConfig'](arg1);
+export function SaveConfig(arg1, arg2) {
+  return window['go']['main']['App']['SaveConfig'](arg1, arg2);
 }
 
 export function SearchTaskOutputs(arg1, arg2, arg3, arg4, arg5) {
@@ -146,16 +154,16 @@ export function SelectSkill(arg1) {
   return window['go']['main']['App']['SelectSkill'](arg1);
 }
 
-export function SendMessage(arg1, arg2) {
-  return window['go']['main']['App']['SendMessage'](arg1, arg2);
+export function SendMessageIfCurrent(arg1, arg2, arg3, arg4) {
+  return window['go']['main']['App']['SendMessageIfCurrent'](arg1, arg2, arg3, arg4);
 }
 
-export function SetInteractionMode(arg1) {
-  return window['go']['main']['App']['SetInteractionMode'](arg1);
+export function SetInteractionModeIfCurrent(arg1, arg2) {
+  return window['go']['main']['App']['SetInteractionModeIfCurrent'](arg1, arg2);
 }
 
-export function SetPluginEnabled(arg1, arg2) {
-  return window['go']['main']['App']['SetPluginEnabled'](arg1, arg2);
+export function SetSelectedSkillIfCurrent(arg1, arg2) {
+  return window['go']['main']['App']['SetSelectedSkillIfCurrent'](arg1, arg2);
 }
 
 export function StopBackgroundTasks(arg1) {
@@ -182,6 +190,6 @@ export function TaskOutput(arg1, arg2, arg3, arg4) {
   return window['go']['main']['App']['TaskOutput'](arg1, arg2, arg3, arg4);
 }
 
-export function SelectSession(arg1) {
-  return window['go']['main']['App']['SelectSession'](arg1);
+export function SelectSession(arg1, arg2) {
+  return window['go']['main']['App']['SelectSession'](arg1, arg2);
 }

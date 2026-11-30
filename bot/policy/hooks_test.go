@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -12,18 +13,18 @@ func TestHookStatePersistsAndIsPrivate(t *testing.T) {
 	engine.register(Hook{
 		Name:  "first",
 		Point: PreModel,
-		On: func(state State) *Result {
+		Run: func(_ context.Context, state State) (*Result, error) {
 			firstSeen = state.Int("count")
 			state.SetInt("count", firstSeen+1)
-			return nil
+			return nil, nil
 		},
 	})
 	engine.register(Hook{
 		Name:  "second",
 		Point: PreModel,
-		On: func(state State) *Result {
+		Run: func(_ context.Context, state State) (*Result, error) {
 			secondSeen = state.Int("count")
-			return nil
+			return nil, nil
 		},
 	})
 
@@ -45,10 +46,10 @@ func TestHookReceivesImmutableFactsValue(t *testing.T) {
 	engine.register(Hook{
 		Name:  "capture",
 		Point: PreModel,
-		On: func(state State) *Result {
+		Run: func(_ context.Context, state State) (*Result, error) {
 			got := state.Facts()
 			got.Tool.Args["path"] = "changed.go"
-			return nil
+			return nil, nil
 		},
 	})
 
@@ -64,14 +65,14 @@ func TestHookAuditAndStats(t *testing.T) {
 	engine.register(Hook{
 		Name:  "block",
 		Point: PreToolUse,
-		On: func(State) *Result {
-			return &Result{BlockTool: &BlockTool{Tool: "edit", Reason: "read first"}}
+		Run: func(context.Context, State) (*Result, error) {
+			return &Result{Decision: &Decision{Action: Reject, Reason: "read first"}}, nil
 		},
 	})
 
 	engine.evaluate(PreToolUse, Facts{Tool: ToolFacts{Name: "edit"}})
 	stats := engine.summary()
-	if !strings.Contains(stats, "block_tool=block") || !strings.Contains(stats, "block@pre_tool_use:block_tool") {
+	if !strings.Contains(stats, "reject=block") || !strings.Contains(stats, "block@pre_tool_use:reject") {
 		t.Fatalf("stats = %q", stats)
 	}
 	if second := engine.summary(); second != stats {
@@ -84,9 +85,9 @@ func TestUnregisterWhereRemovesHookAndState(t *testing.T) {
 	engine.register(Hook{
 		Name:  "drop",
 		Point: PreModel,
-		On: func(state State) *Result {
+		Run: func(_ context.Context, state State) (*Result, error) {
 			state.SetInt("count", 1)
-			return nil
+			return nil, nil
 		},
 	})
 	engine.evaluate(PreModel, Facts{})
@@ -102,8 +103,8 @@ func TestUnregisterWhereRemovesHookAndState(t *testing.T) {
 
 func TestRegisterReplacesHookWithSameName(t *testing.T) {
 	engine := newHookEngine()
-	engine.register(Hook{Name: "guard", Point: PreModel, On: func(State) *Result { return nil }})
-	engine.register(Hook{Name: "guard", Point: Stop, On: func(State) *Result { return nil }})
+	engine.register(Hook{Name: "guard", Point: PreModel, Run: func(context.Context, State) (*Result, error) { return nil, nil }})
+	engine.register(Hook{Name: "guard", Point: Stop, Run: func(context.Context, State) (*Result, error) { return nil, nil }})
 
 	hooks := engine.hooks
 	if len(hooks) != 1 || hooks[0].Point != Stop {
@@ -114,16 +115,16 @@ func TestRegisterReplacesHookWithSameName(t *testing.T) {
 func TestHookNestedFactsAreIsolated(t *testing.T) {
 	e := newHookEngine()
 	facts := Facts{Tool: ToolFacts{Args: map[string]any{"nested": map[string]any{"value": "original"}, "list": []any{"original"}}}}
-	e.register(Hook{Name: "mutate", Point: PreModel, On: func(s State) *Result {
+	e.register(Hook{Name: "mutate", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
 		s.Facts().Tool.Args["nested"].(map[string]any)["value"] = "changed"
 		s.Facts().Tool.Args["list"].([]any)[0] = "changed"
-		return nil
+		return nil, nil
 	}})
-	e.register(Hook{Name: "observe", Point: PreModel, On: func(s State) *Result {
+	e.register(Hook{Name: "observe", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
 		if s.Facts().Tool.Args["nested"].(map[string]any)["value"] != "original" || s.Facts().Tool.Args["list"].([]any)[0] != "original" {
 			t.Error("nested facts leaked between hooks")
 		}
-		return nil
+		return nil, nil
 	}})
 	e.evaluate(PreModel, facts)
 	if facts.Tool.Args["nested"].(map[string]any)["value"] != "original" {
@@ -134,15 +135,20 @@ func TestHookNestedFactsAreIsolated(t *testing.T) {
 func TestReplacingInFlightHookDoesNotRestoreOldState(t *testing.T) {
 	e := newHookEngine()
 	entered, release := make(chan struct{}), make(chan struct{})
-	e.register(Hook{Name: "replace", Point: PreModel, On: func(s State) *Result { close(entered); <-release; s.SetInt("old", 1); return nil }})
+	e.register(Hook{Name: "replace", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
+		close(entered)
+		<-release
+		s.SetInt("old", 1)
+		return nil, nil
+	}})
 	done := make(chan struct{})
 	go func() { defer close(done); e.evaluate(PreModel, Facts{}) }()
 	<-entered
-	e.register(Hook{Name: "replace", Point: PreModel, On: func(s State) *Result {
+	e.register(Hook{Name: "replace", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
 		if s.Int("old") != 0 {
 			t.Error("old callback restored state")
 		}
-		return nil
+		return nil, nil
 	}})
 	close(release)
 	<-done
@@ -151,9 +157,11 @@ func TestReplacingInFlightHookDoesNotRestoreOldState(t *testing.T) {
 
 func TestResolvePrioritizesStopOverEarlierHint(t *testing.T) {
 	e := newHookEngine()
-	e.register(Hook{Name: "hint", Point: Stop, On: func(State) *Result { return &Result{Hint: &Hint{Content: "revise"}} }})
+	e.register(Hook{Name: "hint", Point: Stop, Run: func(context.Context, State) (*Result, error) { return &Result{Hints: []Hint{{Content: "revise"}}}, nil }})
 	reason := StopFormatError
-	e.register(Hook{Name: "stop", Point: Stop, On: func(State) *Result { return &Result{Stop: &reason} }})
+	e.register(Hook{Name: "stop", Point: Stop, Run: func(context.Context, State) (*Result, error) {
+		return &Result{Decision: &Decision{Action: Terminate, StopReason: reason}}, nil
+	}})
 	got := e.evaluate(Stop, Facts{})
 	if len(got) != 2 || Resolve(got).Action != Terminate {
 		t.Fatalf("stop must precede hint: %+v", got)
@@ -164,17 +172,11 @@ func TestUnsupportedActionsProduceDiagnostic(t *testing.T) {
 	for _, point := range []HookPoint{UserSubmit, PreModel, PreToolUse, PostToolUse, PostToolBatch, Stop} {
 		t.Run(string(point), func(t *testing.T) {
 			e := newHookEngine()
-			e.register(Hook{Name: "invalid", Point: point, On: func(State) *Result {
-				if point == UserSubmit || point == PreModel {
-					return &Result{BlockTool: &BlockTool{Reason: "invalid"}}
-				}
-				if point == PreToolUse {
-					return &Result{BlockFinal: &BlockFinal{Reason: "invalid"}}
-				}
-				return &Result{BlockTool: &BlockTool{Reason: "invalid"}}
+			e.register(Hook{Name: "invalid", Point: point, Run: func(context.Context, State) (*Result, error) {
+				return &Result{Decision: &Decision{Action: "unknown"}}, nil
 			}})
 			got := e.evaluate(point, Facts{})
-			if len(got) != 1 || got[0].Hint == nil || got[0].Hint.Type != "hook_error" || got[0].Stop != nil || got[0].BlockTool != nil || got[0].BlockFinal != nil {
+			if len(got) != 1 || len(got[0].Hints) == 0 || got[0].Hints[0].Type != "hook_error" || got[0].Decision != nil {
 				t.Fatalf("invalid action must be diagnosed: %+v", got)
 			}
 		})
@@ -183,7 +185,7 @@ func TestUnsupportedActionsProduceDiagnostic(t *testing.T) {
 
 func TestDescribeTriggerMayReadRegistry(t *testing.T) {
 	e := newHookEngine()
-	e.register(Hook{Name: "audit", Point: PreModel, On: func(State) *Result { return &Result{Hint: &Hint{Content: "test"}} }, DescribeTrigger: func(State) string { return e.summary() }})
+	e.register(Hook{Name: "audit", Point: PreModel, Run: func(context.Context, State) (*Result, error) { return &Result{Hints: []Hint{{Content: "test"}}}, nil }, DescribeTrigger: func(State) string { return e.summary() }})
 	done := make(chan struct{})
 	go func() { defer close(done); e.evaluate(PreModel, Facts{}) }()
 	select {

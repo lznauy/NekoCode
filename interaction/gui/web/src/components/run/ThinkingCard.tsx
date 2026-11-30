@@ -3,7 +3,7 @@
 // 展开后内部独立滚动避免占用对话区。
 // 流式期间渲染廉价 plaintext (避免每 ~33ms 重解析 markdown); 完成后切换 MarkdownBody。
 import { memo, useState } from 'react'
-import { MarkdownBody } from '../MarkdownBody'
+import { MarkdownBody } from '../shared/MarkdownBody'
 
 interface ThinkingCardProps {
   reasoning: string

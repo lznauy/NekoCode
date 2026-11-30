@@ -225,6 +225,9 @@ func (c *Connector) unpairProfile(args []string) (string, error) {
 	if err := saveConfig(cfg); err != nil {
 		return "", err
 	}
+	if cfg.ActiveProfile == cfg.Profiles[idx].Name {
+		c.menus.Clear()
+	}
 	return fmt.Sprintf("Telegram profile unpaired: %s", profileLabel(cfg.Profiles[idx])), nil
 }
 

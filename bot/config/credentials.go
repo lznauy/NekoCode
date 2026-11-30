@@ -25,14 +25,20 @@ func (cfg *Config) registerCredentials() {
 		registerCredential(fmt.Sprintf("image_understand_models[%d].api_key", i), model.APIKey)
 	}
 	for name, server := range cfg.MCPServers {
-		field := fmt.Sprintf("mcp_servers[%q]", name)
-		registerCredential(field+".oauth_client_secret", server.OAuthClientSecret)
-		registerNamedCredentials(field+".env", server.Env)
-		registerHeaderCredentials(field+".headers", server.Headers)
+		RegisterMCPCredentials(name, server.OAuthClientSecret, server.Env, server.Headers)
 	}
 	if cfg.Jev != nil {
 		registerCredential("jev.api_key", cfg.Jev.APIKey)
 	}
+}
+
+// RegisterMCPCredentials protects the credential fields of an accepted MCP
+// definition, including definitions loaded outside user settings.
+func RegisterMCPCredentials(name, clientSecret string, env, headers map[string]string) {
+	field := fmt.Sprintf("mcpServers[%q]", name)
+	registerCredential(field+".oauth_client_secret", clientSecret)
+	registerNamedCredentials(field+".env", env)
+	registerHeaderCredentials(field+".headers", headers)
 }
 
 // Short values still require filtering. Warn about output collisions without

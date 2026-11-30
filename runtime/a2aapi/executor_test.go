@@ -400,7 +400,10 @@ func TestQuestionReplyUsesStructuredAnswers(t *testing.T) {
 	message := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewDataPart(map[string]any{
 		"answers": [][]string{{"one"}, {"two"}},
 	}))
-	reply := questionReply(message, "", 2)
+	reply, err := questionReply(message, "", 2)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(reply.Answers) != 2 || reply.Answers[1][0] != "two" {
 		t.Fatalf("reply = %#v", reply)
 	}

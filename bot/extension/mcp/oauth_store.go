@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -12,9 +11,10 @@ import (
 	"path/filepath"
 	"reflect"
 	"sync"
-	"time"
 
+	"nekocode/util/fs"
 	utilhttp "nekocode/util/http"
+	"nekocode/util/secrets"
 
 	"golang.org/x/oauth2"
 )
@@ -27,13 +27,40 @@ type credentialRecord struct {
 	Token      oauth2.Token  `json:"token"`
 }
 
+func (r *credentialRecord) registerSecrets() {
+	secrets.Register(r.Token.AccessToken, r.Token.RefreshToken, r.Config.ClientSecret)
+}
+
 func credentialPath(name string, cfg ServerConfig) (string, error) {
+	if cfg.credentialName != "" {
+		name = cfg.credentialName
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
 	}
-	key := sha256.Sum256([]byte(name + "\x00" + cfg.CWD + "\x00" + cfg.URL + "\x00" + cfg.OAuthClientID + "\x00" + cfg.OAuthClientSecret + "\x00" + cfg.OAuthClientMetadataURL))
-	return filepath.Join(home, ".nekocode", "credentials", "mcp", hex.EncodeToString(key[:])+".json"), nil
+	identity := name + "\x00" + cfg.CWD + "\x00" + cfg.URL + "\x00" + cfg.OAuthClientID + "\x00" + cfg.OAuthClientSecret + "\x00" + cfg.OAuthClientMetadataURL
+	if cfg.credentialName != "" {
+		// Routing headers may select another organization behind the same URL.
+		// Encode the fields separately so a delimiter inside a value is data.
+		source, err := json.Marshal(struct {
+			Name, Manifest, CWD, URL, ClientID, ClientSecret, MetadataURL string
+			Headers                                                       map[string]string `json:",omitempty"`
+		}{name, cfg.credentialManifest, cfg.CWD, cfg.URL, cfg.OAuthClientID, cfg.OAuthClientSecret, cfg.OAuthClientMetadataURL, cfg.Headers})
+		if err != nil {
+			return "", err
+		}
+		identity = string(source)
+	}
+	key := sha256.Sum256([]byte(identity))
+	file := hex.EncodeToString(key[:]) + ".json"
+	if cfg.privateCredential {
+		file = "role-" + file
+	} else if cfg.credentialName != "" {
+		// Old unqualified records have no trustworthy user/project attribution.
+		file = "shared-" + file
+	}
+	return filepath.Join(home, ".nekocode", "credentials", "mcp", file), nil
 }
 func readCredential(path string) (*credentialRecord, error) {
 	data, err := os.ReadFile(path)
@@ -47,20 +74,15 @@ func readCredential(path string) (*credentialRecord, error) {
 	if json.Unmarshal(data, &record) != nil {
 		return nil, fmt.Errorf("invalid MCP credential file")
 	}
+	if record.Generation == "" {
+		return nil, fmt.Errorf("unsupported MCP credential without a login generation; log out and sign in again")
+	}
 	if err := utilhttp.ValidateSecureURL(record.Config.Endpoint.TokenURL); err != nil {
 		return nil, err
 	}
 	return &record, nil
 }
-func writeCredential(path string, record credentialRecord) error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	return withCredentialLock(ctx, path, func() error { return writeCredentialLocked(path, record) })
-}
 func writeCredentialLocked(path string, record credentialRecord) error {
-	if record.Generation == "" {
-		record.Generation = rand.Text()
-	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return err
@@ -86,17 +108,14 @@ func writeCredentialLocked(path string, record credentialRecord) error {
 	if err := os.Rename(f.Name(), path); err != nil {
 		return err
 	}
+	record.registerSecrets()
 	// The refresh token has no other copy: fsync the directory so the rename
 	// itself survives a power loss, not just the file contents.
 	d, err := os.Open(dir)
 	if err != nil {
 		return err
 	}
-	if err := d.Sync(); err != nil {
-		d.Close()
-		return err
-	}
-	return d.Close()
+	return fs.SyncAndCloseDirectory(d)
 }
 
 type persistentTokenSource struct {
@@ -107,6 +126,23 @@ type persistentTokenSource struct {
 	cfg        oauth2.Config
 	token      oauth2.Token
 	path       string
+}
+
+// bindingRevision identifies the account grant behind an established service.
+// Token refresh preserves a login generation. Logout or another process
+// replacing the login invalidates the existing connection's authority.
+func (h *oauthHandler) bindingRevision() string {
+	h.mu.Lock()
+	source, _ := h.source.(*persistentTokenSource)
+	h.mu.Unlock()
+	if source == nil {
+		return ""
+	}
+	saved, err := readCredential(source.path)
+	if err != nil || saved == nil || saved.Generation != source.generation {
+		return "oauth-revoked:" + source.generation
+	}
+	return "oauth-login:" + saved.Generation
 }
 
 func (s *persistentTokenSource) Token() (*oauth2.Token, error) {
@@ -128,6 +164,7 @@ func (s *persistentTokenSource) Token() (*oauth2.Token, error) {
 			return errAuthorizationRequired
 		}
 		if !reflect.DeepEqual(saved.Token, s.token) || !reflect.DeepEqual(saved.Config, s.cfg) {
+			saved.registerSecrets()
 			s.cfg, s.token = saved.Config, saved.Token
 			s.source = s.cfg.TokenSource(ctx, &s.token)
 		}

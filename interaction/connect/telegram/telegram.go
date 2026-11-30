@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -107,8 +108,13 @@ func (c *Connector) Start(ctx context.Context) error {
 	}
 	// The base detaches from the caller's context (which may be a single
 	// HTTP request or a finished run) and cancels any previous run.
-	runCtx, generation := c.base.Start(ctx)
 	client := newAPIClient(profile.BotToken)
+	runCtx, generation, err := c.base.StartDispatch(ctx, newEventSink(c, client))
+	if err != nil {
+		c.active, c.api = "", nil
+		c.mu.Unlock()
+		return err
+	}
 	c.active = profile.Name
 	c.api = client
 	c.mu.Unlock()
@@ -116,12 +122,11 @@ func (c *Connector) Start(ctx context.Context) error {
 	c.base.PublishStatus("running", "")
 	go c.syncCommands(runCtx, client)
 	go c.pollLoop(runCtx, client, generation)
-	go c.dispatchLoop(runCtx, client)
 	return nil
 }
 
 func (c *Connector) syncCommands(ctx context.Context, client *apiClient) {
-	menu, ok := c.rt.CommandMenu(ctx, "/")
+	menu, ok := c.rt.CommandMenuIfCurrent(ctx, c.rt.CurrentSessionID(), "/")
 	if !ok {
 		return
 	}
@@ -146,6 +151,7 @@ func (c *Connector) syncCommands(ctx context.Context, client *apiClient) {
 }
 
 func (c *Connector) Stop() error {
+	c.menus.Clear()
 	c.mu.Lock()
 	c.active = ""
 	c.api = nil
@@ -199,6 +205,9 @@ func (c *Connector) pollLoop(ctx context.Context, client *apiClient, generation 
 		for _, update := range updates {
 			profile, paired, err := c.preparePolledUpdate(ctx, client, name, update)
 			if err != nil {
+				if errors.Is(err, errUpdateAlreadyHandled) {
+					continue
+				}
 				if ctx.Err() != nil || errors.Is(err, errConfigChanged) {
 					return
 				}
@@ -214,6 +223,8 @@ func (c *Connector) pollLoop(ctx context.Context, client *apiClient, generation 
 		}
 	}
 }
+
+var errUpdateAlreadyHandled = errors.New("telegram update already handled")
 
 // preparePolledUpdate commits pairing, owner metadata and offsets against the
 // latest configuration in one transaction. No network or runtime calls happen
@@ -233,21 +244,23 @@ func (c *Connector) preparePolledUpdate(ctx context.Context, client *apiClient, 
 		return BotProfile{}, false, errConfigChanged
 	}
 	profile := &cfg.Profiles[idx]
+	if update.UpdateID < profile.UpdateOffset {
+		return BotProfile{}, false, errUpdateAlreadyHandled
+	}
 	paired := false
 	if msg := update.Message; msg != nil && msg.From != nil {
-		if nonce, ok := parseStartPayload(messageText(msg)); ok && profile.Valid(nonce, time.Now().Unix()) && (profile.Owner == nil || profile.isAllowed(msg.From.ID)) {
+		text, addressed := profile.messageText(msg)
+		if nonce, ok := parseStartPayload(text); addressed && ok && profile.Valid(nonce, time.Now().Unix()) && (profile.Owner == nil || profile.isAllowed(msg.From.ID)) {
 			profile.setOwner(msg.From.ID, msg.From.Username, msg.Chat.ID)
 			profile.Clear()
 			paired = true
-		} else if profile.isAllowed(msg.From.ID) {
+		} else if addressed && profile.isAllowed(msg.From.ID) {
 			profile.touchOwner(msg.From.ID, msg.From.Username, msg.Chat.ID)
 		}
 	} else if cb := update.CallbackQuery; cb != nil && cb.Message != nil && profile.isAllowed(cb.From.ID) {
 		profile.touchOwner(cb.From.ID, cb.From.Username, cb.Message.Chat.ID)
 	}
-	if update.UpdateID >= profile.UpdateOffset {
-		profile.UpdateOffset = update.UpdateID + 1
-	}
+	profile.UpdateOffset = update.UpdateID + 1
 	if err := saveConfigLocked(cfg); err != nil {
 		return BotProfile{}, false, err
 	}
@@ -263,8 +276,8 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 		return
 	}
 	msg := update.Message
-	text := messageText(msg)
-	if text == "" && len(msg.Photo) == 0 {
+	text, addressed := profile.messageText(msg)
+	if !addressed || text == "" && len(msg.Photo) == 0 {
 		return
 	}
 	if nonce, ok := parseStartPayload(text); ok {
@@ -281,7 +294,7 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 		_ = client.sendMessage(ctx, msg.Chat.ID, "This Telegram account is not connected to NekoCode. Run /connect telegram pair in NekoCode to bind this account.")
 		return
 	}
-	menuResult := c.menus.HandleText(ctx, c.rt, strconv.FormatInt(msg.Chat.ID, 10), text)
+	menuResult := c.menus.HandleText(ctx, c.rt, telegramMenuScope(profile, msg.Chat.ID, msg.From.ID), text)
 	if menuResult.Handled {
 		_ = c.sendMenuResult(ctx, client, msg.Chat.ID, *msg.From, menuResult)
 		return
@@ -306,7 +319,12 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 	default:
 		// During-task-safe commands (e.g. /permission, /context) run without
 		// a run lifecycle — including while a run is in progress.
-		if out, status := c.rt.ExecuteLocalCommand(ctx, text); status == controlruntime.LocalCommandExecuted {
+		out, start, err := menuResult.PrepareInput(ctx, c.rt, text)
+		if err != nil {
+			_ = client.sendMessage(ctx, msg.Chat.ID, taskview.HTMLEscape("Error: "+err.Error()))
+			return
+		}
+		if start == nil {
 			if strings.TrimSpace(out) != "" {
 				_ = client.sendMessage(ctx, msg.Chat.ID, taskview.HTMLEscape(out))
 			}
@@ -320,7 +338,7 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 			label := fmt.Sprintf("[Image #%d]", msg.MessageID)
 			if path, err := savePhoto(ctx, client, msg); err == nil {
 				text = connect.AppendMarker(text, label)
-				images = append(images, controlruntime.ImageAttachment{Label: label, Path: path, Release: connect.TemporaryImageRelease(path)})
+				images = append(images, connect.DownloadedImage(label, path))
 			} else {
 				c.base.PublishStatus("warning", "photo download failed: "+err.Error())
 				if text == "" {
@@ -333,7 +351,7 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 				}
 			}
 		}
-		_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
+		_, err = start(controlruntime.Input{
 			Source: controlruntime.SourceRef{Kind: "telegram", ID: strconv.FormatInt(msg.Chat.ID, 10)},
 			Sender: controlruntime.SenderRef{
 				ID:       strconv.FormatInt(msg.From.ID, 10),
@@ -415,8 +433,11 @@ func (c *Connector) handleCallbackQuery(ctx context.Context, client *apiClient, 
 		profile.touchOwner(cb.From.ID, cb.From.Username, chatID)
 	}
 	if strings.HasPrefix(cb.Data, "cmd:") || strings.HasPrefix(cb.Data, "cmdp:") {
-		result := c.menus.Select(ctx, c.rt, strconv.FormatInt(chatID, 10), cb.Data)
+		result := c.menus.Select(ctx, c.rt, telegramMenuScope(profile, chatID, cb.From.ID), cb.Data)
 		callbackMessage := "已选择"
+		if result.Prompt == nil && result.Command == "" && result.Message == "" {
+			callbackMessage = "菜单已失效"
+		}
 		if result.Prompt != nil && cb.Message != nil {
 			text := taskview.HTMLEscape(menuPromptText(result.Prompt))
 			keyboard := commandMenuKeyboard(result.Prompt)
@@ -506,29 +527,36 @@ func (c *Connector) sendMenuResult(ctx context.Context, client *apiClient, chatI
 	}
 	// Menu submissions of during-task-safe commands take the local path too —
 	// otherwise picking /permission from a menu during a run fails with busy.
-	if out, status := c.rt.ExecuteLocalCommand(ctx, result.Command); status == controlruntime.LocalCommandExecuted {
+	out, local, err := result.Submit(ctx, c.rt, controlruntime.Input{
+		Source: controlruntime.SourceRef{Kind: "telegram", ID: strconv.FormatInt(chatID, 10)},
+		Sender: controlruntime.SenderRef{
+			ID: strconv.FormatInt(sender.ID, 10), Username: sender.Username, Display: sender.FirstName,
+		},
+	})
+	if local {
 		if strings.TrimSpace(out) != "" {
 			return client.sendMessage(ctx, chatID, taskview.HTMLEscape(out))
 		}
 		return nil
 	}
-	_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
-		Source: controlruntime.SourceRef{Kind: "telegram", ID: strconv.FormatInt(chatID, 10)},
-		Sender: controlruntime.SenderRef{
-			ID: strconv.FormatInt(sender.ID, 10), Username: sender.Username, Display: sender.FirstName,
-		},
-		Text: result.Command,
-	})
 	if err != nil {
 		_ = client.sendMessage(ctx, chatID, taskview.HTMLEscape("Error: "+err.Error()))
 	}
 	return err
 }
 
+func telegramMenuScope(profile *BotProfile, chatID, senderID int64) string {
+	return fmt.Sprintf("%s\x00%d\x00%d", profile.Name, chatID, senderID)
+}
+
 func commandMenuKeyboard(prompt *connect.MenuPrompt) inlineKeyboardMarkup {
 	rows := make([][]inlineKeyboardButton, 0, len(prompt.Choices))
-	for _, choice := range prompt.Choices {
-		rows = append(rows, []inlineKeyboardButton{{Text: menuChoiceButtonText(choice), CallbackData: choice.Token}})
+	for _, row := range prompt.Rows() {
+		buttons := make([]inlineKeyboardButton, 0, len(row))
+		for _, choice := range row {
+			buttons = append(buttons, inlineKeyboardButton{Text: menuChoiceButtonText(choice), CallbackData: choice.Token})
+		}
+		rows = append(rows, buttons)
 	}
 	return inlineKeyboardMarkup{InlineKeyboard: rows}
 }
@@ -649,12 +677,6 @@ func (c *Connector) handleAnswerCallback(ctx context.Context, client *apiClient,
 	c.questions.Remove(resolvedID)
 	c.terminalize(ctx, client, id, "已回答")
 	_ = client.answerCallbackQuery(ctx, cb.ID, "已回答")
-}
-
-// dispatchLoop 通过 connect 协议层把 runtime 事件投递到配对会话;事件过滤、
-// 顺序保证与 run 卡片记账(connect.Tracker)都在 Dispatch 里,这里只挂 sink。
-func (c *Connector) dispatchLoop(ctx context.Context, client *apiClient) {
-	_ = connect.Dispatch(ctx, c.rt, newEventSink(c, client))
 }
 
 // eventSink 是 Telegram 的 connect.Sink 实现:能力最全(原地编辑 + 按钮),
@@ -906,10 +928,21 @@ func (c *Connector) tracker() *taskview.Tracker {
 	return c.taskTracker
 }
 
-func messageText(msg *Message) string {
+var addressedCommand = regexp.MustCompile(`^(/[a-zA-Z0-9_]+)@([a-zA-Z0-9_]+)$`)
+
+func (p *BotProfile) messageText(msg *Message) (string, bool) {
 	text := strings.TrimSpace(msg.Text)
 	if text == "" && len(msg.Photo) > 0 {
 		text = strings.TrimSpace(msg.Caption)
 	}
-	return text
+	if strings.HasPrefix(text, "/") {
+		token := strings.Fields(text)[0]
+		if command := addressedCommand.FindStringSubmatch(token); command != nil {
+			if !strings.EqualFold(command[2], p.BotUsername) {
+				return "", false
+			}
+			return command[1] + text[len(token):], true
+		}
+	}
+	return text, true
 }

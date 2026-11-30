@@ -3,6 +3,7 @@ package tui
 
 import (
 	"strings"
+	"time"
 
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/message"
@@ -14,11 +15,17 @@ import (
 	tea "charm.land/bubbletea/v2"
 )
 
+type menuRefreshTick struct{}
+
 func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 	defer func() {
 		if r := recover(); r != nil {
 			runtime.WritePanicLog(r)
 			return
+		}
+		if m.pendingMenuRefresh != "" && m.Suggestions.IsMenu() && !m.menuRefreshScheduled {
+			m.menuRefreshScheduled = true
+			cmd = tea.Batch(cmd, tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return menuRefreshTick{} }))
 		}
 		if next := m.dispatchQueued(); next != nil {
 			cmd = tea.Batch(cmd, next)
@@ -42,6 +49,14 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case menuRefreshTick:
+		m.menuRefreshScheduled = false
+		input := m.pendingMenuRefresh
+		m.pendingMenuRefresh = ""
+		if input != "" && m.Suggestions.IsMenu() && strings.TrimSpace(m.Input.Value()) == input && !m.modePicker {
+			m.loadCommandMenu(input, true)
+		}
+		return m, nil
 	case tea.WindowSizeMsg:
 		m.terminalWidth = max(1, msg.Width)
 		m.terminalHeight = max(1, msg.Height)
@@ -104,6 +119,9 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		if m.state == stateQuestioning {
 			return m.handleQuestionKey(msg)
 		}
+		if m.panel != nil {
+			return m, m.handlePanelKey(msg)
+		}
 		if m.tasks != nil && m.tasks.open {
 			return m, m.handleTaskKey(msg)
 		}
@@ -112,6 +130,18 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		}
 		if m.modePicker {
 			return m, m.handleModeKey(msg)
+		}
+		if m.commandMenuSession != nil && m.Suggestions.IsMenu() {
+			if source, ok := m.Runtime.(sessionRunRuntime); ok && source.CurrentSessionID() != *m.commandMenuSession {
+				m.closeSessionPickers()
+				if msg.String() == "enter" || msg.String() == "tab" {
+					return m, nil
+				}
+			}
+		}
+		if m.Suggestions.BrowseRoot() != "" {
+			m.handleBrowseKey(msg.String())
+			return m, nil
 		}
 		if handled, cmd := m.handleQueueKey(msg); handled {
 			return m, cmd
@@ -136,6 +166,12 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		return m, cmd
 
 	case tea.PasteMsg:
+		if m.panel != nil && m.state != stateQuestioning {
+			return m, nil
+		}
+		if m.Suggestions.BrowseRoot() != "" && m.state != stateQuestioning {
+			return m, nil
+		}
 		if m.state == stateConfirming {
 			return m, nil
 		}
@@ -173,6 +209,10 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		return m, cmd
 
 	case tea.MouseMsg:
+		if m.panel != nil && m.state != stateConfirming && m.state != stateQuestioning {
+			m.panel.body, cmd = m.panel.body.Update(msg)
+			return m, cmd
+		}
 		if m.tasks != nil && m.tasks.open && m.state != stateConfirming && m.state != stateQuestioning {
 			key := ""
 			switch msg.Mouse().Button {

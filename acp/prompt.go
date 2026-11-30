@@ -52,67 +52,31 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 		s.mu.Unlock()
 	}()
 
-	if s.backend.CurrentSessionID() != request.SessionID {
-		if err := s.backend.ResumeSession(request.SessionID); err != nil {
-			s.sessionMu.Unlock()
-			return nil, backendError("activate session", err)
-		}
-	}
-	if err := s.applySessionConfig(request.SessionID); err != nil {
-		s.sessionMu.Unlock()
-		return nil, backendError("apply session config", err)
-	}
-	// Parse the prompt after the session is active: image blocks are stored
-	// in the session's attachment directory, so CurrentSessionID must match.
-	input, images, rpcErr := promptContent(request.Prompt, request.SessionID)
-	if rpcErr != nil {
-		s.sessionMu.Unlock()
-		return nil, rpcErr
-	}
-	// The runtime owns these files only once it has admitted the turn.
-	defer func() {
-		if startedRun == "" {
-			discardPromptImages(images)
-		}
-	}()
-	if s.activeMCPSession != request.SessionID {
-		if err := s.backend.ReplaceMCPServers(turnCtx, mcpSource, cloneMCPServerSpecs(s.sessionMCPConfigs[request.SessionID])); err != nil {
-			s.sessionMu.Unlock()
-			return nil, backendError("activate session MCP servers", err)
-		}
-		s.activeMCPSession = request.SessionID
-	}
 	eventCtx, cancelEvents := context.WithCancel(ctx)
 	defer cancelEvents()
 	events, err := s.backend.Events(eventCtx, controlruntime.EventFilter{Reliable: true})
+	if err == nil && events == nil {
+		err = errors.New("runtime event stream unavailable")
+	}
 	if err != nil {
 		s.sessionMu.Unlock()
 		return nil, backendError("subscribe to run", err)
 	}
-	s.mu.Lock()
-	cancelled := turn.cancelled
-	s.mu.Unlock()
-	if cancelled {
+	runID, admissionErr := s.admitPrompt(turnCtx, request)
+	if runID == "" {
 		s.sessionMu.Unlock()
-		return map[string]any{"stopReason": "cancelled"}, nil
-	}
-
-	runID, err := s.backend.StartRun(turnCtx, controlruntime.Input{
-		Source: controlruntime.SourceRef{Kind: "acp"},
-		Text:   input,
-		Images: images,
-	})
-	if err != nil {
-		s.sessionMu.Unlock()
-		if errors.Is(err, context.Canceled) {
-			return map[string]any{"stopReason": "cancelled"}, nil
+		if admissionErr != nil {
+			return nil, admissionErr
 		}
-		return nil, backendError("start prompt", err)
+		if errors.Is(turnCtx.Err(), context.DeadlineExceeded) {
+			return nil, backendError("start prompt", turnCtx.Err())
+		}
+		return map[string]any{"stopReason": "cancelled"}, nil
 	}
 	startedRun = runID
 	s.mu.Lock()
 	turn.runID = runID
-	cancelled = turn.cancelled
+	cancelled := turn.cancelled
 	s.mu.Unlock()
 	if cancelled {
 		cancelCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -150,9 +114,20 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 			if err := controlruntime.ValidateEventPayload(event); err != nil {
 				return nil, backendError("invalid runtime event", err)
 			}
+			if err := updatesForTurn.projectToolIdentity(&event); err != nil {
+				if view, ok := event.Payload.(controlruntime.ApprovalView); ok {
+					if err := s.backend.DecideApproval(ctx, view.ID, controlruntime.ApprovalDecision{Cancelled: true}); err != nil {
+						return nil, backendError("cancel uncorrelated approval", err)
+					}
+				}
+				if err := s.notifySession(ctx, request.SessionID, textChunk("agent_message_chunk", err.Error())); err != nil {
+					return nil, backendError("send session update", err)
+				}
+				continue
+			}
 			if updates, ok := updatesForTurn.update(event); ok {
 				for _, update := range updates {
-					if err := s.notifySession(request.SessionID, update); err != nil {
+					if err := s.notifySession(ctx, request.SessionID, update); err != nil {
 						return nil, backendError("send session update", err)
 					}
 				}
@@ -207,6 +182,66 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 			}
 		}
 	}
+}
+
+// admitPrompt runs under sessionMu. The previous selection and its transport
+// configuration remain authoritative until the runtime admits the input.
+func (s *server) admitPrompt(ctx context.Context, request promptRequest) (id controlruntime.RunID, failure *wireError) {
+	input, images, failure := promptContent(request.Prompt, request.SessionID)
+	if failure != nil {
+		return "", failure
+	}
+	defer func() {
+		if id == "" {
+			discardPromptImages(images)
+		}
+	}()
+	if ctx.Err() != nil {
+		return "", nil
+	}
+	previous, previousMCP := s.backend.CurrentSessionID(), s.activeMCPSession
+	if previous != request.SessionID {
+		if err := s.backend.ResumeSession(request.SessionID); err != nil {
+			return "", s.sessionChangeFailure(previous, "activate session", err)
+		}
+	}
+	defer func() {
+		if id != "" {
+			return
+		}
+		if previous == request.SessionID && s.activeMCPSession == previousMCP {
+			return
+		}
+		err := s.restoreSessionBinding(ctx, previous, previousMCP, false)
+		if err != nil {
+			failure = backendError("roll back prompt admission", errors.Join(wireFailure(failure), err))
+		}
+	}()
+	if err := s.applySessionConfig(request.SessionID); err != nil {
+		return "", backendError("apply session config", err)
+	}
+	if err := s.activateSessionMCP(ctx, request.SessionID); err != nil {
+		if errors.Is(err, context.Canceled) {
+			return "", nil
+		}
+		return "", backendError("activate session MCP servers", err)
+	}
+	if ctx.Err() != nil {
+		return "", nil
+	}
+	id, err := s.backend.StartRun(ctx, controlruntime.Input{
+		Source: controlruntime.SourceRef{Kind: "acp"}, Text: input, Images: images,
+	})
+	if errors.Is(err, context.Canceled) {
+		return "", nil
+	}
+	if err == nil && id == "" {
+		err = errors.New("runtime did not return a run ID")
+	}
+	if err != nil {
+		return "", backendError("start prompt", err)
+	}
+	return id, nil
 }
 
 func terminalPromptResult(reason string, result controlruntime.RunResult) map[string]any {

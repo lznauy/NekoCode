@@ -80,7 +80,6 @@ type StepEvent struct {
 	Decision           ToolDecision
 	IsError            bool
 	SubAgentID         string
-	SubAgentType       string
 	SubAgentProfile    string
 	SubAgentSkills     []string
 	SubAgentColor      int
@@ -168,21 +167,42 @@ const (
 // CommandMenu is a transport-neutral, dynamically generated command picker.
 // Each item contains the complete input to place in the command line.
 type CommandMenu struct {
-	Title string            `json:"title"`
-	Empty string            `json:"empty,omitempty"`
-	Items []CommandMenuItem `json:"items"`
+	// BrowseRoot identifies a read-only browser. Items navigate to another page
+	// when Value is set, or display information when Value is empty.
+	BrowseRoot string `json:"browse_root,omitempty"`
+	// Pending reports that background work may change these choices shortly.
+	Pending bool              `json:"pending,omitempty"`
+	Title   string            `json:"title"`
+	Empty   string            `json:"empty,omitempty"`
+	Items   []CommandMenuItem `json:"items"`
 }
 
 type CommandMenuItem struct {
-	Tag         string `json:"tag,omitempty"`
-	Key         string `json:"key,omitempty"`
-	Value       string `json:"value"`
-	Label       string `json:"label"`
-	Description string `json:"description,omitempty"`
-	Submit      bool   `json:"submit,omitempty"`
+	// Actions are submit buttons displayed on one row. Value and Submit
+	// retain the first action for clients that only support a single choice.
+	Actions     []CommandMenuAction `json:"actions,omitempty"`
+	Tag         string              `json:"tag,omitempty"`
+	Key         string              `json:"key,omitempty"`
+	Value       string              `json:"value"`
+	Label       string              `json:"label"`
+	Description string              `json:"description,omitempty"`
+	Submit      bool                `json:"submit,omitempty"`
 	// Current marks the item as already active, so UIs can highlight it and
 	// refuse to re-select it.
 	Current bool `json:"current,omitempty"`
+	// RefreshMenu asks interactive clients to reopen this menu after the
+	// selected local action completes (for example, after enabling a server).
+	RefreshMenu string `json:"refresh_menu,omitempty"`
+}
+
+type CommandMenuAction struct {
+	Label       string `json:"label"`
+	Value       string `json:"value"`
+	RefreshMenu string `json:"refresh_menu,omitempty"`
+}
+
+func (a CommandMenuAction) Item() CommandMenuItem {
+	return CommandMenuItem{Label: a.Label, Value: a.Value, Submit: true, RefreshMenu: a.RefreshMenu}
 }
 
 type TodoItem struct {
@@ -220,10 +240,7 @@ func CountCompleted(items []TodoItem) int {
 
 type ConfirmKind string
 
-const (
-	ConfirmKindPermission ConfirmKind = "permission"
-	ConfirmKindInstall    ConfirmKind = "install"
-)
+const ConfirmKindPermission ConfirmKind = "permission"
 
 type ApprovalScope string
 
@@ -270,7 +287,7 @@ type ApprovalRememberRule struct {
 func (r ApprovalRememberRule) Session() bool { return r.Lifetime == "session" }
 
 // ApprovalOption is a backend-derived decision, shared by every interaction surface.
-// Scope describes the resulting authority; Remember preserves the legacy reply contract.
+// Scope describes the authority granted by the option.
 type ApprovalOption struct {
 	ID       string `json:"id"`
 	Label    string `json:"label"`
@@ -279,11 +296,20 @@ type ApprovalOption struct {
 	Scope    string `json:"scope"`
 }
 
-// DecisionOptions supports legacy manually constructed contexts too. Requests
-// created by NewApprovalRequest carry a snapshot of these choices on the wire.
-func (c *ApprovalContext) DecisionOptions(toolName string) []ApprovalOption {
-	if c != nil && len(c.Options) > 0 {
-		return append([]ApprovalOption(nil), c.Options...)
+// DecisionOptions exposes the choices issued with this approval. A malformed
+// request can always be rejected.
+func (c *ApprovalContext) DecisionOptions() []ApprovalOption {
+	if c == nil || len(c.Options) == 0 {
+		return []ApprovalOption{{ID: "reject", Label: "审批请求缺少选项，拒绝", Scope: "once"}}
+	}
+	return c.Options
+}
+
+// WithDecisionOptions snapshots the permissions offered by the backend.
+func (c *ApprovalContext) WithDecisionOptions(toolName string) *ApprovalContext {
+	c = c.Clone()
+	if c == nil {
+		c = &ApprovalContext{Scope: ApprovalScopeOnce}
 	}
 	once := ApprovalOption{ID: "once", Label: "仅本次允许", Allowed: true, Scope: "once"}
 	if toolName == "workspace" {
@@ -291,7 +317,7 @@ func (c *ApprovalContext) DecisionOptions(toolName string) []ApprovalOption {
 		once.Scope = "session"
 	}
 	options := []ApprovalOption{once}
-	if c != nil && c.CanRemember() {
+	if c.CanRemember() {
 		persistent, session := len(c.Capabilities) > 0 || toolName == "workspace", false
 		var reusable []ApprovalRememberRule
 		for _, rule := range c.RememberRules {
@@ -317,11 +343,12 @@ func (c *ApprovalContext) DecisionOptions(toolName string) []ApprovalOption {
 		}
 		options = append(options, ApprovalOption{ID: "remember", Label: label, Allowed: true, Remember: true, Scope: scope})
 	}
-	return append(options, ApprovalOption{ID: "reject", Label: "拒绝", Scope: "once"})
+	c.Options = append(options, ApprovalOption{ID: "reject", Label: "拒绝", Scope: "once"})
+	return c
 }
 
 func (c *ApprovalContext) CanRemember() bool {
-	return c == nil || c.Scope != ApprovalScopeOnce
+	return c != nil && c.Scope == ApprovalScopeProject
 }
 
 func (c *ApprovalContext) Clone() *ApprovalContext {
@@ -352,8 +379,6 @@ type ConfirmRequest struct {
 	// It lets interaction surfaces attach the approval to the right tool.
 	CallID     string
 	SubAgentID string
-	// Deprecated: capabilities live in Approval and are approved atomically.
-	CanEscalatePermission bool
 }
 
 type ConfirmReply struct {
@@ -362,31 +387,14 @@ type ConfirmReply struct {
 	Cancelled bool `json:"-"`
 	Allowed   bool
 	Remember  bool
-	// Deprecated: an allowed unified request already covers displayed
-	// capabilities. This field is accepted for source compatibility and ignored.
-	AllowWithPermission bool
 }
 
 func AllowOnce() ConfirmReply       { return ConfirmReply{Allowed: true} }
 func AllowRemembered() ConfirmReply { return ConfirmReply{Allowed: true, Remember: true} }
 func Deny() ConfirmReply            { return ConfirmReply{} }
 
-func NewConfirmRequest(toolName string, args map[string]any, kind ConfirmKind) ConfirmRequest {
-	return ConfirmRequest{
-		ToolName: toolName,
-		Args:     args,
-		Kind:     kind,
-	}
-}
-
 func NewApprovalRequest(toolName string, args map[string]any, kind ConfirmKind, approval *ApprovalContext) ConfirmRequest {
-	request := NewConfirmRequest(toolName, args, kind)
-	request.Approval = approval.Clone()
-	if request.Approval != nil {
-		request.Approval.Options = nil
-		request.Approval.Options = request.Approval.DecisionOptions(toolName)
-	}
-	return request
+	return ConfirmRequest{ToolName: toolName, Args: args, Kind: kind, Approval: approval.WithDecisionOptions(toolName)}
 }
 
 type ConfirmFunc func(ConfirmRequest) ConfirmReply

@@ -12,16 +12,7 @@ const commitHeaderName = "session.commit.json"
 // unavailable. Publish and sync it first, so a missing manifest can never
 // authorize a writer whose generation was superseded. A readable manifest
 // remains authoritative after an interrupted commit.
-func commitManifest(root *os.Root, previous snapshotHeader, manifest []byte) (bool, error) {
-	var next snapshotHeader
-	if err := json.Unmarshal(manifest, &next); err != nil {
-		return false, err
-	}
-	// Legacy manifests acquire a revision on their first content save. A
-	// standalone rename must preserve their on-disk format.
-	if next.Revision == "" {
-		return replaceRootFile(root, "session.json", manifest, 0600)
-	}
+func commitManifest(root *os.Root, previous, next snapshotHeader, manifest []byte) (bool, error) {
 	header, err := json.Marshal(next)
 	if err != nil {
 		return false, err

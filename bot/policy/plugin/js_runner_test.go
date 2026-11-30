@@ -11,7 +11,7 @@ func TestRunPluginJSLoadsPath(t *testing.T) {
 	root := t.TempDir()
 	if err := os.WriteFile(filepath.Join(root, "hook.js"), []byte(`
 		hook = function(event) {
-			return { require_tool: { tool: "verify", reason: event.error ? "failed" : "ok" } };
+			return { decision: { action: "reject", reason: event.error ? "failed" : "ok" } };
 		}
 	`), 0o644); err != nil {
 		t.Fatal(err)
@@ -21,11 +21,11 @@ func TestRunPluginJSLoadsPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.RequireTool == nil {
+	if got == nil || got.Decision == nil {
 		t.Fatalf("result = %+v, want require tool", got)
 	}
-	if got.RequireTool.Tool != "verify" || got.RequireTool.Reason != "failed" {
-		t.Fatalf("require tool = %+v", got.RequireTool)
+	if got.Decision.Action != "reject" || got.Decision.Reason != "failed" {
+		t.Fatalf("require tool = %+v", got.Decision)
 	}
 }
 
@@ -44,11 +44,11 @@ func TestRunPluginJSConsoleLogBecomesDiagnosticHintWithoutResult(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.Hint == nil {
+	if got == nil || len(got.Hints) == 0 {
 		t.Fatalf("result = %+v, want console hint", got)
 	}
-	if got.Hint.Type != "plugin_console" || !strings.Contains(got.Hint.Content, "[log] state 3") {
-		t.Fatalf("hint = %+v", got.Hint)
+	if got.Hints[0].Type != "plugin_console" || !strings.Contains(got.Hints[0].Content, "[log] state 3") {
+		t.Fatalf("hint = %+v", got.Hints[0])
 	}
 }
 
@@ -62,13 +62,13 @@ func TestRunPluginJSReadFileIsLimitedToPluginRoot(t *testing.T) {
 		Type: "js",
 		Code: `hook = function() {
 			var cfg = JSON.parse(readFile("config.json"));
-			return { hint: { type: "config", content: cfg.mode } };
+			return { hints:[{ type: "config", content: cfg.mode }] };
 		}`,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got == nil || got.Hint == nil || got.Hint.Content != "strict" {
+	if got == nil || len(got.Hints) == 0 || got.Hints[0].Content != "strict" {
 		t.Fatalf("result = %+v, want config hint", got)
 	}
 

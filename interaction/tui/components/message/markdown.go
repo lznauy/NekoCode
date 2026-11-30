@@ -212,6 +212,7 @@ var nekocodeStyle = ansi.StyleConfig{
 		},
 	},
 	Table: ansi.StyleTable{
+		ColumnSeparator: stringPtr(tableColumn), CenterSeparator: stringPtr(tableCross), RowSeparator: stringPtr("─"),
 		StyleBlock: ansi.StyleBlock{
 			StylePrimitive: ansi.StylePrimitive{},
 		},
@@ -287,5 +288,5 @@ func RenderMarkdown(content string, width int) string {
 	if err != nil {
 		return content
 	}
-	return strings.TrimSpace(out)
+	return strings.TrimSpace(compactDescriptionTables(out))
 }

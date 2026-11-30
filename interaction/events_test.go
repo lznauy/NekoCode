@@ -332,3 +332,144 @@ func TestSubscribeRunEventsDoesNotReplayPreexistingHistory(t *testing.T) {
 		t.Fatal("preexisting run was cancelled")
 	}
 }
+
+func TestRunSubscriptionReconnectIgnoresAnotherCurrentRun(t *testing.T) {
+	for _, status := range []controlruntime.RunStatus{controlruntime.RunRunning, controlruntime.RunDone} {
+		t.Run(string(status), func(t *testing.T) {
+			first := make(chan controlruntime.Event)
+			close(first)
+			second := make(chan controlruntime.Event, 1)
+			second <- controlruntime.Event{Type: controlruntime.EventRunStarted, RunID: "watched"}
+			rt := &eventStreamRuntime{
+				streams:   []<-chan controlruntime.Event{first, second},
+				cancelled: make(chan controlruntime.RunID, 1),
+				snapshots: []controlruntime.RunSnapshot{{}},
+				current:   controlruntime.RunSnapshot{ID: "other", Status: status},
+			}
+			stream, err := SubscribeRunEvents(t.Context(), rt, controlruntime.EventFilter{RunID: "watched"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case event := <-stream:
+				if event.RunID != "watched" || event.Type != controlruntime.EventRunStarted || len(rt.cancelled) != 0 {
+					t.Fatalf("filtered stream recovered an unrelated run: event=%+v cancellations=%d", event, len(rt.cancelled))
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("reconnection timed out")
+			}
+		})
+	}
+}
+
+type archivedRunReader struct {
+	*eventStreamRuntime
+	lookups int
+}
+
+func (r *archivedRunReader) LookupRun(id controlruntime.RunID) (controlruntime.RunSnapshot, bool) {
+	r.lookups++
+	if id != "watched" || r.lookups == 1 {
+		return controlruntime.RunSnapshot{}, false
+	}
+	return controlruntime.RunSnapshot{ID: id, Status: controlruntime.RunDone, Output: "saved reply"}, true
+}
+
+func TestRunSubscriptionRecoversWatchedRunAfterForegroundChanges(t *testing.T) {
+	first := make(chan controlruntime.Event)
+	close(first)
+	second := make(chan controlruntime.Event)
+	rt := &archivedRunReader{eventStreamRuntime: &eventStreamRuntime{
+		streams:   []<-chan controlruntime.Event{first, second},
+		current:   controlruntime.RunSnapshot{ID: "new", Status: controlruntime.RunRunning},
+		cancelled: make(chan controlruntime.RunID, 1),
+	}}
+	stream, err := SubscribeRunEvents(t.Context(), rt, controlruntime.EventFilter{RunID: "watched"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case event := <-stream:
+		result, ok := event.Payload.(controlruntime.RunResult)
+		if event.RunID != "watched" || event.Type != controlruntime.EventRunDone || !ok || result.Output != "saved reply" {
+			t.Fatalf("missing scoped run result: %+v", event)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no recovered result for the watched run")
+	}
+}
+
+func TestFilteredObserverReconnectsWithoutAffectingForegroundRun(t *testing.T) {
+	event := controlruntime.Event{
+		Type: controlruntime.EventToolStarted, RunID: "observed", Sequence: 8,
+		Source: controlruntime.SourceRef{Kind: "agent"}, Payload: controlruntime.ToolPayload{SubAgentID: "worker"},
+	}
+	for name, filter := range map[string]controlruntime.EventFilter{
+		"source":   {Sources: []string{"agent"}},
+		"type":     {Types: []controlruntime.EventType{event.Type}},
+		"subagent": {SubAgentID: "worker"},
+		"sequence": {After: 7},
+	} {
+		t.Run(name, func(t *testing.T) {
+			first := make(chan controlruntime.Event)
+			close(first)
+			second := make(chan controlruntime.Event, 1)
+			second <- event
+			rt := &eventStreamRuntime{
+				streams:   []<-chan controlruntime.Event{first, second},
+				current:   controlruntime.RunSnapshot{ID: "other", Status: controlruntime.RunRunning},
+				cancelled: make(chan controlruntime.RunID, 1),
+			}
+			events, err := SubscribeRunEvents(t.Context(), rt, filter)
+			if err != nil {
+				t.Fatal(err)
+			}
+			select {
+			case got := <-events:
+				if got.RunID != event.RunID || got.Type != event.Type || len(rt.cancelled) != 0 {
+					t.Fatalf("filtered subscription produced event %+v, cancelled %d runs", got, len(rt.cancelled))
+				}
+			case <-time.After(2 * time.Second):
+				t.Fatal("reconnection timed out")
+			}
+		})
+	}
+}
+
+type terminalHistoryRuntime struct {
+	*eventStreamRuntime
+	receipt controlruntime.Event
+}
+
+func (r *terminalHistoryRuntime) EventHistory(filter controlruntime.EventFilter) []controlruntime.Event {
+	if filter.RunID != r.receipt.RunID || len(filter.Types) != 1 || filter.Types[0] != r.receipt.Type {
+		return nil
+	}
+	return []controlruntime.Event{r.receipt}
+}
+
+func TestReconnectPreservesRecordedTerminalReceipt(t *testing.T) {
+	first := make(chan controlruntime.Event)
+	close(first)
+	second := make(chan controlruntime.Event)
+	rt := &terminalHistoryRuntime{
+		eventStreamRuntime: &eventStreamRuntime{
+			streams: []<-chan controlruntime.Event{first, second}, snapshots: []controlruntime.RunSnapshot{{}},
+			current: controlruntime.RunSnapshot{ID: "finished", Status: controlruntime.RunFailed},
+		},
+		receipt: controlruntime.Event{ID: "terminal", Sequence: 27, SessionID: "session", RunID: "finished", Type: controlruntime.EventRunFailed,
+			Source: controlruntime.SourceRef{Kind: "bot"}, Payload: controlruntime.RunResult{StopReason: "call_budget", Error: "budget exhausted"}},
+	}
+	events, err := SubscribeRunEvents(t.Context(), rt, controlruntime.EventFilter{Types: []controlruntime.EventType{controlruntime.EventRunFailed}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case got := <-events:
+		if got.ID != rt.receipt.ID || got.Sequence != rt.receipt.Sequence || got.Payload != rt.receipt.Payload {
+			t.Fatalf("lost terminal receipt: %+v", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("missing matching terminal receipt")
+	}
+}

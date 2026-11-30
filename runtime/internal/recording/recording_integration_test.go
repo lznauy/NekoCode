@@ -16,6 +16,28 @@ import (
 	"nekocode/runtime/internal/runstore"
 )
 
+func loadRecordedEventFile(path string) ([]core.Event, error) {
+	var events []core.Event
+	err := WalkRecordedEventFile(path, func(ev core.Event) { events = append(events, ev) })
+	return events, err
+}
+
+func readRecordedRuns(root string, limit int) ([]core.Event, error) {
+	runs, err := ScanRecordedRuns(root, limit)
+	if err != nil {
+		return nil, err
+	}
+	var events []core.Event
+	for _, run := range runs {
+		records, err := loadRecordedEventFile(run.Path)
+		if err != nil {
+			return nil, err
+		}
+		events = append(events, records...)
+	}
+	return events, nil
+}
+
 func TestEventRecorderWritesAndRestoresEvents(t *testing.T) {
 	baseDir := t.TempDir()
 	recorder, err := newTestRecorder(t, baseDir)
@@ -26,53 +48,58 @@ func TestEventRecorderWritesAndRestoresEvents(t *testing.T) {
 	now := time.Now()
 
 	recorder.Record(core.Event{
-		ID:     "evt_1",
-		RunID:  runID,
-		Type:   core.EventInputAccepted,
-		Time:   now,
-		Source: core.SourceRef{Kind: "telegram"},
+		Sequence: 1,
+		ID:       "evt_1",
+		RunID:    runID,
+		Type:     core.EventInputAccepted,
+		Time:     now,
+		Source:   core.SourceRef{Kind: "telegram"},
 		Payload: core.MessagePayload{
 			Content: "edit README",
 		},
 	})
 	diff := "--- a/README.md\n+++ b/README.md\n@@\n-old\n+new"
 	recorder.Record(core.Event{
-		ID:    "evt_2",
-		RunID: runID,
-		Type:  core.EventToolPreview,
-		Time:  now.Add(time.Second),
+		Sequence: 2,
+		ID:       "evt_2",
+		RunID:    runID,
+		Type:     core.EventToolPreview,
+		Time:     now.Add(time.Second),
 		Payload: core.ToolPayload{
-			ToolName: "edit",
-			Preview:  diff,
+			CallID: "call-edit", ToolName: "edit",
+			Preview: diff,
 		},
 	})
 	patch := "*** Begin Patch\n*** Update File: README.md\n@@\n-old\n+new\n*** End Patch"
 	recorder.Record(core.Event{
-		ID:    "evt_3",
-		RunID: runID,
-		Type:  core.EventToolPreview,
-		Time:  now.Add(1500 * time.Millisecond),
+		Sequence: 3,
+		ID:       "evt_3",
+		RunID:    runID,
+		Type:     core.EventToolPreview,
+		Time:     now.Add(1500 * time.Millisecond),
 		Payload: core.ToolPayload{
-			ToolName: "apply_patch",
-			Preview:  patch,
+			CallID: "call-apply_patch", ToolName: "apply_patch",
+			Preview: patch,
 		},
 	})
 	review := "Findings\nSeverity: high\nMissing runtime artifact coverage."
 	recorder.Record(core.Event{
-		ID:    "evt_4",
-		RunID: runID,
-		Type:  core.EventToolCompleted,
-		Time:  now.Add(1800 * time.Millisecond),
+		Sequence: 4,
+		ID:       "evt_4",
+		RunID:    runID,
+		Type:     core.EventToolCompleted,
+		Time:     now.Add(1800 * time.Millisecond),
 		Payload: core.ToolPayload{
-			ToolName: "review",
-			Output:   review,
+			CallID: "call-review", ToolName: "review",
+			Output: review,
 		},
 	})
 	recorder.Record(core.Event{
-		ID:    "evt_5",
-		RunID: runID,
-		Type:  core.EventRunDone,
-		Time:  now.Add(2 * time.Second),
+		Sequence: 5,
+		ID:       "evt_5",
+		RunID:    runID,
+		Type:     core.EventRunDone,
+		Time:     now.Add(2 * time.Second),
 		Payload: core.RunResult{
 			Output: "done",
 		},
@@ -90,7 +117,7 @@ func TestEventRecorderWritesAndRestoresEvents(t *testing.T) {
 		t.Fatalf("payload type not recorded:\n%s", eventsData)
 	}
 
-	events, err := LoadRecordedEvents(baseDir)
+	events, err := readRecordedRuns(baseDir, 0)
 	if err != nil {
 		t.Fatalf("LoadRecordedEvents: %v", err)
 	}
@@ -115,13 +142,14 @@ func TestLoadRecentRecordedEventsLimitsRunFiles(t *testing.T) {
 	}
 	for i := 1; i <= 3; i++ {
 		recorder.Record(core.Event{
-			ID: fmt.Sprintf("evt_%d", i), RunID: core.RunID(fmt.Sprintf("run_%d", i)),
+			Sequence: 1,
+			ID:       fmt.Sprintf("evt_%d", i), RunID: core.RunID(fmt.Sprintf("run_%d", i)),
 			Type: core.EventRunDone, Time: time.Unix(int64(i), 0),
 			Payload: core.RunResult{Output: fmt.Sprintf("run %d", i)},
 		})
 	}
 
-	events, err := LoadRecentRecordedEvents(baseDir, 2)
+	events, err := readRecordedRuns(baseDir, 2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +170,8 @@ func TestLoadRecentRecordedEventsUsesFileRecencyAcrossRecorderBatches(t *testing
 	writeEvent := func(path, id string, eventTime time.Time) {
 		t.Helper()
 		data, err := json.Marshal(recordedEventFrom(core.Event{
-			ID: id, RunID: core.RunID(id), Type: core.EventRunDone, Time: eventTime,
+			Sequence: 1,
+			ID:       id, RunID: core.RunID(id), Type: core.EventRunDone, Time: eventTime,
 			Payload: core.RunResult{Output: id},
 		}))
 		if err != nil {
@@ -163,7 +192,7 @@ func TestLoadRecentRecordedEventsUsesFileRecencyAcrossRecorderBatches(t *testing
 		t.Fatal(err)
 	}
 
-	events, err := LoadRecentRecordedEvents(baseDir, 1)
+	events, err := readRecordedRuns(baseDir, 1)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,36 +201,11 @@ func TestLoadRecentRecordedEventsUsesFileRecencyAcrossRecorderBatches(t *testing
 	}
 }
 
-func TestRecordedV1SubAgentPayloadMigratesToV2(t *testing.T) {
-	record := recordedEvent{
-		Version: "1.0",
-		Type:    core.EventSubAgentStarted,
-		Payload: json.RawMessage(`{"tool_name":"research","args":"sub_1","output":"3"}`),
-	}
-	event, err := record.Event()
-	if err != nil {
-		t.Fatal(err)
-	}
-	payload, ok := event.Payload.(core.SubAgentPayload)
-	if !ok {
-		t.Fatalf("payload type = %T", event.Payload)
-	}
-	if event.Version != core.ProtocolVersion ||
-		payload.ID != "sub_1" || payload.Type != "research" || payload.Color != 3 {
-		t.Fatalf("migrated event = %#v", event)
-	}
-}
-
-func TestRecordedV1SessionEventMigratesToV2(t *testing.T) {
-	event, err := (recordedEvent{
-		Version: "1.0",
-		Type:    core.EventType("session_resumed"),
-	}).Event()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if event.Type != core.EventSessionChanged || event.Version != core.ProtocolVersion {
-		t.Fatalf("migrated event = %#v", event)
+func TestRecordedEventRequiresCurrentVersionAndSequence(t *testing.T) {
+	for _, rec := range []recordedEvent{{Type: core.EventRunStarted, Sequence: 1}, {Version: "1.0", Type: "session_resumed", Sequence: 1}, {Version: "unknown", Type: core.EventSubAgentStarted, Sequence: 1}, {Version: core.ProtocolVersion, Type: core.EventRunDone, ID: "evt_9"}} {
+		if _, err := rec.Event(); err == nil {
+			t.Fatalf("accepted unsupported event: %+v", rec)
+		}
 	}
 }
 
@@ -215,7 +219,7 @@ func TestRecordingReplaysExecutorEvidenceWithoutInventingAdmission(t *testing.T)
 		{ID: "ordinary", CallID: "same-call", Tool: "shell", Status: "error", Execution: protocol.ExecutionIdentity{TaskID: "child", AttemptID: "one"}},
 		{ID: "privileged", CallID: "same-call", Tool: "shell", Status: "success", Execution: protocol.ExecutionIdentity{TaskID: "child", AttemptID: "one"}},
 	}}
-	event := core.Event{ID: "evt_1", RunID: "run", Type: core.EventToolCompleted, Payload: core.ToolPayload{CallID: "same-call", ToolName: "shell", SubAgentID: "child", AttemptID: "one", Evidence: evidence}}
+	event := core.Event{Sequence: 1, ID: "evt_1", RunID: "run", Type: core.EventToolCompleted, Payload: core.ToolPayload{CallID: "same-call", ToolName: "shell", SubAgentID: "child", AttemptID: "one", Evidence: evidence}}
 	bus := eventbus.NewEventBus()
 	defer bus.Close()
 	bus.AddOrderedObserver(func(ev core.Event) { ev.Payload.(core.ToolPayload).Evidence.Executions[0].ID = "observer-mutated" })
@@ -225,7 +229,7 @@ func TestRecordingReplaysExecutorEvidenceWithoutInventingAdmission(t *testing.T)
 	if recordingErr != nil {
 		t.Fatal(recordingErr)
 	}
-	events, err := LoadRecordedEvents(root)
+	events, err := readRecordedRuns(root, 0)
 	if err != nil || len(events) != 1 {
 		t.Fatalf("recording: %+v %v", events, err)
 	}
@@ -241,10 +245,10 @@ func TestIncompleteEvidenceSurvivesRecordingCodecAndRunProjection(t *testing.T) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := recorder.RecordError(core.Event{ID: "evt_1", RunID: "run", Type: core.EventRunFailed, Payload: core.RunResult{Output: "already produced", Error: "history save failed", EvidenceIncomplete: true}}); err != nil {
+	if err := recorder.RecordError(core.Event{Sequence: 1, ID: "evt_1", RunID: "run", Type: core.EventRunFailed, Payload: core.RunResult{Output: "already produced", Error: "history save failed", EvidenceIncomplete: true}}); err != nil {
 		t.Fatal(err)
 	}
-	events, err := LoadRecordedEvents(root)
+	events, err := readRecordedRuns(root, 0)
 	if err != nil || len(events) != 1 {
 		t.Fatalf("events=%+v err=%v", events, err)
 	}

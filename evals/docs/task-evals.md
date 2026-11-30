@@ -50,7 +50,7 @@ python3 -m agent_eval run \
 
 去掉 `--case` 即执行 smoke suite；`--repeat 3` 每个 case 运行三次。`--mode super-agent` 测试协调模式，两版比较必须相同。`--output /absolute/results` 指定持久化目录，默认 evals/runs（Git 忽略）。所有写入命令的输出目录必须位于源码仓库外，或位于 Git 忽略且不含已跟踪文件的目录；校验在写入前执行，不自动修改忽略规则。已有未忽略的历史产物须先移出仓库或明确忽略。`--telemetry-root` 显式选择当前应用数据目录，默认 ~/.nekocode。
 
-`--allow-user-config` 表示明确使用现有应用模型配置与凭据，可能加载已配置插件/技能/钩子，并执行产品代码。不会改全局模型或权限设置；选择模型只影响试验会话。应使用专用评测账号/配置；当前应用尚无独立 config-dir 启动入口，评测器不能保证与真实用户配置完全隔离。
+`--allow-user-config` 表示明确使用现有应用模型配置与凭据，可能加载已配置的共享 Skill 和 MCP 服务，并执行产品代码。不会改全局模型或权限设置；选择模型只影响试验会话。应使用专用评测账号/配置；当前应用尚无独立 config-dir 启动入口，评测器不能保证与真实用户配置完全隔离。
 
 交互策略固定进 receipt：默认 deny；allow 只逐次批准普通请求，显式 sandbox_mode=host 的升级仍拒绝；问题一律拒绝，不由评测器擅自猜答案。依赖审批的产品可能因此失败，这是所选策略下的结果，不能静默切到 host 得到通过。
 
@@ -100,7 +100,7 @@ python3 -m agent_eval compare /results/run-baseline /results/run-candidate \
 
 成本只在双方成功的配对上比较，输出candidate-baseline中位数，每个指标带自己的有效样本数。缺失值是null，超时不因较少token获得效率优势。先看验收与退步，再看成本。
 
-配置指纹默认哈希应用config/permissions以及skills/agents/hooks/rules/plugins；不保存其原文。外部MCP服务状态、环境注入和祖先项目配置不保证固定；操作者有更完整的有效配置清单时，可传入其SHA256作为--config-fingerprint。远程模型别名不能锁定供应商部署；比较前检查observed与calls中的实际model/effort，并优先在相近时间重跑基线。建议交替运行顺序，重要结论重复3–5对；单次结果不证明统计提升。
+配置指纹记录用户目录中 config.json、.mcp.json、生效的 A2A 配置文件以及 skills/、roles/ 的摘要。外部 MCP 服务状态、环境凭据、本机授权和项目配置需另外核对；操作者有更完整的有效配置清单时，可传入其SHA256作为--config-fingerprint。远程模型别名不能锁定供应商部署；比较前检查observed与calls中的实际model/effort，并优先在相近时间重跑基线。建议交替运行顺序，重要结论重复3–5对；单次结果不证明统计提升。
 
 复验已有产物：
 
@@ -123,7 +123,6 @@ python3 -m agent_eval reverify /results/run/trials/trial-id --output /results/ve
 - `tool_requests`：主 agent 在本次任务公开协议中发出的工具请求数，按 run ID + call ID 去重，排除设置轮次与子 agent 帧。
 - `tool_result_errors`：同一协议范围内 `is_error=true` 的工具回执数。进程非零退出但工具正常返回不算在这里。
 - `tool_started`、`tool_blocked`：当前会话本地运行日志记录的开始执行数、拦截数。范围与主 agent 协议不同，不能用两者相减推算拦截数。
-- `tool_calls`：保留历史含义，等于 `tool_started`，兼容旧报告。
 - `context_snapshot_polls`：评测器为确认运行/后台任务状态发出的 host `context.snapshot` 请求数；它是本地控制流量，不是模型调用或 token。预算与 usage 仍按 1 秒频率检查；状态轮询从 3 秒开始退避，最长 12 秒，收到最终任务答复后恢复 3 秒确认间隔。
 
 缺失或不可解析的观测记为 `null`，不补零。工具内部自行发起的模型请求可能不在调用日志中，相关 token 开销仍是未知量。`evaluator_fingerprint` 保存完整评测器源码身份，用于追溯；`evaluation_contract_version` 决定执行、交付判定和计量口径是否兼容。改变这些语义时必须提升 storage.py 中的契约版本，展示或历史页面文案变化不需要升级。契约版本相同仍需满足 case、模型、预算、配置等既有比较条件。没有契约版本的旧记录标记为不可比较；口径改变后应重跑正式比较。

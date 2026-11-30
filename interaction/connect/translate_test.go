@@ -101,6 +101,7 @@ func TestTranslateSystemMessage(t *testing.T) {
 
 func TestTranslateApprovalIntent(t *testing.T) {
 	view := controlruntime.ApprovalView{
+		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("bash"),
 		ID:       "a1",
 		ToolName: "bash",
 		Args:     map[string]any{"command": "rm -rf /tmp/x"},
@@ -187,7 +188,7 @@ func TestApprovalDecisionAndVerdict(t *testing.T) {
 }
 
 func TestApprovalActionsHideRememberForOnceScope(t *testing.T) {
-	actions := ApprovalActions(controlruntime.ApprovalView{Approval: &controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce}})
+	actions := ApprovalActions(controlruntime.ApprovalView{Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce}).WithDecisionOptions("shell")})
 	if len(actions) != 2 || actions[0].ID != ActionOnce || actions[1].ID != ActionReject {
 		t.Fatalf("once-scope actions = %+v", actions)
 	}

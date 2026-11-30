@@ -34,11 +34,12 @@ type historyEntry struct {
 	reference             int64
 }
 type HistoryPage struct {
-	End      int
-	Messages []types.Message
-	Before   int // exclusive raw sequence cursor for the next older page
-	HasMore  bool
-	Total    int
+	SessionID string // Set by the bot while holding the active conversation's history lock.
+	End       int
+	Messages  []types.Message
+	Before    int // exclusive raw sequence cursor for the next older page
+	HasMore   bool
+	Total     int
 }
 
 func newHistoryStore(dir string) *HistoryStore { return &HistoryStore{dir: dir} }
@@ -241,9 +242,12 @@ func (s *HistoryStore) ensureContext(ctx context.Context, confirmed int, repair 
 }
 
 func (s *HistoryStore) Count(confirmed int, repair bool) (int, error) {
+	return s.countContext(context.Background(), confirmed, repair)
+}
+func (s *HistoryStore) countContext(ctx context.Context, confirmed int, repair bool) (int, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	m, err := s.ensure(confirmed, repair)
+	m, err := s.ensureContext(ctx, confirmed, repair)
 	return int(m.count), err
 }
 func (s *HistoryStore) ReadRange(first, last int) ([]types.Message, error) {
@@ -447,16 +451,42 @@ func (m *Manager) HistoryRange(first, last int) ([]types.Message, error) {
 
 // WalkHistory streams chronological raw records without injecting page headers.
 func (m *Manager) WalkHistory(through int, visit func(types.Message) error) error {
+	return m.WalkHistoryContext(context.Background(), through, visit)
+}
+
+func (m *Manager) WalkHistoryContext(ctx context.Context, through int, visit func(types.Message) error) error {
+	return m.historyStore().walk(ctx, through, visit)
+}
+
+// WalkHistory reads the durable prefix of this snapshot without selecting it.
+func (s *Snapshot) WalkHistory(through int, visit func(types.Message) error) error {
+	return s.WalkHistoryContext(context.Background(), through, visit)
+}
+
+func (s *Snapshot) WalkHistoryContext(ctx context.Context, through int, visit func(types.Message) error) error {
+	return s.history.walk(ctx, through, visit)
+}
+
+func (store *HistoryStore) walk(ctx context.Context, through int, visit func(types.Message) error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if through < 1 {
 		return nil
 	}
-	f, err := m.openHistoryPrefix(through)
+	if store == nil {
+		return errors.New("no session history")
+	}
+	f, err := store.openPrefix(ctx, through)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
 	scanner := transcriptScanner(f)
 	for seq := 1; seq <= through; seq++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if !scanner.Scan() {
 			if scanner.Err() != nil {
 				return scanner.Err()
@@ -479,18 +509,15 @@ func (m *Manager) WalkHistory(through int, visit func(types.Message) error) erro
 
 // An open descriptor pins the immutable prefix across later appends or
 // deletion. Release the locks before invoking the supplied visitor.
-func (m *Manager) openHistoryPrefix(through int) (*os.File, error) {
-	store, unlock, err := m.lockedHistory(context.Background())
+func (store *HistoryStore) openPrefix(ctx context.Context, through int) (*os.File, error) {
+	unlock, err := lockSessionContext(ctx, filepath.Base(store.dir))
 	if err != nil {
 		return nil, err
-	}
-	if store == nil {
-		return nil, errors.New("no session history")
 	}
 	defer unlock()
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if _, err := store.ensure(through, false); err != nil {
+	if _, err := store.ensureContext(ctx, through, false); err != nil {
 		return nil, err
 	}
 	return os.Open(filepath.Join(store.dir, transcriptFileName))

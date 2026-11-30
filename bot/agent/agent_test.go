@@ -52,6 +52,7 @@ func TestDrainSteeringRotatesCheckpointMessage(t *testing.T) {
 		life: kernel.NewLifecycle(context.Background(), steeringChBuffer),
 		deps: agentDeps{ctxMgr: ctxManager, checkpoints: cp},
 	}
+	a.setSteeringRun("test-run")
 	if err := a.TrySteer("Updated direction"); err != nil {
 		t.Fatal(err)
 	}
@@ -69,6 +70,7 @@ func TestDrainSteeringRotatesCheckpointMessage(t *testing.T) {
 
 func TestSteerRejectsFullQueueWithoutCancelingCurrentContext(t *testing.T) {
 	a := &Agent{life: kernel.NewLifecycle(context.Background(), steeringChBuffer)}
+	a.setSteeringRun("test-run")
 	for n := 0; n < steeringChBuffer; n++ {
 		if err := a.TrySteer("queued"); err != nil {
 			t.Fatalf("steer %d: %v", n, err)
@@ -80,20 +82,6 @@ func TestSteerRejectsFullQueueWithoutCancelingCurrentContext(t *testing.T) {
 	}
 	if err := current.Err(); err != nil {
 		t.Fatalf("rejected steering canceled the current context: %v", err)
-	}
-}
-
-func TestSteerKeepsLegacyMethodSignature(t *testing.T) {
-	a := &Agent{life: kernel.NewLifecycle(context.Background(), steeringChBuffer)}
-	var steer func(string) = a.Steer
-	steer("legacy caller")
-	select {
-	case got := <-a.life.Steering():
-		if got != "legacy caller" {
-			t.Fatalf("steering message = %q", got)
-		}
-	default:
-		t.Fatal("legacy Steer wrapper did not enqueue the message")
 	}
 }
 
@@ -163,5 +151,36 @@ func TestInjectHintAppendsTaggedUserContext(t *testing.T) {
 	a.deps.ctxMgr.BuildRequest(contextmgr.ModelRequest{})
 	if got := a.deps.ctxMgr.Len(); got != before+1 {
 		t.Fatalf("clearing hint appended context: history length = %d, want %d", got, before+1)
+	}
+}
+
+func TestSteeringIsBoundToOneLiveRun(t *testing.T) {
+	a, _ := newTestAgentWithLLM(types.StreamToken{Content: "done"})
+	const late = "follow up in the first conversation"
+	seenSummary := false
+	ctx := protocol.WithExecutionIdentity(t.Context(), protocol.ExecutionIdentity{RunID: "first"})
+	result := a.RunContext(ctx, "start", nil, func(event protocol.StepEvent) {
+		if event.Action == protocol.StepActionChat {
+			if err := a.TrySteerPrepared("stale", late, nil); err == nil {
+				t.Fatal("accepted input intended for a different run")
+			}
+		}
+		if event.Action == protocol.StepActionRunSummary {
+			seenSummary = true
+			if err := a.TrySteer(late); err == nil {
+				t.Fatal("accepted steering after the final drain")
+			}
+		}
+	})
+	if result.Error != nil || !seenSummary {
+		t.Fatalf("first turn: %+v", result)
+	}
+	if result := a.RunContext(t.Context(), "new turn", nil, nil); result.Error != nil {
+		t.Fatal(result.Error)
+	}
+	for _, msg := range a.deps.ctxMgr.Snapshot().Transcript {
+		if msg.Content == late {
+			t.Fatal("stale input leaked to the next turn")
+		}
 	}
 }

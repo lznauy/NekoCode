@@ -62,12 +62,16 @@ func (e *Executor) authorizedPreview(ctx context.Context, call core.ToolCallItem
 		if e.checkToolPolicy(call.Name, entry) != nil {
 			return "", false
 		}
-		if call.EffectiveName == "" && entry.ResolveTarget != nil {
+		if (call.EffectiveName == "" || e.roleTools.Load() != nil) && entry.ResolveTarget != nil {
 			if target, ok := entry.ResolveTarget(call.Args); ok {
 				call.EffectiveName = target.Name
 				call.EffectiveArgs = target.Args
 			}
 		}
+	}
+	name, _ := call.Effective()
+	if e.checkRole(name) != nil {
+		return "", false
 	}
 	checked := call
 	checked.Args = e.lexicalPreviewArgs(policy, call.Name, call.Args)

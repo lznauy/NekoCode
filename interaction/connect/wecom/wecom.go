@@ -60,25 +60,13 @@ func (c *Connector) Start(ctx context.Context) error {
 	if c.base.IsRunning() {
 		return nil
 	}
-	runCtx, generation := c.base.Start(ctx)
-	sessionCtx, cancelSession := context.WithCancel(runCtx)
 	client := newWSClient(cfg.BotID, cfg.Secret)
-	c.base.PublishStatus("connecting", "WeCom connector is authenticating.")
-	eventsReady := make(chan error, 1)
-	go c.eventLoop(sessionCtx, client, eventsReady, cancelSession)
-	select {
-	case err := <-eventsReady:
-		if err != nil {
-			cancelSession()
-			c.base.MarkStopped(generation)
-			return err
-		}
-	case <-runCtx.Done():
-		cancelSession()
-		c.base.MarkStopped(generation)
-		return sessionCtx.Err()
+	runCtx, generation, err := c.base.StartDispatch(ctx, eventSink{c: c, sender: client})
+	if err != nil {
+		return err
 	}
-	go c.wsLoop(sessionCtx, client, generation, cancelSession)
+	c.base.PublishStatus("connecting", "WeCom connector is authenticating.")
+	go c.wsLoop(runCtx, client, generation)
 	return nil
 }
 
@@ -111,8 +99,7 @@ func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
 	return view
 }
 
-func (c *Connector) wsLoop(ctx context.Context, client *wsClient, generation int, cancelSession context.CancelFunc) {
-	defer cancelSession()
+func (c *Connector) wsLoop(ctx context.Context, client *wsClient, generation int) {
 	defer c.base.MarkStopped(generation)
 	backoff := time.Second
 	for {
@@ -191,7 +178,12 @@ func (c *Connector) handleMessage(ctx context.Context, sender messageSender, fra
 		_ = sender.replyText(ctx, frame.Headers.RequestID, reply)
 		return
 	}
-	if out, status := c.rt.ExecuteLocalCommand(ctx, text); status == controlruntime.LocalCommandExecuted {
+	out, start, err := menuResult.PrepareInput(ctx, c.rt, text)
+	if err != nil {
+		_ = sender.replyText(ctx, frame.Headers.RequestID, "错误: "+err.Error())
+		return
+	}
+	if start == nil {
 		if strings.TrimSpace(out) != "" {
 			_ = sender.replyText(ctx, frame.Headers.RequestID, out)
 		}
@@ -208,14 +200,15 @@ func (c *Connector) handleMessage(ctx context.Context, sender messageSender, fra
 		}
 		marker := fmt.Sprintf("[Image #%s]", msg.MessageID)
 		text = connect.AppendMarker(text, marker)
-		images = append(images, controlruntime.ImageAttachment{Label: marker, Path: path, Release: connect.TemporaryImageRelease(path)})
+		images = append(images, connect.DownloadedImage(marker, path))
 	}
-	err = c.startRunRouted(context.WithoutCancel(ctx), msg.chatTarget(), controlruntime.Input{
+	input := controlruntime.Input{
 		Source: controlruntime.SourceRef{Kind: "wecom", ID: msg.chatTarget()},
 		Sender: controlruntime.SenderRef{ID: msg.From.UserID},
 		Text:   text,
 		Images: images,
-	})
+	}
+	err = c.routeRun(context.WithoutCancel(ctx), msg.chatTarget(), func() (controlruntime.RunID, error) { return start(input) })
 	if err != nil {
 		connect.ReleaseImages(images)
 		_ = sender.replyText(ctx, frame.Headers.RequestID, "错误: "+err.Error())
@@ -272,15 +265,17 @@ func (c *Connector) handleMenuResult(ctx context.Context, sender messageSender, 
 	case result.Message != "":
 		_ = sender.replyText(ctx, reqID, result.Message)
 	case result.Command != "":
-		if out, status := c.rt.ExecuteLocalCommand(ctx, result.Command); status == controlruntime.LocalCommandExecuted {
-			_ = sender.replyText(ctx, reqID, out)
-			return
-		}
-		err := c.startRunRouted(context.WithoutCancel(ctx), msg.chatTarget(), controlruntime.Input{
+		out, start, err := result.PrepareCommand(ctx, c.rt, controlruntime.Input{
 			Source: controlruntime.SourceRef{Kind: "wecom", ID: msg.chatTarget()},
 			Sender: controlruntime.SenderRef{ID: msg.From.UserID},
-			Text:   result.Command,
 		})
+		if err == nil {
+			if start == nil {
+				_ = sender.replyText(ctx, reqID, out)
+				return
+			}
+			err = c.routeRun(context.WithoutCancel(ctx), msg.chatTarget(), start)
+		}
 		if err != nil {
 			_ = sender.replyText(ctx, reqID, "错误: "+err.Error())
 			return
@@ -288,13 +283,13 @@ func (c *Connector) handleMenuResult(ctx context.Context, sender messageSender, 
 	}
 }
 
-// startRunRouted makes starting a run and publishing its conversation route
+// routeRun makes starting a run and publishing its conversation route
 // atomic with respect to the event sink. A fast runner can finish immediately;
 // holding routeMu makes its delivery wait until StartRun returns the run ID.
-func (c *Connector) startRunRouted(ctx context.Context, chatID string, input controlruntime.Input) error {
+func (c *Connector) routeRun(ctx context.Context, chatID string, start func() (controlruntime.RunID, error)) error {
 	c.routeMu.Lock()
 	defer c.routeMu.Unlock()
-	runID, err := c.rt.StartRun(ctx, input)
+	runID, err := start()
 	if err != nil {
 		return err
 	}
@@ -354,11 +349,6 @@ func (c *Connector) clearDeliveryState() {
 	c.seenMu.Unlock()
 	c.questions.Clear()
 	c.menus.Clear()
-}
-
-func (c *Connector) eventLoop(ctx context.Context, sender messageSender, ready chan<- error, cancelSession context.CancelFunc) {
-	defer cancelSession()
-	_ = connect.DispatchReady(ctx, c.rt, eventSink{c: c, sender: sender}, ready)
 }
 
 type eventSink struct {

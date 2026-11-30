@@ -53,7 +53,7 @@ func TestOnceCapabilityCannotBeRememberedByReply(t *testing.T) {
 		if !ok || tool.privilegedCalls != 1 {
 			t.Fatalf("once approval should execute once: %t, %v, %v", ok, reason, cause)
 		}
-		if _, allowed := permission.NewStore(root).Match("shell", req); allowed {
+		if permission.NewStore(root).Decide("shell", req).Allow {
 			t.Fatal("once capability persisted as a project grant")
 		}
 	}
@@ -72,7 +72,7 @@ func TestCapabilityApprovalCannotCrossProjectSwitch(t *testing.T) {
 	if ok || tool.privilegedCalls != 0 {
 		t.Fatal("capability approval survived a project switch")
 	}
-	if _, allowed := permission.NewStore(b).Match("shell", req); allowed {
+	if permission.NewStore(b).Decide("shell", req).Allow {
 		t.Fatal("capability grant leaked into another project")
 	}
 }
@@ -110,7 +110,7 @@ func TestApprovalCannotCrossProjectSwitch(t *testing.T) {
 	if r.Error == "" || len(r.Evidence.Executions) != 0 {
 		t.Fatalf("approval survived project switch: %+v", r)
 	}
-	if rules := permission.NewStore(b).RememberedRules(b); len(rules) != 0 {
+	if rules, err := permission.NewStore(b).RememberedRules(); err != nil || len(rules) != 0 {
 		t.Fatalf("project A approval leaked into B: %+v", rules)
 	}
 }
@@ -133,7 +133,10 @@ func TestApprovalPersistsTheOriginalPreviewRules(t *testing.T) {
 	if r.Error != "" {
 		t.Fatal(r.Error)
 	}
-	rules := permission.NewStore(root).RememberedRules(root)
+	rules, err := permission.NewStore(root).RememberedRules()
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(rules) != 1 || rules[0].Specifier != "curl *" {
 		t.Fatalf("persisted rules differ from original preview: %+v", rules)
 	}
@@ -230,7 +233,7 @@ func TestPermanentCapabilitySaveFailureStopsPrivilegedRetry(t *testing.T) {
 	e := newPermTestExecutor(t)
 	root := t.TempDir()
 	e.SetProjectStore(root)
-	req := core.PermissionRequest{Capabilities: []string{core.CapNetOutbound}, Details: map[string]any{"workspace": root}}
+	req := core.PermissionRequest{Scope: "project", Capabilities: []string{core.CapNetOutbound}, Details: map[string]any{"workspace": root}}
 	call := core.ToolCallItem{ID: "capability-save", Name: "shell"}
 	tool := &permissionTool{}
 	confirmed := false
@@ -324,7 +327,10 @@ func TestApprovalPreviewMatchesRememberedRules(t *testing.T) {
 					persistent = append(persistent, rule)
 				}
 			}
-			rules := e.permStore.RememberedRules(root)
+			rules, err := e.permStore.RememberedRules()
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(rules) != len(persistent) {
 				t.Fatalf("persisted=%+v preview=%+v", rules, approval.RememberRules)
 			}

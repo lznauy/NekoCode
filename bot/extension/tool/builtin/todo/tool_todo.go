@@ -2,7 +2,6 @@ package todo
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"sync"
@@ -32,20 +31,20 @@ func (t *TodoWriteTool) Description() string {
 func (t *TodoWriteTool) Parameters() []core.Parameter {
 	return []core.Parameter{
 		{
-			Name: "todos", Type: "array", Description: "Changed steps when patch=true; otherwise the complete replacement list.",
+			Name: "todos", Type: "array", Description: "Array of step objects. Use only the listed string fields. Supply changed steps with patch=true or the complete replacement list with patch=false.",
 			Items: &core.Schema{
 				Type: "object",
 				Properties: map[string]core.Schema{
 					"content": {Type: "string", Description: "Concrete deliverable or verification step."},
 					"status":  {Type: "string", Enum: []string{"pending", "in_progress", "completed", "blocked", "cancelled"}},
-					"id":      {Type: "string", Description: "Saved step ID. Omit only for a new step or an unchanged legacy description."},
+					"id":      {Type: "string", Description: "Saved step ID. Omit only for a new step."},
 					"result":  {Type: "string", Description: "Brief actual outcome, optionally including file/test/task references; required when completing a step."},
 					"reason":  {Type: "string", Description: "Concrete reason for blocked/cancelled steps or reopening a settled step."},
 				},
 			},
 		},
 		{Name: "plan_id", Type: "string", Description: "Optional exact saved plan ID. In completion-notification turns, only the notice's top-level plan_id is allowed and omission uses that plan. In user turns, omission uses the active demand; supply a saved ID to continue it."},
-		{Name: "patch", Type: "boolean", Description: "Default false for compatibility. Prefer true to update only listed steps without resending the whole plan. Existing steps need returned id; new steps omit id and require content/status."},
+		{Name: "patch", Type: "boolean", Description: "Defaults to false. Prefer true to update only listed steps without resending the whole plan. Existing steps need returned id; new steps omit id and require content/status."},
 	}
 }
 
@@ -75,26 +74,39 @@ func (t *TodoWriteTool) Execute(ctx context.Context, args map[string]any) (core.
 	}
 	var items []protocol.TodoItem
 	if hasTodos {
-		switch v := args["todos"].(type) {
-		case string:
-			if v == "" {
-				return core.ToolOutput{}, fmt.Errorf("missing todos parameter")
-			}
-			if err := json.Unmarshal([]byte(v), &items); err != nil {
-				return core.ToolOutput{}, fmt.Errorf("failed to parse todos: %w", err)
-			}
-		case []any:
-			raw, err := json.Marshal(v)
-			if err != nil {
-				return core.ToolOutput{}, fmt.Errorf("invalid todos: %w", err)
-			}
-			if err := json.Unmarshal(raw, &items); err != nil {
-				return core.ToolOutput{}, fmt.Errorf("failed to parse todos: %w", err)
-			}
-		default:
-			return core.ToolOutput{}, fmt.Errorf("invalid todos format: expected JSON string or array, got %T", args["todos"])
+		raw, ok := args["todos"].([]any)
+		if !ok || raw == nil {
+			return core.ToolOutput{}, fmt.Errorf("todos must be an array of objects")
 		}
-
+		items = make([]protocol.TodoItem, 0, len(raw))
+		for i, entry := range raw {
+			fields, ok := entry.(map[string]any)
+			if !ok || fields == nil {
+				return core.ToolOutput{}, fmt.Errorf("todos[%d] must be an object", i)
+			}
+			var item protocol.TodoItem
+			for key, value := range fields {
+				text, ok := value.(string)
+				if !ok {
+					return core.ToolOutput{}, fmt.Errorf("todos[%d].%s must be a string", i, key)
+				}
+				switch key {
+				case "id":
+					item.ID = text
+				case "content":
+					item.Content = text
+				case "status":
+					item.Status = text
+				case "result":
+					item.Result = text
+				case "reason":
+					item.Reason = text
+				default:
+					return core.ToolOutput{}, fmt.Errorf("unknown field todos[%d].%s", i, key)
+				}
+			}
+			items = append(items, item)
+		}
 	}
 	t.mu.Lock()
 	fn := t.apply
@@ -113,7 +125,7 @@ func (t *TodoWriteTool) Execute(ctx context.Context, args map[string]any) (core.
 
 	done := protocol.CountCompleted(items)
 	for i, it := range items {
-		fmt.Fprintf(&b, "%d. [%s] %s %s %s", i+1, it.ID, todoStatusIcon(it.Status), it.Status, todoPreview(it.Content))
+		fmt.Fprintf(&b, "%d. [%s] %s %s %s", i+1, it.ID, it.StatusIcon(), it.Status, todoPreview(it.Content))
 		if it.Result != "" {
 			fmt.Fprintf(&b, " [result: %s]", todoPreview(it.Result))
 		}
@@ -134,19 +146,4 @@ func todoPreview(text string) string {
 		return preview + "…"
 	}
 	return preview
-}
-
-func todoStatusIcon(status string) string {
-	switch status {
-	case "in_progress":
-		return "▸"
-	case "completed":
-		return "✓"
-	case "blocked":
-		return "!"
-	case "cancelled":
-		return "–"
-	default:
-		return "·"
-	}
 }

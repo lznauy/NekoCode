@@ -1,6 +1,7 @@
 package toolpolicy
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -83,8 +84,8 @@ func TestOtherRejectionsDoNotOfferDraftReuse(t *testing.T) {
 	manager := workspace.New(filepath.Dir(path), nil)
 	gov := policy.New()
 	builtin.Register(gov)
-	gov.Register(policy.Hook{Name: "additional_guard", Point: policy.PreToolUse, On: func(policy.State) *policy.Result {
-		return &policy.Result{BlockTool: &policy.BlockTool{Tool: "write", Reason: "blocked by another guard"}}
+	gov.Register(policy.Hook{Name: "additional_guard", Point: policy.PreToolUse, Run: func(context.Context, policy.State) (*policy.Result, error) {
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "blocked by another guard"}}, nil
 	}})
 	var drafts WriteDrafts
 	call := core.ToolCallItem{Name: "write", Args: map[string]any{"path": path, "content": "new"}}

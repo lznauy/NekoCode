@@ -211,3 +211,16 @@ func (r *Registry) DelegatableNames() []string {
 	}
 	return names
 }
+
+// Select keeps the original execution metadata and workspace for a child,
+// while giving it a private registry for its role-specific proxy tools.
+func (r *Registry) Select(names []string) *Registry {
+	selected := New()
+	selected.SetWorkspace(r.Workspace())
+	for _, name := range names {
+		if entry, err := r.Lookup(name); err == nil {
+			selected.items.Register(entry)
+		}
+	}
+	return selected
+}

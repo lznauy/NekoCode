@@ -27,7 +27,17 @@ var SharedHTTPStreamClient = &nethttp.Client{
 	Timeout:   10 * time.Minute,
 }
 
+// RoleIdentity identifies the host-selected actor and its resolved configuration.
+// It is local session metadata and is never serialized into native model messages.
+type RoleIdentity = protocol.RoleIdentity
+
+type MessageActor struct {
+	RoleIdentity
+	RunID string `json:"run_id,omitempty"`
+}
+
 type Message struct {
+	Actor MessageActor `json:"actor,omitzero"`
 	// TaskUpdateSequence is a local delivery receipt, omitted from provider wire types.
 	TaskUpdateSequence uint64 `json:"task_update_sequence,omitempty"`
 	// ReadID links a local read result to its executor's in-memory evidence.
@@ -64,12 +74,16 @@ type Message struct {
 	// placeholder text (and image_attachments envelope) as the only image
 	// trace, so switching models never breaks a conversation.
 	Images []MessageImage `json:"images,omitempty"`
+	// ToolImagePaths are host-supplied attachments for image_understand. They
+	// survive resume and fork without becoming native provider content parts.
+	ToolImagePaths []string `json:"tool_image_paths,omitempty"`
 }
 
 // Clone detaches mutable message fields at history and session boundaries.
 func (m Message) Clone() Message {
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	m.Images = slices.Clone(m.Images)
+	m.ToolImagePaths = slices.Clone(m.ToolImagePaths)
 	m.ToolEvidence = m.ToolEvidence.Clone()
 	return m
 }
@@ -127,6 +141,9 @@ const (
 	// MessageSourceContextData marks request-only memory/archive projections.
 	// It is internal provenance, never a provider wire field or a new user turn.
 	MessageSourceContextData = "context-data"
+	// MessageSourceRoleHistory marks attributed, working-history data that
+	// must survive compaction but never counts as a new user turn.
+	MessageSourceRoleHistory = "role-history"
 	// MessageSourceVolatileTail is kept for replaying sessions written by the
 	// old layered context builder. New runtime context is appended as user
 	// messages instead of transient system messages.
@@ -144,6 +161,22 @@ const (
 	MessageSourceRuntimeEvent = "runtime-event"
 )
 
+// IsPublicUserInput identifies original user text eligible for a role handoff
+// or dialogue export. Host notices and task-local records also use role "user".
+func (m Message) IsPublicUserInput() bool {
+	return m.Role == "user" && m.Source == "user" && m.TaskUpdateSequence == 0 && m.SkillName == "" &&
+		m.ToolOutput.Path == "" && m.ToolEvidence.Schema == 0 && m.NonExecution.Schema == 0 && m.SkillDelivery.Schema == 0
+}
+
+// PublicAssistantText returns the canonical response text, including text sent
+// before a tool call. Provider reasoning and tool parameters are separate fields.
+func (m Message) PublicAssistantText() string {
+	if m.Role == "assistant" && (m.Source == "" || m.Source == "assistant") {
+		return m.Content
+	}
+	return ""
+}
+
 // IsConversationUser distinguishes real user turns from internal data/guidance.
 // The decision uses local provenance, never text or copied envelope markers.
 func (m Message) IsConversationUser() bool {
@@ -151,7 +184,7 @@ func (m Message) IsConversationUser() bool {
 		return false
 	}
 	switch m.Source {
-	case "system", MessageSourceVolatileTail, MessageSourceRuntimeContext, MessageSourceHint, MessageSourceRuntimeEvent, MessageSourceContextData, MessageSourceSkillWorkflow:
+	case "system", MessageSourceVolatileTail, MessageSourceRuntimeContext, MessageSourceHint, MessageSourceRuntimeEvent, MessageSourceContextData, MessageSourceSkillWorkflow, MessageSourceRoleHistory:
 		return false
 	default:
 		return true

@@ -110,3 +110,11 @@ func TestMatchQuestionOptionExactAndAmbiguous(t *testing.T) {
 		}
 	}
 }
+
+func TestMultiPartTextReplyRequiresExactAnswerCount(t *testing.T) {
+	view := questionView("q_1", false)
+	view.Questions = append(view.Questions, view.Questions[0])
+	if reply, err := buildQuestionReply(view, "Alpha | Beta | Alpha"); err == nil {
+		t.Fatalf("extra answer silently discarded: %+v", reply)
+	}
+}

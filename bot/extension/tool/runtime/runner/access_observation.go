@@ -9,12 +9,34 @@ import (
 // AccessObservation samples this executor's actual mode source, published rule
 // engine, project grants and workspace. It never invokes matchers or judges.
 func (e *Executor) AccessObservation() protocol.AccessObservation {
+	return e.accessObservation(e.permissionMode())
+}
+
+// LimitPermissionMode caps a detached executor at its current authority. Live
+// revocation and approval epochs still propagate to every child executor.
+func (e *Executor) LimitPermissionMode() protocol.AccessObservation {
+	e.fnMu.Lock()
+	source := e.modeSource
+	if source == nil {
+		source = e.localPermissionModeState
+	}
+	ceiling := source().mode
+	e.modeSource = func() permissionModeState {
+		state := source()
+		state.mode = min(state.mode, ceiling)
+		return state
+	}
+	e.fnMu.Unlock()
+	return e.accessObservation(ceiling)
+}
+
+func (e *Executor) accessObservation(current permission.Mode) protocol.AccessObservation {
 	e.fnMu.RLock()
 	engine, store, workspace, home := e.permEngine, e.permStore, e.permWorkspace, e.permHome
 	plan, shellJudge, webJudge := e.interactionMode.ToolPolicy == workmode.ReadOnlyTools, e.bashAutoJudge != nil, e.webAutoJudge != nil
 	e.fnMu.RUnlock()
 	mode := "unknown"
-	switch e.permissionMode() {
+	switch current {
 	case permission.ModeManual:
 		mode = "manual"
 	case permission.ModeAuto:

@@ -82,9 +82,9 @@ func TestStopHooksSetStructuredFinalIntent(t *testing.T) {
 	a.deps.gov.Register(policy.Hook{
 		Name:  "capture-intent",
 		Point: policy.Stop,
-		On: func(s policy.State) *policy.Result {
+		Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			intent = s.Facts().Response.Intent
-			return nil
+			return nil, nil
 		},
 	})
 
@@ -116,7 +116,7 @@ func TestPostToolStopClearsStaleFinalText(t *testing.T) {
 	a.run.finalText = "stale final"
 	a.run.finalPersisted = true
 	stop := policy.StopCompleted
-	a.applyPostToolHookResult(policy.Result{Stop: &stop})
+	a.applyPostToolHookResult(policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: stop}})
 
 	if a.run.lastText != "" {
 		t.Fatalf("lastText = %q, want cleared", a.run.lastText)
@@ -141,8 +141,8 @@ func TestRejectedFinalNeverPassesAfterRetryExhaustion(t *testing.T) {
 	a := newTestAgent()
 	resets := 0
 	a.stream.resetText = func() { resets++ }
-	a.deps.gov.Register(policy.Hook{Name: "deny", Point: policy.Stop, Guard: true, On: func(policy.State) *policy.Result {
-		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "not allowed"}}
+	a.deps.gov.Register(policy.Hook{Name: "deny", Point: policy.Stop, Guard: true, Run: func(context.Context, policy.State) (*policy.Result, error) {
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "not allowed"}}, nil
 	}})
 	rr := &reasoningResult{Action: actionChat, ActionInput: "blocked answer"}
 	finished := false
@@ -175,10 +175,12 @@ func TestCompletedStopCannotApproveRejectedAnswer(t *testing.T) {
 			a := newTestAgent()
 			completed := policy.StopCompleted
 			hooks := []policy.Hook{
-				{Name: "deny", Point: policy.Stop, Guard: true, On: func(policy.State) *policy.Result {
-					return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "must not publish"}}
+				{Name: "deny", Point: policy.Stop, Guard: true, Run: func(context.Context, policy.State) (*policy.Result, error) {
+					return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "must not publish"}}, nil
 				}},
-				{Name: "finish", Point: policy.Stop, On: func(policy.State) *policy.Result { return &policy.Result{Stop: &completed} }},
+				{Name: "finish", Point: policy.Stop, Run: func(context.Context, policy.State) (*policy.Result, error) {
+					return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: completed}}, nil
+				}},
 			}
 			if reverse {
 				hooks[0], hooks[1] = hooks[1], hooks[0]

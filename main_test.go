@@ -5,7 +5,7 @@ import controlruntime "nekocode/runtime"
 // Keep transport methods on the Wails-bound wrapper, not only on the inner
 // GUI implementation. Wails generates frontend bindings from main.App.
 var _ interface {
-	MCPAuthorizationAction(string, string) error
+	MCPAuthorizationAction(string, string, string) error
 	Abort() error
 	ClearSelectedSkill() error
 	RefreshSkillManagement() (controlruntime.SkillManagementView, error)

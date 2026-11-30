@@ -42,7 +42,7 @@ npm run build
 ## Commits and pull requests
 
 Keep commits independently reviewable and reversible. Reference an issue or
-task when one exists. Update `docs/users/CHANGELOG.md` for user-visible changes,
+task when one exists. Update `docs/users/releases/CHANGELOG.md` for user-visible changes,
 and do not rewrite entries for released versions.
 
 Use the pull request template and report the exact commands or manual paths you

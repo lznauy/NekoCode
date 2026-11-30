@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -34,8 +35,25 @@ func (c *testFileConnector) DeliverFile(_ context.Context, path string) error {
 }
 
 func TestStandardFileDeliveryRepliesToSourceThroughAgent(t *testing.T) {
+	for _, role := range []string{"", "sender"} {
+		t.Run("role="+role, func(t *testing.T) { checkFileDelivery(t, role) })
+	}
+}
+
+func checkFileDelivery(t *testing.T, role string) {
+	t.Helper()
 	t.Chdir(t.TempDir())
 	t.Setenv("HOME", t.TempDir())
+	if role != "" {
+		dir := filepath.Join(".nekocode", "roles", role)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		manifest := "schema_version: 2\nid: sender\ninstructions: Deliver completed reports.\ntools: [builtin/deliver_file]\n"
+		if err := os.WriteFile(filepath.Join(dir, "role.yaml"), []byte(manifest), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := os.WriteFile("report.txt", []byte("report content"), 0600); err != nil {
 		t.Fatal(err)
 	}
@@ -82,7 +100,7 @@ func TestStandardFileDeliveryRepliesToSourceThroughAgent(t *testing.T) {
 	if err := config.Save(config.Config{Active: "local/test", Providers: []config.ProviderConfig{{Name: "local", APIKey: "test", BaseURL: model.URL + "/v1", Protocol: "openai", Models: []config.ModelDefinition{{Name: "test", Model: "test"}}}}}); err != nil {
 		t.Fatal(err)
 	}
-	rt, err := New()
+	rt, err := NewWithRole(role)
 	if err != nil {
 		t.Fatal(err)
 	}

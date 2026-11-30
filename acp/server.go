@@ -136,8 +136,8 @@ func backendError(action string, err error) *wireError {
 	return rpcError(-32603, "%s: %v", action, err)
 }
 
-func (s *server) notifySession(sessionID string, update map[string]any) error {
-	return s.conn.notify("session/update", map[string]any{"sessionId": sessionID, "update": update})
+func (s *server) notifySession(ctx context.Context, sessionID string, update map[string]any) error {
+	return s.conn.notify(ctx, "session/update", map[string]any{"sessionId": sessionID, "update": update})
 }
 
 var _ Backend = (*controlruntime.Runtime)(nil)

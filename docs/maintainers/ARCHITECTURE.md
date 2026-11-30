@@ -6,7 +6,7 @@
 
 ## 项目概述
 
-NekoCode 是一个基于 Go 的终端 AI 助手，使用 Bubble Tea v2 构建 TUI，支持多 LLM provider（OpenAI 兼容 / Anthropic 兼容协议），具备 Agent 循环、Native Function Calling、工具执行、权限确认、Plan Mode、Plugin 系统、事件驱动 Hooks、MCP 客户端、子 Agent、上下文管理、项目 Memory、AI 文生图等机制。
+NekoCode 是一个基于 Go 的终端 AI 助手，使用 Bubble Tea v2 构建 TUI，支持多 LLM provider（OpenAI 兼容 / Anthropic 兼容协议），具备 Agent 循环、Native Function Calling、工具执行、权限确认、Plan Mode、角色包、事件驱动 Hooks、MCP 客户端、子 Agent、上下文管理、项目 Memory、AI 文生图等机制。
 
 ## Bot 层目标结构
 
@@ -28,7 +28,7 @@ bot/
 ├── contextmgr/          # 上下文、压缩、memory、token 统计
 ├── provider/            # LLM 协议、客户端工厂、stream/http 类型
 ├── policy/              # 确定性策略：Policy、Hook 引擎（Registry/builtin/plugin）、ledger
-├── extension/           # plugin、skill、mcp、tool 能力实现、执行内核与统一管理
+├── extension/           # roles、skill、mcp、a2a、tool 能力实现、执行内核与统一管理
 ├── command/             # slash command 注册和生命周期命令
 ├── session/             # 会话持久化
 ├── prompt/              # system/plan prompt 构建
@@ -42,11 +42,11 @@ bot/
   `protocol` 中的中立运行契约。
 - `runtime/standard` 是完整 Bot 到 runtime 协议的唯一适配边界，view DTO
   的投影集中在其 `internal/viewmodel`。
-- `agent` 只依赖 LLM、context、tools、policy 等运行时接口，不关心 plugin/skill/mcp 的安装和发现。
+- `agent` 只依赖 LLM、context、tools、policy 等运行时接口，不关心 角色、Skill 和 MCP 的发现与装配。
 - `tools` 只定义和执行工具，不反向依赖 agent 主循环或 `agent/subagent`；需要委托子 Agent 时通过既有 task runtime 接线，具体适配器放在 `bot/core`。
-- `agent/subagent` 不依赖 `agent` 主循环；接收已解析的 `agentprofile.Profile`，不负责插件发现或注册。`RunConfig.Policy` 只接收审计事件，写授权使用每次运行独立创建的 guard。
-- `extension.Manager` 是扩展系统唯一的高层入口；`bot/core` 不直接持有 plugin/skill/mcp 子 Manager。
-- `plugin` 只管理插件清单、安装和启停状态；扩展激活由 `extension.Manager` 统一编排。
+- `agent/subagent` 不依赖 `agent` 主循环；接收已解析的 `roles.Profile`，由宿主发现角色并解析绑定。`RunConfig.Policy` 只接收审计事件，写授权使用每次运行独立创建的 guard。
+- `extension.Manager` 是扩展系统唯一的高层入口；`bot/core` 不直接持有 Skill 或 MCP 子 Manager。
+- `roles` 发现用户与项目角色包，`bot/core` 按选中的角色解析依赖并绑定工具。
 - `mcp.Manager` 同时拥有 server 和对应工具的生命周期，外层不手工同步工具切片。
 - Skill 发现、上下文格式化和 loaded 状态归 `extension.Manager`；command 只接收动态命令注册数据。
 - 主代理的任务连续性引用复用 TaskLister；Context 只接收有界请求值，不维护任务状态。采样、失效及预算边界见 [任务连续性引用](ARCHITECTURE_BOUNDARIES.md#任务连续性引用)。
@@ -59,7 +59,9 @@ bot/
 
 ### 项目配置的生命周期
 
-`bot/project` 读取固定项目根目录的 `NEKOCODE.md` 和 `.nekocode/.mcp.json`，保存各文件最后一次有效结果及诊断，不修改进程目录，也不授予工具权限。`bot/core` 将项目 MCP 与全局配置按名称合并后交给扩展管理器；全局配置对象保持独立，设置保存不会写入项目定义。扩展管理器在创建时固定 Skills 和插件目录，刷新时更新 MCP、插件和技能，不重启未变更且正常运行的宿主 MCP。
+`bot/project` 读取固定项目根目录的 `NEKOCODE.md` 和 `.nekocode/.mcp.json`，保存各文件最后一次有效结果及诊断，不修改进程目录，也不授予工具权限。`bot/core` 将项目 MCP 与全局配置按名称合并后交给扩展管理器；全局配置对象保持独立，设置保存不会写入项目定义。扩展管理器在创建时固定项目位置，刷新时重新发现角色和技能、更新共享 MCP，不重启未变更且正常运行的宿主 MCP。
+
+用户设置、项目 MCP 文件和 Runtime 设置视图共用 `protocol.MCPServerConfig` 的字段定义。项目解析器负责工作目录和相对路径，客户端连接保存在 `mcp.ServerConfig` 中。
 
 项目规范进入主 Agent 的稳定提示词，并作为已解析的指令传给子 Agent。会话恢复前校验目录归属，恢复后重新读取当前规范，防止历史快照覆盖当前项目指令。`/workspace reload` 和管理界面的刷新共用项目刷新流程，由现有运行时 mutation 边界安排在任务之间执行。
 
@@ -84,7 +86,9 @@ nekocode/
 │   ├── index.html
 │   ├── src/
 │   │   └── components/
-│   │       └── LogoMark.tsx        #   Logo 组件（猫娘图标，32×32 viewBox）
+│   │       ├── chat/、run/、session/ #   对话、执行卡片、会话导航
+│   │       ├── prompts/、tasks/、settings/ #   审批与提问、后台任务、设置
+│   │       └── layout/、shared/     #   应用布局与跨模块展示组件
 │   └── public/
 │       └── logo/                   #   品牌资产源文件
 │           ├── logo.svg             #     完整品牌版（含 NEKOCODE 字）
@@ -98,24 +102,34 @@ nekocode/
 ├── acp/                            # ACP v1 stdio/JSON-RPC 适配与 runtime 事件投影
 ├── headless/                       # NekoCode 双向 NDJSON 基础协议，独立适配 runtime
 ├── logger/                         # 项目诊断日志
-├── util/                           # 通用工具包（duration / fs / http / registry / sse / text / url / yaml / version / tui_snapshot）
+├── scripts/                        # 维护脚本、ACP 协议探针与 TUI 快照工具
+├── util/                           # 通用工具包（duration / fs / http / registry / sse / text / url / yaml / version）
 ├── runtime/                        # 交互控制层（TUI/GUI/HTTP/connector 的统一入口）
-│   ├── runtime.go                  #   入口：Runtime + New(Runner)
-│   ├── runner.go                   #   必需 Runner/RunHost 执行协议
-│   ├── runtime_services.go         #   可选能力接口
-│   ├── runtime_run.go              #   单次 run host 与事件转换
-│   ├── runtime_control.go          #   start/steer/cancel/approval/question
-│   ├── runtime_events.go           #   事件、录制与 connector 通道
-│   ├── runtime_status.go           #   状态、查询、指标与能力发现
-│   ├── protocol.go                 #   稳定 DTO、状态常量与协议错误
+│   ├── runtime.go                  #   公共入口 New、前后台装配
+│   ├── api/                        #   Runner、RunHost、领域服务契约与应用 DTO
+│   ├── services.go、protocol.go     #   对外服务类型、事件和错误码
 │   ├── agentrunner/                #   通用 Agent 到 Runner 的适配
 │   ├── standard/                   #   标准应用 runtime 组装
 │   │   ├── adapter.go              #   Bot 领域对象 → runtime 协议
 │   │   ├── internal/viewmodel/     #   Bot 领域对象 → runtime DTO
 │   │   └── standard.go             #   New(): Bot + 事件录制 + connector
 │   ├── httpapi/                    #   HTTP/SSE API server
+│   ├── integration/                #   通过公开 API 验证运行生命周期、会话分页、投递与事件协议
 │   └── internal/                   #   内部实现
+│       ├── foreground/             #     前台运行、会话切换、取消和关闭
+│       ├── background/             #     后台任务准入、执行、交付和恢复
+│       ├── coordination/           #     前后台协作契约、共享准入门和协调结果
+│       ├── scheduler/              #     并发名额、工作区写入排队、唤醒与批量审核选择
+│       ├── observation/            #     基于只读运行快照生成监控视图和 Prometheus 指标
+│       ├── history/                #     历史索引、录制回放和运行查询
+│       ├── commands/               #     本地命令注册、查找和菜单
+│       ├── runhost/                #     单次运行的输出、步骤事件和人工交互
+│       ├── taskview/               #     将实时状态、排队状态与存档合成任务列表
 │       ├── core/                   #     protocol/interaction/views 契约源
+│       ├── runcontrol/             #     运行准入、回调排空与交互排队
+│       ├── backgroundstate/        #     后台任务和排队请求的快照、恢复、用量及更新序号
+│       ├── backgroundresult/       #     后台任务结果存储、引用校验、报告预览与通知组装
+│       ├── sessionlease/           #     后台调度器的会话所有权与跨窗口快照读取
 │       ├── broker/                 #     approval/question 同步交互
 │       ├── eventbus/               #     事件总线
 │       ├── runstore/               #     run 状态存储
@@ -128,7 +142,8 @@ nekocode/
 │   │   ├── bot_services.go         #     配置、模型、指标、上下文与 Memory 服务
 │   │   ├── bot_extension.go        #     extension 组装、生命周期与领域操作
 │   │   ├── bot_session.go          #     session 状态编排与领域操作
-│   │   └── bot_subagent.go         #     task tool 到 subagent engine 接线
+│   │   ├── bot_subagent.go         #     task tool 到 subagent engine 接线
+│   │   └── internal/delegation/    #     子任务配置、执行权限绑定、交接与结果共享
 │   ├── agent/                      #   Agent 循环
 │   │   ├── agent.go                #     入口：Agent + New(Config)
 │   │   ├── loop.go                 #     Run 主循环
@@ -146,10 +161,17 @@ nekocode/
 │   │   │   └── prompts/            #       子 Agent prompt 模板
 │   │   │       └── subagent.md     #         通用子 Agent prompt
 │   ├── checkpoint/                 #   回合级文件快照与 rewind
-│   │   ├── checkpoint.go           #     锚点、写前快照、恢复与索引
+│   │   ├── checkpoint.go           #     锚点、写前快照与索引
+│   │   ├── rewind.go               #     回退计划和执行
+│   │   ├── recovery.go             #     中断恢复与回退确认
+│   │   ├── manifest.go             #     校验快照清单和回退日志
+│   │   ├── authkey.go              #     签名密钥的创建与读取
+│   │   ├── files.go                #     文件状态读取、比较与恢复
 │   │   └── checkpoint_test.go      #     新增/修改/删除恢复验收
 │   ├── config/                     #   配置管理
-│   │   └── config.go               #     Config + Load()
+│   │   ├── config.go               #     主机设置与默认值
+│   │   ├── storage.go              #     设置读写和跨窗口保存
+│   │   └── mcp_file.go             #     读取用户与角色包的 .mcp.json
 │   ├── command/                    #   斜杠命令系统
 │   │   ├── command.go              #     Handler 入口
 │   │   ├── parser.go               #     命令解析与注册
@@ -159,13 +181,15 @@ nekocode/
 │   │   ├── contextmgr_context.go   #     Build 管线、设置与 token 用量
 │   │   ├── contextmgr_history.go   #     消息存取与截断
 │   │   ├── contextmgr_compaction.go #    压缩控制
-│   │   ├── compression.go          #     私有压缩阈值、预算与摘要函数
-│   │   ├── replacement.go          #     摘要替换压缩实现
+│   │   ├── integration/            #     通过 Manager 公共 API 验证请求投影、恢复与模型报文
+│   │   ├── internal/compaction/    #     历史切分、摘要分批与压缩阈值
+│   │   ├── internal/prefix/        #     请求前缀指纹、缓存归因与轮次统计
 │   │   ├── contextmgr_snapshot.go  #     Snapshot / Restore
 │   │   ├── contextmgr_report.go    #     上下文诊断报告
 │   │   ├── content.go              #     私有上下文内容与分层构建
 │   │   ├── memory/                 #     五段式项目 Memory 只读加载
 │   │   └── token/                  #     Token 估算
+│   │       ├── budget.go           #       请求预算与输出预留
 │   │       ├── estimate.go         #       启发式估算
 │   │       └── tracker.go          #       API 校准追踪
 │   ├── provider/                   #   LLM 抽象层
@@ -194,20 +218,15 @@ nekocode/
 │   │   ├── ledger/                #     工具执行账本
 │   │   │   └── ledger.go          #       确定性事件、路径集合与快照
 │   ├── extension/                  #   扩展系统
-│   │   ├── extension.go            #     入口：Manager（插件/Skill/Hook/Agent/MCP 生命周期）
-│   │   ├── extension_commands.go   #     /plugin 命令与安装交互
+│   │   ├── extension.go            #     入口：Manager（角色目录、Skill、A2A 和 MCP）
+│   │   ├── extension_commands.go   #     共享扩展命令与启停菜单
 │   │   ├── mcp/                    #     MCP 客户端
 │   │   │   ├── mcp.go              #       入口：Manager（server 生命周期 + 能力发现 + 健康状态）
 │   │   │   ├── client.go           #       client：进程连接句柄（Start/Close/ListTools/CallTool）
 │   │   │   ├── types.go            #       ServerConfig 等类型定义
-│   │   ├── plugin/                 #     Plugin 系统
-│   │   │   ├── plugin.go           #       入口：Plugin 核心类型 + Manager（清单与状态）
-│   │   │   ├── plugin_commands.go  #       插件命令展示与安装预览
-│   │   │   ├── registry.go         #       registry（存储 + 状态持久化）
-│   │   │   ├── install.go          #       安装获取（git clone / 本地复制）
-│   │   │   ├── manifest.go         #       Manifest 解析（plugin.json）
-│   │   │   ├── source.go           #       源解析 / env 展开 / 远程获取
-│   │   │   └── format.go           #       插件展示文本
+│   │   ├── roles/           #     角色包发现、清单解析及工具范围
+│   │   ├── role_binding.go         #     角色 Skill 和 MCP 方法绑定
+│   │   ├── a2a/                    #     远端 Agent 连接与任务
 │   │   ├── skill/                  #     Skill 系统
 │   │   │   ├── skill.go            #       入口：Skill 核心类型 + Manager（加载、上下文刷新、skill tool 接线）
 │   │   │   ├── registry.go         #       skill registry（包内）
@@ -257,7 +276,8 @@ nekocode/
 ├── interaction/interaction.go      # 多种交互端共享的工具参数展示格式
 ├── interaction/tui/                # TUI 交互界面
 │   ├── tui.go                      #   package tui 入口（Run 函数）
-│   ├── agent.go                    #   runtime 事件到 TUI 消息的投影
+│   ├── internal/clipboard/         #   剪贴板子进程、WSL 读取与大小限制
+│   ├── model_agent.go              #   runtime 事件到 TUI 消息的投影
 │   ├── model.go                    #   Model 结构体
 │   ├── update.go                   #   Update() 消息分发
 │   ├── view.go                     #   View() 视图布局组装
@@ -300,6 +320,10 @@ nekocode/
 
 `Runtime` 是 UI/HTTP/connector 的唯一交互入口，核心方法为 `StartRun`、`SteerRun`、`CancelRun`、`Status`、`LookupRun`、`Events`、`DecideApproval` 和 `AnswerQuestion`。命令、Steering、Metrics、Model、Context、Extension、Configuration 和 Session 是 `runtime.ServiceGroups` 中的显式函数字段；UI 先读 `Capabilities()`，再直接调用同一个 Runtime 的只读方法。关闭统一使用 `Close() error`，connector、Runner 和 recorder 的错误不会被吞掉。
 
+`runtime.New` 创建事件总线并装配前后台控制器与只读监控视图。前台持有当前运行与会话切换状态，后台持有任务队列、执行名额和持久化收据。需要同时影响两边的操作通过 `internal/coordination` 协作，例如前台切换会话时检查后台工作，后台停止整批任务时取消对应的前台协调运行。
+
+前台以一次运行为单位持有取消函数、回调租约和完成通知。正常返回、取消、关闭通过同一状态转换认领终态事件。运行完成录制和会话恢复后才释放前台名额。删除任务历史和恢复排队请求的前台入口持有准入锁，后台在该边界内校验收据、取得会话存储租约并提交变更。
+
 事件协议版本为 `2.0`，每个事件携带单调 `sequence`；订阅可用 `EventFilter.After` 续传。协议错误使用稳定 `ErrorCode`。标准应用由 `runtime/standard.New()` 装配完整 Bot、事件录制和 connector；`examples/web-assistant` 则展示只组合 web 工具的独立应用。
 
 上层应用、第三套 UI 和自定义 connector 的实现教程见 [RUNTIME_APP_GUIDE.md](../developers/RUNTIME_APP_GUIDE.md)。
@@ -319,7 +343,7 @@ New()
       ├── initExtensions()       → extension.New(Config).Load() + config MCP
       ├── initAgent()            → provider.New(Config) + agent.New(Config)
       ├── ctxMgr.SetCompactionModel() → 配置摘要与归档合并模型
-      └── initCommands()         → command.RegisterAll() + session/export/plugin 命令
+      └── initCommands()         → command.RegisterAll() + 会话、导出和扩展命令
 ```
 
 ## 核心架构：Agent 循环
@@ -401,8 +425,7 @@ Memory/Archive 的正文按 JSON 字符串编码，保存的原文不被重写�
 
 请求发出前，`contextmgr` 从同一次完整投影中生成 prefix shape：system（Layer 0）、
 tools 和 history（Layer 1-3），避免独立拼接请求与缓存身份。固定规则和 JSON 封装都计入预算；
-memory/archive 变化归因为 history，固定 system 不随数据变更。旧版本升级首次恢复会产生可解释的
-system 前缀变化，随后相同内容保持稳定。动态变量不再以临时 system tail 重建：新快照进入历史后，
+memory/archive 变化归因为 history，固定 system 不随数据变更。动态变量不再以临时 system tail 重建：新快照进入历史后，
 下一次请求会原样重放。旧消息被改写、删除、压缩或历史数据变化归因为 history 变化；压缩、新建空白
 会话和模型切换视为新的缓存 epoch；`rewind` 不删除对话历史，而是在文件恢复成功后追加隐藏的
 `<workspace_event type="checkpoint_rewind">`，列出每个文件的回滚动作和受影响父目录，因此仍保持
@@ -482,12 +505,11 @@ ag.Run()  →  ctxMgr.SetSystemPrompt()  →  ctxMgr.Summarize()（按需）  �
 ```
 
 - `bot.saveSession()` 显式收集 Context、token、Skill 和 ledger，再交给
-  `session.Manager.Save(snapshot)`。v3 的 `session.json` 保存元数据、transcript 水位和活动上下文描述符；
+  `session.Manager.Save(snapshot)`。v4 的 `session.json` 保存元数据、transcript 水位和活动上下文描述符；
   活动正文位于 `messages.0.json` / `messages.1.json`，通过摘要选择未变化的消息文件，内容变化时先写
   非活动槽再原子提交描述符。完整的用户、助手和工具消息按序追加到 `transcript.jsonl`，压缩不会改写它。
-  恢复后的 UI 和导出读取 transcript，LLM 只读取活动上下文。加载器保留 v2 内联正文兼容，下一次保存
-  自动迁移。每次自动或手动压缩前都会先保存当前快照，并在 `backups/` 中创建不可覆盖、正文内联的
-  `pre-compact-*.session.json`；备份失败时不调用摘要模型。
+  恢复后的 UI 和导出读取 transcript，LLM 只读取活动上下文。加载器只接受当前格式。压缩前会将当前清单和它引用的消息槽一起保存到
+  `backups/pre-compact-*/`，备份失败时取消压缩。
   Session 包不通过回调访问 Agent、Extension 或 Policy。
 - `Snapshot()`（`bot/contextmgr/contextmgr_snapshot.go`）**深拷贝** `Messages` 后再返回，避免后续 `append` 共享 backing array 导致已捕获内容被覆盖
 - Bot 在 `bindSessionResources` 中集中绑定会话输出存储、Policy、工具会话及只读文件授权。同一会话重绑或重建 Agent 时复用输出存储；切换、清空会话时更新上下文和执行器。新建与删除会话共享 `clearConversationState` 重置对话状态。
@@ -580,9 +602,9 @@ TUI 与 GUI 的图片粘贴统一使用 runtime `Input.Images` 附件字段。�
 
 ## Hook 系统（事件驱动）
 
-### 十六种触发点
+### 生命周期触发点
 
-触发点及能力统一定义在 [`contract/point.go`](../../bot/policy/contract/point.go)。插件支持 17 个配置事件名，`PostToolUseFailure` 是 `PostToolUse` 的失败过滤视图，不增加内部触发点。
+触发点及能力统一定义在 [`contract/point.go`](../../bot/policy/contract/point.go)。声明式 Hook 支持 18 个配置事件名，`PostToolUseFailure` 是 `PostToolUse` 的失败过滤视图，不增加内部触发点。
 
 | Point | 时机 | 典型作用 |
 |-------|------|---------|
@@ -594,6 +616,7 @@ TUI 与 GUI 的图片粘贴统一使用 runtime `Input.Images` 附件字段。�
 | PreModel | 每次模型请求前，包含最终兜底合成 | 注入本次请求提示或拒绝模型请求 |
 | PreToolUse | 单个工具执行前 | 允许或阻止该工具调用 |
 | PostToolUse | 单个工具执行后 | 根据单次结果追加提示或停止 |
+| FileChanged | 内置 write/edit 成功创建文件或改变文件内容 | 观察调用 ID、执行者和实际路径 |
 | PermissionRequest | 真实审批回调前 | 观察待审批范围，不授予权限 |
 | PermissionDenied | 用户或权限规则明确拒绝 | 记录拒绝来源和调用身份 |
 | PostToolBatch | 一批工具全部执行后 | 根据整批活动和进度作出决策 |
@@ -619,37 +642,26 @@ Hook 的计数器和去重标记按 hook 名隔离；候选状态通过校验，
 | read_before_write | PreToolUse | 主 Agent 的 edit/write 前检查当前 run 读取记录 |
 | garbled_circuit_breaker | Stop | 累计 5 次 garbled 工具调用则强制停止 |
 
-## Plugin 系统
+## 扩展装配
 
-`bot/extension/`：
-- 唯一高层入口是 `Manager`（`extension.go`）：`New(Config{Context, Tools, Policy, ContextWindow})` 后调用 `Load()`
-- 统一装配 builtin tools、Skills、Agents、Hooks、MCP Servers 与模型侧 capability 代理
-- 插件安装、启停和 Reload 都经过同一条生命周期；Skill 每次只按当前启用插件集合重载一次
-- 通过 `Snapshot()` 一次返回管理视图状态，并提供 Skill 查询、插件启停等精简子方法
-- `tool/` 是 Extension 领域内的稳定调用 ABI 与执行内核；具体能力实现依赖它，Agent 不需要理解 MCP、Skill 或 Plugin 的内部协议
+`extension.Manager.Load()` 发现当前用户和项目的角色包。默认会话还加载共享技能，注册 A2A、角色目录和 MCP 代理工具。用户和项目的 MCP 定义由 `bot/core` 合并，管理快照同时保留已停用服务的信息。
 
-`bot/extension/plugin/`：
-- 入口是 `Manager`（`plugin.go`）：只拥有 registry、安装管线和启停状态
-- 安装源：GitHub URL / user:repo / 本地路径
-- 扩展点：Skills / Agents / Hooks / MCP Servers
-- manifest / registry / 安装源模型
-- 插件自身不注册 Agent、Hook、MCP 或 Skill，不持有宿主回调
-- 不依赖 Runtime DTO：GUI/API 管理快照由 `runtime/standard` 投影
+选中 v2 角色后，主用和受托入口按同一份清单绑定内置工具、Skill 和选定的 MCP 方法。包内 `.mcp.json` 只供引用其 `self/<id>` 的角色使用。宿主 Policy 独立管理生命周期 Hook。可运行的配置见[角色指南](../developers/AGENT_GUIDE.md)。
 
 ## 声明式 Hooks
 
 `bot/policy/contract/` 定义 Go、JS 和命令共用的 v1 事件、结果和控制决定。
 引擎负责串行评估、超时与取消、回调故障隔离、状态提交和决策汇总；agent 消费统一 Outcome。
 
-- 内部 16 个触发点；配置支持 17 个事件名（PostToolUseFailure 是失败过滤视图）。
+- 内部 17 个触发点；配置支持 18 个事件名（PostToolUseFailure 是失败过滤视图）。
 - Session、run、工具、子 Agent、压缩各生命周期有真实接入；SessionStart 在当前 session 首个 run 开始时执行一次。
 - 控制决定为 continue / reject / stop；stop 优先，拒绝最终回答的重试耗尽后返回错误。
 - 提示按注册顺序全部保留；拒绝事实独立于结束决定，无法被 completed 覆盖。状态通过 256 项 / 64 KiB 配额检查后提交，热替换与会话切换后旧回调结果和状态均丢弃。
 - JS 与命令共用事件默认值；命令通过 stdin/stdout 通信，按配置版本或 output_format 明确选择文本/JSON，stderr 独立记录。JS 加载时编译并在独立 VM 中执行。
-- 配置加载严格校验，失败时插件不部分激活，CLI/GUI 展示原因；审计覆盖 no-op、discarded、状态提交和耗时，并始终限制为最近 64 条。
+- 声明式 Hook 加载失败时向调用宿主返回错误；审计覆盖 no-op、discarded、状态提交和耗时，并始终限制为最近 64 条。
 - `Policy.Inspect()` 提供注册信息、状态用量、执行中回调、计数及有界审计快照，使用 run_id/evaluation_id 关联诊断。
-- 最终兜底合成同样执行 PreModel/Stop；严格 JSON、文件大小和配置条目上限在插件入口统一校验。
-- 旧动作字段与纯文本提示输出保留兼容；配置和迁移细节见 [Hook 插件协议](../../bot/policy/plugin/README.md)。
+- 最终兜底合成同样执行 PreModel/Stop；严格 JSON、文件大小和配置条目上限在声明式 Hook 加载时校验。
+- 配置和动作结果使用 v1 契约，详见 [Hook 插件协议](../../bot/policy/plugin/README.md)。
 
 ## MCP 客户端
 
@@ -659,7 +671,7 @@ Hook 的计数器和去重标记按 hook 名隔离；候选状态通过校验，
 - Server 生命周期管理（启动/初始化/tool 列举/关闭）
 - MCP 工具不再逐个注册给 provider；`extension/tool/builtin/capability` 直接绑定 Manager，通过固定 schema 的单一工具完成 list / inspect / call
 - capability 的真实目标由 Registry 注册元数据解析为 `mcp__server__tool`，并作为 effective identity 贯穿权限与治理链路；Runner 不感知 MCP 参数格式
-- stable owner ID 与展示名称分离；config MCP 优先，同名插件 MCP 会被拒绝
+- 默认会话中项目定义完整覆盖同名用户定义。v2 角色按声明来源绑定，包内连接身份包含所属角色。
 
 ## Skill 系统
 
@@ -669,7 +681,7 @@ Hook 的计数器和去重标记按 hook 名隔离；候选状态通过校验，
 - 目录发现 + 加载
 - 内置技能通过 `bundled/` go:embed
 - `skill` 工具动态注册到 toolRegistry
-- `Load(pluginDirs)` / `Reload(pluginDirs)` 显式接收插件 Skill 目录，不持有目录回调
+- 默认会话通过 `Load()` / `Reload()` 按项目、用户、内置的优先级发现技能。角色包按显式来源绑定技能。
 - 不依赖 Runtime DTO：GUI/API 管理快照由 `runtime/standard` 使用
   `Manager.Snapshot()` 投影
 - 核心 system prompt 只保留全局授权、安全、信任与证据边界；诊断、设计和交付审查流程按需从 Skill 注入，避免每轮重复携带
@@ -694,7 +706,7 @@ Skill 默认 inline 加载，`context` 只能省略或设为 `inline`；`agent`�
 | coder | 工作区读写与命令执行 | read/write/edit/shell/process/grep/glob/list/web_search/web_fetch/web_extract/context_refs/evidence |
 | explore | 严格只读，无任意命令执行 | read/grep/glob/list/web_search/web_fetch/web_extract/context_refs/evidence |
 
-验证、调研、诊断和设计不是 Agent 类型，由 `check`、`learn`、`hunt`、`think` 等 skill 与具体 task prompt 组合表达。插件 AgentMD 由 `extension/agentprofile` 解析；Profile 集合由每个 `extension.Manager` 的 activePlugin 持有，没有进程级可变注册表。
+验证、调研、诊断和设计不是 Agent 类型，由 `check`、`learn`、`hunt`、`think` 等 skill 与具体 task prompt 组合表达。`extension/roles` 解析角色 YAML，每个 `extension.Manager` 保存当前项目可见的角色目录。
 
 ### Engine 特性
 
@@ -711,15 +723,13 @@ Skill 默认 inline 加载，`context` 只能省略或设为 `inline`；`agent`�
 - Phase 回调（cfg.OnPhase 通知阶段变化）
 - `slotManager` 只预留子任务身份和执行颜色槽；实际并发与进程内等待队列由工具批量执行器的独立 worker 池管理，默认 8，可由 `max_concurrent_subagents` 配置
 
-### AgentMD 解析
+### 角色 YAML 解析
 
-`bot/extension/agentprofile/` 解析 AgentMD 的 `name/description/base/tools/skills/max_steps`，归一化工具别名并验证工具、基线和上限。未知字段明确报错。读取通过 `os.Root` 限定在插件内，文件上限 1 MiB。
+`roles.Discover` 扫描用户和项目的 `roles/<id>/role.yaml`，分别记录有效清单与发现错误。`user/<id>` 和 `project/<id>` 指定来源，短名有歧义时须使用完整 ID。v2 清单校验未知字段、工具名和引用格式。显式文件与按 ID 启动使用相同的 v2 校验。
 
-`extension.Manager` 在锁内先解析整个插件的 Agent 集合，再发布；失败会记录诊断并阻止本次插件运行时激活，Skills 也只从成功激活的插件加载。加载、禁用、重载、安装回滚均由现有插件生命周期管理，无额外注册表服务。对外使用 `plugin/name`，唯一短名称可作别名，内置名称优先。传给 Engine 的 Profile 拷贝包含独立切片，插件关闭不会改变已开始任务的 Profile。
+默认 Standard 主 Agent 通过 `agent_profiles` 查找可委托 ID，再调用 `task`。CLI 的 `role inspect <id> --as main|delegated` 检查本地依赖；MCP 连接与方法在激活时核对。
 
-`agent_profiles` 是扩展层提供的固定 schema 只读工具，返回名称、用途、工具上限、默认 Skills、步数及加载错误，不发布系统提示词。`task` 保持固定 schema；插件变化无需改写工具枚举。管理快照经 viewmodel 投影为 GUI 可调用 Agent ID 和错误；CLI `/plugin info` 展示相同状态。
-
-Engine 始终注入通用契约，再追加自定义 Profile 指令；默认 Skills 与 task Skills 在 `bot/core` 合并去重并按 user 权限逐轮投影。Profile 的 `max_steps` 默认 150 步，可在 1–200 之间调整，完成协议与禁止嵌套 task 的执行门禁保持独立。
+Engine 始终注入通用契约，再追加自定义 Profile 指令；v2 受托角色的技能以角色绑定为准。Profile 的 `max_steps` 默认 150 步，可在 1–200 之间调整，完成协议与禁止嵌套 task 的执行门禁保持独立。
 
 ## 治理系统
 
@@ -752,9 +762,9 @@ Model
 ├── Header         — provider/model · tokens
 ├── Splash         — 启动页
 ├── Messages       — 消息列表 + Scrollbar
-├── Suggestions    — 命令补全 + 分级选择（model/checkpoint/session/plugin/connector）
+├── Suggestions    — 命令补全 + 分级选择（model/checkpoint/session/mcp/a2a/connector）
 ├── Input          — 消息输入框（3 行固定高度，SetPromptFunc 控制换行）
-├── ConfirmBar     — 确认栏（工具 + 插件安装）
+├── ConfirmBar     — 工具操作确认栏
 ├── QuestionBar    — 多选/文本问题栏
 └── runtimeEvents  — runtime 事件订阅
 ```
@@ -768,8 +778,8 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 | 模块 | 位置 | 职责 |
 |------|------|------|
 | Runtime 控制层 | `runtime/` | 交互层统一入口：Runtime + 核心 run 协议 + 可选能力 + HTTP API |
-| 中立交互契约 | `protocol/` | Bot 与 runtime 适配器共享的步骤、待办、确认、提问和指标类型 |
-| Runtime DTO | `runtime/protocol.go` | runtime 对交互层公开的配置、上下文、会话和扩展数据 |
+| 共享契约 | `protocol/` | Bot 与 runtime 共享的数据类型。模型提供方、图像模型、工作区和 Jev 的配置字段维护在 `protocol/settings.go` |
+| Runtime DTO | `runtime/api/`、`runtime/protocol.go` | 前者定义交互层可读写的设置视图和派生模型信息，后者定义事件、上下文、会话和扩展数据 |
 | 展示格式 | `interaction/interaction.go` | TUI、Connector 等交互端共享的工具摘要 |
 | Bot 底座 | `bot/core/` | Agent 能力装配、领域操作与生命周期，不感知 UI/runtime |
 | 标准适配 | `runtime/standard/` | Bot 领域协议 → runtime 能力与 UI DTO |
@@ -778,7 +788,7 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 | 工具账本 | `bot/policy/ledger/` | 专用工具事实追踪（读/写/阻止/错误） |
 | 推理格式 | `bot/agent/model.go` | LLM 响应分类 + GarbledToolCall 检测 |
 | 工具策略 | `bot/policy/` | 确定性工具前后决策、事件收集、hook 注入 |
-| 子 Agent | `bot/agent/subagent/` | 通用独立循环，coder/explore profile + task-scoped skills + 插件扩展 |
+| 子 Agent | `bot/agent/subagent/` | 通用独立循环，coder/explore profile + task-scoped skills + 自定义角色 |
 | 子槽位 | `bot/agent/slots.go` | 子任务身份预留与执行颜色槽位 |
 | LLM 网关 | `bot/provider/` | OpenAI/Anthropic 双协议，统一接口 |
 | 工具系统 | `bot/extension/tool/` | Registry + builtin 实现 + runtime 执行编排 |
@@ -802,10 +812,10 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 | 代码索引工具 | `bot/extension/tool/builtin/index/` | 代码索引（条件注册） |
 | 上下文管理 | `bot/contextmgr/` | Build 管线 + 可配置摘要压缩 + token 估算 |
 | Project Memory | `bot/contextmgr/memory/` | 项目 Memory 文件加载与 prompt 注入 |
-| Plugin 系统 | `bot/extension/plugin/` | manager 编排 + manifest/registry |
+| 角色包 | `bot/extension/roles/` | 用户与项目发现、v2 清单解析 |
 | MCP 客户端 | `bot/extension/mcp/` | JSON-RPC 2.0 |
 | Skill 系统 | `bot/extension/skill/` | manager + 管理快照 + YAML 技能加载 |
-| Hook 系统 | `bot/policy/` | 事件驱动（14 种触发点）+ 声明式（plugin/） |
+| Hook 系统 | `bot/policy/` | 事件驱动（17 种触发点）+ 声明式（plugin/） |
 | 内置 Hook | `bot/policy/builtin/` | 修改前强制读取 + 乱码熔断 |
 | 声明式 Hook | `bot/policy/plugin/` | JSON 配置驱动 Hook |
 | 命令系统 | `bot/command/` | 斜杠命令解析 |
@@ -825,7 +835,7 @@ Profile 的可选 `model` 引用 完整模型引用（`服务名/模型名或别
 
 ### Shell 域名受限出口
 
-Shell 的可选 `outbound_domains` 从 config、权限声明、工具参数、预审批到持久化 grant 全链路保留 nil/空集合区别。命中多个域声明时取交集。原生后端以独立网络命名空间、逐调用 Unix 出口代理及 seccomp 约束强制执行；空集合也要求原生隔离。`NetworkIsolationError` 不触发 Landlock/host 降级。协议审批上下文和各端审批卡展示域集合；受限 grant 使用独立 capability 标记，避免旧版误读成广域网络授权。实现边界、资源清理和验收命令见 [Shell 网络域名限制](../developers/NETWORK_EGRESS.md)。
+Shell 的可选 `outbound_domains` 从 config、权限声明、工具参数、预审批到持久化 grant 全链路保留 nil/空集合区别。命中多个域声明时取交集。原生后端以独立网络命名空间、逐调用 Unix 出口代理及 seccomp 约束强制执行；空集合也要求原生隔离。`NetworkIsolationError` 不触发 Landlock/host 降级。协议审批上下文和各端审批卡展示域集合；v3 权限文件使用 `net.outbound` 和显式的 `outbound_domains` 记录授权范围。实现边界、资源清理和验收命令见 [Shell 网络域名限制](../developers/NETWORK_EGRESS.md)。
 
 ### 审批事实观察
 
@@ -848,9 +858,3 @@ runner 的 `SetPermissionObserver` 只输出独立 JSON 快照，不返回权限
 `bot/session/fork.go` 为新 ID 预留目录，复制完整 transcript 和压缩后的活动上下文，清除源 history handle、检查点、ledger 和累计调用用量。图片及工具输出只从对应会话拥有的目录通过 `os.Root` 读取普通文件，独立复制后同步替换结构化路径与摘要、记忆、消息中的引用；外部文件引用沿用其原生命周期。复制或落盘失败时不激活分支并清理半成品；切换失败时保留已保存分支并明确报告 ID。
 
 不复制子任务、worktree、后台进程或临时 workspace roots；切换成功后清空工具文件缓存和内容快照。项目配置及审批规则仍按当前配置恢复，工作区文件共享，文件 rewind 从新分支的新检查点开始。
-
-### 插件静态诊断
-
-`extension.Manager.CheckPlugins` 和 `/plugin check [name]` 基于当前已安装插件快照读取磁盘定义，使用 ops 锁与安装/卸载串行，不重新发布扩展状态。组件通过 `os.Root` 的有界、可取消遍历统一发现，文件访问不能越过插件根；遇到权限错误、扫描上限或报告上限时显式报告检查不完整。Skill 发现保留运行时的 SKILL.md 后停止遍历语义。
-
-诊断复用 `skill.ParseContent`、`agentprofile.Load`、`policy.LoadPluginHooks` 的静态解析，Hook JS 仅编译，不执行；MCP 只解析及校验配置，不创建客户端。清单未知字段、被忽略的旧 commands 与宿主依赖产生 warning，解析/路径错误产生 error。状态不变与 Skill-only、Agent/Hook、MCP 三类插件形态均有回归覆盖；静态通过与运行可用分开表达。

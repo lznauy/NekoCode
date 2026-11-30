@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,14 +31,19 @@ func writeWorkspaceFile(t *testing.T, path, body string) {
 func TestProjectMCPDoesNotContaminateGlobalConfiguration(t *testing.T) {
 	t.Chdir(t.TempDir())
 	b := newPersistTestBot(t)
-	b.cfg.MCPServers = map[string]config.MCPServerConfig{
+	settings := b.Configuration()
+	settings.MCPServers = map[string]config.MCPServerConfig{
 		"override":  {Command: "global", Args: []string{"global-arg"}, Env: map[string]string{"SECRET": "global"}, Enabled: true},
 		"disabled":  {Command: "global", Enabled: true},
 		"inherited": {Command: "global", Enabled: true},
 	}
+	if err := b.ApplyConfiguration(settings); err != nil {
+		t.Fatal(err)
+	}
 	writeWorkspaceFile(t, b.project.MCPPath(), `{"mcpServers":{"override":{"command":"project"},"disabled":{"enabled":false}}}`)
-	if diagnostics := b.project.Refresh(); len(diagnostics) != 0 {
-		t.Fatal(diagnostics)
+	b.RefreshExtensions()
+	if len(b.project.Diagnostics) != 0 {
+		t.Fatal(b.project.Diagnostics)
 	}
 	servers := b.effectiveMCPServers()
 	if len(servers) != 2 || servers["override"].Command != "project" || len(servers["override"].Args) != 0 || len(servers["override"].Env) != 0 || servers["inherited"].Command != "global" {
@@ -282,16 +288,18 @@ func TestLastWorkerReleaseRefreshesDeferredProjectAtIdleBoundary(t *testing.T) {
 		t.Fatal("leased reload was forgotten")
 	}
 	// A running foreground operation prevents asynchronous mutation of its services.
-	b.operationMu.Lock()
+	if err := b.operations.acquire(t.Context(), foregroundOperation); err != nil {
+		t.Fatal(err)
+	}
 	b.releaseBackgroundLease()
 	b.mu.Lock()
 	original := b.project.Instructions
 	b.mu.Unlock()
 	if !strings.Contains(original, "original rules") {
-		b.operationMu.Unlock()
+		b.operations.release()
 		t.Fatal("release reloaded active services")
 	}
-	b.operationMu.Unlock()
+	b.operations.release()
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		b.mu.Lock()
@@ -313,12 +321,100 @@ func TestDeferredProjectReloadDoesNotReopenClosedBot(t *testing.T) {
 	if err := b.Close(); err != nil {
 		t.Fatal(err)
 	}
-	b.operationMu.Lock()
+	if err := b.operations.acquire(t.Context(), foregroundOperation); err != nil {
+		t.Fatal(err)
+	}
 	b.releaseBackgroundLease()
-	b.operationMu.Unlock()
+	b.operations.release()
 	// The same boundary used by the delayed release must ignore shutdown.
 	b.flushPendingProjectReload()
 	if !b.closed.Load() || !b.projectReloadPending.Load() {
 		t.Fatal("shutdown consumed a deferred reload")
+	}
+}
+
+func TestForegroundWaitsForDeferredProjectReload(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	b.backgroundLeases.Add(1)
+	b.reloadProject()
+	// Hold project I/O until a foreground request has arrived during the refresh.
+	b.projectReloadMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			b.projectReloadMu.Unlock()
+		}
+	}()
+	b.releaseBackgroundLease()
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		b.operations.mu.Lock()
+		refreshing := b.operations.done != nil && b.operations.kind == projectRefresh
+		b.operations.mu.Unlock()
+		if refreshing {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("deferred refresh never started")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if _, err := b.Run(ctx, "cancelled while refreshing", nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled waiter: %v", err)
+	}
+	completed := make(chan error, 1)
+	go func() { _, err := b.ExecuteCommand(t.Context(), "ordinary input", nil); completed <- err }()
+	select {
+	case err := <-completed:
+		t.Fatalf("command returned during project refresh: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	b.projectReloadMu.Unlock()
+	locked = false
+	select {
+	case err := <-completed:
+		if err != nil {
+			t.Fatalf("command after refresh: %v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("foreground request did not resume")
+	}
+}
+
+func TestMCPMenuRejectsRetargetedManifestWithSameDefinition(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	path := filepath.Join(root, ".nekocode", ".mcp.json")
+	a, b := filepath.Join(t.TempDir(), "a.json"), filepath.Join(t.TempDir(), "b.json")
+	const data = `{"mcpServers":{"docs":{"command":"stub","enabled":false}}}`
+	writeWorkspaceFile(t, a, data)
+	writeWorkspaceFile(t, b, data)
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(a, path); err != nil {
+		t.Skip(err)
+	}
+	bot := newPersistTestBot(t)
+	menu, ok := bot.CommandMenu(t.Context(), "/mcp")
+	if !ok || len(menu.Items) != 1 {
+		t.Fatal(menu)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(b, path); err != nil {
+		t.Fatal(err)
+	}
+	out, _ := bot.ExecuteLocalCommand(t.Context(), menu.Items[0].Value)
+	if !strings.Contains(out, "菜单已过期") {
+		t.Fatal(out)
+	}
+	after, err := os.ReadFile(b)
+	if err != nil || string(after) != data {
+		t.Fatalf("edited replaced target: %q, %v", after, err)
 	}
 }

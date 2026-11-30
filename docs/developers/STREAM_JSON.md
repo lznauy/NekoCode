@@ -26,14 +26,14 @@ nekocode-tui --headless
 
 # 等价的显式格式参数，并开启增量预览
 nekocode-tui -p --input-format stream-json --output-format stream-json \
-  --include-partial-messages --verbose
+  --include-partial-messages
 
 # 恢复已有会话
 nekocode-tui --headless --resume SESSION_ID
 ```
 
 `--headless` 同时选择 stream-json 输入和输出；不能同时传 prompt 参数。
-`--stream-json` 是保留的等价入口；`--verbose` 目前不改变输出。`--acp` 仍使用独立的 ACP 实现。
+`--acp` 仍使用独立的 ACP 实现。
 
 stdout 只输出协议 JSON；CLI 诊断错误写 stderr，内部诊断日志沿用 NekoCode 配置。
 每个 JSON 对象占一行；支持任意输入分块和没有末尾换行的最后一行。
@@ -42,7 +42,7 @@ stdout 只输出协议 JSON；CLI 诊断错误写 stderr，内部诊断日志沿
 
 - 一个连接独占一个 runtime，默认创建新会话；`--resume` 在开始读取消息前恢复会话。
 - `initialize` 可省略；如果使用，必须在第一条 user 消息之前发送，且只能成功一次。
-- 可在 initialize 设置 `model_call_budget`（1–1000000 的整数）。预算覆盖这条连接启动的前台、排队输入及其后台任务与结果协调，按请求发出前原子计数，包含在途、失败和重试；普通额度耗尽后最多预留 8 次不同 attempt 的交接及 4 次协调调用，小预算按比例缩小。普通额度耗尽后，同步批次已返回且同一预算下没有待执行或运行中的后台任务时，主代理可将剩余交接额度用于收尾。`server.info` 与 `context.snapshot` 的 `execution_budget` 返回当前计数。没有配置时不限制。预算是连接内的内存对象；后台已受理工作继续使用原对象，不写进会话或在重连时重置旧工作的额度。新连接可以为新受理工作设置新预算，同一计划的不同预算报告分开协调。
+- 可在 initialize 设置 `model_call_budget`（1–1000000 的整数）。预算覆盖这条连接启动的前台、排队输入及其后台任务与结果协调，按请求发出前原子计数，包含在途、失败和重试；普通额度耗尽后最多预留 8 次不同 attempt 的交接及 4 次协调调用，小预算按比例缩小。普通额度耗尽后，同步批次已返回且同一预算下没有待执行或运行中的后台任务时，主代理可将剩余交接额度用于收尾。`server.info` 与 `context.snapshot` 的 `execution_budget` 返回当前计数。没有配置时不限制。预算是连接内的内存对象；后台已受理工作继续使用原对象，不写进会话或在重连时重置旧工作的额度。切回同一会话后，原连接可继续处理带预算的排队输入和结果验收。其他连接可查看已保存的后台报告，并为新提交的工作设置新预算。同一计划的不同预算报告分开协调。
 - 配置调用预算时，宿主可通过 `initialize.external_token_limit` 声明自己执行的 token 截止值（正整数）。每次模型请求的临时预算提示显示该值和已结束请求报告的输入与输出 token 小计，包含缓存输入。缺失用量及在途请求使小计成为下界。该字段只提供信息；截止由宿主执行。
 - `initialize.parallel_step_sharing=true` 可在已配置调用预算的连接上试验同步并行任务步数分配。宿主按批次派发时的普通调用余额，为每个任务和主代理各预留一份规划额度，每个任务预留一次交接调用。实际计费仍以物理调用为准；此选项默认关闭。
 - 已覆盖主模型、子任务、压缩与 image_understand 调用；外部 MCP/脚本自己访问模型不在该计数器内。预算计数是请求 admission 上限，不是精确账单或 token 上限。不会中断正在执行的工具批次；阶段交接与最终回答仍可能因取消、上下文过大或模型协议错误失败，必须保留 partial/验证缺口。
@@ -67,7 +67,7 @@ stdout 只输出协议 JSON；CLI 诊断错误写 stderr，内部诊断日志沿
 
 content 可为字符串，或包含 `{"type":"text","text":"..."}` 和
 `{"type":"image","path":"uploads/shot.jpg"}` 的数组。图片通过本地路径引用，
-路径与模型能力要求见 [图片支持](../users/IMAGES.md#headlessndjson-over-stdio)。
+路径与模型能力要求见 [图片支持](IMAGE_ATTACHMENTS.md#headlessndjson-over-stdio)。
 空输入、文档/外部 tool_result、非 null 的 `parent_tool_use_id`（包括空字符串）、`shouldQuery:false`，
 以及除 `next` 外的 priority 均明确拒绝。省略 priority 等同 FIFO。
 
@@ -168,7 +168,8 @@ runtime 的运行统计，Context 字段表示上下文占用。它不是 Anthro
 | `ModelCatalog` | `models.list`；仅有当前模型查询不声明此方法 |
 | `ModelSelection` | `model.set` |
 | `PermissionControl` | `permissions.set` |
-| `Sessions` | `sessions.list`、`session.history` |
+| `Sessions` | `sessions.list` |
+| `SessionHistory` | `session.history` |
 | `SessionCreate` / `SessionResume` / `SessionDelete` | 分别对应 `session.new` / `session.resume` / `session.delete` |
 | `Extensions` | `extensions.list` |
 | `Checkpoints` | `workspace.checkpoints` |
@@ -197,7 +198,7 @@ runtime 的运行统计，Context 字段表示上下文占用。它不是 Anthro
 | `session.new` | 无 | 新会话元数据；空闲时 |
 | `session.resume` | session_id | session_id；空闲时 |
 | `session.delete` | session_id | deleted；空闲时，不能删除当前会话 |
-| `extensions.list` | 无 | skills、plugins、mcp_servers 的只读摘要 |
+| `extensions.list` | 无 | skills、mcp_servers 的只读摘要 |
 | `workspace.checkpoints` | 无 | checkpoints（id、label、description）；空闲时 |
 | `workspace.rewind` | checkpoint_id | message、workspace；空闲时，按 NekoCode 检查点恢复 |
 | `run.steer` | text | accepted、run_id；只允许运行中追加引导 |
@@ -314,7 +315,7 @@ Headless stream-json 与 ACP 继续以既有事件流传递子任务进度，不
 
 自动后台协调轮次使用普通 `system/init`、审批/提问、输出和 `result` 帧；其 `user_message_uuid` 为协调轮次的 `run_id`，因为没有对应的新用户输入。`init.nekocode_source.kind=task_completion` 标识该来源。只绑定当前会话已登记任务计划的 runtime 轮次，协调期间会话切换和取消沿用普通运行规则。
 
-取消由 runtime 在与运行受理相同的锁边界内裁定：`CancelRunWithResult` 返回实际 `run_id` 和 `queued_removed`、`started`、`terminal` 或 `absent`。空运行 ID 选择真实当前执行；`CancelRun` 保留兼容入口。Headless 仅在 `queued_removed` 时删除已受理输入，已经开始附件准备或已有终态的轮次仍保留到 `result`，不通过查询快照猜测队列状态。`interrupt` 与取消式 shutdown 均使用此契约；EOF 会等待已受理轮次交付结果。
+取消由 runtime 在与运行受理相同的锁边界内裁定：`CancelRunWithResult` 返回实际 `run_id` 和 `queued_removed`、`started`、`terminal` 或 `absent`。空运行 ID 选择真实当前执行。Headless 仅在 `queued_removed` 时删除已受理输入，已经开始附件准备或已有终态的轮次仍保留到 `result`，不通过查询快照猜测队列状态。`interrupt` 与取消式 shutdown 均使用此契约；EOF 会等待已受理轮次交付结果。
 
 
 ### Background interactions in Super mode

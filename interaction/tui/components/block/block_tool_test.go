@@ -239,9 +239,9 @@ func TestRenderProcessListUsesActionWording(t *testing.T) {
 	}
 }
 
-func TestFilterFinalBlocksRetainsBashAndBatchResults(t *testing.T) {
-	got := FilterFinalBlocks([]ContentBlock{{Type: BlockTool, ToolName: "bash"}, {Type: BlockTool, ToolName: "task_batch"}, {Type: BlockTool, ToolName: "read"}})
-	if len(got) != 2 || got[0].ToolName != "bash" || got[1].ToolName != "task_batch" {
+func TestFilterFinalBlocksRetainsShellAndBatchResults(t *testing.T) {
+	got := FilterFinalBlocks([]ContentBlock{{Type: BlockTool, ToolName: "shell"}, {Type: BlockTool, ToolName: "task_batch"}, {Type: BlockTool, ToolName: "read"}})
+	if len(got) != 2 || got[0].ToolName != "shell" || got[1].ToolName != "task_batch" {
 		t.Fatalf("final blocks: %+v", got)
 	}
 }

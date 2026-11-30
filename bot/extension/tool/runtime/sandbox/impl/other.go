@@ -23,6 +23,9 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 	if err := protectAuthority(profile); err != nil {
 		return "", err
 	}
+	if len(profile.PrivateFiles.Directories) != 0 {
+		return "", errPrivateFilesUnavailable
+	}
 	if profile.OutboundDomains != nil {
 		return "", NetworkIsolationError{Reason: "domain isolation requires Linux native namespaces"}
 	}
@@ -75,6 +78,9 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 func Start(ctx context.Context, command string, profile Profile) (*Process, error) {
 	if err := protectAuthority(profile); err != nil {
 		return nil, err
+	}
+	if len(profile.PrivateFiles.Directories) != 0 {
+		return nil, errPrivateFilesUnavailable
 	}
 	if profile.OutboundDomains != nil {
 		return nil, NetworkIsolationError{Reason: "domain isolation requires Linux native namespaces"}

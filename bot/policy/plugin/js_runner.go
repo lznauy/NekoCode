@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"nekocode/bot/policy/contract"
+	"nekocode/util/jsonutil"
 	"os"
 	"path/filepath"
 	"strings"
@@ -57,9 +58,6 @@ func runPluginJS(pluginRoot string, event Event, action hookAction) (*Result, er
 	if err := vm.Set("event", jsEvent); err != nil {
 		return nil, fmt.Errorf("set event: %w", err)
 	}
-	if err := vm.Set("context", jsEvent); err != nil {
-		return nil, fmt.Errorf("set context: %w", err)
-	}
 	if err := vm.Set("console", map[string]func(...goja.Value){
 		"log":   func(args ...goja.Value) { appendConsoleLog(&logs, "log", args...) },
 		"warn":  func(args ...goja.Value) { appendConsoleLog(&logs, "warn", args...) },
@@ -94,11 +92,11 @@ func runPluginJS(pluginRoot string, event Event, action hookAction) (*Result, er
 		return nil, err
 	}
 	if result == nil && len(logs) > 0 {
-		return &Result{Hint: &Hint{
+		return &Result{Hints: []Hint{{
 			Type:     "plugin_console",
 			Severity: "info",
 			Content:  strings.Join(logs, "\n"),
-		}}, nil
+		}}}, nil
 	}
 	return result, nil
 }
@@ -141,19 +139,6 @@ func decodeJSResult(value goja.Value, schema []byte) (*Result, error) {
 		return nil, nil
 	}
 	exported := value.Export()
-	if s, ok := exported.(string); ok {
-		if len(s) > maxPluginOutputBytes {
-			return nil, fmt.Errorf("JS result exceeds %d bytes", maxPluginOutputBytes)
-		}
-		if strings.TrimSpace(s) == "" {
-			return nil, nil
-		}
-		if err := validatePluginOutput(schema, s); err != nil {
-			return nil, err
-		}
-		return &Result{Hint: &Hint{Type: "plugin_output", Severity: "info", Content: s}}, nil
-	}
-
 	raw, err := json.Marshal(exported)
 	if err != nil {
 		return nil, fmt.Errorf("marshal js result: %w", err)
@@ -168,38 +153,17 @@ func decodeJSResult(value goja.Value, schema []byte) (*Result, error) {
 }
 
 func decodeStructuredResult(raw []byte) (*Result, error) {
-	var fields map[string]json.RawMessage
-	if err := strictJSON(raw, &fields); err != nil || fields == nil {
-		return nil, fmt.Errorf("hook result must be an object")
-	}
-	for _, pair := range [][2]string{{"blockTool", "block_tool"}, {"requireTool", "require_tool"}, {"blockFinal", "block_final"}, {"statePatch", "state_patch"}} {
-		if value, ok := fields[pair[0]]; ok {
-			if _, exists := fields[pair[1]]; exists {
-				return nil, fmt.Errorf("duplicate result field %s", pair[1])
-			}
-			fields[pair[1]] = value
-			delete(fields, pair[0])
-		}
-	}
-	// Legacy JS hooks returned stop:{reason:...}; canonical stop is a decision.
-	if stop, ok := fields["stop"]; ok && len(stop) > 0 && stop[0] == '{' {
-		var legacy struct {
-			Reason string `json:"reason"`
-		}
-		if err := strictJSON(stop, &legacy); err != nil {
-			return nil, err
-		}
-		fields["stop"], _ = json.Marshal(legacy.Reason)
-	}
-	encoded, _ := json.Marshal(fields)
-	var result Result
-	if err := strictJSON(encoded, &result); err != nil {
+	var result *Result
+	if err := jsonutil.Decode(raw, &result, nil); err != nil {
 		return nil, fmt.Errorf("decode hook result: %w", err)
 	}
-	if _, err := contract.Control(result); err != nil {
+	if result == nil {
+		return nil, fmt.Errorf("hook result must be an object")
+	}
+	if _, err := contract.Control(*result); err != nil {
 		return nil, err
 	}
-	return &result, nil
+	return result, nil
 }
 
 func appendConsoleLog(logs *[]string, level string, args ...goja.Value) {

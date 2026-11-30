@@ -21,7 +21,10 @@ func (s *server) capabilities() []string {
 			capabilities = append(capabilities, "permissions.set")
 		}
 		if c.Sessions {
-			capabilities = append(capabilities, "sessions.list", "session.history")
+			capabilities = append(capabilities, "sessions.list")
+		}
+		if c.SessionHistory {
+			capabilities = append(capabilities, "session.history")
 		}
 		if c.SessionCreate {
 			capabilities = append(capabilities, "session.new")
@@ -76,16 +79,12 @@ func (s *server) metadata(ctx context.Context) map[string]any {
 func extensionSummary(view rt.SkillManagementView) map[string]any {
 	// Deliberately omit process arguments, environment, paths and config keys.
 	skills := []map[string]any{}
-	plugins := []map[string]any{}
 	servers := []map[string]any{}
 	for _, v := range view.Skills {
 		skills = append(skills, map[string]any{"name": v.Name, "description": v.Description, "loaded": v.Loaded})
 	}
-	for _, v := range view.Plugins {
-		plugins = append(plugins, map[string]any{"name": v.Name, "version": v.Version, "enabled": v.Enabled})
-	}
 	for _, v := range view.MCP {
 		servers = append(servers, map[string]any{"name": v.Name, "status": v.Status, "tool_count": v.ToolCount})
 	}
-	return map[string]any{"skills": skills, "plugins": plugins, "mcp_servers": servers}
+	return map[string]any{"skills": skills, "mcp_servers": servers}
 }

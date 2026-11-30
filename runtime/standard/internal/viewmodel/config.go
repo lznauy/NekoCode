@@ -1,27 +1,9 @@
 package viewmodel
 
 import (
-	"maps"
-
 	"nekocode/bot/config"
 	controlruntime "nekocode/runtime"
 )
-
-func jevConfigToView(in *config.JevConfig) *controlruntime.JevConfig {
-	if in == nil {
-		return nil
-	}
-	out := controlruntime.JevConfig(*in)
-	return &out
-}
-
-func jevConfigFromView(in *controlruntime.JevConfig) *config.JevConfig {
-	if in == nil {
-		return nil
-	}
-	out := config.JevConfig(*in)
-	return &out
-}
 
 func modelConfigsToView(in []config.ModelConfig) []controlruntime.ModelConfig {
 	if in == nil {
@@ -51,26 +33,13 @@ func ModelProfile(m config.ModelConfig) controlruntime.ModelProfile {
 	}
 }
 
-func ModelProfileFromSpec(spec controlruntime.ModelSpec) controlruntime.ModelProfile {
-	return ModelProfile(config.ModelConfig{
-		Provider: spec.Provider, BaseURL: spec.BaseURL, Model: spec.Model, Protocol: spec.Protocol, ContextWindow: spec.ContextWindow,
-	})
-}
-
 func imageGenConfigsToView(in []config.ImageGenConfig) []controlruntime.ImageGenConfig {
 	if in == nil {
 		return nil
 	}
-	out := make([]controlruntime.ImageGenConfig, 0, len(in))
-	for _, m := range in {
-		out = append(out, controlruntime.ImageGenConfig{
-			Name:      m.Name,
-			Provider:  m.Provider,
-			APIKey:    m.APIKey,
-			SecretKey: m.SecretKey,
-			BaseURL:   m.BaseURL,
-			Model:     m.Model,
-		})
+	out := make([]controlruntime.ImageGenConfig, len(in))
+	for i, item := range in {
+		out[i] = controlruntime.ImageGenConfig(item)
 	}
 	return out
 }
@@ -79,16 +48,9 @@ func imageGenConfigsFromView(in []controlruntime.ImageGenConfig) []config.ImageG
 	if in == nil {
 		return nil
 	}
-	out := make([]config.ImageGenConfig, 0, len(in))
-	for _, m := range in {
-		out = append(out, config.ImageGenConfig{
-			Name:      m.Name,
-			Provider:  m.Provider,
-			APIKey:    m.APIKey,
-			SecretKey: m.SecretKey,
-			BaseURL:   m.BaseURL,
-			Model:     m.Model,
-		})
+	out := make([]config.ImageGenConfig, len(in))
+	for i, item := range in {
+		out[i] = config.ImageGenConfig(item)
 	}
 	return out
 }
@@ -97,12 +59,9 @@ func imageUnderstandConfigsToView(in []config.ImageUnderstandConfig) []controlru
 	if in == nil {
 		return nil
 	}
-	out := make([]controlruntime.ImageUnderstandConfig, 0, len(in))
-	for _, m := range in {
-		out = append(out, controlruntime.ImageUnderstandConfig{
-			Name: m.Name, Provider: m.Provider, APIKey: m.APIKey,
-			Model: m.Model, BaseURL: m.BaseURL, Protocol: m.Protocol,
-		})
+	out := make([]controlruntime.ImageUnderstandConfig, len(in))
+	for i, item := range in {
+		out[i] = controlruntime.ImageUnderstandConfig(item)
 	}
 	return out
 }
@@ -111,12 +70,9 @@ func imageUnderstandConfigsFromView(in []controlruntime.ImageUnderstandConfig) [
 	if in == nil {
 		return nil
 	}
-	out := make([]config.ImageUnderstandConfig, 0, len(in))
-	for _, m := range in {
-		out = append(out, config.ImageUnderstandConfig{
-			Name: m.Name, Provider: m.Provider, APIKey: m.APIKey,
-			Model: m.Model, BaseURL: m.BaseURL, Protocol: m.Protocol,
-		})
+	out := make([]config.ImageUnderstandConfig, len(in))
+	for i, item := range in {
+		out[i] = config.ImageUnderstandConfig(item)
 	}
 	return out
 }
@@ -127,11 +83,7 @@ func mcpServerConfigsToView(in map[string]config.MCPServerConfig) map[string]con
 	}
 	out := make(map[string]controlruntime.MCPServerConfig, len(in))
 	for name, srv := range in {
-		view := controlruntime.MCPServerConfig(srv)
-		view.Args = append([]string(nil), srv.Args...)
-		view.Env = maps.Clone(srv.Env)
-		view.Headers = maps.Clone(srv.Headers)
-		out[name] = view
+		out[name] = controlruntime.MCPServerConfig(srv.Clone())
 	}
 	return out
 }
@@ -142,11 +94,7 @@ func mcpServerConfigsFromView(in map[string]controlruntime.MCPServerConfig) map[
 	}
 	out := make(map[string]config.MCPServerConfig, len(in))
 	for name, srv := range in {
-		cfg := config.MCPServerConfig(srv)
-		cfg.Args = append([]string(nil), srv.Args...)
-		cfg.Env = maps.Clone(srv.Env)
-		cfg.Headers = maps.Clone(srv.Headers)
-		out[name] = cfg
+		out[name] = config.MCPServerConfig(srv).Clone()
 	}
 	return out
 }
@@ -209,9 +157,9 @@ func workspaceConfigsToView(in []config.WorkspaceConfig) []controlruntime.Worksp
 	if in == nil {
 		return nil
 	}
-	out := make([]controlruntime.WorkspaceConfig, 0, len(in))
-	for _, w := range in {
-		out = append(out, controlruntime.WorkspaceConfig{Path: w.Path, Access: w.Access})
+	out := make([]controlruntime.WorkspaceConfig, len(in))
+	for i, item := range in {
+		out[i] = controlruntime.WorkspaceConfig(item)
 	}
 	return out
 }
@@ -220,9 +168,9 @@ func workspaceConfigsFromView(in []controlruntime.WorkspaceConfig) []config.Work
 	if in == nil {
 		return nil
 	}
-	out := make([]config.WorkspaceConfig, 0, len(in))
-	for _, w := range in {
-		out = append(out, config.WorkspaceConfig{Path: w.Path, Access: w.Access})
+	out := make([]config.WorkspaceConfig, len(in))
+	for i, item := range in {
+		out[i] = config.WorkspaceConfig(item)
 	}
 	return out
 }
@@ -238,11 +186,8 @@ func cloneVision(value *bool) *bool {
 func providerConfigsToView(in []config.ProviderConfig) []controlruntime.ProviderConfig {
 	out := make([]controlruntime.ProviderConfig, len(in))
 	for i, provider := range in {
-		models := append([]config.ModelDefinition(nil), provider.Models...)
-		for j := range models {
-			models[j].Vision = cloneVision(models[j].Vision)
-		}
-		out[i] = controlruntime.ProviderConfig{Name: provider.Name, BaseURL: provider.BaseURL, APIKey: provider.APIKey, Protocol: provider.Protocol, Models: models}
+		out[i] = controlruntime.ProviderConfig(provider)
+		out[i].Models = cloneProviderModels(provider.Models)
 	}
 	return out
 }
@@ -250,11 +195,16 @@ func providerConfigsToView(in []config.ProviderConfig) []controlruntime.Provider
 func providerConfigsFromView(in []controlruntime.ProviderConfig) []config.ProviderConfig {
 	out := make([]config.ProviderConfig, len(in))
 	for i, provider := range in {
-		models := append([]config.ModelDefinition(nil), provider.Models...)
-		for j := range models {
-			models[j].Vision = cloneVision(models[j].Vision)
-		}
-		out[i] = config.ProviderConfig{Name: provider.Name, BaseURL: provider.BaseURL, APIKey: provider.APIKey, Protocol: provider.Protocol, Models: models}
+		out[i] = config.ProviderConfig(provider)
+		out[i].Models = cloneProviderModels(provider.Models)
+	}
+	return out
+}
+
+func cloneProviderModels(models []config.ModelDefinition) []config.ModelDefinition {
+	out := append([]config.ModelDefinition(nil), models...)
+	for i := range out {
+		out[i].Vision = cloneVision(out[i].Vision)
 	}
 	return out
 }

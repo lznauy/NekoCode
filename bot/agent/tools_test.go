@@ -38,11 +38,11 @@ func TestToolStartUsesPreparedPerCallPreviews(t *testing.T) {
 			},
 		})
 	}
-	a.deps.gov.Register(policy.Hook{Name: "block-preview-fixture", Point: policy.PreToolUse, On: func(s policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "block-preview-fixture", Point: policy.PreToolUse, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 		if s.Facts().Tool.Name == "blocked" {
-			return &policy.Result{BlockTool: &policy.BlockTool{Reason: "blocked by fixture"}}
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "blocked by fixture"}}, nil
 		}
-		return nil
+		return nil, nil
 	}})
 	shared := map[string]any{"value": "original"}
 	calls := []core.ToolCallItem{
@@ -71,9 +71,9 @@ func TestApplyPostToolHooksForwardsStopResult(t *testing.T) {
 	a.deps.gov.Register(policy.Hook{
 		Name:  "stop",
 		Point: policy.PostToolBatch,
-		On: func(policy.State) *policy.Result {
+		Run: func(context.Context, policy.State) (*policy.Result, error) {
 			stop := policy.StopCompleted
-			return &policy.Result{Stop: &stop}
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, StopReason: stop}}, nil
 		},
 	})
 
@@ -91,11 +91,10 @@ func TestFilterToolCallsAppliesPreToolPolicyBlock(t *testing.T) {
 	a.deps.gov.Register(policy.Hook{
 		Name:  "block-read",
 		Point: policy.PreToolUse,
-		On: func(s policy.State) *policy.Result {
-			return &policy.Result{BlockTool: &policy.BlockTool{
-				Tool:   "read",
+		Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Reject,
 				Reason: "read blocked",
-			}}
+			}}, nil
 		},
 	})
 
@@ -115,8 +114,8 @@ func TestGovernanceDecisionMatchesBlockedEventAndTranscript(t *testing.T) {
 	a := newTestAgent()
 	a.run.identity = protocol.ExecutionIdentity{RunID: "run"}
 	a.deps.toolRegistry.Register(&todoReminderTool{})
-	a.deps.gov.Register(policy.Hook{Name: "deny", Point: policy.PreToolUse, On: func(policy.State) *policy.Result {
-		return &policy.Result{BlockTool: &policy.BlockTool{Reason: "blocked"}}
+	a.deps.gov.Register(policy.Hook{Name: "deny", Point: policy.PreToolUse, Run: func(context.Context, policy.State) (*policy.Result, error) {
+		return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "blocked"}}, nil
 	}})
 	var event protocol.StepEvent
 	a.toolRunner.executeAndFeedback([]core.ToolCallItem{{ID: "call", Name: "inspect"}}, "", func(ev protocol.StepEvent) {
@@ -135,11 +134,11 @@ func TestFilterToolCallsUsesEffectiveDelegatedIdentity(t *testing.T) {
 	a.deps.gov.Register(policy.Hook{
 		Name:  "block-remote-delete",
 		Point: policy.PreToolUse,
-		On: func(s policy.State) *policy.Result {
+		Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			if s.Facts().Tool.Name != "mcp__github__delete_repository" {
-				return nil
+				return nil, nil
 			}
-			return &policy.Result{BlockTool: &policy.BlockTool{Reason: "remote delete blocked"}}
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Reject, Reason: "remote delete blocked"}}, nil
 		},
 	})
 
@@ -161,10 +160,10 @@ func TestRecordToolResultsUsesEffectiveDelegatedIdentity(t *testing.T) {
 	a.deps.gov.Register(policy.Hook{
 		Name:  "capture-remote",
 		Point: policy.PostToolUse,
-		On: func(s policy.State) *policy.Result {
+		Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			gotName = s.Facts().Tool.Name
 			gotRepo = s.Facts().Tool.Args["repo"]
-			return nil
+			return nil, nil
 		},
 	})
 	calls := []core.ToolCallItem{{
@@ -435,7 +434,7 @@ func TestSkillLoadedStateFollowsContextDelivery(t *testing.T) {
 				t.Fatal(err)
 			}
 			mgr := skill.NewWithDirs(a.deps.ctxMgr, a.deps.toolRegistry, 128000, []string{dir})
-			mgr.Load(nil)
+			mgr.Load()
 			if deferred {
 				a.deps.ctxMgr.SetSystemPrompt(strings.Repeat("x", 512000))
 			}
@@ -473,7 +472,7 @@ func TestSkillLoadedStateFollowsContextDelivery(t *testing.T) {
 			restored := ctxmgr.New(ctxmgr.Config{ContextWindow: 128000})
 			restored.SetOutputStore(a.deps.toolExecutor.ExecutionState().OutputStore)
 			restoredMgr := skill.NewWithDirs(restored, a.deps.toolRegistry, 128000, []string{dir})
-			restoredMgr.Load(nil)
+			restoredMgr.Load()
 			restored.Restore(loaded)
 			restored.SetSystemPrompt("small")
 			if _, err := restored.Summarize(context.Background()); err != nil {
@@ -488,11 +487,11 @@ func TestSkillLoadedStateFollowsContextDelivery(t *testing.T) {
 
 func TestCanonicalStopCancelsEntireToolBatch(t *testing.T) {
 	a := newTestAgent()
-	a.deps.gov.Register(policy.Hook{Name: "terminate", Point: policy.PreToolUse, On: func(s policy.State) *policy.Result {
+	a.deps.gov.Register(policy.Hook{Name: "terminate", Point: policy.PreToolUse, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 		if s.Facts().Tool.Name == "write" {
-			return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, Reason: "stop now"}}
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, Reason: "stop now"}}, nil
 		}
-		return nil
+		return nil, nil
 	}})
 	out := a.toolRunner.filterToolCalls([]core.ToolCallItem{{Name: "read"}, {Name: "write"}, {Name: "edit"}})
 	if !out.Terminated || len(out.Allowed) != 0 || len(out.Blocked) != 3 || a.run.err == nil {
@@ -527,7 +526,7 @@ func TestCoordinatorBlocksBeforeToolHooksAndPreviews(t *testing.T) {
 		Preview: func(context.Context, map[string]any) string { previews++; return "private content" },
 	})
 	for _, point := range []policy.HookPoint{policy.PreToolUse, policy.PostToolUse} {
-		a.deps.gov.Register(policy.Hook{Name: string(point), Point: point, On: func(policy.State) *policy.Result { hooks++; return nil }})
+		a.deps.gov.Register(policy.Hook{Name: string(point), Point: point, Run: func(context.Context, policy.State) (*policy.Result, error) { hooks++; return nil, nil }})
 	}
 	blocked := false
 	a.toolRunner.executeAndFeedback([]core.ToolCallItem{{ID: "forbidden", Name: "forbidden"}}, "", func(ev protocol.StepEvent) {

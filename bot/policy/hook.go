@@ -18,6 +18,7 @@ const (
 	PostCompact       = contract.PostCompact
 	SubagentStart     = contract.SubagentStart
 	SubagentStop      = contract.SubagentStop
+	FileChanged       = contract.FileChanged
 	UserSubmit        = contract.UserSubmit
 	PreModel          = contract.PreModel
 	PreToolUse        = contract.PreToolUse
@@ -31,9 +32,6 @@ const (
 type Hint = contract.Hint
 type StopReason = contract.StopReason
 type Result = contract.Result
-type BlockTool = contract.BlockTool
-type RequireTool = contract.RequireTool
-type BlockFinal = contract.BlockFinal
 type Decision = contract.Decision
 type Action = contract.Action
 
@@ -61,7 +59,6 @@ type Hook struct {
 	Run             func(context.Context, State) (*Result, error)
 	Name            string
 	Point           HookPoint
-	On              func(State) *Result
 	DescribeTrigger func(State) string
 }
 

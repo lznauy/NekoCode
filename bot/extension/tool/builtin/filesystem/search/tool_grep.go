@@ -38,7 +38,7 @@ func (t *GrepTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 		return core.ToolOutput{}, err
 	}
 
-	for _, key := range []string{"path", "glob", "context_lines"} {
+	for _, key := range []string{"path", "glob"} {
 		if _, supplied := args[key]; supplied {
 			if _, err := toolutil.StringArg(args, key); err != nil {
 				return core.ToolOutput{}, err
@@ -101,9 +101,11 @@ func grepContextArgs(args map[string]any) ([]string, error) {
 	_, symmetric := args["context"]
 	_, before := args["before"]
 	_, after := args["after"]
-	_, legacy := args["context_lines"]
-	if symmetric && (before || after) || legacy && (symmetric || before || after) {
-		return nil, fmt.Errorf("use context, before/after, or legacy context_lines separately")
+	if _, supplied := args["context_lines"]; supplied {
+		return nil, fmt.Errorf("unsupported argument context_lines; use context, before or after")
+	}
+	if symmetric && (before || after) {
+		return nil, fmt.Errorf("use context or before/after separately")
 	}
 	var flags []string
 	for _, field := range []struct{ key, flag string }{{"context", "-C"}, {"before", "-B"}, {"after", "-A"}} {
@@ -119,52 +121,5 @@ func grepContextArgs(args map[string]any) ([]string, error) {
 		}
 		flags = append(flags, field.flag, strconv.Itoa(n))
 	}
-	// Accept old calls from persisted conversations without advertising shell syntax.
-	if value, ok := args["context_lines"].(string); ok && strings.TrimSpace(value) != "" {
-		return parseContextLines(value)
-	}
 	return flags, nil
-}
-
-// Only context flags are allowed: other search options can execute programs.
-func parseContextLines(value string) ([]string, error) {
-	fields := strings.Fields(value)
-	invalid := func() ([]string, error) {
-		return nil, fmt.Errorf("context_lines must contain non-negative counts or -A/-B/-C counts")
-	}
-	count := func(s string) bool {
-		if s == "" {
-			return false
-		}
-		for _, c := range s {
-			if c < '0' || c > '9' {
-				return false
-			}
-		}
-		_, err := strconv.Atoi(s)
-		return err == nil
-	}
-	if len(fields) == 1 && count(fields[0]) {
-		return []string{"-C", fields[0]}, nil
-	}
-	var args []string
-	for i := 0; i < len(fields); i++ {
-		field := fields[i]
-		if len(field) < 2 || field[0] != '-' || !strings.ContainsRune("ABC", rune(field[1])) {
-			return invalid()
-		}
-		n := field[2:]
-		if n == "" {
-			i++
-			if i == len(fields) {
-				return invalid()
-			}
-			n = fields[i]
-		}
-		if !count(n) {
-			return invalid()
-		}
-		args = append(args, field[:2], n)
-	}
-	return args, nil
 }

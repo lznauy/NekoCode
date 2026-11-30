@@ -55,14 +55,14 @@ func (e *Executor) observeConfirm(ctx context.Context, confirm protocol.ConfirmF
 	}
 	return func(request protocol.ConfirmRequest) protocol.ConfirmReply {
 		args := map[string]any{"call_id": request.CallID, "source": "approval", "kind": request.Kind, "tool_args": protocol.ApprovalArgs(request.Args), "approval": request.Approval.Clone()}
-		e.emitPermission(ctx, PermissionEvent{Tool: canonicalPermissionTool(request.ToolName), Args: args})
+		e.emitPermission(ctx, PermissionEvent{Tool: request.ToolName, Args: args})
 		request.Done = ctx.Done()
 		reply := confirm(request)
 		if !reply.Allowed && !reply.Cancelled {
 			// Construct a fresh snapshot: the request observer cannot mutate denial
 			// facts or the original request sent to the UI.
 			args["source"] = "user"
-			e.emitPermission(ctx, PermissionEvent{Denied: true, Tool: canonicalPermissionTool(request.ToolName), Args: args, Reason: "approval denied by user"})
+			e.emitPermission(ctx, PermissionEvent{Denied: true, Tool: request.ToolName, Args: args, Reason: "approval denied by user"})
 		}
 		return reply
 	}
@@ -74,5 +74,5 @@ func (e *Executor) observePermissionDenial(ctx context.Context, call core.ToolCa
 	if predicted != nil {
 		facts["approval"] = approvalContextFromPermission(*predicted)
 	}
-	e.emitPermission(ctx, PermissionEvent{Denied: true, Tool: canonicalPermissionTool(tool), Reason: reason, Args: facts})
+	e.emitPermission(ctx, PermissionEvent{Denied: true, Tool: tool, Reason: reason, Args: facts})
 }

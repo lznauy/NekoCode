@@ -1,6 +1,6 @@
 # A2A 客户端接入协议
 
-> **主要读者：** 对接 NekoCode 的 Agent 和应用开发者。启动与部署见 [使用者指南](../users/A2A_GUIDE.md)，修改适配器见 [维护说明](../maintainers/A2A.md)。
+> **主要读者：** 对接 NekoCode 的 Agent 和应用开发者。启动与部署见 [使用者指南](../users/integrations/A2A_GUIDE.md)，修改适配器见 [维护说明](../maintainers/A2A.md)。
 
 NekoCode 提供 A2A 1.0 HTTP+JSON 服务。支持文本任务、流式输出、查询、订阅、取消，以及审批和问题回答。文件 Part、Push Notification、gRPC、JSON-RPC、多租户和 Agent Card 签名未启用。
 

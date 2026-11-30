@@ -8,21 +8,22 @@ import (
 )
 
 type ruleDeclaration struct {
-	Tool      string `json:"tool"`
-	Specifier string `json:"specifier"`
-	Literal   string `json:"literal"`
-	Effect    Effect `json:"effect"`
-	Source    string `json:"source"`
-	Workspace string `json:"workspace"`
+	MCPBinding string `json:"mcp_binding,omitempty"`
+	Tool       string `json:"tool"`
+	Specifier  string `json:"specifier"`
+	Literal    string `json:"literal"`
+	Effect     Effect `json:"effect"`
+	Source     string `json:"source"`
+	Workspace  string `json:"workspace"`
 }
 
 func declareRule(rule Rule) ruleDeclaration {
-	return ruleDeclaration{rule.Tool, rule.Specifier, rule.Literal, rule.Effect, rule.Source, rule.Workspace}
+	return ruleDeclaration{rule.MCPBinding, rule.Tool, rule.Specifier, rule.Literal, rule.Effect, rule.Source, rule.Workspace}
 }
 
 // RulesHash covers ordered declarations and the actual path anchors supplied
 // to evaluation. Matchers and external judge implementations are not inferred.
-// Like Evaluate, this reads an engine configured before publication.
+// Like EvaluateContext, this reads an engine configured before publication.
 func (e *Engine) RulesHash(workspace, home string) string {
 	if e == nil {
 		return ""
@@ -58,29 +59,56 @@ func (s *Store) GrantsHash() (string, error) {
 	if s == nil {
 		return "", nil
 	}
-	storeMu.Lock()
-	file, err := s.load()
-	storeMu.Unlock()
+	grants, err := s.capabilityGrants()
 	if err != nil {
 		return "", err
-	}
-	type grantDeclaration struct {
-		Effect       string   `json:"effect"`
-		Tool         string   `json:"tool"`
-		Capabilities []string `json:"capabilities"`
-		WritePaths   []string `json:"write_paths"`
-		Domains      []string `json:"outbound_domains"`
-		Workspace    string   `json:"workspace"`
-	}
-	grants := []grantDeclaration{}
-	for _, grant := range file.Projects[s.root].Grants {
-		grants = append(grants, grantDeclaration{grant.Effect, grant.Tool, canonicalSet(grant.Capabilities), canonicalSet(grant.WritePaths), canonicalSet(grant.OutboundDomains), grant.Workspace})
 	}
 	return declarationHash(struct {
 		Schema  int                `json:"schema"`
 		Project string             `json:"project"`
 		Grants  []grantDeclaration `json:"grants"`
-	}{1, s.root, grants}), nil
+	}{1, s.root, grantDeclarations(grants)}), nil
+}
+
+type grantDeclaration struct {
+	Effect       string   `json:"effect"`
+	Tool         string   `json:"tool"`
+	Capabilities []string `json:"capabilities"`
+	WritePaths   []string `json:"write_paths"`
+	Domains      []string `json:"outbound_domains"`
+	Workspace    string   `json:"workspace"`
+}
+
+func grantDeclarations(records []Grant) []grantDeclaration {
+	grants := []grantDeclaration{}
+	for _, grant := range records {
+		grants = append(grants, grantDeclaration{grant.Effect, grant.Tool, canonicalSet(grant.Capabilities), canonicalSet(grant.WritePaths), canonicalSet(grant.OutboundDomains), grant.Workspace})
+	}
+	return grants
+}
+
+// RoleAuthority returns the restorable roots and grant digest from one committed record.
+func (s *Store) RoleAuthority() ([]WorkspaceRoot, string, error) {
+	file, err := s.load()
+	if err != nil {
+		return nil, "", err
+	}
+	project := file.Projects[s.root]
+	return project.workspaceRoots(), project.roleGrantsHash(), nil
+}
+
+func (project permissionProject) roleGrantsHash() string {
+	if len(project.Grants) == 0 && len(project.Rules) == 0 {
+		return ""
+	}
+	rules := make([]ruleDeclaration, 0, len(project.Rules))
+	for _, rule := range project.Rules {
+		rules = append(rules, declareRule(rule))
+	}
+	return declarationHash(struct {
+		Grants []grantDeclaration
+		Rules  []ruleDeclaration
+	}{grantDeclarations(project.Grants), rules})
 }
 
 // Preserve nil versus empty: an absent network ceiling is not an empty one.

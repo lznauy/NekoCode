@@ -7,7 +7,8 @@ import (
 	"context"
 
 	agentcore "nekocode/bot/agent"
-	controlruntime "nekocode/runtime"
+	"nekocode/protocol"
+	"nekocode/runtime/api"
 )
 
 // Runner exposes one agent as a runtime Runner with streaming, tool events,
@@ -23,13 +24,13 @@ func New(agent *agentcore.Agent) *Runner {
 	return &Runner{agent: agent}
 }
 
-func (r *Runner) Run(ctx context.Context, input string, host controlruntime.RunHost) (string, error) {
+func (r *Runner) Run(ctx context.Context, input string, host api.RunHost) (string, error) {
 	output := agentcore.Output{
 		Text:   host.Text,
 		Reason: host.Reason,
 		Phase:  host.Phase,
 		ResetText: func() {
-			if resetter, ok := host.(controlruntime.RunTextResetter); ok {
+			if resetter, ok := host.(api.RunTextResetter); ok {
 				resetter.ResetText()
 			}
 		},
@@ -44,7 +45,7 @@ func (r *Runner) Run(ctx context.Context, input string, host controlruntime.RunH
 	return result.FinalOutput, result.Error
 }
 
-func (r *Runner) Metrics() controlruntime.MetricsSnapshot {
+func (r *Runner) Metrics() protocol.Metrics {
 	return r.agent.Metrics()
 }
 
@@ -54,13 +55,13 @@ func (r *Runner) Close() error {
 }
 
 // ServiceGroups returns the domain-grouped capability set.
-func (r *Runner) ServiceGroups() controlruntime.ServiceGroups {
-	return controlruntime.ServiceGroups{
-		Lifecycle: controlruntime.LifecycleServices{
+func (r *Runner) ServiceGroups() api.ServiceGroups {
+	return api.ServiceGroups{
+		Lifecycle: api.LifecycleServices{
 			Metrics: r.Metrics,
 			Close:   r.Close,
 		},
 	}
 }
 
-var _ controlruntime.Runner = (*Runner)(nil)
+var _ api.Runner = (*Runner)(nil)

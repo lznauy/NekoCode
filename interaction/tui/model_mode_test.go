@@ -13,6 +13,7 @@ import (
 
 type modeFakeRuntime struct {
 	statusFakeBot
+	session  string
 	selected mode.ID
 	failure  error
 }
@@ -20,12 +21,33 @@ type modeFakeRuntime struct {
 func (r *modeFakeRuntime) InteractionMode() controlruntime.InteractionMode {
 	return controlruntime.InteractionMode{Selected: r.selected, Options: mode.Definitions()}
 }
-func (r *modeFakeRuntime) SetInteractionMode(id mode.ID) error {
+func (r *modeFakeRuntime) CurrentSessionID() string { return r.session }
+
+func (r *modeFakeRuntime) SetInteractionModeIfCurrent(sessionID string, id mode.ID) error {
+	if sessionID != r.session {
+		return errors.New("session changed")
+	}
 	if r.failure != nil {
 		return r.failure
 	}
 	r.selected = id
 	return nil
+}
+
+func TestModePickerRejectsSessionSwitchBeforeMutation(t *testing.T) {
+	r := &modeFakeRuntime{selected: mode.Standard, session: "first"}
+	m, err := NewModel(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.openModePicker()
+	m.handleModeKey(tea.KeyPressMsg{Code: tea.KeyDown})
+	cmd := m.handleModeKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	r.session = "second"
+	m.Update(cmd())
+	if r.selected != mode.Standard {
+		t.Fatal("stale picker changed the second session's mode")
+	}
 }
 
 func TestModePickerPreservesDraftAndAttachments(t *testing.T) {

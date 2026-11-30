@@ -3,6 +3,7 @@ package command
 import (
 	"context"
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -40,7 +41,8 @@ type commandEntry struct {
 	// context and need no run lifecycle (status queries, local toggles).
 	// They may execute immediately, even while a run is in progress —
 	// Codex's available_during_task semantics.
-	DuringTask bool
+	DuringTask       bool
+	localSubcommands []string
 	// Hidden keeps the command out of listings and completions while it
 	// stays executable — for internal commands that a richer UI invokes
 	// on the user's behalf (e.g. the /mcp menu driving OAuth actions).
@@ -99,6 +101,18 @@ func (p *Parser) RegisterHiddenInfo(name, description string, handler HandlerFun
 	p.handlers[key] = entry
 }
 
+// SetLocalSubcommands allows individual operations of a registered slash command
+// to run without starting a conversation turn.
+func (p *Parser) SetLocalSubcommands(name string, operations ...string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	key := commandKey{Prefix: SlashPrefix, Name: name}
+	if entry, ok := p.handlers[key]; ok {
+		entry.localSubcommands = slices.Clone(operations)
+		p.handlers[key] = entry
+	}
+}
+
 // CommandAvailability reports whether input names a registered command and
 // whether that command may execute while a task is in progress.
 func (p *Parser) CommandAvailability(input string) (isCommand, duringTask bool) {
@@ -110,7 +124,7 @@ func (p *Parser) CommandAvailability(input string) (isCommand, duringTask bool) 
 	if !ok {
 		return false, false
 	}
-	return true, entry.DuringTask
+	return true, entry.DuringTask || (len(cmd.Args) > 0 && slices.Contains(entry.localSubcommands, cmd.Args[0]))
 }
 
 func (p *Parser) RegisterDynamic(name string, handler HandlerFunc) {
@@ -316,6 +330,9 @@ func RegisterDefaults(p *Parser, deps Deps) {
 	})
 
 	p.RegisterLocalInfo("context", "Show context usage", func(_ context.Context, cmd *Command) (string, bool) {
+		if deps.ToolDescriptors != nil {
+			return ContextReport(deps.CtxMgr, deps.ToolDescriptors()), true
+		}
 		return ContextReport(deps.CtxMgr, deps.ToolRegistry.Descriptors()), true
 	})
 
@@ -327,7 +344,7 @@ func RegisterDefaults(p *Parser, deps Deps) {
 		return result, true
 	})
 
-	p.RegisterInfo("new", "Start a new conversation", func(_ context.Context, cmd *Command) (string, bool) {
+	p.RegisterInfo("new", "Start a new conversation", func(ctx context.Context, cmd *Command) (string, bool) {
 		if deps.ResetConversation == nil {
 			return "Conversation reset is unavailable.", true
 		}
@@ -335,10 +352,10 @@ func RegisterDefaults(p *Parser, deps Deps) {
 		if err != nil {
 			return "Failed to start new conversation: " + err.Error(), true
 		}
-		return result, true
+		return settingFeedback(ctx, result), true
 	})
 
-	p.RegisterInfo("rewind", "Restore files to a user message", func(_ context.Context, cmd *Command) (string, bool) {
+	p.RegisterInfo("rewind", "Restore files to a user message", func(ctx context.Context, cmd *Command) (string, bool) {
 		if deps.Rewind == nil {
 			return "Checkpoint rewind is unavailable.", true
 		}
@@ -349,7 +366,7 @@ func RegisterDefaults(p *Parser, deps Deps) {
 		if len(cmd.Args) == 1 {
 			turn = cmd.Args[0]
 		}
-		result, err := deps.Rewind(turn)
+		result, err := deps.Rewind(ctx, turn)
 		if err != nil {
 			return "Rewind failed: " + err.Error(), true
 		}

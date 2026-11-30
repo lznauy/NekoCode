@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
@@ -20,9 +21,11 @@ import (
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
 	"golang.org/x/oauth2"
+	"nekocode/util/secrets"
 )
 
 type oauthFixture struct {
+	publicListing atomic.Bool
 	server        *httptest.Server
 	refreshes     atomic.Int32
 	registrations atomic.Int32
@@ -34,15 +37,17 @@ type oauthFixture struct {
 }
 
 func TestAuthorizationFailureLogDoesNotContainResponseBody(t *testing.T) {
-	err := fmt.Errorf("token endpoint echoed client_secret=top-secret")
-	got := authorizationFailureLog("docs", err)
-	// Raw body and secret values must never appear verbatim; the message is
-	// kept for diagnosis but credential-bearing fragments are redacted.
-	if strings.Contains(got, "top-secret") || strings.Contains(got, err.Error()) {
-		t.Fatalf("authorization log exposed error body: %q", got)
-	}
-	if !strings.Contains(got, "error_type=") || !strings.Contains(got, "client_secret=REDACTED") {
-		t.Fatalf("authorization log lost classification or redacted detail: %q", got)
+	const detail = "unrecognized credential top-secret"
+	for _, err := range []error{
+		fmt.Errorf("client_secret=top-secret; %s", detail),
+		fmt.Errorf("exchange failed: %w", &oauth2.RetrieveError{
+			Response: &http.Response{StatusCode: http.StatusUnauthorized}, Body: []byte(detail),
+		}),
+	} {
+		got := authorizationFailureLog("docs", err)
+		if strings.Contains(got, "top-secret") || !strings.Contains(got, "error_type=") {
+			t.Fatalf("unexpected authorization log: %q", got)
+		}
 	}
 }
 
@@ -106,6 +111,19 @@ func newOAuthFixture(t *testing.T) *oauthFixture {
 			}
 			json.NewEncoder(w).Encode(map[string]any{"access_token": token, "refresh_token": refresh, "expires_in": 3600, "token_type": "Bearer"})
 		case "/mcp":
+			if f.publicListing.Load() && r.Header.Get("Authorization") == "" {
+				data, _ := io.ReadAll(r.Body)
+				r.Body = io.NopCloser(bytes.NewReader(data))
+				var call struct{ Method string }
+				_ = json.Unmarshal(data, &call)
+				if call.Method == "tools/call" {
+					w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer error="insufficient_scope", scope="docs.write", resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, f.server.URL))
+					w.WriteHeader(http.StatusForbidden)
+					return
+				}
+				mcpHandler.ServeHTTP(w, r)
+				return
+			}
 			if f.revoked.Load() || !strings.HasPrefix(r.Header.Get("Authorization"), "Bearer access-") {
 				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer resource_metadata="%s/.well-known/oauth-protected-resource/mcp"`, f.server.URL))
 				w.WriteHeader(401)
@@ -174,6 +192,9 @@ func TestRemoteOAuthRoundTripAndRefresh(t *testing.T) {
 	saved, _ = readCredential(path)
 	if saved.Token.RefreshToken != "refresh-2" {
 		t.Fatal("rotated refresh token not persisted")
+	}
+	if secrets.Redact(saved.Token.AccessToken) != secrets.Replacement || secrets.Redact(saved.Token.RefreshToken) != secrets.Replacement {
+		t.Fatal("refresh left the new credential visible to tool output")
 	}
 	f.revoked.Store(true)
 	if _, err := restored.CallTool(ctx, "echo", nil); err == nil {
@@ -265,12 +286,61 @@ func TestOAuthCallbackStateAndCancellation(t *testing.T) {
 func TestCredentialIsolation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := ServerConfig{URL: "https://example.com/mcp", CWD: "/project-a"}
-	first, _ := credentialPath("docs", cfg)
-	for _, other := range []ServerConfig{{URL: "https://other.com/mcp", CWD: cfg.CWD}, {URL: cfg.URL, CWD: "/project-b"}, {URL: cfg.URL, CWD: cfg.CWD, OAuthClientID: "other"}} {
-		path, _ := credentialPath("docs", other)
+	first, _ := credentialPath("docs", cfg.WithCredentialName("user/docs"))
+	alias, _ := credentialPath("user/docs", cfg.WithCredentialName("user/docs"))
+	if alias != first {
+		t.Fatal("role cannot use credentials for its selected connection")
+	}
+	for _, other := range []ServerConfig{{URL: cfg.URL, CWD: cfg.CWD, Headers: map[string]string{"X-Tenant": "team"}}, {URL: "https://other.com/mcp", CWD: cfg.CWD}, {URL: cfg.URL, CWD: "/project-b"}, {URL: cfg.URL, CWD: cfg.CWD, OAuthClientID: "other"}} {
+		path, _ := credentialPath("user/docs", other.WithCredentialName("user/docs"))
 		if path == first {
 			t.Fatal("credential identity collision")
 		}
+	}
+}
+
+func TestSharedRoleLoginAndManagerLogoutUseSelectedSource(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	f := newOAuthFixture(t)
+	base := ServerConfig{URL: f.server.URL + "/mcp", CWD: t.TempDir()}
+	user := base.WithConfiguredCredential("user/docs", "/user/.nekocode/.mcp.json")
+	project := base.WithConfiguredCredential("project/docs", "/project/.nekocode/.mcp.json")
+	login := func(ref string, cfg ServerConfig) {
+		t.Helper()
+		if err := LoginRoleService(t.Context(), ref, cfg, "", "", func(raw string) { _ = f.openBrowser(raw) }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	login("user/docs", user)
+	legacy, _ := credentialPath("docs", base)
+	userPath, _ := credentialPath("docs", user)
+	projectPath, _ := credentialPath("docs", project)
+	otherProject, _ := credentialPath("docs", base.WithConfiguredCredential("project/docs", "/other-project/.nekocode/.mcp.json"))
+	if userPath == projectPath || legacy == userPath || legacy == projectPath || projectPath == otherProject {
+		t.Fatal("source-qualified credentials collide with another source or an unattributed login")
+	}
+	manager := New()
+	defer manager.Close()
+	if err := manager.Add(t.Context(), "config:docs", "docs", project); !RequiresAuthorization(err) {
+		t.Fatalf("project used an existing user login: %v", err)
+	}
+	login("project/docs", project)
+	if err := manager.Add(t.Context(), "config:docs", "docs", project); err != nil {
+		t.Fatal(err)
+	}
+	if !manager.HasStoredCredential("docs") {
+		t.Fatal("manager did not find the role login for the same source")
+	}
+	if err := manager.AuthorizationAction("docs", "logout"); err != nil {
+		t.Fatal(err)
+	}
+	if manager.HasStoredCredential("docs") {
+		t.Fatal("manager logout retained the selected project's record")
+	}
+	role := newClient("user/docs", user)
+	defer role.Close()
+	if result, err := role.CallTool(t.Context(), "echo", nil); err != nil || result != "connected" {
+		t.Fatalf("project logout affected the user's session: %q, %v", result, err)
 	}
 }
 
@@ -312,7 +382,7 @@ func TestConcurrentTokenRefreshIsPersistedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	h := newOAuthHandler(context.Background(), "docs", cfg)
-	if err := h.load(); err != nil {
+	if err := h.load(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	var wg sync.WaitGroup
@@ -532,7 +602,7 @@ func TestBackgroundAuthorizationPublishesLink(t *testing.T) {
 	m := New()
 	defer m.Close()
 	notices := make(chan string, 2)
-	m.SetAuthNotifier(func(text string) { notices <- text })
+	m.SetAuthNotifier(func(_, text string) { notices <- text })
 	c := newClient("docs", ServerConfig{URL: "https://example.com/mcp"})
 	m.mu.Lock()
 	m.servers["config:docs"] = &server{name: "docs", client: c}
@@ -555,7 +625,7 @@ func TestBackgroundAuthorizationReportsDiscoveryFailure(t *testing.T) {
 	m := New()
 	defer m.Close()
 	notices := make(chan string, 2)
-	m.SetAuthNotifier(func(text string) { notices <- text })
+	m.SetAuthNotifier(func(_, text string) { notices <- text })
 	if err := m.AddBackground("config:docs", "docs", ServerConfig{URL: "http://127.0.0.1:1/mcp"}); err != nil {
 		t.Fatal(err)
 	}

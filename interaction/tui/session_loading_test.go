@@ -1,13 +1,15 @@
 package tui
 
 import (
-	"charm.land/bubbles/v2/spinner"
-	"github.com/charmbracelet/x/ansi"
+	"context"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
 	"nekocode/interaction/tui/components/block"
 	controlruntime "nekocode/runtime"
 )
@@ -18,10 +20,10 @@ type delayedSessionRuntime struct {
 	release chan struct{}
 }
 
-func (b *delayedSessionRuntime) SessionMessages() []controlruntime.DisplayMessage {
+func (b *delayedSessionRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
 	close(b.entered)
 	<-b.release
-	return []controlruntime.DisplayMessage{{Role: "user", Content: "restored question"}, {Role: "assistant", Content: "restored answer"}}
+	return controlruntime.SessionHistoryWindow{Before: 1, End: 2, Total: 2, Messages: []controlruntime.DisplayMessage{{Sequence: 1, Role: "user", Content: "restored question"}, {Sequence: 2, Role: "assistant", Content: "restored answer"}}}, nil
 }
 
 func TestSessionChangedDoesNotBlockEventLoop(t *testing.T) {
@@ -32,7 +34,9 @@ func TestSessionChangedDoesNotBlockEventLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 	done := make(chan tea.Cmd, 1)
-	go func() { done <- m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged}) }()
+	go func() {
+		done <- m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{ID: "second", Reason: "resume", ChangedID: "second", CurrentChanged: true}})
+	}()
 	select {
 	case cmd := <-done:
 		if cmd == nil {
@@ -43,6 +47,166 @@ func TestSessionChangedDoesNotBlockEventLoop(t *testing.T) {
 	}
 }
 
+func TestSessionChangeRetiresOpenAgentMenu(t *testing.T) {
+	b := &commandFakeBot{menus: map[string]controlruntime.CommandMenu{
+		"/a2a": {Items: []controlruntime.CommandMenuItem{{Label: "writer", Value: "/a2a check writer", Submit: true}}},
+	}}
+	m, err := NewModel(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Input.SetValue("/a2a")
+	if !m.openCommandMenu("/a2a") {
+		t.Fatal("menu not open")
+	}
+	m.commandMenuBack = []string{"/"}
+	for _, reason := range []string{"rename", "delete"} {
+		m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{
+			Reason: reason, ChangedID: "other", CurrentChanged: false,
+		}})
+		if !m.Suggestions.IsMenu() {
+			t.Fatalf("%s dismissed active menu", reason)
+		}
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{
+		ID: "second", Reason: "resume", CurrentChanged: true,
+	}})
+	if m.Suggestions.Visible() || len(m.commandMenuBack) != 0 || m.Input.Value() != "/a2a" {
+		t.Fatalf("old menu visible=%v back=%v draft=%q", m.Suggestions.Visible(), m.commandMenuBack, m.Input.Value())
+	}
+}
+
+type switchingMenuRuntime struct {
+	commandFakeBot
+	current, switchBeforeAdmission string
+}
+
+func (r *switchingMenuRuntime) CurrentSessionID() string { return r.current }
+
+func (r *switchingMenuRuntime) StartRunIfCurrent(ctx context.Context, id string, input controlruntime.Input) (controlruntime.RunID, error) {
+	if id != r.current {
+		return "", fmt.Errorf("session changed")
+	}
+	return r.StartRun(ctx, input)
+}
+
+func (r *switchingMenuRuntime) ExecuteLocalCommand(context.Context, string) (string, controlruntime.LocalCommandResult) {
+	if r.switchBeforeAdmission != "" {
+		r.current = r.switchBeforeAdmission
+	}
+	return "", controlruntime.LocalCommandRequiresIdle
+}
+
+func TestTypedInputStaysWithDisplayedSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, tc := range []struct {
+		name, input string
+		key         rune
+	}{
+		{"submit", "/a2a disable writer", tea.KeyEnter},
+		{"queue", "/a2a disable writer", tea.KeyTab},
+		{"open", "/a2a", tea.KeyEnter},
+		{"plain submit", "notes for this session", tea.KeyEnter},
+		{"plain queue", "queued notes for this session", tea.KeyTab},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := &switchingMenuRuntime{current: "first", commandFakeBot: commandFakeBot{menus: map[string]controlruntime.CommandMenu{
+				"/a2a": {Items: []controlruntime.CommandMenuItem{{Label: "writer", Value: "/a2a disable writer", Submit: true}}},
+			}}}
+			m, err := NewModel(r)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.key == tea.KeyTab {
+				m.transitionTo(stateProcessing)
+			}
+			m.Update(tea.PasteMsg{Content: tc.input})
+			r.current = "second"
+			queueKey(m, tc.key, 0)
+			if m.Suggestions.IsMenu() || len(r.submittedInputs()) != 0 || len(m.queue.items) != 0 || m.Input.Value() != tc.input {
+				t.Fatalf("before switch notification: menu=%v submitted=%v queue=%d draft=%q", m.Suggestions.IsMenu(), r.submittedInputs(), len(m.queue.items), m.Input.Value())
+			}
+			reload := m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{ID: "second", Reason: "resume", CurrentChanged: true}})
+			queueKey(m, tc.key, 0)
+			if m.Suggestions.IsMenu() || len(r.submittedInputs()) != 0 || len(m.queue.items) != 0 || m.Input.Value() != tc.input {
+				t.Fatalf("while the old history is still displayed: menu=%v submitted=%v queue=%d draft=%q", m.Suggestions.IsMenu(), r.submittedInputs(), len(m.queue.items), m.Input.Value())
+			}
+			m.Update(reload())
+			queueKey(m, tc.key, 0)
+			switch tc.name {
+			case "submit", "plain submit":
+				if got := r.submittedInputs(); len(got) != 1 || got[0] != tc.input {
+					t.Fatalf("after reload submitted=%v", got)
+				}
+			case "queue", "plain queue":
+				if len(m.queue.items) != 1 || m.queue.session != "second" {
+					t.Fatalf("after reload queue=%d session=%q", len(m.queue.items), m.queue.session)
+				}
+				r.current = "third"
+				m.transitionTo(stateReady)
+				m.dispatchQueued()
+				if len(m.queue.items) != 0 || len(r.submittedInputs()) != 0 {
+					t.Fatal("queue crossed another session switch")
+				}
+			case "open":
+				if !m.Suggestions.IsMenu() {
+					t.Fatal("menu unavailable after reload")
+				}
+			}
+		})
+	}
+}
+
+func TestTypedAgentCommandChecksSessionAgainAtAdmission(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	r := &switchingMenuRuntime{}
+	m, err := NewModel(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first turn creates an ID without switching the TUI to another conversation.
+	r.current = "first"
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted, SessionID: r.current, Source: controlruntime.SourceRef{Kind: "tui"}})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone})
+	const cmd = "/a2a disable writer"
+	m.Update(tea.PasteMsg{Content: cmd})
+	queueKey(m, tea.KeyEnter, 0)
+	if got := r.submittedInputs(); len(got) != 1 || got[0] != cmd {
+		t.Fatalf("first session command was not admitted: %v", got)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone})
+	r.switchBeforeAdmission = "second"
+	m.Update(tea.PasteMsg{Content: cmd})
+	queueKey(m, tea.KeyEnter, 0)
+	if r.current != "second" || len(r.submittedInputs()) != 1 || m.Input.Value() != cmd {
+		t.Fatalf("switch during Enter: session=%q submitted=%v draft=%q", r.current, r.submittedInputs(), m.Input.Value())
+	}
+}
+
+func TestOldMenuCannotExecuteOrQueueBeforeSessionNotification(t *testing.T) {
+	for _, key := range []rune{tea.KeyEnter, tea.KeyTab} {
+		r := &switchingMenuRuntime{current: "first", commandFakeBot: commandFakeBot{menus: map[string]controlruntime.CommandMenu{
+			"/a2a": {Items: []controlruntime.CommandMenuItem{{Label: "writer", Value: "/a2a disable writer", Submit: true}}},
+		}}}
+		m, err := NewModel(r)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if key == tea.KeyTab {
+			m.transitionTo(stateProcessing)
+		}
+		m.Input.SetValue("/a2a")
+		if !m.openCommandMenu("/a2a") {
+			t.Fatal("menu not open")
+		}
+		r.current = "second"
+		queueKey(m, key, 0)
+		if m.Suggestions.IsMenu() || len(r.submittedInputs()) != 0 || len(m.queue.items) != 0 {
+			t.Errorf("after switch key %v: menu=%v submitted=%v queued=%d", key, m.Suggestions.IsMenu(), r.submittedInputs(), len(m.queue.items))
+		}
+	}
+}
+
 func TestSessionLoadKeepsSpinnerAliveAndDefersCompletion(t *testing.T) {
 	b := &delayedSessionRuntime{entered: make(chan struct{}), release: make(chan struct{})}
 	m, err := NewModel(b)
@@ -50,7 +214,7 @@ func TestSessionLoadKeepsSpinnerAliveAndDefersCompletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	cmd := m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged})
+	cmd := m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSessionChanged, Payload: controlruntime.SessionPayload{ID: "second", Reason: "resume", ChangedID: "second", CurrentChanged: true}})
 	result := make(chan tea.Msg, 1)
 	go func() { result <- cmd() }()
 	select {
@@ -88,8 +252,8 @@ func TestSessionLoadKeepsSpinnerAliveAndDefersCompletion(t *testing.T) {
 
 type immediateSessionRuntime struct{ tickFakeBot }
 
-func (*immediateSessionRuntime) SessionMessages() []controlruntime.DisplayMessage {
-	return []controlruntime.DisplayMessage{{Role: "user", Content: "latest history"}}
+func (*immediateSessionRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
+	return controlruntime.SessionHistoryWindow{Before: 1, End: 1, Total: 1, Messages: []controlruntime.DisplayMessage{{Sequence: 1, Role: "user", Content: "latest history"}}}, nil
 }
 
 func TestStaleSessionLoadCannotReplaceNewLoad(t *testing.T) {
@@ -108,6 +272,70 @@ func TestStaleSessionLoadCannotReplaceNewLoad(t *testing.T) {
 	m.applySessionLoaded(secondResult)
 	if m.sessionLoading || m.Messages.Len() != 1 || m.state != stateReady {
 		t.Fatal("newest load not applied")
+	}
+}
+
+type switchingHistoryRuntime struct {
+	switchingMenuRuntime
+	cursors       []int
+	nextPageOwner string
+}
+
+func (r *switchingHistoryRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
+	r.cursors = append(r.cursors, before)
+	owner := r.current
+	if r.nextPageOwner != "" {
+		owner, r.nextPageOwner = r.nextPageOwner, ""
+	}
+	return controlruntime.SessionHistoryWindow{
+		SessionID: &owner, Before: 2, End: 2, Total: 2, HasMore: true,
+		Messages: []controlruntime.DisplayMessage{{Role: "user", Sequence: 1, Content: owner + " history"}},
+	}, nil
+}
+
+func TestSessionPageFromInterveningSelectionNeverDisplayed(t *testing.T) {
+	rt := &switchingHistoryRuntime{switchingMenuRuntime: switchingMenuRuntime{current: "first"}}
+	m, err := NewModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.applySessionLoaded(sessionLoadResult(t, m.loadSessionMessages()))
+	// The session was second at transcript read time, and first again by display.
+	rt.nextPageOwner = "second"
+	retry := m.applySessionLoaded(sessionLoadResult(t, m.requestHistoryPage(true)))
+	if !m.sessionLoading || retry == nil || strings.Contains(m.Messages.Render(), "second history") {
+		t.Fatal("history from an intervening selection was accepted")
+	}
+	m.applySessionLoaded(sessionLoadResult(t, retry))
+	if m.sessionHistoryPage != 1 || m.displayedSession != "first" || !strings.Contains(m.Messages.Render(), "first history") {
+		t.Fatal("the requested page was not restored")
+	}
+}
+
+func TestSessionSwitchDuringPaginationRestartsAtLatest(t *testing.T) {
+	for _, when := range []string{"before read", "before display"} {
+		t.Run(when, func(t *testing.T) {
+			rt := &switchingHistoryRuntime{switchingMenuRuntime: switchingMenuRuntime{current: "first"}}
+			m, err := NewModel(rt)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.applySessionLoaded(sessionLoadResult(t, m.loadSessionMessages()))
+			older := m.requestHistoryPage(true)
+			if when == "before read" {
+				rt.current = "second"
+			}
+			page := sessionLoadResult(t, older)
+			rt.current = "second"
+			reload := m.applySessionLoaded(page)
+			if !m.sessionLoading || reload == nil || m.displayedSession != "first" {
+				t.Fatalf("old page accepted: loading=%v display=%q page=%d", m.sessionLoading, m.displayedSession, m.sessionHistoryPage)
+			}
+			m.applySessionLoaded(sessionLoadResult(t, reload))
+			if m.displayedSession != "second" || m.sessionHistoryPage != 0 || rt.cursors[len(rt.cursors)-1] != 0 {
+				t.Fatalf("switched session inherited old page: display=%q page=%d cursors=%v", m.displayedSession, m.sessionHistoryPage, rt.cursors)
+			}
+		})
 	}
 }
 

@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
+	"nekocode/protocol"
+	rt "nekocode/runtime"
 )
 
 // ExitError carries the process status for the one-shot command.
@@ -179,6 +181,18 @@ func serveOnce(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backen
 	}
 	if err == nil && capture.result == nil {
 		err = errors.New("run ended without a final result")
+	}
+	// A handled slash command publishes its reply as a system message. The
+	// run snapshot retains that reply even when the terminal frame is empty.
+	if err == nil && result["result"] == "" && protocol.IsSlashCommandInput(prompt) {
+		if reader, ok := backend.(interface {
+			LookupRun(rt.RunID) (rt.RunSnapshot, bool)
+		}); ok {
+			id, _ := result["run_id"].(string)
+			if run, ok := reader.LookupRun(rt.RunID(id)); ok && !run.InputAccepted && run.Status == rt.RunDone {
+				result["result"] = run.Output
+			}
+		}
 	}
 	outputValidationFailed := false
 	if err == nil && schema != nil {

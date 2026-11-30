@@ -9,7 +9,7 @@ import (
 )
 
 func TestContextEventForwardsItsSampleWithoutQueryingBackend(t *testing.T) {
-	conn := &transport{ctx: context.Background(), writes: make(chan writeItem, 1), errors: make(chan error, 1)}
+	conn := &transport{ctx: context.Background(), writes: make(chan writeItem, 1)}
 	s := &server{conn: conn, active: &turn{runID: "run_1"}}
 	if err := s.event(context.Background(), rt.Event{Type: rt.EventContextUpdated, Payload: rt.ContextSnapshot{Used: 123}}); err != nil {
 		t.Fatal(err)

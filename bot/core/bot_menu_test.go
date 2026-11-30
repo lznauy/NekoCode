@@ -61,12 +61,12 @@ func TestWorktreeMenuDrivesDynamicTaskCommands(t *testing.T) {
 	b.registerCommandMenus(parser)
 
 	root, ok := parser.Menu(t.Context(), "/worktree")
-	if !ok || len(root.Items) != 4 {
+	if !ok || len(root.Items) != 5 {
 		t.Fatalf("worktree root menu = %+v, %v", root, ok)
 	}
-	wantRoot := []string{"/worktree list", "/worktree diff", "/worktree apply", "/worktree remove"}
+	wantRoot := []string{"/worktree list", "/worktree list --all", "/worktree diff", "/worktree apply", "/worktree remove"}
 	for i, item := range root.Items {
-		if item.Value != wantRoot[i] || item.Submit != (i == 0) {
+		if item.Value != wantRoot[i] || item.Submit != (i < 2) {
 			t.Fatalf("root item %d = %+v", i, item)
 		}
 	}
@@ -119,6 +119,10 @@ func TestWorktreeMenuDrivesDynamicTaskCommands(t *testing.T) {
 	output, handled := parser.Execute(t.Context(), parser.Parse("/worktree list"))
 	if !handled || !strings.Contains(output, "first") || !strings.Contains(output, "second") || strings.Contains(output, "other") {
 		t.Fatalf("worktree list output = %q, %v", output, handled)
+	}
+	output, handled = parser.Execute(t.Context(), parser.Parse("/worktree list --all"))
+	if !handled || !strings.Contains(output, "another-session/other  session=missing") {
+		t.Fatalf("global inventory = %q", output)
 	}
 }
 

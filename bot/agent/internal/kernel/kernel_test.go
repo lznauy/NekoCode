@@ -141,18 +141,18 @@ func TestLifecycleSteeringBuffer(t *testing.T) {
 
 	for i := 0; i < 2; i++ {
 		select {
-		case l.Steering() <- "msg":
+		case l.Steering() <- SteeringMessage{Text: "msg"}:
 		default:
 			t.Fatalf("send %d should fit in buffer", i)
 		}
 	}
 	select {
-	case l.Steering() <- "overflow":
+	case l.Steering() <- SteeringMessage{Text: "overflow"}:
 		t.Fatal("third send should not fit in buffer of 2")
 	default:
 	}
 
-	if got := <-l.Steering(); got != "msg" {
+	if got := <-l.Steering(); got.Text != "msg" {
 		t.Fatalf("drained %q, want msg", got)
 	}
 }

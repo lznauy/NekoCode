@@ -27,19 +27,13 @@ func TestTodoPatchPersistenceFailureDoesNotLoseOtherSteps(t *testing.T) {
 	}
 }
 
-func TestTodoPatchMigratesRestoredLegacyItemsOnce(t *testing.T) {
-	m := New(Config{})
-	snapshot := m.Snapshot()
-	snapshot.Todos = []protocol.TodoItem{{Content: "legacy work", Status: "pending"}}
-	m.Restore(snapshot)
-	plan, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Content: "new work", Status: "pending"}}}, nil)
-	if err != nil || len(plan.Items) != 2 || plan.Items[0].ID == "" {
-		t.Fatalf("legacy migration failed: %+v, %v", plan, err)
-	}
-	firstID := plan.Items[0].ID
-	plan, err = m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{ID: firstID, Status: "completed", Result: "verified"}}}, nil)
-	if err != nil || plan.Items[0].ID != firstID {
-		t.Fatalf("legacy ID changed: %+v, %v", plan, err)
+func TestRestoredTodoWithoutIDRejected(t *testing.T) {
+	for _, update := range []protocol.TodoUpdate{{Patch: true, Items: []protocol.TodoItem{{Content: "new", Status: "pending"}}}, {SelectOnly: true}} {
+		m := New(Config{})
+		m.Restore(ManagerSnapshot{Todos: []protocol.TodoItem{{Content: "old", Status: "pending"}}})
+		if _, err := m.ApplyTodos(update, func() error { t.Fatal("persisted incompatible plan"); return nil }); err == nil {
+			t.Fatal("accepted saved todo without ID")
+		}
 	}
 }
 

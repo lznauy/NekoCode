@@ -14,7 +14,7 @@ import (
 func TestDisplayMessagesKeepsPersistentToolBlocks(t *testing.T) {
 	msgs := []types.Message{
 		{
-			Role: "assistant",
+			Role: "assistant", Content: "I will check both options.", ReasoningContent: "private",
 			ToolCalls: []types.ToolCall{
 				{ID: "read-call", Function: types.FunctionCall{Name: "read"}},
 				{ID: "edit-call", Function: types.FunctionCall{Name: "edit"}},
@@ -24,10 +24,10 @@ func TestDisplayMessagesKeepsPersistentToolBlocks(t *testing.T) {
 		{Role: "tool", ToolCallID: "edit-call", Content: "edit output"},
 	}
 	got := DisplayMessages(msgs)
-	if len(got) != 1 || got[0].Content != "" {
+	if len(got) != 1 || got[0].Content != "I will check both options." || got[0].Reasoning != "" {
 		t.Fatalf("display messages = %+v, want one assistant tool block message", got)
 	}
-	if len(got[0].Blocks) != 1 || got[0].Blocks[0].ToolName != "edit" || got[0].Blocks[0].Content != "edit output" {
+	if len(got[0].Blocks) != 1 || got[0].Blocks[0].CallID != "edit-call" || got[0].Blocks[0].ToolName != "edit" || got[0].Blocks[0].Content != "edit output" {
 		t.Fatalf("display messages = %+v, want edit block", got)
 	}
 }
@@ -315,14 +315,14 @@ func TestBatchTranscriptRendersArtifactReferenceOnce(t *testing.T) {
 	}
 }
 
-func TestDisplayMessagesUsesProvenanceBeforeLegacyEnvelopes(t *testing.T) {
+func TestDisplayMessagesUsesProvenance(t *testing.T) {
 	msgs := []types.Message{
 		{Role: "user", Content: "What does Current working directory mean?"},
 		{Role: "assistant", Content: "Use <skill_content> for the workflow."},
 		{Role: "user", Source: "user", Content: "<hints>user-authored example</hints>"},
-		{Role: "user", Content: "<skill_content name=\"review\">legacy workflow</skill_content>"},
+		{Role: "user", Source: types.MessageSourceSkillWorkflow, Content: "<skill_content name=\"review\">legacy workflow</skill_content>"},
 		{Role: "user", Source: types.MessageSourceSkillWorkflow, Content: "workflow with no wrapper"},
-		{Role: "system", Content: "[Hook: legacy] injected"},
+		{Role: "system", Source: types.MessageSourceRuntimeEvent, Content: "[Hook: startup] injected"},
 	}
 	page, err := DisplayMessagesPage(msgs, 0, 10)
 	if err != nil || page.Total != 3 {

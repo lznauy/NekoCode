@@ -32,7 +32,7 @@ func TestCorruptCapabilityStoreFailsClosed(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 				t.Fatal(err)
 			}
-			data, err := json.Marshal(map[string]any{"version": 1, "projects": map[string]any{root: map[string]any{"grants": []permission.Grant{{Effect: "deny", Tool: "shell", Capabilities: req.Capabilities, Workspace: root}}}}})
+			data, err := json.Marshal(map[string]any{"version": 3, "projects": map[string]any{root: map[string]any{"capability_grants": []permission.Grant{{Effect: "deny", Tool: "shell", Capabilities: req.Capabilities, Workspace: root}}}}})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -111,5 +111,35 @@ func TestNoopModeUpdatesPreserveApproval(t *testing.T) {
 	root.SetFullAccess(true)
 	if snapshot.current(grandchild) {
 		t.Fatal("full-access ABA retained delegated approval")
+	}
+}
+
+func TestCheckoutRechecksParentDenialAfterCapabilityPrompt(t *testing.T) {
+	root, checkout := t.TempDir(), t.TempDir()
+	parent, child := newPermTestExecutor(t), newPermTestExecutor(t)
+	parent.SetProjectStore(root)
+	parent.ConfigureChildPermissions(child)
+	child.SetWorkspace(checkout, t.TempDir())
+	req := core.PermissionRequest{Scope: "project", Reason: "network permission", Capabilities: []string{core.CapNetOutbound}}
+	tool := &permissionTool{}
+	confirm := func(protocol.ConfirmRequest) protocol.ConfirmReply {
+		if err := os.MkdirAll(filepath.Dir(parent.permStore.Path()), 0700); err != nil {
+			t.Fatal(err)
+		}
+		data, err := json.Marshal(map[string]any{"version": 3, "projects": map[string]any{root: map[string]any{"capability_grants": []permission.Grant{{Effect: "deny", Tool: "shell", Capabilities: req.Capabilities, Workspace: root}}}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(parent.permStore.Path(), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		return protocol.AllowRemembered()
+	}
+	_, ok, reason, _ := child.tryPermissionEscalation(t.Context(), tool.ExecuteWithPermission, core.ToolCallItem{Name: "shell"}, testPermissionError{req: req}, confirm, escalationApproval{}, false, false)
+	if ok || reason != failDeniedByRule || tool.privilegedCalls != 0 {
+		t.Fatalf("capability accepted after parent denied the request: ok=%t reason=%v calls=%d", ok, reason, tool.privilegedCalls)
+	}
+	if d := permission.NewStore(checkout).Decide("shell", req); d.Err != nil || d.Allow {
+		t.Fatalf("persisted checkout grant after parent denial: %+v", d)
 	}
 }

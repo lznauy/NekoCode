@@ -15,7 +15,7 @@ type rejectImageRuntime struct {
 	path string
 }
 
-func (s *rejectImageRuntime) StartRun(_ context.Context, input controlruntime.Input) (controlruntime.RunID, error) {
+func (s *rejectImageRuntime) StartConnectorRun(_ context.Context, _ string, input controlruntime.Input) (controlruntime.RunID, error) {
 	s.path = input.Images[0].Path
 	return "", errors.New("runtime busy")
 }

@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"fmt"
 	"reflect"
 
@@ -8,6 +9,8 @@ import (
 	"nekocode/bot/config"
 	"nekocode/bot/contextmgr"
 	"nekocode/bot/contextmgr/memory"
+	"nekocode/bot/extension"
+	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/prompt"
 	providertypes "nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -35,10 +38,33 @@ type Memory struct {
 	Content string
 }
 
-func (b *Bot) model() config.ModelConfig {
+func (b *Bot) CurrentModel() config.ModelConfig {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	return b.activeRunModel()
+}
+
+func (b *Bot) activeRunModel() config.ModelConfig {
+	if b.role != nil && b.role.Model != "" {
+		model, _ := b.cfg.LookupModelConfig(b.role.Model)
+		return model
+	}
 	return b.cfg.ActiveModelConfig()
+}
+
+// SelectableModels returns the active role's model choices and current selection.
+func (b *Bot) SelectableModels() ([]config.ModelConfig, string) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.selectableModelsLocked()
+}
+
+func (b *Bot) selectableModelsLocked() ([]config.ModelConfig, string) {
+	active := b.activeRunModel()
+	if b.role != nil && b.role.Model != "" {
+		return []config.ModelConfig{active}, active.Name
+	}
+	return b.cfg.AllModels(), active.Name
 }
 
 func (b *Bot) SwitchModel(name string) error {
@@ -56,13 +82,19 @@ func (b *Bot) switchModel(name string, persist bool) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.role != nil && b.role.Model != "" {
+		if name == b.role.Model {
+			return nil
+		}
+		return fmt.Errorf("active role selects model %q", b.role.Model)
+	}
 	next := b.cfg.Clone()
 	if !next.SwitchModel(name) {
 		return fmt.Errorf("model %q not found. Available: %v", name, b.cfg.AllModelNames())
 	}
 
 	if persist {
-		if err := config.Save(next); err != nil {
+		if err := config.SaveChanges(*b.cfg, next); err != nil {
 			return fmt.Errorf("persist model %q: %w", name, err)
 		}
 	}
@@ -92,7 +124,7 @@ func (b *Bot) setReasoningEffort(effort string, persist bool) error {
 	defer b.mu.Unlock()
 
 	next := b.cfg.Clone()
-	active := next.Active
+	active := b.activeRunModel().Name
 	model, exists := next.LookupModelConfig(active)
 	if exists {
 		capability := config.ReasoningCapabilityFor(model)
@@ -101,7 +133,7 @@ func (b *Bot) setReasoningEffort(effort string, persist bool) error {
 		}
 		next.SetModelReasoning(active, effort)
 		if persist {
-			if err := config.Save(next); err != nil {
+			if err := config.SaveChanges(*b.cfg, next); err != nil {
 				return fmt.Errorf("persist reasoning effort %q: %w", effort, err)
 			}
 		}
@@ -130,6 +162,21 @@ func (b *Bot) Configuration() config.Config {
 	return b.cfg.Clone()
 }
 
+// ApplyConfigurationChanges saves an editor's changes against its original snapshot.
+func (b *Bot) ApplyConfigurationChanges(base, draft config.Config) error {
+	current := b.Configuration()
+	next, err := config.MergeEdits(current, base, draft)
+	if err != nil {
+		return err
+	}
+	if current.SameSettings(next) {
+		// Saving defaults can create the configuration file. Live connections
+		// and conversation state already have the requested settings.
+		return config.SaveChanges(current, next)
+	}
+	return b.ApplyConfiguration(next)
+}
+
 func (b *Bot) ApplyConfiguration(next config.Config) error {
 	next = next.Clone()
 	b.mu.Lock()
@@ -140,7 +187,14 @@ func (b *Bot) ApplyConfiguration(next config.Config) error {
 	}
 
 	b.mu.Lock()
-	authorityChanged := sandboxAuthorityChanged(b.cfg, next)
+	if b.role != nil && b.role.Model != "" {
+		if _, ok := next.LookupModelConfig(b.role.Model); !ok {
+			b.mu.Unlock()
+			return fmt.Errorf("configuration must contain the active role model %q", b.role.Model)
+		}
+	}
+	previous := b.cfg.Clone()
+	authorityChanged := sandboxAuthorityChanged(&previous, next)
 	b.mu.Unlock()
 
 	// Revoke processes launched under the old sandbox authority before the new
@@ -151,7 +205,8 @@ func (b *Bot) ApplyConfiguration(next config.Config) error {
 			return err
 		}
 	}
-	if err := config.Save(next); err != nil {
+	next, err := config.SaveMergedChanges(previous, next)
+	if err != nil {
 		return err
 	}
 
@@ -163,18 +218,14 @@ func (b *Bot) ApplyConfiguration(next config.Config) error {
 	}
 	// Configuration owns runtime services; the conversation still owns its
 	// loaded skills, audit facts, and completion total across their rebuild.
-	var loadedSkills map[string]bool
+	var extensions extension.Snapshot
 	if b.ext != nil {
-		loadedSkills = b.ext.Snapshot().LoadedSkills
+		extensions = b.ext.Snapshot()
 	}
 	audit := b.policy.Snapshot()
 	b.cfg = &next
 	b.rebuildRuntime()
-	for name, loaded := range loadedSkills {
-		if loaded {
-			b.ext.MarkSkillLoaded(name)
-		}
-	}
+	b.ext.RestoreLoadedSkills(extensions)
 	b.policy.Restore(audit)
 	if b.ag != nil {
 		b.ag.RestoreSessionUsage(completion)
@@ -188,12 +239,20 @@ func sandboxAuthorityChanged(current *config.Config, next config.Config) bool {
 		!reflect.DeepEqual(current.Workspaces, next.Workspaces)
 }
 
+// Caller owns b.mu. The standard catalog view remains available to general sessions.
+func (b *Bot) visibleToolDescriptors() []toolcore.Descriptor {
+	if b.role != nil {
+		return b.ag.Executor().ToolDescriptors()
+	}
+	return b.toolbox.Registry.Descriptors()
+}
+
 func (b *Bot) ContextReport() contextmgr.ContextReport {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
 	report := b.ctxMgr.Report()
-	descriptors := b.toolbox.Registry.Descriptors()
+	descriptors := b.visibleToolDescriptors()
 	report.ToolDefCount = len(descriptors)
 	report.ToolDefTokens = command.EstimateToolDefTokens(descriptors)
 	return report
@@ -209,7 +268,7 @@ func (b *Bot) Memory() Memory {
 func (b *Bot) ToolNames() []string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	descriptors := b.toolbox.Registry.Descriptors()
+	descriptors := b.visibleToolDescriptors()
 	names := make([]string, 0, len(descriptors))
 	for _, d := range descriptors {
 		names = append(names, d.Name)
@@ -218,4 +277,11 @@ func (b *Bot) ToolNames() []string {
 }
 
 // Rewind restores the current session's checkpoint and persists the workspace event.
-func (b *Bot) Rewind(id string) (string, error) { return b.rewindCheckpoint(id) }
+func (b *Bot) Rewind(ctx context.Context, id string) (string, error) {
+	_, release, err := b.beginCurrentWrite(ctx)
+	if err != nil {
+		return "", err
+	}
+	defer release()
+	return b.rewindCheckpoint(ctx, id)
+}

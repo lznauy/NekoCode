@@ -94,7 +94,7 @@ func (t *Tool) Execute(ctx context.Context, args map[string]any) (core.ToolOutpu
 		return core.ToolOutput{}, fmt.Errorf("question rejected or closed without an answer; do not infer a user decision or repeat the unchanged request automatically")
 	}
 	output := core.ToolOutput{Text: formatAnswers(questions, reply.Answers)}
-	if err := validateAnswers(questions, reply.Answers); err != nil {
+	if err := reply.ValidateAnswers(questions); err != nil {
 		return output, err
 	}
 	output.Text += "\nContinue with these answers in mind."
@@ -202,41 +202,6 @@ func optionalBool(args map[string]any, key string, fallback bool) (bool, error) 
 		return false, fmt.Errorf("%s must be a boolean", key)
 	}
 	return value, nil
-}
-
-func validateAnswers(questions []protocol.QuestionItem, answers [][]string) error {
-	if len(answers) != len(questions) {
-		return fmt.Errorf("question reply is incomplete or has an invalid answer count; do not infer decisions or automatically repeat unchanged questions")
-	}
-	for i, q := range questions {
-		if len(answers[i]) == 0 {
-			return fmt.Errorf("questions[%d] was unanswered; do not infer a decision or automatically repeat the unchanged question", i)
-		}
-		if !q.Multiple && len(answers[i]) != 1 {
-			return fmt.Errorf("questions[%d] accepts only one answer", i)
-		}
-		seen := make(map[string]bool, len(answers[i]))
-		for _, answer := range answers[i] {
-			answer = strings.TrimSpace(answer)
-			if answer == "" || seen[answer] {
-				return fmt.Errorf("questions[%d] has an empty or duplicate answer; do not infer a decision", i)
-			}
-			seen[answer] = true
-			if !q.Custom {
-				found := false
-				for _, option := range q.Options {
-					if answer == option.Label {
-						found = true
-						break
-					}
-				}
-				if !found {
-					return fmt.Errorf("questions[%d] answer must match a supplied option", i)
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func formatAnswers(questions []protocol.QuestionItem, answers [][]string) string {

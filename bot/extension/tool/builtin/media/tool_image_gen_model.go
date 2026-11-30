@@ -10,6 +10,7 @@ import (
 	"nekocode/bot/config"
 	"nekocode/bot/extension/tool/runtime/authority"
 	"nekocode/bot/extension/tool/runtime/toolutil"
+	"nekocode/bot/extension/tool/runtime/workspace"
 	"nekocode/util/fs"
 )
 
@@ -46,6 +47,13 @@ func resolveOutputDir(ctx context.Context, args map[string]any) (string, error) 
 	explicit := outputDir != ""
 	if outputDir == "" {
 		outputDir = filepath.Join(fs.NekocodeHome(), "images")
+		if m, ok := workspace.FromContext(ctx); ok && m.PrivateFiles().Output != "" {
+			outputDir = filepath.Join(m.PrivateFiles().Output, "images")
+			current, err := m.Resolve(outputDir)
+			if err != nil || current != outputDir {
+				return "", fmt.Errorf("task image directory changed")
+			}
+		}
 	}
 	var safeOutputDir string
 	var err error

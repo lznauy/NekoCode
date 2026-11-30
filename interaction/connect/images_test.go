@@ -32,6 +32,13 @@ func TestLocalImagePaths(t *testing.T) {
 	if p := LocalImagePaths("see ./out.png and https://x.test/a.png"); p != nil {
 		t.Fatalf("relative/url paths should not match: %v", p)
 	}
+	if paths := LocalImagePaths("relative ." + chart + " and backup " + chart + ".bak"); len(paths) != 0 {
+		t.Fatalf("unrelated filenames matched local images: %v", paths)
+	}
+	spaced := exist("chart with spaces.PNG")
+	if paths := LocalImagePaths("结果见 `" + spaced + "` 和 [图](<" + spaced + ">)"); len(paths) != 1 || paths[0] != spaced {
+		t.Fatalf("explicitly delimited image paths = %v", paths)
+	}
 	// Duplicates collapse.
 	dup := "one " + chart + " two " + chart
 	if p := LocalImagePaths(dup); len(p) != 1 || p[0] != chart {

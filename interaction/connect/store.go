@@ -8,10 +8,12 @@
 package connect
 
 import (
+	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 
@@ -34,13 +36,6 @@ func DefaultFileStore() *FileStore {
 // Path returns the underlying file path.
 func (s *FileStore) Path() string { return s.path }
 
-// Load unmarshals one section into out. A missing file or section leaves
-// out untouched (zero value).
-func (s *FileStore) Load(section string, out any) error {
-	_, err := s.load(section, out)
-	return err
-}
-
 func (s *FileStore) readSections() (map[string]json.RawMessage, error) {
 	data, err := os.ReadFile(s.path)
 	if os.IsNotExist(err) {
@@ -50,20 +45,13 @@ func (s *FileStore) readSections() (map[string]json.RawMessage, error) {
 		return nil, err
 	}
 	var sections map[string]json.RawMessage
-	err = json.Unmarshal(data, &sections)
-	return sections, err
-}
-
-func (s *FileStore) load(section string, out any) (json.RawMessage, error) {
-	sections, err := s.readSections()
-	if err != nil {
+	if err := json.Unmarshal(data, &sections); err != nil {
 		return nil, err
 	}
-	raw := sections[section]
-	if raw == nil {
-		return nil, nil
+	if sections == nil {
+		return nil, errors.New("connect.json must contain an object")
 	}
-	return raw, json.Unmarshal(raw, out)
+	return sections, nil
 }
 
 // SectionVersion identifies the observed section, including edits made outside NekoCode.
@@ -82,9 +70,30 @@ func sectionVersion(raw json.RawMessage) (SectionVersion, error) {
 
 // LoadVersioned reads the config and its comparison token from the same file snapshot.
 func (s *FileStore) LoadVersioned(section string, out any) (*SectionVersion, error) {
-	raw, err := s.load(section, out)
+	sections, err := s.readSections()
 	if err != nil {
 		return nil, err
+	}
+	raw := sections[section]
+	if raw != nil {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &fields); err != nil || fields == nil {
+			return nil, fmt.Errorf("connector %s config must be an object", section)
+		}
+		var revision string
+		if err := json.Unmarshal(fields["_revision"], &revision); err != nil || revision == "" {
+			return nil, fmt.Errorf("connector %s config requires a nonempty _revision; reset this channel with /connect %s reset before configuring it again", section, section)
+		}
+		delete(fields, "_revision")
+		data, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		decoder := json.NewDecoder(bytes.NewReader(data))
+		decoder.DisallowUnknownFields()
+		if err := decoder.Decode(out); err != nil {
+			return nil, fmt.Errorf("connector %s config: %w", section, err)
+		}
 	}
 	version, err := sectionVersion(raw)
 	return &version, err
@@ -113,20 +122,6 @@ func (s *FileStore) SaveVersioned(section string, v any, expected *SectionVersio
 	if err != nil {
 		return err
 	}
-	return s.replace(section, raw, expected)
-}
-
-// Save replaces one section, preserving other sections, and atomically
-// replaces the file with 0600 permissions.
-func (s *FileStore) Save(section string, v any) error {
-	raw, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	return s.replace(section, raw, nil)
-}
-
-func (s *FileStore) replace(section string, raw json.RawMessage, expected *SectionVersion) error {
 	unlock, err := filelock.Acquire(s.path + ".lock")
 	if err != nil {
 		return err

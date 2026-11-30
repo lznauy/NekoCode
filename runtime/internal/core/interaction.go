@@ -20,8 +20,6 @@ type ApprovalDecision struct {
 	Cancelled bool `json:"-"`
 	Allowed   bool `json:"allowed"`
 	Remember  bool `json:"remember,omitempty"`
-	// Deprecated: unified approvals no longer require a separate action.
-	AllowWithPermission bool `json:"allow_with_permission,omitempty"`
 }
 
 func (d ApprovalDecision) ConfirmReply() protocol.ConfirmReply {
@@ -49,9 +47,6 @@ type ApprovalView struct {
 	Source       SourceRef                 `json:"source"`
 	Metadata     map[string]any            `json:"metadata,omitempty"`
 	Approval     *protocol.ApprovalContext `json:"approval,omitempty"`
-	// Deprecated: capability details now live in Approval and share the normal
-	// approval decision. Kept so existing Go clients continue to compile.
-	CanEscalatePermission bool `json:"can_escalate_permission,omitempty"`
 }
 
 func (v ApprovalView) ToConfirmRequest() protocol.ConfirmRequest {

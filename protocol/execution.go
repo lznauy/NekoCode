@@ -1,6 +1,13 @@
 package protocol
 
-import "context"
+import (
+	"context"
+	"errors"
+)
+
+// Writer admission fails before any model or tool execution.
+var ErrSessionWriteBusy = errors.New("another foreground turn is running in this session")
+var ErrSessionWriteConflict = errors.New("session changed since it was loaded")
 
 // ExecutionIdentity correlates observations with their owning execution.
 // It carries no permissions and must never be reconstructed from model input.

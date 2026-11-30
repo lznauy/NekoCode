@@ -150,7 +150,7 @@ func TestPermissionObserverNoDecisionNoEvent(t *testing.T) {
 func TestPermissionObserverRememberedGrantAndCapabilityDenial(t *testing.T) {
 	for _, deny := range []bool{false, true} {
 		tool := &permissionTool{fakeTool: fakeTool{name: "shell", mode: core.ModeSequential}}
-		tool.req = core.PermissionRequest{Capabilities: []string{core.CapNetOutbound}}
+		tool.req = core.PermissionRequest{Scope: "project", Capabilities: []string{core.CapNetOutbound}}
 		e := newTestExecutor(fakeRegistry{"shell": tool})
 		root := t.TempDir()
 		e.SetProjectStore(root)
@@ -160,7 +160,7 @@ func TestPermissionObserverRememberedGrantAndCapabilityDenial(t *testing.T) {
 			if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 				t.Fatal(err)
 			}
-			data, err := json.Marshal(map[string]any{"version": 1, "projects": map[string]any{root: map[string]any{"grants": []permission.Grant{{Effect: "deny", Tool: "shell", Capabilities: []string{core.CapNetOutbound}}}}}})
+			data, err := json.Marshal(map[string]any{"version": 3, "projects": map[string]any{root: map[string]any{"capability_grants": []permission.Grant{{Effect: "deny", Tool: "shell", Workspace: root, Capabilities: []string{core.CapNetOutbound}}}}}})
 			if err != nil {
 				t.Fatal(err)
 			}

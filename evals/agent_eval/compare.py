@@ -2,7 +2,7 @@ import collections
 from pathlib import Path
 import statistics
 
-from .storage import read_json, write_json
+from .storage import EVALUATION_CONTRACT_VERSION, read_json, write_json
 
 
 def trials(run):
@@ -27,13 +27,13 @@ def trials(run):
 
 MODEL_METRICS = {"model_calls", "tool_model_calls", "usage_unknown_calls", "total_tokens", "input_tokens",
                  "output_tokens", "fresh_tokens", "cached_tokens"}
-EVENT_METRICS = {"tool_started", "tool_calls", "tool_blocked"}
+EVENT_METRICS = {"tool_started", "tool_blocked"}
 
 
 # These metrics appear in both per-trial deltas and the aggregate report.
 PAIRED_COST_METRICS = (
     "model_calls", "total_tokens", "input_tokens", "output_tokens", "fresh_tokens", "cached_tokens",
-    "tool_calls", "tool_requests", "repeated_tool_requests", "tool_rounds", "tool_rounds_before_first_read",
+    "tool_requests", "repeated_tool_requests", "tool_rounds", "tool_rounds_before_first_read",
     "tool_started", "tool_blocked", "tool_result_errors", "context_snapshot_polls", "same_image_rechecks",
     "image_rate_limits",
 )
@@ -93,8 +93,8 @@ def compare(baseline, candidate, output):
                 row["reasons"].append(f"auxiliary model/effort differs: {role}")
         version = br.get('evaluation_contract_version')
         other_version = cr.get('evaluation_contract_version')
-        if type(version) is not int or version < 1 or type(other_version) is not int or version != other_version:
-            row['reasons'].append('evaluation_contract_version missing, invalid or differs')
+        if any(type(v) is not int or v != EVALUATION_CONTRACT_VERSION for v in (version, other_version)):
+            row['reasons'].append('unsupported evaluation_contract_version')
         if not br.get("telemetry_adapter") or not cr.get("telemetry_adapter"):
             row["reasons"].append("telemetry_adapter missing")
         if not br.get("observed_model_fingerprint") or not cr.get("observed_model_fingerprint"):

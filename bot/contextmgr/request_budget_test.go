@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/contextmgr/internal/compaction"
+	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/provider/types"
 	httputil "nekocode/util/http"
 )
@@ -118,7 +120,7 @@ func TestPrepareRequestChecksImageTokensForActiveModel(t *testing.T) {
 func TestPrepareRequestExactBoundary(t *testing.T) {
 	m := New(Config{ContextWindow: 2000, SystemPrompt: "small"})
 	messages := m.BuildRequest(ModelRequest{})
-	budget, err := estimateRequestBudget(messages, nil, 2000, 100, types.ReasoningSettings{}, false, 0)
+	budget, err := token.EstimateRequestBudget(messages, nil, 2000, 100, types.ReasoningSettings{}, false, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,7 +196,7 @@ func TestRequestBudgetDraftsDoNotCountAsRequests(t *testing.T) {
 
 func TestSummaryBudgetUsesFormattedRequest(t *testing.T) {
 	history := []types.Message{{Role: "tool", Content: strings.Repeat("x", 100000)}}
-	_, err := prepareSummaryRequest(history, "", 10000, &budgetSummaryClient{})
+	_, err := compaction.PrepareRequest(history, "", 10000, &budgetSummaryClient{})
 	if err == nil {
 		t.Fatal("full source input bypassed summary budget")
 	}
@@ -215,7 +217,7 @@ func TestCompactionUsesActualRequestOutputReserve(t *testing.T) {
 	if m.Report().CompactCount != 1 {
 		t.Fatal("old history was not compacted")
 	}
-	budget, err := estimateRequestBudget(messages, nil, 4000, 100, types.ReasoningSettings{}, false, 0)
+	budget, err := token.EstimateRequestBudget(messages, nil, 4000, 100, types.ReasoningSettings{}, false, 0)
 	if err != nil || budget.Total() > budget.Window {
 		t.Fatalf("actual request did not fit: %+v, %v", budget, err)
 	}
@@ -253,7 +255,24 @@ func TestPrepareRequestReportsSummaryPaymentFailure(t *testing.T) {
 	}
 	_, err := m.PrepareRequest(context.Background(), ModelRequest{OutputTokens: 1500})
 	budget := requireRequestBudgetError(t, err)
-	if !errors.Is(err, upstream) || !strings.HasPrefix(err.Error(), "automatic compaction failed: summary provider requires payment") || !strings.Contains(err.Error(), budget.details()) || strings.Contains(err.Error(), "compact history") {
+	if !errors.Is(err, upstream) || !strings.HasPrefix(err.Error(), "automatic compaction failed: summary provider requires payment") || !strings.Contains(err.Error(), budget.Details()) || strings.Contains(err.Error(), "compact history") {
 		t.Fatalf("unexpected payment failure: %v", err)
+	}
+}
+
+func TestPrepareRequestCompactsSingleLongUserTurn(t *testing.T) {
+	called := false
+	m := New(Config{SystemPrompt: "system", ContextWindow: 16000, Summarizer: func([]types.Message, string) (string, error) {
+		called = true
+		return "<summary>Original delegated task, completed evidence, and outstanding work are retained.</summary>", nil
+	}})
+	m.Add("user", "delegated task")
+	for i := 0; i < 20; i++ {
+		m.AddAssistant(types.Message{Content: strings.Repeat("completed analysis ", 800)})
+		m.Add("user", "notification", types.MessageSourceRuntimeEvent)
+	}
+	messages, err := m.PrepareRequest(t.Context(), ModelRequest{})
+	if err != nil || !called || len(messages) == 0 {
+		t.Fatalf("called=%v messages=%d err=%v", called, len(messages), err)
 	}
 }

@@ -21,6 +21,7 @@ type Reference struct {
 }
 
 type Page struct {
+	Excerpt   string         `json:"excerpt,omitempty"`
 	SessionID string         `json:"session_id"`
 	Items     []Reference    `json:"items"`
 	Evidence  []EvidenceItem `json:"evidence,omitempty"`

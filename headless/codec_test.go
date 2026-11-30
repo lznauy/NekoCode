@@ -79,6 +79,12 @@ func TestShortWriteFailsFlush(t *testing.T) {
 	if err := transport.flush(ctx); err != io.ErrShortWrite {
 		t.Fatalf("flush: %v", err)
 	}
+	if err := transport.send(map[string]any{"type": "keep_alive"}); err != io.ErrShortWrite {
+		t.Errorf("send after short write: %v", err)
+	}
+	if err := transport.flush(ctx); err != io.ErrShortWrite {
+		t.Errorf("second flush: %v", err)
+	}
 	cancel()
 	transport.wg.Wait()
 }

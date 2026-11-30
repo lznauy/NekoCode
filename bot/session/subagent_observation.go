@@ -18,6 +18,8 @@ import (
 
 // SubagentInfo is a bounded read model. It never carries active model context.
 type SubagentInfo struct {
+	executionBinding   string
+	historyOwners      map[protocol.RoleIdentity]bool
 	GroupID            string           `json:"-"`
 	WorkspaceKind      string           `json:"workspace_kind,omitempty"`
 	ResultInputs       []string         `json:"-"`
@@ -51,9 +53,10 @@ type SubagentAttemptPage struct {
 }
 
 type subagentProjection struct {
-	SourceSize int64        `json:"source_size"`
-	SourceTime int64        `json:"source_time"`
-	Info       SubagentInfo `json:"info"`
+	FormatVersion int          `json:"format_version"`
+	SourceSize    int64        `json:"source_size"`
+	SourceTime    int64        `json:"source_time"`
+	Info          SubagentInfo `json:"info"`
 }
 
 func infoFromSnapshot(s *Snapshot) SubagentInfo {
@@ -65,7 +68,12 @@ func infoFromSnapshot(s *Snapshot) SubagentInfo {
 		copy.Result = protocol.SubagentTextPreview(copy.Result, 4096)
 		latest = &copy
 	}
-	return SubagentInfo{GroupID: m.GroupID, ResultInputs: slices.Clone(m.ResultInputs), TaskUpdateSequence: s.TaskUpdateSequence, ToolCeiling: slices.Clone(m.ToolCeiling), WorkspaceKind: m.WorkspaceKind, Isolation: m.Isolation, ID: s.ID, ParentSessionID: m.ParentSessionID, Title: m.Title, Profile: m.Profile, Skills: append([]string(nil), m.Skills...), Prompt: protocol.SubagentTextPreview(m.Prompt, 1024), Status: m.Status, RunCount: m.RunCount, Result: protocol.SubagentTextPreview(m.Result, 4096), CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt, TranscriptSeq: s.TranscriptSeq, CurrentAttemptID: m.CurrentAttemptID, LatestAttempt: latest}
+	owners := make(map[protocol.RoleIdentity]bool)
+	for _, attempt := range m.Attempts {
+		owners[attempt.Delegator.RoleIdentity] = true
+	}
+	info := SubagentInfo{executionBinding: m.ExecutionBinding, historyOwners: owners, GroupID: m.GroupID, ResultInputs: slices.Clone(m.ResultInputs), TaskUpdateSequence: s.TaskUpdateSequence, ToolCeiling: slices.Clone(m.ToolCeiling), WorkspaceKind: m.WorkspaceKind, Isolation: m.Isolation, ID: s.ID, ParentSessionID: m.ParentSessionID, Title: m.Title, Profile: m.Profile, Skills: append([]string(nil), m.Skills...), Prompt: protocol.SubagentTextPreview(m.Prompt, 1024), Status: m.Status, RunCount: m.RunCount, Result: protocol.SubagentTextPreview(m.Result, 4096), CreatedAt: s.CreatedAt, UpdatedAt: s.UpdatedAt, TranscriptSeq: s.TranscriptSeq, CurrentAttemptID: m.CurrentAttemptID, LatestAttempt: latest}
+	return info
 }
 
 // Projection failure does not invalidate a committed context. Readers detect
@@ -76,7 +84,7 @@ func (s *SubagentSession) writeProjection() {
 	if err != nil {
 		return
 	}
-	data, err := json.Marshal(subagentProjection{SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s.snapshot)})
+	data, err := json.Marshal(subagentProjection{FormatVersion: currentSnapshotVersion, SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s.snapshot)})
 	if err == nil {
 		_ = writeAtomic(filepath.Join(d, "observation.json"), data, 0600)
 	}
@@ -95,31 +103,15 @@ func readSubagentInfoSource(root, parentID, id string, useProjection bool) (Suba
 	if useProjection {
 		var projection subagentProjection
 		data, err := os.ReadFile(filepath.Join(d, "observation.json"))
-		if err == nil && json.Unmarshal(data, &projection) == nil && projection.SourceSize == stat.Size() && projection.SourceTime == stat.ModTime().UnixNano() && projection.Info.ID == id && projection.Info.ParentSessionID == parentID {
+		if err == nil && json.Unmarshal(data, &projection) == nil && projection.FormatVersion == currentSnapshotVersion && projection.SourceSize == stat.Size() && projection.SourceTime == stat.ModTime().UnixNano() && projection.Info.ID == id && projection.Info.ParentSessionID == parentID {
 			projection.Info.UpdatedAtNano = stat.ModTime().UnixNano()
 			return observeOwnership(d, projection.Info)
 		}
 	}
 	// Decode only required fields on cache miss; active context is discarded.
-	f, err := os.Open(filepath.Join(d, "session.json"))
+	header, err := readSubagentHeader(filepath.Join(d, "session.json"), parentID, id)
 	if err != nil {
 		return SubagentInfo{}, err
-	}
-	defer f.Close()
-	var header struct {
-		TaskUpdateSequence uint64            `json:"task_update_sequence"`
-		ID                 string            `json:"id"`
-		FormatVersion      int               `json:"format_version"`
-		CreatedAt          int64             `json:"created_at"`
-		UpdatedAt          int64             `json:"updated_at"`
-		TranscriptSeq      int               `json:"transcript_seq"`
-		Subagent           *SubagentMetadata `json:"subagent"`
-	}
-	if err := json.NewDecoder(f).Decode(&header); err != nil {
-		return SubagentInfo{}, err
-	}
-	if header.ID != id || header.Subagent == nil || header.Subagent.ParentSessionID != parentID || (header.FormatVersion < 2 || header.FormatVersion > currentSnapshotVersion) || header.TranscriptSeq < 0 {
-		return SubagentInfo{}, fmt.Errorf("invalid subagent snapshot")
 	}
 	info := infoFromSnapshot(&Snapshot{TaskUpdateSequence: header.TaskUpdateSequence, ID: id, CreatedAt: header.CreatedAt, UpdatedAt: header.UpdatedAt, TranscriptSeq: header.TranscriptSeq, Subagent: header.Subagent})
 	info.UpdatedAtNano = stat.ModTime().UnixNano()
@@ -151,9 +143,52 @@ func observeOwnership(d string, info SubagentInfo) (SubagentInfo, error) {
 	return info, nil
 }
 
+// AllowsRole checks every contributing attempt before resuming a child's unprojected private history. Single-report reads check only their pinned attempt.
+func (s SubagentInfo) AllowsRole(scope protocol.TaskRoleScope) bool {
+	if len(s.historyOwners) == 0 {
+		return scope.Allows(protocol.RoleIdentity{})
+	}
+	for owner := range s.historyOwners {
+		if !scope.Allows(owner) {
+			return false
+		}
+	}
+	return true
+}
+
+// CheckExecutionBinding is used only with canonical metadata. Reports remain
+// separately readable even if this worker cannot reopen the private transcript.
+func (s SubagentInfo) CheckExecutionBinding(binding string, refs []string) error {
+	if s.executionBinding == "" {
+		return fmt.Errorf("task has no saved worker binding; start a new task to continue from its published result")
+	}
+	if binding == "" {
+		return fmt.Errorf("cannot verify current worker permissions; resume when the permission store is readable")
+	}
+	if s.executionBinding != binding || len(s.ResultInputs) != len(refs) {
+		return fmt.Errorf("worker execution scope changed; start a new task to continue from its published result")
+	}
+	for _, ref := range s.ResultInputs {
+		if !slices.Contains(refs, ref) {
+			return fmt.Errorf("worker result inputs changed; start a new task to continue from its published result")
+		}
+	}
+	return nil
+}
+
 // ListSubagents returns stable creation order. Corrupt tasks remain visible
 // as unavailable rows instead of hiding every other task in the conversation.
 func ListSubagents(parentID string) ([]SubagentInfo, error) {
+	return listSubagents(parentID, true)
+}
+
+// ListSubagentsForAuthorization reads canonical attempt owners and reports
+// together. The disposable GUI observation cache cannot authorize model access.
+func ListSubagentsForAuthorization(parentID string) ([]SubagentInfo, error) {
+	return listSubagents(parentID, false)
+}
+
+func listSubagents(parentID string, useProjection bool) ([]SubagentInfo, error) {
 	root, err := subagentRoot(parentID)
 	if err != nil {
 		return nil, err
@@ -170,7 +205,7 @@ func ListSubagents(parentID string) ([]SubagentInfo, error) {
 		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
 			continue
 		}
-		info, err := readSubagentInfo(root, parentID, entry.Name())
+		info, err := readSubagentInfoSource(root, parentID, entry.Name(), useProjection)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		} // reserved but not yet committed
@@ -205,22 +240,12 @@ func SubagentAttempts(parentID, id string, before, limit int) (SubagentAttemptPa
 	if err != nil {
 		return SubagentAttemptPage{}, err
 	}
-	file, err := os.Open(filepath.Join(root, id, "session.json"))
+	meta, err := readTaskAttempts(root, parentID, id)
 	if err != nil {
 		return SubagentAttemptPage{}, err
 	}
-	defer file.Close()
-	var header struct {
-		Subagent *SubagentMetadata `json:"subagent"`
-	}
-	if err := json.NewDecoder(file).Decode(&header); err != nil {
-		return SubagentAttemptPage{}, err
-	}
-	if header.Subagent == nil || header.Subagent.ParentSessionID != parentID {
-		return SubagentAttemptPage{}, fmt.Errorf("invalid subagent snapshot")
-	}
-	eligible := make([]SubagentAttempt, 0, len(header.Subagent.Attempts))
-	for _, attempt := range header.Subagent.Attempts {
+	eligible := make([]SubagentAttempt, 0, len(meta.Attempts))
+	for _, attempt := range meta.Attempts {
 		if before > 0 && attempt.Seq >= before {
 			continue
 		}
@@ -232,7 +257,7 @@ func SubagentAttempts(parentID, id string, before, limit int) (SubagentAttemptPa
 		eligible = append(eligible, attempt)
 	}
 	first := max(0, len(eligible)-limit)
-	page := SubagentAttemptPage{Attempts: eligible[first:], Total: len(header.Subagent.Attempts), HasMore: first > 0}
+	page := SubagentAttemptPage{Attempts: eligible[first:], Total: len(meta.Attempts), HasMore: first > 0}
 	if len(page.Attempts) > 0 {
 		page.Before = page.Attempts[0].Seq
 		page.End = page.Attempts[len(page.Attempts)-1].Seq
@@ -356,4 +381,9 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 	}
 	page.HasMore = page.Before > 1
 	return page, nil
+}
+
+func readTaskAttempts(root, parentID, id string) (*SubagentMetadata, error) {
+	h, err := readSubagentHeader(filepath.Join(root, id, "session.json"), parentID, id)
+	return h.Subagent, err
 }

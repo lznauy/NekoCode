@@ -17,6 +17,7 @@ func Model(model config.ModelConfig) controlruntime.ModelSelection {
 
 func Config(cfg config.Config) controlruntime.ConfigView {
 	return controlruntime.ConfigView{
+		MCPRevisions:           cfg.UserMCPRevisions(),
 		Path:                   config.Path(),
 		Exists:                 config.Exists(),
 		Active:                 cfg.Active,
@@ -30,7 +31,7 @@ func Config(cfg config.Config) controlruntime.ConfigView {
 		MCPServers:             mcpServerConfigsToView(cfg.MCPServers),
 		Permissions:            permissionsConfigToView(cfg.Permissions),
 		Workspaces:             workspaceConfigsToView(cfg.Workspaces),
-		Jev:                    jevConfigToView(cfg.Jev),
+		Jev:                    (*controlruntime.JevConfig)(cfg.Jev.Clone()),
 	}
 }
 
@@ -46,7 +47,7 @@ func ToConfig(view controlruntime.ConfigView) config.Config {
 		MCPServers:             mcpServerConfigsFromView(view.MCPServers),
 		Permissions:            permissionsConfigFromView(view.Permissions),
 		Workspaces:             workspaceConfigsFromView(view.Workspaces),
-		Jev:                    jevConfigFromView(view.Jev),
+		Jev:                    (*config.JevConfig)(view.Jev).Clone(),
 	}
 }
 

@@ -27,14 +27,14 @@ func TestPermissionHooksObserveActorsAndCannotAuthorize(t *testing.T) {
 	var actors []string
 	for _, point := range []policy.HookPoint{policy.PermissionRequest, policy.PermissionDenied} {
 		point := point
-		if err := gov.Register(policy.Hook{Name: string(point), Point: point, On: func(state policy.State) *policy.Result {
+		if err := gov.Register(policy.Hook{Name: string(point), Point: point, Run: func(_ context.Context, state policy.State) (*policy.Result, error) {
 			facts := state.Facts()
 			actors = append(actors, facts.ActorID)
 			if facts.Tool.Args["call_id"] != "call" {
 				t.Errorf("missing call id: %+v", facts)
 			}
 			// Even an invalid observation result cannot turn rejection into approval.
-			return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, Reason: "cannot control permissions"}}
+			return &policy.Result{Decision: &policy.Decision{Action: policy.Terminate, Reason: "cannot control permissions"}}, nil
 		}}); err != nil {
 			t.Fatal(err)
 		}
@@ -42,7 +42,7 @@ func TestPermissionHooksObserveActorsAndCannotAuthorize(t *testing.T) {
 	for _, actor := range []string{"main", "child-task"} {
 		executor := runner.NewExecutor(tools.New(observedTool{}))
 		executor.SetPermissionPolicy(permission.PermissionsDecl{Ask: []string{"shell"}}, t.TempDir(), t.TempDir())
-		ObservePermissions(executor, gov, actor)
+		ObserveExecutor(executor, gov, actor)
 		executor.SetConfirmFn(func(protocol.ConfirmRequest) protocol.ConfirmReply { return protocol.Deny() })
 		result := executor.ExecuteBatch(t.Context(), []core.ToolCallItem{{ID: "call", Name: "shell", Args: map[string]any{"command": "fixture"}}})[0]
 		if result.Error == "" {

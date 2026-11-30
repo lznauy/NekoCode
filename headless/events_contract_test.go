@@ -15,7 +15,7 @@ func TestSharedLifecycleContract(t *testing.T) {
 		t.Run(scenario.Name, func(t *testing.T) {
 			backend := rt.New(rt.RunnerFunc(func(context.Context, string, rt.RunHost) (string, error) { return "", nil }), rt.ServiceGroups{})
 			defer backend.Close()
-			conn := &transport{ctx: t.Context(), writes: make(chan writeItem, 128), errors: make(chan error, 1)}
+			conn := &transport{ctx: t.Context(), writes: make(chan writeItem, 128)}
 			s := &server{backend: backend, conn: conn, active: &turn{runID: "contract-run", cancel: func() {}, tools: make(map[toolKey]*toolState), wireIDs: map[string]bool{}}}
 			for _, event := range scenario.Events {
 				if err := s.event(t.Context(), event); err != nil {

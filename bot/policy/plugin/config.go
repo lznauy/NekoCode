@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"nekocode/util/jsonutil"
 	"os"
 	"time"
 
@@ -70,21 +71,17 @@ func Load(pluginRoot, hooksPath string) ([]Hook, error) {
 		return nil, fmt.Errorf("read hooks file: %w", err)
 	}
 	var raw map[string]json.RawMessage
-	if err := strictJSON(data, &raw); err != nil {
+	if err := jsonutil.Decode(data, &raw, nil); err != nil {
 		return nil, fmt.Errorf("parse hooks json: %w", err)
 	}
 	if raw == nil {
 		return nil, fmt.Errorf("hooks config must be an object")
 	}
-	protocolVersion := 0
-	if version, ok := raw["version"]; ok {
-		var v int
-		if err := json.Unmarshal(version, &v); err != nil || v != 1 {
-			return nil, fmt.Errorf("unsupported hook protocol version")
-		}
-		protocolVersion = v
-		delete(raw, "version")
+	var version int
+	if err := json.Unmarshal(raw["version"], &version); err != nil || version != contract.Version {
+		return nil, fmt.Errorf("hooks config requires version %d", contract.Version)
 	}
+	delete(raw, "version")
 	known := map[string]bool{}
 	for _, spec := range eventSpecs {
 		known[spec.Name] = true
@@ -104,7 +101,7 @@ func Load(pluginRoot, hooksPath string) ([]Hook, error) {
 			continue
 		}
 		var entries []eventHook
-		if err := strictJSON(value, &entries); err != nil {
+		if err := jsonutil.Decode(value, &entries, nil); err != nil {
 			return nil, fmt.Errorf("%s: %w", spec.Name, err)
 		}
 		for i, eh := range entries {
@@ -129,14 +126,6 @@ func Load(pluginRoot, hooksPath string) ([]Hook, error) {
 				return nil, fmt.Errorf("duplicate hook id %q", id)
 			}
 			seen[id] = true
-			for j := range eh.Hooks {
-				if eh.Hooks[j].Type == "command" && eh.Hooks[j].OutputFormat == "" {
-					eh.Hooks[j].OutputFormat = "text"
-					if protocolVersion == 1 {
-						eh.Hooks[j].OutputFormat = "json"
-					}
-				}
-			}
 			h := makePluginHook(spec.Point, spec.Name, pluginRoot, eh, spec.failureOnly)
 			h.Name = "plugin:" + id
 			on, name := h.On, h.Name

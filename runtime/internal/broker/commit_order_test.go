@@ -42,7 +42,7 @@ func TestResolvedEventCommitsBeforeWorkerReply(t *testing.T) {
 					}
 				} else {
 					b := NewApprovalBroker(bus, core.SourceRef{}, nil)
-					w := b.Register(protocol.ConfirmRequest{})
+					w := b.Register(protocol.ConfirmRequest{Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("shell")})
 					id := b.Pending()[0].ID
 					wait = func() { w() }
 					resolve = func() {

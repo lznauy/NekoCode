@@ -2,14 +2,18 @@ package tui
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"image"
 	"image/png"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"github.com/charmbracelet/x/ansi"
+	controlruntime "nekocode/runtime"
 )
 
 type clipboardScopeRuntime struct {
@@ -19,6 +23,13 @@ type clipboardScopeRuntime struct {
 
 func (r *clipboardScopeRuntime) CurrentSessionID() string      { return r.session }
 func (r *clipboardScopeRuntime) ImageAttachmentsEnabled() bool { return true }
+
+func (r *clipboardScopeRuntime) StartRunIfCurrent(ctx context.Context, session string, input controlruntime.Input) (controlruntime.RunID, error) {
+	if session != r.session {
+		return "", errors.New("session changed")
+	}
+	return r.StartRun(ctx, input)
+}
 
 func TestClipboardCommandCapturesScopeBeforeExecution(t *testing.T) {
 	if runtime.GOOS != "linux" {
@@ -153,5 +164,27 @@ func TestClipboardResultCannotChangeImageDraftAwaitingAcceptance(t *testing.T) {
 	m.Update(clipboardImageMsg{scope: scope, data: data.Bytes()})
 	if m.Input.HasContent() || m.queue.awaiting == nil || m.queue.awaiting.Images()[0].Path != before[0].Path {
 		t.Fatal("late paste changed submitted image draft")
+	}
+}
+
+func TestClipboardImageIsRejectedWhileBrowsingHistory(t *testing.T) {
+	m, err := NewModel(&tickFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Input.SetHistory([]string{"older"})
+	m.Input.HistoryUp()
+
+	m.handleClipboardImage(clipboardImageMsg{scope: m.clipboardScope(), data: []byte("image")})
+
+	if len(m.Messages.Items()) != 1 {
+		t.Fatalf("message count = %d, want history warning", len(m.Messages.Items()))
+	}
+	got := ansi.Strip(m.Messages.Items()[0].Render(100))
+	if !strings.Contains(got, "历史") || !strings.Contains(got, "图片") {
+		t.Fatalf("history warning = %q", got)
+	}
+	if len(m.Input.ImageAttachments()) != 0 {
+		t.Fatalf("history view received image attachment: %#v", m.Input.ImageAttachments())
 	}
 }

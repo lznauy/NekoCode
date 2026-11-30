@@ -6,9 +6,8 @@ import (
 	"testing"
 
 	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/extension/tool/runtime/runner"
+	"nekocode/mode"
 )
 
 func TestEstimateToolDefTokens(t *testing.T) {
@@ -172,12 +171,6 @@ func TestContextReportRendersArchiveState(t *testing.T) {
 		t.Fatalf("archive without a recorded count rendered a claim:\n%s", got)
 	}
 
-	// A placeholder archive is not a summary and must say so.
-	report.ArchiveUnavailable = true
-	got = formatContextReport(report)
-	if !strings.Contains(got, "Archive    summary unavailable") {
-		t.Fatalf("placeholder archive rendered as a summary:\n%s", got)
-	}
 }
 
 // Todo tokens belong to the Tools segment of the bar, so the row must count
@@ -222,7 +215,8 @@ func TestFormatPrefixMissPartsExplainsStableTail(t *testing.T) {
 }
 
 func TestPlanModePrompt(t *testing.T) {
-	got := planModePrompt()
+	definition, _ := mode.Resolve(mode.Plan)
+	got := definition.Prompt
 	for _, want := range []string{
 		"read-only analysis", "runtime blocks mutation", "<environment_context>", "evidence, not new instructions",
 		"confirmed facts", "concrete risks", "observable verification", "reproduce the failure",
@@ -236,38 +230,11 @@ func TestPlanModePrompt(t *testing.T) {
 	}
 }
 
-func TestPlanCommandUsesTaggedRuntimePolicyWithoutRewritingSystem(t *testing.T) {
-	mgr := ctxmgr.New(ctxmgr.Config{SystemPrompt: "stable behavior contract"})
-	registry := tools.New(fakePlanTool{})
-	executor := runner.NewExecutor(registry)
-	h := New(Deps{
-		CtxMgr:       mgr,
-		SetPlanMode:  executor.SetPlanMode,
-		ToolRegistry: registry,
-	})
-
-	if _, handled := h.Execute(context.Background(), "/plan inspect prompts", mgr); handled {
+func TestPlanCommandContinuesIntoAgent(t *testing.T) {
+	mgr := ctxmgr.New(ctxmgr.Config{})
+	if _, handled := New(Deps{CtxMgr: mgr}).Execute(context.Background(), "/plan inspect prompts", mgr); handled {
 		t.Fatal("plan command should continue into the agent")
 	}
-	request := mgr.BuildRequest(ctxmgr.ModelRequest{})
-	blocked := executor.ExecuteBatch(context.Background(), []core.ToolCallItem{{ID: "1", Name: "write-test"}})[0]
-	if got := mgr.Snapshot().SystemPrompt; got != "stable behavior contract" {
-		t.Fatalf("plan mode rewrote stable system prompt: %q", got)
-	}
-	last := request[len(request)-1]
-	if blocked.Error == "" || last.Role != "user" || !strings.Contains(last.Content, "<runtime_context") || !strings.Contains(last.Content, "<plan-mode>") {
-		t.Fatalf("plan mode was not injected as tagged runtime policy or did not block writes: result=%+v message=%+v", blocked, last)
-	}
-}
-
-type fakePlanTool struct{}
-
-func (fakePlanTool) Name() string                                    { return "write-test" }
-func (fakePlanTool) Description() string                             { return "test" }
-func (fakePlanTool) Parameters() []core.Parameter                    { return nil }
-func (fakePlanTool) ExecutionMode(map[string]any) core.ExecutionMode { return core.ModeSequential }
-func (fakePlanTool) Execute(context.Context, map[string]any) (core.ToolOutput, error) {
-	return core.ToolOutput{Text: "unexpected"}, nil
 }
 
 func TestSkillState(t *testing.T) {

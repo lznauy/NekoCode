@@ -183,3 +183,29 @@ func TestChildPermissionModeTracksParent(t *testing.T) {
 		t.Fatal("child retained full access")
 	}
 }
+
+func TestDetachedPermissionCeilingSurvivesQueueAndWorkerChanges(t *testing.T) {
+	parent, detached, worker := NewExecutor(nil), NewExecutor(nil), NewExecutor(nil)
+	parent.SetPermissionMode(permission.ModeAuto)
+	parent.ConfigureChildPermissions(detached)
+	if got := detached.LimitPermissionMode().Mode; got != "auto" {
+		t.Fatal(got)
+	}
+	parent.SetPermissionMode(permission.ModeFull)
+	if got := detached.PermissionMode(); got != permission.ModeAuto {
+		t.Fatal("queued task exceeded its admission authority", got)
+	}
+	parent.SetPermissionMode(permission.ModeManual)
+	if got := detached.LimitPermissionMode().Mode; got != "manual" {
+		t.Fatal(got)
+	}
+	detached.ConfigureChildPermissions(worker)
+	parent.SetPermissionMode(permission.ModeFull)
+	if got := worker.PermissionMode(); got != permission.ModeManual {
+		t.Fatal("worker exceeded its saved execution binding", got)
+	}
+	parent.SetPermissionMode(permission.ModeManual)
+	if got := worker.PermissionMode(); got != permission.ModeManual {
+		t.Fatal(got)
+	}
+}

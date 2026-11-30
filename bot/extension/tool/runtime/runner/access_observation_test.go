@@ -31,7 +31,7 @@ func TestAccessObservationTracksActorModeRulesAndGrants(t *testing.T) {
 	if !child.AccessObservation().PlanMode {
 		t.Fatal("plan transition invisible")
 	}
-	if err := parent.permStore.Allow("shell", core.PermissionRequest{Capabilities: []string{core.CapNetOutbound}}); err != nil {
+	if err := parent.permStore.Allow("shell", core.PermissionRequest{Scope: "project", Capabilities: []string{core.CapNetOutbound}}); err != nil {
 		t.Fatal(err)
 	}
 	granted := child.AccessObservation()

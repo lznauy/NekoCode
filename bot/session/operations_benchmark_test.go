@@ -40,7 +40,7 @@ func BenchmarkListSubagents(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				data, err = json.Marshal(subagentProjection{SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s)})
+				data, err = json.Marshal(subagentProjection{FormatVersion: currentSnapshotVersion, SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s)})
 				if err != nil {
 					b.Fatal(err)
 				}

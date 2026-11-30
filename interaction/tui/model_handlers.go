@@ -33,21 +33,19 @@ func (m *Model) handleDone(msg doneMsg) tea.Cmd {
 		return nil
 	}
 	// A foreground terminal event cannot dismiss prompts owned by workers.
-	var backgroundPrompts []runtimePrompt
+	var remainingPrompts []runtimePrompt
 	for _, p := range m.runtimePrompts {
-		if p.approval != nil && p.approval.SubAgentID != "" || p.question != nil && p.question.SubAgentID != "" {
-			backgroundPrompts = append(backgroundPrompts, p)
+		if p.survivesRun(msg.runID) {
+			remainingPrompts = append(remainingPrompts, p)
 		}
 	}
-	if len(backgroundPrompts) > 0 {
+	if len(remainingPrompts) > 0 {
 		// Keep the active worker card intact: SetRequest would erase choices,
 		// custom answers and cursor positions while the user is interacting.
-		preserveActive := m.runtimePromptActive && len(m.runtimePrompts) > 0 &&
-			(m.runtimePrompts[0].approval != nil && m.runtimePrompts[0].approval.SubAgentID != "" ||
-				m.runtimePrompts[0].question != nil && m.runtimePrompts[0].question.SubAgentID != "")
+		preserveActive := m.runtimePromptActive && m.runtimePrompts[0].survivesRun(msg.runID)
 		confirm, question, modal := *m.ConfirmBar, *m.QuestionBar, m.state
 		defer func() {
-			m.runtimePrompts = backgroundPrompts
+			m.runtimePrompts = remainingPrompts
 			if preserveActive {
 				*m.ConfirmBar, *m.QuestionBar = confirm, question
 				m.runtimePromptActive = true
@@ -140,7 +138,7 @@ func (m *Model) handleDone(msg doneMsg) tea.Cmd {
 	}
 	if msg.err != nil || msg.evidenceIncomplete {
 		// Keep the live error or evidence warning visible; it may not exist in conversation history.
-		return m.continuePendingChat(loadWorkspaceChanges(m.Runtime))
+		return loadWorkspaceChanges(m.Runtime)
 	}
 	return m.refreshCompletedHistory(telemetry)
 }
@@ -152,20 +150,21 @@ func (m *Model) refreshCompletedHistory(telemetry *controlruntime.MetricsSnapsho
 		m.refreshTelemetry = telemetry
 		return tea.Batch(loadWorkspaceChanges(m.Runtime), m.loadSessionWindow(0, 0))
 	}
-	return m.continuePendingChat(loadWorkspaceChanges(m.Runtime))
+	return loadWorkspaceChanges(m.Runtime)
 }
 
 // --- keys: confirm ---
 
 func (m *Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
+	var submitted bool
 	switch msg.String() {
 	case "enter":
-		m.ConfirmBar.Submit()
+		submitted = m.ConfirmBar.Submit()
 	case "y", "Y":
 		if m.ConfirmBar.IsDestructive() {
-			m.ConfirmBar.Respond(true, false)
+			submitted = m.ConfirmBar.Respond(true, false)
 		} else {
-			m.ConfirmBar.Submit()
+			submitted = m.ConfirmBar.Submit()
 		}
 	case "up":
 		m.ConfirmBar.Move(-1)
@@ -174,8 +173,11 @@ func (m *Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		m.ConfirmBar.Move(1)
 		return m, nil
 	case "esc", "n", "N", "ctrl+c":
-		m.ConfirmBar.Respond(false, false)
+		submitted = m.ConfirmBar.Respond(false, false)
 	default:
+		return m, nil
+	}
+	if !submitted {
 		return m, nil
 	}
 	m.finishPromptInput()
@@ -229,7 +231,9 @@ func (m *Model) handleQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 			return m, nil
 		}
 	case "esc", "ctrl+c":
-		m.QuestionBar.Reject()
+		if !m.QuestionBar.Reject() {
+			return m, nil
+		}
 	default:
 		return m, nil
 	}
@@ -245,6 +249,24 @@ func (m *Model) handleQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 // --- keys: dispatch ---
 
 func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
+	if msg.String() == "v" && m.checkedAgent != nil && strings.TrimSpace(m.Input.Value()) == "/a2a" {
+		if row, ok := m.Suggestions.Selected(); ok && row.Label == m.checkedAgent.selection {
+			m.panel = m.checkedAgent
+			return nil
+		}
+	}
+	if msg.String() == "ctrl+y" && m.noticeCopy != "" {
+		return tea.SetClipboard(m.noticeCopy)
+	}
+	if msg.String() != "ctrl+y" {
+		m.commandNotice, m.noticeCopy = "", ""
+	}
+	if m.manageTaskDraft != nil && ((msg.String() == "esc" && len(m.commandMenuBack) == 0) || msg.String() == "ctrl+g") {
+		m.closeSessionPickers()
+		m.Input.RestoreDraft(m.manageTaskDraft)
+		m.manageTaskDraft = nil
+		return m.toggleTasks()
+	}
 	switch msg.String() {
 	case "ctrl+o":
 		return m.openModePicker()
@@ -299,6 +321,14 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 		_, cmd := m.Messages.Update(msg)
 		m.Input.SetFollow(m.Messages.Follow)
 		return cmd
+	case "left":
+		if m.Suggestions.CycleAction(-1) {
+			return nil
+		}
+	case "right":
+		if m.Suggestions.CycleAction(1) {
+			return nil
+		}
 	}
 
 	if msg.String() == "r" || msg.String() == "R" {
@@ -314,6 +344,26 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 	return m.handleIdleKey(msg)
 }
 
+func (m *Model) dismissCommandMenu() bool {
+	if !m.Suggestions.Visible() {
+		return false
+	}
+	if m.Suggestions.IsMenu() && len(m.commandMenuBack) > 0 && len(m.Input.ImageAttachments()) == 0 {
+		last := len(m.commandMenuBack) - 1
+		parent := m.commandMenuBack[last]
+		m.commandMenuBack = m.commandMenuBack[:last]
+		m.Input.SetValue(parent)
+		m.Input.SetCursorEnd()
+		m.openCommandMenu(parent)
+		return true
+	}
+	if m.Suggestions.IsMenu() && m.canOpenResultMenu(m.browsePage) {
+		m.Input.Clear()
+	}
+	m.closeSessionPickers()
+	return true
+}
+
 func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch msg.String() {
 	case "enter":
@@ -322,13 +372,16 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 		acceptedSubmit := false
 		// Accept a highlighted suggestion first, mirroring the idle path:
 		// without this the popup would be visible but not selectable.
-		if m.Suggestions.Visible() {
-			parent := m.Input.Value()
+		if m.Suggestions.Visible() && !m.Suggestions.MatchesInput(value) {
+			parent := value
 			wasMenu := m.Suggestions.IsMenu()
 			selected, ok := m.Suggestions.Accept()
 			if !ok {
 				// Current item: keep the picker open with its hint.
 				return nil
+			}
+			if selected.RefreshMenu != "" {
+				return m.applyMenuAction(selected)
 			}
 			if !selected.Submit {
 				m.Input.SetValue(selected.Value + " ")
@@ -351,16 +404,8 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 			preserveImageDraft = len(m.Input.ImageAttachments()) > 0
 		}
 		if value != "" {
-			// A fully typed command with a menu (e.g. /permission) opens it
-			// instead of executing, mirroring the idle path. Record the typed
-			// command as the menu's parent so esc walks back to it, exactly
-			// like the suggestion-accept path above.
 			if !acceptedSubmit && m.openCommandMenu(value) {
-				if m.Suggestions.IsMenu() {
-					m.commandMenuBack = append(m.commandMenuBack, value)
-				} else {
-					m.commandMenuBack = nil
-				}
+				m.commandMenuBack = nil
 				return nil
 			}
 			m.Suggestions.Hide()
@@ -369,12 +414,28 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 			if len(images) == 0 {
 				m.rememberInput(value)
 			}
-			m.Messages.GotoBottom()
-			m.Input.SetFollow(true)
+			owner := m.displayedSessionID()
+			if m.confirmCommand(value, owner, func() tea.Cmd {
+				if handled, cmd := m.tryLocalCommandForSession(value, owner); handled {
+					return cmd
+				}
+				if m.state == stateReady {
+					return m.submitForSession(value, nil, owner)
+				}
+				m.showCommandResult(value, "请在当前任务结束后执行")
+				return nil
+			}) {
+				return nil
+			}
 			if handled, cmd := m.tryLocalCommand(value); handled {
-				m.finishLocalCommandInput(value)
 				return cmd
 			}
+			if f := strings.Fields(value); len(f) > 0 && (strings.EqualFold(f[0], "/connect") || strings.EqualFold(f[0], "/disconnect")) {
+				m.showCommandResult(value, "请在当前任务结束后执行渠道操作")
+				return nil
+			}
+			m.Messages.GotoBottom()
+			m.Input.SetFollow(true)
 			m.processingStart = time.Now()
 			previousPhase := m.processingPhase
 			m.processingPhase = phaseSteer
@@ -383,35 +444,32 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 			if preserveImageDraft {
 				runImages = nil
 			}
-			if err := m.Runtime.SteerRun(context.Background(), "", controlruntime.Input{
+			input := controlruntime.Input{
 				Source: controlruntime.SourceRef{Kind: "tui"},
 				Text:   value,
 				Images: runImages,
-			}); err != nil {
+			}
+			var err error
+			if rt, ok := m.Runtime.(interface {
+				SteerRunIfCurrent(context.Context, string, controlruntime.Input) error
+			}); ok {
+				err = rt.SteerRunIfCurrent(context.Background(), m.displayedSession, input)
+			} else {
+				err = m.Runtime.SteerRun(context.Background(), "", input)
+			}
+			if err != nil {
 				m.processingPhase = previousPhase
 				m.Messages.SetProcessingStatus(previousPhase)
 				m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: err.Error()})
 			} else if preserveImageDraft {
-				m.notifyImageDraftPreserved("命令已提交；图片未发送，草稿已保留。")
+				m.commandNotice = "命令已提交，图片草稿已保留。"
 			} else {
 				m.Input.Reset()
 				m.Input.SetSending(m.state == stateProcessing)
 			}
 		}
 	case "esc":
-		if m.Suggestions.Visible() {
-			if m.Suggestions.IsMenu() && len(m.commandMenuBack) > 0 {
-				last := len(m.commandMenuBack) - 1
-				parent := m.commandMenuBack[last]
-				m.commandMenuBack = m.commandMenuBack[:last]
-				m.Input.SetValue(parent)
-				m.Input.SetCursorEnd()
-				m.openCommandMenu(parent)
-				return nil
-			}
-			m.Suggestions.Hide()
-			m.commandMenuBack = nil
-			m.resizeMessages()
+		if m.dismissCommandMenu() {
 			return nil
 		}
 		if err := m.Runtime.CancelRun(context.Background(), ""); err != nil {
@@ -443,37 +501,28 @@ func (m *Model) handleIdleKey(msg tea.KeyPressMsg) tea.Cmd {
 		m.cycleSuggestion(-1)
 		return nil
 	case "esc":
-		if m.Suggestions.Visible() {
-			if m.Suggestions.IsMenu() && len(m.commandMenuBack) > 0 {
-				last := len(m.commandMenuBack) - 1
-				parent := m.commandMenuBack[last]
-				m.commandMenuBack = m.commandMenuBack[:last]
-				m.Input.SetValue(parent)
-				m.Input.SetCursorEnd()
-				m.openCommandMenu(parent)
-				return nil
-			}
-			m.Suggestions.Hide()
-			m.commandMenuBack = nil
-			m.resizeMessages()
+		if m.dismissCommandMenu() {
 			return nil
 		}
 	case "enter":
-		if m.Suggestions.Visible() {
-			parent := m.Input.Value()
+		value := m.Input.Value()
+		if m.Suggestions.Visible() && !m.Suggestions.MatchesInput(value) {
+			parent := value
 			wasMenu := m.Suggestions.IsMenu()
 			if selected, ok := m.Suggestions.Accept(); ok {
+				if selected.RefreshMenu != "" {
+					return m.applyMenuAction(selected)
+				}
 				if selected.Submit {
 					images := inputImageAttachments(m.Input.ImageAttachments())
 					m.commandMenuBack = nil
 					m.resizeMessages()
 					m.rememberInput(selected.Value)
-					if len(images) > 0 {
-						return m.startChat(selected.Value, nil)
+					if len(images) == 0 {
+						m.Input.SetValue(selected.Value + " ")
+						m.Input.SetCursorEnd()
 					}
-					m.Input.SetValue(selected.Value + " ")
-					m.Input.SetCursorEnd()
-					return m.startChat(selected.Value, nil)
+					return m.startChatForSession(selected.Value, nil, m.commandMenuSession)
 				}
 				m.Input.SetValue(selected.Value + " ")
 				m.Input.SetCursorEnd()
@@ -487,7 +536,6 @@ func (m *Model) handleIdleKey(msg tea.KeyPressMsg) tea.Cmd {
 			m.resizeMessages()
 			return nil
 		}
-		value := m.Input.Value()
 		if value == "" {
 			m.Messages.GotoBottom()
 			m.Input.SetFollow(true)
@@ -585,11 +633,13 @@ func inputImageAttachments(images []components.InputImageAttachment) []controlru
 // --- suggestions ---
 
 func (m *Model) refreshSuggestions() {
+	m.browsePage = ""
 	m.sessionMenu = ""
+	m.commandMenuSession = nil
 	// Draft edits (including asynchronous paste) return focus to the input.
 	m.modePicker = false
 	m.commandMenuBack = nil
-	value := m.Input.Value()
+	value := m.Input.UntrimmedValue()
 	prefix := ""
 	if strings.HasPrefix(value, "/") {
 		prefix = "/"
@@ -603,22 +653,7 @@ func (m *Model) refreshSuggestions() {
 	}
 	menu, ok := m.Runtime.CommandMenu(context.Background(), prefix)
 	if prefix == "/" {
-		if _, supported := m.Runtime.(backgroundController); supported {
-			menu.Items = append(menu.Items,
-				controlruntime.CommandMenuItem{Value: "/inbox", Label: "/inbox", Description: "查看需求收件箱与重启恢复状态", Submit: true},
-				controlruntime.CommandMenuItem{Value: "/demand-resume ", Label: "/demand-resume", Description: "继续尚未开始的恢复需求"},
-				controlruntime.CommandMenuItem{Value: "/demand-discard ", Label: "/demand-discard", Description: "忽略恢复需求记录"},
-				controlruntime.CommandMenuItem{Value: "/background", Label: "/background", Description: "查看后台任务状态与任务 ID", Submit: true},
-				controlruntime.CommandMenuItem{Value: "/task-add ", Label: "/task-add", Description: "向指定任务追加指示"},
-				controlruntime.CommandMenuItem{Value: "/task-stop ", Label: "/task-stop", Description: "停止指定后台任务"},
-				controlruntime.CommandMenuItem{Value: "/tasks-stop", Label: "/tasks-stop", Description: "停止协调轮次、后台任务和排队需求", Submit: true},
-			)
-			ok = true
-		}
-		if canObserveTasks(m.Runtime) {
-			menu.Items = append(menu.Items, controlruntime.CommandMenuItem{Value: "/tasks", Label: "/tasks", Description: "查看子任务执行记录 · Ctrl+G", Submit: true})
-			ok = true
-		}
+		ok = m.addTaskCommands(&menu) || ok
 	}
 	if !ok {
 		m.Suggestions.Hide()
@@ -629,16 +664,110 @@ func (m *Model) refreshSuggestions() {
 	m.resizeMessages()
 }
 
+func (m *Model) addTaskCommands(menu *controlruntime.CommandMenu) bool {
+	ok := false
+	if _, supported := m.Runtime.(backgroundController); supported {
+		menu.Items = append(menu.Items,
+			controlruntime.CommandMenuItem{Value: "/inbox", Label: "/inbox", Description: "查看需求收件箱与重启恢复状态"},
+			controlruntime.CommandMenuItem{Value: "/demand-resume ", Label: "/demand-resume", Description: "继续尚未开始的恢复需求"},
+			controlruntime.CommandMenuItem{Value: "/demand-discard ", Label: "/demand-discard", Description: "忽略恢复需求记录"},
+			controlruntime.CommandMenuItem{Value: "/background", Label: "/background", Description: "查看后台任务状态与任务 ID"},
+			controlruntime.CommandMenuItem{Value: "/task-add ", Label: "/task-add", Description: "向指定任务追加指示"},
+			controlruntime.CommandMenuItem{Value: "/task-stop ", Label: "/task-stop", Description: "停止指定后台任务"},
+			controlruntime.CommandMenuItem{Value: "/task-find ", Label: "/task-find", Description: "搜索指定任务的输出"},
+			controlruntime.CommandMenuItem{Value: "/task-export ", Label: "/task-export", Description: "将指定任务的输出导出到文件"},
+			controlruntime.CommandMenuItem{Value: "/task-review ", Label: "/task-review", Description: "重新排队验收"},
+			controlruntime.CommandMenuItem{Value: "/tasks-stop", Label: "/tasks-stop", Description: "停止协调轮次、后台任务和排队需求", Submit: true},
+		)
+		ok = true
+	}
+	if canObserveTasks(m.Runtime) {
+		menu.Items = append(menu.Items, controlruntime.CommandMenuItem{Value: "/tasks", Label: "/tasks", Description: "查看子任务执行记录 · Ctrl+G", Submit: true})
+		ok = true
+	}
+	return ok
+}
+
+func (m *Model) closeSessionPickers() {
+	m.modePicker = false
+	m.commandMenuSession = nil
+	m.commandMenuBack = nil
+	m.sessionMenu = ""
+	m.Suggestions.Hide()
+	m.resizeMessages()
+}
+
+// Keep a copy because a queued or paged submission can outlive this view.
+func (m *Model) displayedSessionID() *string {
+	if _, ok := m.Runtime.(sessionRunRuntime); !ok {
+		return nil
+	}
+	id := m.displayedSession
+	return &id
+}
+
 func (m *Model) openCommandMenu(input string) bool {
+	return m.loadCommandMenu(input, false)
+}
+
+// A refresh keeps the selection and scroll position of the open picker.
+func (m *Model) loadCommandMenu(input string, refresh bool) bool {
 	input = strings.TrimSpace(input)
-	if input == "/tasks" {
+	if input == "/tasks" || (!strings.HasPrefix(input, "/") && !strings.HasPrefix(input, "$")) {
 		return false
 	}
-	menu, ok := m.Runtime.CommandMenu(context.Background(), input)
+	owner := m.displayedSessionID()
+	readMenu := m.Runtime.CommandMenu
+	if owner != nil {
+		if scoped, ok := m.Runtime.(interface {
+			CommandMenuIfCurrent(context.Context, string, string) (controlruntime.CommandMenu, bool)
+		}); ok {
+			readMenu = func(ctx context.Context, input string) (controlruntime.CommandMenu, bool) {
+				return scoped.CommandMenuIfCurrent(ctx, *owner, input)
+			}
+		}
+	}
+	lookup := input
+	if strings.EqualFold(input, "/help") {
+		lookup = "/"
+	}
+	menu, ok := m.taskManagementMenu(input, owner)
+	if !ok {
+		menu, ok = readMenu(context.Background(), lookup)
+	}
+	if lookup == "/" {
+		ok = m.addTaskCommands(&menu) || ok
+		menu.Title = "命令目录"
+	}
+	if owner != nil && *owner != m.Runtime.(sessionRunRuntime).CurrentSessionID() {
+		m.closeSessionPickers()
+		if refresh {
+			return false
+		}
+		m.commandNotice = "会话已切换，命令已保留在输入框中。"
+		return true
+	}
 	if !ok {
 		return false
 	}
+	m.pendingMenuRefresh = ""
+	if menu.Pending {
+		m.pendingMenuRefresh = input
+	}
+	m.commandMenuSession = owner
+	if refresh {
+		m.Suggestions.RefreshMenu(menu.Title, menu.Empty, menu.Items)
+		return true
+	}
 	m.Suggestions.OpenMenu(menu.Title, menu.Empty, menu.Items)
+	if input == "/a2a" && m.checkedAgent != nil {
+		m.Suggestions.SelectValue(m.checkedAgent.selection)
+		m.Suggestions.SetSelectedDetail(m.checkedAgent.selection, m.checkedAgent.content)
+	} else {
+		m.checkedAgent = nil
+	}
+	m.Suggestions.SetBrowser(menu.BrowseRoot, menu.BrowseRoot != "" && !strings.EqualFold(input, menu.BrowseRoot))
+	m.browsePage = input
 	m.sessionMenu = ""
 	if sessionMenuInput(input) {
 		m.sessionMenu = input
@@ -654,6 +783,53 @@ func (m *Model) openCommandMenu(input string) bool {
 
 	m.resizeMessages()
 	return true
+}
+
+// Browsing never replaces the composer with the selected row or submits a turn.
+func (m *Model) handleBrowseKey(key string) {
+	root := m.Suggestions.BrowseRoot()
+	switch key {
+	case "up", "shift+tab":
+		m.Suggestions.Cycle(-1)
+	case "down", "tab":
+		m.Suggestions.Cycle(1)
+	case "enter":
+		if item, ok := m.Suggestions.Selected(); ok && item.Value != "" {
+			m.openCommandMenu(item.Value)
+		}
+	case "ctrl+c", "esc", "left":
+		if key != "ctrl+c" && !strings.EqualFold(m.browsePage, root) {
+			previous := m.browsePage
+			if m.openCommandMenu(root) {
+				m.Suggestions.SelectValue(previous)
+				return
+			}
+		}
+		m.closeSessionPickers()
+		if len(m.Input.ImageAttachments()) == 0 {
+			m.Input.Clear()
+		}
+		m.resizeMessages()
+	}
+}
+
+// Apply an inline action without submitting the composer or moving the chat viewport.
+func (m *Model) applyMenuAction(item controlruntime.CommandMenuItem) tea.Cmd {
+	out, status, err := m.executeInteractiveCommand(item.Value, m.commandMenuSession)
+	if err != nil {
+		m.Suggestions.SetStatusHint(err.Error())
+		return nil
+	}
+	if status != controlruntime.LocalCommandExecuted {
+		m.Suggestions.SetStatusHint("当前无法执行，请稍后重试")
+		return nil
+	}
+	if item.RefreshMenu == "/a2a" {
+		m.checkedAgent = nil
+	}
+	m.loadCommandMenu(item.RefreshMenu, true)
+	m.Suggestions.SetStatusHint(out)
+	return nil
 }
 
 func (m *Model) requestSessionDelete() bool {
@@ -685,17 +861,15 @@ func (m *Model) requestSessionDelete() bool {
 				m.openCommandMenu(menuInput)
 				return
 			}
-			if err := deleter.DeleteSession(sessionID); err != nil {
-				if sessionDeleteCommitted(err) {
-					content := fmt.Sprintf("会话 %s 已删除，但关联数据清理未完成：%v", sessionID, err)
-					m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: content, RenderedContent: content})
-				} else {
-					content := fmt.Sprintf("删除会话 %s 失败：%v", sessionID, err)
-					m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: content})
-				}
-				m.Messages.GotoBottom()
-			}
+			err := deleter.DeleteSession(sessionID)
 			m.openCommandMenu(menuInput)
+			if err != nil {
+				text := fmt.Sprintf("删除会话 %s 失败：%v", sessionID, err)
+				if sessionDeleteCommitted(err) {
+					text = fmt.Sprintf("会话 %s 已删除，但关联数据清理未完成：%v", sessionID, err)
+				}
+				m.showCommandResult("/sessions", text)
+			}
 		},
 	)
 	m.resizeMessages()
@@ -787,9 +961,28 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 	}
 	switch ev.Type {
 	case controlruntime.EventRunDone, controlruntime.EventRunCancelled, controlruntime.EventRunFailed:
+		control := m.runPanel != nil && m.commandRun == ev.RunID
+		if control {
+			p := m.runPanel
+			result, _ := ev.Payload.(controlruntime.RunResult)
+			if ev.Type == controlruntime.EventRunFailed || ev.Type == controlruntime.EventRunCancelled {
+				reason := result.Error
+				if reason == "" {
+					reason = string(ev.Type)
+				}
+				m.commandReply(reason)
+			} else if p.busy && m.panel == p {
+				m.returnFromPanel(p)
+			}
+			m.runPanel = nil
+		}
 		m.finishQueuedInput(ev)
 		wait := m.waitQueuedTurn(ev.RunID)
 		defer func() { cmd = tea.Batch(cmd, wait) }()
+		if control {
+			payload, _ := ev.Payload.(controlruntime.RunResult)
+			return m.handleDone(doneMsg{runID: ev.RunID, evidenceIncomplete: payload.EvidenceIncomplete})
+		}
 	}
 	switch ev.Type {
 	case controlruntime.EventInteractionModeChanged:
@@ -804,6 +997,12 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			m.Messages.UpdateCompaction(p)
 		}
 	case controlruntime.EventInputAccepted:
+		if ev.RunID == m.commandRun {
+			if m.panel == m.runPanel {
+				m.panel = nil
+			}
+			m.runPanel = nil
+		}
 		m.sessionHistoryDirty = true
 		if p, ok := ev.Payload.(controlruntime.MessagePayload); ok {
 			if !p.Steering && p.Source.Kind == "tui" && m.queue.awaitingRun == ev.RunID {
@@ -837,8 +1036,19 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			m.Input.SetFollow(true)
 		}
 	case controlruntime.EventSystemMessage:
+		if ev.Source.Kind == "mcp" {
+			if p, ok := ev.Payload.(controlruntime.MessagePayload); ok {
+				m.mcpNotice(ev.Source.ID, p.Content)
+			}
+			return nil
+		}
 		var clipboard tea.Cmd
 		if p, ok := ev.Payload.(controlruntime.MessagePayload); ok && strings.TrimSpace(p.Content) != "" && !m.Messages.IsDuplicateCompactionResponse(p.Content) {
+			if m.runPanel != nil && ev.RunID == m.commandRun && (ev.Source.Kind == "bot" || ev.Source.Kind == "runtime") {
+				m.commandReply(p.Content)
+				m.refreshRuntimeStatus()
+				return nil
+			}
 			notice := message.ChatMessage{
 				Role:            "system",
 				Content:         p.Content,
@@ -855,6 +1065,10 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 		m.refreshRuntimeStatus()
 		return clipboard
 	case controlruntime.EventRunStarted:
+		// The first TUI run assigns an ID to the initially empty conversation.
+		if ev.Source.Kind == "tui" && m.displayedSession == "" && !m.sessionLoading {
+			m.displayedSession = ev.SessionID
+		}
 		if m.sessionName != nil {
 			m.Suggestions.Hide()
 		}
@@ -952,11 +1166,7 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			if p.Status == "queued" {
 				break
 			}
-			profile := p.Profile
-			if profile == "" {
-				profile = p.Type
-			}
-			m.Messages.AddSubAgent(p.ID, profile, p.Color)
+			m.Messages.AddSubAgent(p.ID, p.Profile, p.Color)
 		}
 	case controlruntime.EventSubAgentEnded:
 		if canObserveTasks(m.Runtime) {
@@ -967,7 +1177,7 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 		}
 	case controlruntime.EventApprovalRequested:
 		if p, ok := ev.Payload.(controlruntime.ApprovalView); ok {
-			m.enqueueRuntimePrompt(runtimePrompt{approval: &p})
+			m.enqueueRuntimePrompt(runtimePrompt{runID: ev.RunID, approval: &p})
 		}
 	case controlruntime.EventApprovalResolved:
 		if p, ok := ev.Payload.(controlruntime.ApprovalView); ok {
@@ -975,7 +1185,7 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 		}
 	case controlruntime.EventQuestionRequested:
 		if p, ok := ev.Payload.(controlruntime.QuestionView); ok {
-			m.enqueueRuntimePrompt(runtimePrompt{question: &p})
+			m.enqueueRuntimePrompt(runtimePrompt{runID: ev.RunID, question: &p})
 		}
 	case controlruntime.EventQuestionResolved:
 		if p, ok := ev.Payload.(controlruntime.QuestionView); ok {
@@ -984,6 +1194,7 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 	case controlruntime.EventRunDone:
 		payload, _ := ev.Payload.(controlruntime.RunResult)
 		return m.handleDone(doneMsg{
+			runID:              ev.RunID,
 			content:            payload.Output,
 			evidenceIncomplete: payload.EvidenceIncomplete,
 			metrics:            m.metrics,
@@ -995,6 +1206,7 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			err = errors.New(payload.Error)
 		}
 		return m.handleDone(doneMsg{
+			runID:              ev.RunID,
 			content:            payload.Output,
 			evidenceIncomplete: payload.EvidenceIncomplete,
 			metrics:            m.metrics,
@@ -1002,15 +1214,18 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 		})
 	case controlruntime.EventRunCancelled:
 		payload, _ := ev.Payload.(controlruntime.RunResult)
-		return m.handleDone(doneMsg{metrics: m.metrics, content: payload.Output, evidenceIncomplete: payload.EvidenceIncomplete, err: errors.New("cancelled")})
+		return m.handleDone(doneMsg{runID: ev.RunID, metrics: m.metrics, content: payload.Output, evidenceIncomplete: payload.EvidenceIncomplete, err: errors.New("cancelled")})
 	case controlruntime.EventSessionChanged:
-		if p, ok := ev.Payload.(controlruntime.SessionPayload); ok && p.Reason == "rename" {
+		p, ok := ev.Payload.(controlruntime.SessionPayload)
+		if !ok || (p.Reason != "new" && p.Reason != "resume" && p.Reason != "delete" && p.Reason != "rename") || (p.Reason == "delete" || p.Reason == "rename") && p.ChangedID == "" {
+			m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "会话变更事件格式无效，请检查运行时版本。"})
+			return nil
+		}
+		if p.Reason == "rename" {
 			m.refreshOpenSessionMenu()
 			return nil
 		}
-		if p, ok := ev.Payload.(controlruntime.SessionPayload); ok && p.Reason == "delete" && p.ChangedID != "" && !p.CurrentChanged {
-			// Modern deletion events identify the deleted session explicitly. Legacy
-			// ID-only notifications still require a reload of the current session.
+		if p.Reason == "delete" && !p.CurrentChanged {
 			if m.sessionName != nil && m.sessionName.id == p.ChangedID {
 				m.closeSessionNameEditor()
 			} else {
@@ -1018,12 +1233,16 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			}
 			return nil
 		}
-		if m.sessionName != nil {
-			m.sessionName = nil
-			m.Suggestions.Hide()
-			m.sessionMenu = ""
-			m.resizeMessages()
+		m.sessionName = nil
+		if m.manageTaskDraft != nil {
+			releaseQueueImages(m.manageTaskDraft, nil)
+			m.manageTaskDraft = nil
 		}
+		m.panel, m.checkedAgent, m.commandNotice, m.noticeCopy = nil, nil, "", ""
+		if m.commandRun != ev.RunID {
+			m.runPanel = nil
+		}
+		m.closeSessionPickers()
 		m.taskStates = nil
 		m.taskSummarySyncedAt = time.Time{}
 		if m.tasks != nil {
@@ -1046,11 +1265,8 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 		return cmd
 	case controlruntime.EventConnectorStatus:
 		if p, ok := ev.Payload.(controlruntime.ConnectorStatusPayload); ok && p.Message != "" {
-			m.Messages.AddMessage(message.ChatMessage{
-				Role:            "system",
-				Content:         p.Message,
-				RenderedContent: p.Message,
-			})
+			m.noticeCopy = ""
+			m.commandNotice = cleanPanelText(strings.Join(strings.Fields(p.Name+" · "+p.Message), " "))
 		}
 	}
 	return nil
@@ -1064,9 +1280,9 @@ func (m *Model) applyRuntimeToolEvent(ev controlruntime.Event) {
 	if p.SubAgentID == "" && p.ToolName == "task" && canObserveTasks(m.Runtime) {
 		// Keep delegation visible in activity; full results belong in task details.
 		if ev.Type == controlruntime.EventToolStarted {
-			m.Messages.ProcessToolBlock(block.NewTool(p.ToolName, p.CallID, p.Args))
+			m.Messages.ProcessToolBlock(block.NewTool(p.ToolName, p.CallID, p.DisplayArguments()))
 		} else if ev.Type == controlruntime.EventToolCompleted || ev.Type == controlruntime.EventToolBlocked {
-			m.Messages.AddToolOutput(p.ToolName, "", p.IsError || ev.Type == controlruntime.EventToolBlocked, p.CallID)
+			m.Messages.FinishToolCall(p.CallID, "", "", p.IsError || ev.Type == controlruntime.EventToolBlocked)
 		}
 		// Actionable failures also remain available after the parent run settles.
 		if ev.Type == controlruntime.EventToolBlocked || (ev.Type == controlruntime.EventToolCompleted && p.IsError) {
@@ -1079,28 +1295,28 @@ func (m *Model) applyRuntimeToolEvent(ev controlruntime.Event) {
 	if p.SubAgentID != "" {
 		switch ev.Type {
 		case controlruntime.EventToolStarted:
-			tool := block.NewTool(p.ToolName, p.CallID, p.Args)
+			tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
 			tool.SubID, tool.SubColor = p.SubAgentID, p.SubAgentColor
 			m.Messages.ProcessToolBlock(tool)
 		case controlruntime.EventToolPreview:
-			m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.ToolName, p.Preview, p.Decision)
+			m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.Preview, p.Decision)
 		case controlruntime.EventToolCompleted:
-			m.Messages.AddSubToolOutput(p.SubAgentID, p.ToolName, p.Output, p.IsError, p.CallID)
+			m.Messages.FinishToolCall(p.CallID, p.SubAgentID, p.Output, p.IsError)
 		}
 		return
 	}
 	switch ev.Type {
 	case controlruntime.EventToolStarted:
-		tool := block.NewTool(p.ToolName, p.CallID, p.Args)
+		tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
 		tool.Content = p.Preview
 		m.Messages.ProcessToolBlock(tool)
 	case controlruntime.EventToolBlocked:
-		tool := block.NewTool(p.ToolName, p.CallID, p.Args)
+		tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
 		tool.Content, tool.Done, tool.IsError = p.Output, true, true
 		m.Messages.ProcessToolBlock(tool)
 	case controlruntime.EventToolPreview:
-		m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.ToolName, p.Preview, p.Decision)
+		m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.Preview, p.Decision)
 	case controlruntime.EventToolCompleted:
-		m.Messages.AddToolOutput(p.ToolName, p.Output, p.IsError, p.CallID)
+		m.Messages.FinishToolCall(p.CallID, "", p.Output, p.IsError)
 	}
 }

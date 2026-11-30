@@ -8,9 +8,9 @@ import (
 func TestPluginSessionStartRunsOnce(t *testing.T) {
 	root := t.TempDir()
 	hooksJSON := `{
-		"SessionStart": [{
+		"version":1,"SessionStart": [{
 			"matcher": ".*",
-			"hooks": [{"type": "command", "command": "echo started"}]
+			"hooks": [{"type": "command", "command": "echo started", "output_format":"text"}]
 		}]
 	}`
 	if err := os.WriteFile(root+"/hooks.json", []byte(hooksJSON), 0o644); err != nil {
@@ -27,7 +27,7 @@ func TestPluginSessionStartRunsOnce(t *testing.T) {
 	if !loaded[0].Once {
 		t.Fatal("SessionStart hook should be marked once")
 	}
-	if got := loaded[0].On(Event{}); got == nil || got.Hint == nil {
+	if got := loaded[0].On(Event{}); got == nil || len(got.Hints) == 0 {
 		t.Fatalf("SessionStart hook result = %+v, want hint", got)
 	}
 }

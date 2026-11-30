@@ -82,14 +82,15 @@ func (t *LSPTool) Close() {
 
 // resolveFile anchors relative paths to the workspace root; absolute paths pass
 // through unchanged. LSP queries are read-only and stay outside the sandbox, so
-// no workspace boundary check applies — global dependencies (stdlib,
+// global dependencies (stdlib,
 // site-packages, node_modules) outside the project must remain queryable
 // without the user granting a permission per path.
-func resolveFile(ctx context.Context, file string) string {
-	if filepath.IsAbs(file) {
-		return file
+func resolveFile(ctx context.Context, file string) (string, error) {
+	if !filepath.IsAbs(file) {
+		file = filepath.Join(workspaceRoot(ctx), file)
 	}
-	return filepath.Join(workspaceRoot(ctx), file)
+	return file, workspace.CheckPrivateRead(ctx, file)
+
 }
 
 // workspaceRoot resolves the workspace root the language server should index:
@@ -145,11 +146,15 @@ func (t *posTool) Execute(ctx context.Context, args map[string]any) (core.ToolOu
 	if _, supplied := args["occurrence"]; supplied && occurrence < 1 {
 		return core.ToolOutput{}, fmt.Errorf("occurrence must be >= 1")
 	}
+	file, err = resolveFile(ctx, file)
+	if err != nil {
+		return core.ToolOutput{}, err
+	}
 	mgr, err := t.owner.ensureManager(ctx)
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
-	toolText, toolErr := t.query(mgr, ctx, resolveFile(ctx, file), line, symbol, occurrence)
+	toolText, toolErr := t.query(mgr, ctx, file, line, symbol, occurrence)
 	return core.ToolOutput{Text: toolText}, toolErr
 }
 
@@ -175,10 +180,14 @@ func (t *diagTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
+	file, err = resolveFile(ctx, file)
+	if err != nil {
+		return core.ToolOutput{}, err
+	}
 	mgr, err := t.owner.ensureManager(ctx)
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
-	toolText, toolErr := mgr.Diagnostics(ctx, resolveFile(ctx, file))
+	toolText, toolErr := mgr.Diagnostics(ctx, file)
 	return core.ToolOutput{Text: toolText}, toolErr
 }

@@ -16,6 +16,9 @@ import (
 	textutil "nekocode/util/text"
 )
 
+// Bound only by the executor after the proxy captures its implementation.
+type mcpBindingKey struct{}
+
 func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result core.ToolCallResult) {
 	ctx = core.WithToolCallID(ctx, tc.ID)
 	evidence := protocol.ToolEvidence{Schema: 1}
@@ -24,6 +27,9 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	invoke := func(callCtx context.Context, run func() (core.ToolOutput, error)) (core.ToolOutput, error) {
 		output, err, receipt := observeExecution(callCtx, tc, run)
 		evidence.Executions = append(evidence.Executions, receipt)
+		if err == nil && output.ChangedPath != "" && e.state.OnFileChanged != nil {
+			e.state.OnFileChanged(callCtx, receipt.Tool, output.ChangedPath)
+		}
 		invocationErr = errors.Join(invocationErr, err)
 		return output, err
 	}
@@ -70,14 +76,26 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	if err != nil {
 		return core.ToolCallResult{ID: tc.ID, Name: tc.Name, Error: err.Error()}
 	}
-	if tc.EffectiveName == "" && entry.ResolveTarget != nil {
+	if entry.ResolveTarget != nil {
+		tc.EffectiveName, tc.EffectiveArgs = "", nil
 		if target, ok := entry.ResolveTarget(tc.Args); ok {
 			tc.EffectiveName = target.Name
 			tc.EffectiveArgs = target.Args
 		}
 	}
 	resultName, _ := tc.Effective()
+	if err := e.checkRole(resultName); err != nil {
+		stage = "mode"
+		return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: err.Error()}
+	}
 	tool := entry.Tool
+	if binder, ok := tool.(interface {
+		BindCall(map[string]any) (core.Tool, string)
+	}); ok {
+		var binding string
+		tool, binding = binder.BindCall(tc.Args)
+		ctx = context.WithValue(ctx, mcpBindingKey{}, binding)
+	}
 	tc = e.applySandboxProfile(tc)
 
 	phaseFn, confirmFn := e.callbacks()
@@ -100,7 +118,7 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 		// enforce a strictly lexical workspace check. Other file tools stay below
 		// permission evaluation: resolving their paths first could touch a denied
 		// Windows UNC path and leak DNS/SMB traffic before the deny takes effect.
-		if tc, errMsg, ok = e.ensureWorkspaceAccess(tc, confirmFn); !ok {
+		if tc, errMsg, ok = e.ensureWorkspaceAccess(ctx, tc, confirmFn); !ok {
 			return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: errMsg}
 		}
 		workspaceChecked = true
@@ -126,7 +144,7 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	var boundFileTarget []boundFileTarget
 	if !workspaceChecked {
 		previousPath := fileToolPath(tc)
-		if tc, errMsg, ok = e.ensureWorkspaceAccess(tc, confirmFn); !ok {
+		if tc, errMsg, ok = e.ensureWorkspaceAccess(ctx, tc, confirmFn); !ok {
 			return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: errMsg}
 		}
 		var targetErr error
@@ -267,6 +285,7 @@ func (e *Executor) finalizeMutationPaths(paths []string) {
 
 // permissionDecision is the outcome of evaluating the engine for one call.
 type permissionDecision struct {
+	mcpBinding   string
 	mandatoryAsk bool
 	block        bool
 	reason       string
@@ -358,7 +377,7 @@ func (e *Executor) emitJevNote(ctx context.Context, tc core.ToolCallItem, decisi
 // noteExecutedShell reports executed shell commands to the registered hook so
 // the risk judge's later verdicts carry session context.
 func (e *Executor) noteExecutedShell(tc core.ToolCallItem) {
-	if tc.Name != "bash" && tc.Name != "shell" {
+	if tc.Name != "shell" {
 		return
 	}
 	e.fnMu.RLock()
@@ -409,7 +428,7 @@ func (e *Executor) applyAutoWebGate(ctx context.Context, decision permissionDeci
 			prompt:     true,
 			promptTool: tc.Name,
 			promptArgs: tc.Args,
-			approval:   &protocol.ApprovalContext{Risk: webGateReason, Reason: webGateReason},
+			approval:   &protocol.ApprovalContext{Risk: webGateReason, Reason: webGateReason, Scope: protocol.ApprovalScopeOnce},
 		}
 	}
 	// The gate consulted the judge and the URL passed: surface that too,
@@ -426,6 +445,8 @@ func (e *Executor) applyAutoWebGate(ctx context.Context, decision permissionDeci
 // allowed call reports hit=false so the caller can fall through.
 func (e *Executor) evaluateAs(ctx context.Context, engine *permission.Engine, ws, home, name string, args map[string]any, tc core.ToolCallItem, predictedReq *core.PermissionRequest, fallback permission.Effect) (permissionDecision, bool) {
 	callInfo := permission.BuildCallInfo(name, args, ws, home)
+	binding, _ := ctx.Value(mcpBindingKey{}).(string)
+	callInfo["mcp_binding"] = binding
 	dec := engine.EvaluateContext(ctx, name, callInfo, fallback)
 	decision := e.permissionDecisionForRule(dec, tc, predictedReq)
 	if !decision.block && !decision.prompt {
@@ -441,6 +462,7 @@ func (e *Executor) evaluateAs(ctx context.Context, engine *permission.Engine, ws
 		return permissionDecision{}, false
 	}
 	e.annotateJevVerdict(ctx, tc, dec.Assessment.Verdict, decision)
+	decision.mcpBinding = binding
 	decision.promptTool = name
 	decision.promptArgs = args
 	return decision, true
@@ -612,7 +634,13 @@ func (e *Executor) promptConfirm(tc core.ToolCallItem, confirmFn protocol.Confir
 				approval.ApprovedRules = append(approval.ApprovedRules, protocol.ApprovalRememberRule{Tool: rule.Tool, Specifier: rule.Specifier, Literal: rule.Literal})
 			}
 		}
-		rememberRules = pendingRulesToRemember(engine, toolName, args, ws, home)
+		if strings.HasPrefix(toolName, "mcp__") {
+			if dec.mcpBinding != "" {
+				rememberRules = []permission.Rule{{Tool: toolName, Specifier: "=" + toolName, MCPBinding: dec.mcpBinding, Effect: permission.EffectAllow}}
+			}
+		} else {
+			rememberRules = pendingRulesToRemember(engine, toolName, args, ws, home)
+		}
 		approval.RememberRules = nil
 		for _, rule := range rememberRules {
 			approval.RememberRules = append(approval.RememberRules, protocol.ApprovalRememberRule{Tool: rule.Tool, Specifier: rule.Specifier, Literal: rule.Literal, Lifetime: string(rule.Lifetime)})
@@ -651,9 +679,6 @@ func pendingRulesToRemember(engine *permission.Engine, toolName string, args map
 func rulesToRemember(toolName string, args map[string]any, ws, home string) []permission.Rule {
 	var spec string
 	switch {
-	case strings.HasPrefix(toolName, "mcp__"):
-		// MCPMatcher matches the full target identity, never its arbitrary args.
-		spec = toolName
 	case isWebFetchTool(toolName):
 		if u, _ := args["url"].(string); u != "" {
 			spec = "domain:" + urlHostForRemember(u)
@@ -676,7 +701,7 @@ func rulesToRemember(toolName string, args map[string]any, ws, home string) []pe
 // by the auto-mode web gate.
 func isWebFetchTool(name string) bool {
 	switch name {
-	case "web_fetch", "webfetch", "web_extract":
+	case "web_fetch", "web_extract":
 		return true
 	}
 	return false

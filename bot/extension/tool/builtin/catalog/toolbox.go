@@ -161,6 +161,13 @@ func (e *Toolbox) ManagedProcessSummary() string {
 	return e.shell.ProcessSummary()
 }
 
+func (e *Toolbox) ManagedProcessSummaryFor(actor string) string {
+	if e.shell == nil {
+		return ""
+	}
+	return e.shell.ProcessSummaryFor(actor)
+}
+
 func (e *Toolbox) SetSessionID(id string) {
 	if e.workspace != nil {
 		e.workspace.SetSession(id)

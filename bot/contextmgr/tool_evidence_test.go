@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/calllog"
+	"nekocode/bot/contextmgr/internal/prefix"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -50,14 +52,14 @@ func TestEvidenceDoesNotChangeProviderPrefixOrReturnAsActiveHistory(t *testing.T
 	first := types.Message{Role: "tool", Content: "same model text", ToolCallID: "call"}
 	second := first
 	second.ToolEvidence = protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{{ID: "metadata-only"}}}
-	if digestJSON(canonicalMessages([]types.Message{first})) != digestJSON(canonicalMessages([]types.Message{second})) {
+	if historyDiagnostics(first).HistoryHash != historyDiagnostics(second).HistoryHash {
 		t.Fatal("receipt invalidated provider prefix")
 	}
 	manager := New(Config{})
-	manager.Restore(ManagerSnapshot{Messages: []types.Message{second}})
+	manager.Restore(ManagerSnapshot{Messages: []types.Message{second}, Transcript: []types.Message{second}})
 	snapshot := manager.Snapshot()
 	if len(snapshot.Messages[0].ToolEvidence.Executions) != 0 || len(snapshot.Transcript[0].ToolEvidence.Executions) != 1 {
-		t.Fatal("legacy/fallback restore lost source or exposed receipt to active context")
+		t.Fatal("restore lost the transcript receipt or exposed it to the active context")
 	}
 }
 
@@ -76,12 +78,12 @@ func TestNonExecutionIsTranscriptOnlyAndSurvivesRestore(t *testing.T) {
 	plain := types.Message{Role: "tool", Content: "blocked", ToolCallID: "call"}
 	withDecision := plain
 	withDecision.NonExecution = decision
-	if digestJSON(canonicalMessages([]types.Message{plain})) != digestJSON(canonicalMessages([]types.Message{withDecision})) {
+	if historyDiagnostics(plain).HistoryHash != historyDiagnostics(withDecision).HistoryHash {
 		t.Fatal("decision changed model prefix")
 	}
 	m.Restore(ManagerSnapshot{Messages: []types.Message{withDecision}})
-	if m.Snapshot().Messages[0].NonExecution.Schema != 0 || m.Snapshot().Transcript[0].NonExecution != decision {
-		t.Fatal("legacy restore exposed or dropped local metadata")
+	if m.Snapshot().Messages[0].NonExecution.Schema != 0 || len(m.Snapshot().Transcript) != 0 {
+		t.Fatal("context-only restore exposed local metadata or manufactured a transcript")
 	}
 }
 
@@ -89,7 +91,7 @@ func TestToolEvidenceSnapshotAndRestoreDoNotShareReceiptSlices(t *testing.T) {
 	record := func() types.Message {
 		return types.Message{Role: "tool", ToolCallID: "call", Content: "result", ToolEvidence: protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{{ID: "original", Status: "error"}}}}
 	}
-	for _, view := range []string{"snapshot", "tail", "restore", "legacy_restore"} {
+	for _, view := range []string{"snapshot", "tail", "restore"} {
 		t.Run(view, func(t *testing.T) {
 			manager := New(Config{})
 			source := record()
@@ -106,9 +108,6 @@ func TestToolEvidenceSnapshotAndRestoreDoNotShareReceiptSlices(t *testing.T) {
 			case "restore":
 				manager.Restore(ManagerSnapshot{Transcript: []types.Message{source}})
 				source.ToolEvidence.Executions[0].ID = "caller-changed"
-			case "legacy_restore":
-				manager.Restore(ManagerSnapshot{Messages: []types.Message{source}})
-				source.ToolEvidence.Executions[0].ID = "caller-changed"
 			}
 			snapshot := manager.Snapshot()
 			if got := snapshot.Transcript[0].ToolEvidence.Executions[0].ID; got != "original" {
@@ -116,4 +115,10 @@ func TestToolEvidenceSnapshotAndRestoreDoNotShareReceiptSlices(t *testing.T) {
 			}
 		})
 	}
+}
+
+func historyDiagnostics(messages ...types.Message) calllog.PrefixDiag {
+	var tracker prefix.Tracker
+	tracker.Observe(prefix.BuildShape(messages, 0, len(messages), nil))
+	return tracker.Diagnostics()
 }

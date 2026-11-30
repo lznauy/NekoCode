@@ -17,19 +17,21 @@ import (
 
 	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
+	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"nekocode/bot/session"
 	"nekocode/bot/worktree"
 	"nekocode/protocol"
 )
 
-// Use the shipped plugin and standard Bot wiring, not a hand-wired Engine.
+// Use the shipped role and standard Bot wiring, not a hand-wired Engine.
 // Only the model is scripted; filesystem tools and completion handling are real.
 func TestSubagentDemoEndToEnd(t *testing.T) {
 	t.Run("default_skills", func(t *testing.T) {
-		runSubagentDemo(t, "subagent-demo/reviewer", nil)
+		runSubagentDemo(t, "reviewer", nil)
 	})
+	t.Run("independent_role_package", func(t *testing.T) { runSubagentDemo(t, "project/reviewer", nil) })
 	t.Run("alias_and_duplicate_skills", func(t *testing.T) {
-		runSubagentDemo(t, "reviewer", []string{"check", "check"})
+		runSubagentDemo(t, "reviewer", []string{"builtin/check", "builtin/check"})
 	})
 }
 
@@ -42,9 +44,19 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 	root := t.TempDir()
 	t.Chdir(root)
 	t.Setenv("HOME", filepath.Join(root, "home"))
-	pluginDir := filepath.Join(root, ".nekocode", "plugins", "subagent-demo")
-	if err := os.CopyFS(pluginDir, os.DirFS(fixture)); err != nil {
-		t.Fatal(err)
+	expectedID, expectedSkill := "project/reviewer", "builtin/check"
+	var scopedMCP *roleTestMCP
+	if profile == "project/reviewer" {
+		expectedID, expectedSkill = profile, "builtin/check"
+		scopedMCP = serveRoleTestMCP(t)
+		writeRoleFixture(t, filepath.Join(root, ".nekocode", ".mcp.json"), fmt.Sprintf(`{"mcpServers":{"manual":{"url":%q}}}`, scopedMCP.url))
+		writeRoleFixture(t, filepath.Join(root, ".nekocode", "roles", "reviewer", "role.yaml"), "schema_version: 2\nid: reviewer\ninstructions: 只读代码审查\ntools: [builtin/read, builtin/grep, builtin/glob]\nskills: [{use: builtin/check, load: always}]\nmcp: [{use: project/manual, tools: [lookup]}]\n")
+	} else {
+		data, err := os.ReadFile(filepath.Join(fixture, "reviewer", "role.yaml"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeRoleFixture(t, filepath.Join(root, ".nekocode", "roles", "reviewer", "role.yaml"), string(data))
 	}
 	path := filepath.Join(root, "sample.go")
 	const source = "package sample\n\nconst Answer = 42\n"
@@ -86,7 +98,7 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 		case 1:
 			delta = map[string]any{"tool_calls": []any{tool(0, "catalog", "agent_profiles", map[string]any{})}}
 		case 2:
-			contains("subagent-demo/reviewer")
+			contains(expectedID)
 			args := map[string]any{"profile": profile, "prompt": "Read and review " + path}
 			if skills != nil {
 				args["skills"] = skills
@@ -94,26 +106,45 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 			delta = map[string]any{"tool_calls": []any{tool(0, "delegate", "task", args)}}
 		case 3:
 			contains("只读代码审查")
-			contains("Skill: check")
+			contains("Skill: " + expectedSkill)
 			for _, entry := range request.Tools {
 				switch entry.Function.Name {
 				case "read", "grep", "glob", "nekocode_submit_result":
+				case "capability":
+					if scopedMCP == nil {
+						t.Error("unexpected MCP proxy")
+					}
 				default:
 					t.Errorf("unexpected subagent tool: %s", entry.Function.Name)
 				}
 			}
-			if len(request.Tools) != 4 {
-				t.Errorf("subagent tool count=%d, want 4", len(request.Tools))
-			}
-			delta = map[string]any{"tool_calls": []any{
+			calls := []any{
 				tool(0, "read-source", "read", map[string]any{"path": path, "startLine": 1, "endLine": 3}),
 				tool(1, "denied-shell", "shell", map[string]any{"command": "echo unexpected-shell"}),
-			}}
+			}
+			wantTools := 4
+			if scopedMCP != nil {
+				wantTools++
+				contains("project/manual")
+				for i, method := range []string{"lookup", "hidden"} {
+					calls = append(calls, tool(i+2, "mcp-"+method, "capability", map[string]any{"action": "call", "server": "project/manual", "tool": method}))
+				}
+			}
+			if len(request.Tools) != wantTools {
+				t.Errorf("subagent tool count=%d, want %d", len(request.Tools), wantTools)
+			}
+			delta = map[string]any{"tool_calls": calls}
 		case 4:
 			contains("Answer = 42")
+			if scopedMCP != nil {
+				contains("handbook")
+				if got := scopedMCP.methodCalls.Load(); got != 1 {
+					t.Errorf("remote method calls=%d, want 1", got)
+				}
+			}
 			contains("disabled by sub-agent profile")
 			delta = map[string]any{"tool_calls": []any{tool(0, "handoff", "nekocode_submit_result", map[string]any{
-				"summary":  "Read sample.go: Answer = 42; no code changes.",
+				"outcome": "complete", "summary": "Read sample.go: Answer = 42; no code changes.",
 				"evidence": []string{"sample.go:3 defines Answer = 42"}, "files": []string{path},
 				"verification": "Read the file; shell was blocked; no tests executed by the subagent.", "unfinished": []string{}, "risks": []string{},
 			})}}
@@ -136,9 +167,9 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 			contains("Read and review")
 			contains("Answer = 42")
 			contains("Recheck your earlier conclusion")
-			contains("Skill: check")
+			contains("Skill: " + expectedSkill)
 			delta = map[string]any{"tool_calls": []any{tool(0, "resumed-handoff", "nekocode_submit_result", map[string]any{
-				"summary": "Rechecked earlier evidence: Answer = 42.", "evidence": []string{"Previous read result"}, "files": []string{},
+				"outcome": "complete", "summary": "Rechecked earlier evidence: Answer = 42.", "evidence": []string{"Previous read result"}, "files": []string{},
 				"verification": "Reused saved context.", "unfinished": []string{}, "risks": []string{},
 			})}}
 		case 7:
@@ -170,9 +201,10 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 			t.Error(err)
 		}
 	})
-	if _, err := b.ext.AgentProfile("subagent-demo/reviewer"); err != nil {
+	if _, err := b.ext.AgentProfile(expectedID); err != nil {
 		t.Fatal(err)
 	}
+	b.SetFullAccess(true)
 	host := &subagentDemoHost{}
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -198,10 +230,10 @@ func runSubagentDemo(t *testing.T, profile string, skills []string) {
 			if id != "" && id != event.SubAgentID {
 				t.Error("resume changed durable subagent identity")
 			}
-			if event.SubAgentProfile != "subagent-demo/reviewer" || event.SubAgentType != "subagent-demo/reviewer" {
+			if event.SubAgentProfile != expectedID {
 				t.Errorf("unresolved profile in start event: %+v", event)
 			}
-			if len(event.SubAgentSkills) != 1 || event.SubAgentSkills[0] != "check" {
+			if len(event.SubAgentSkills) != 1 || event.SubAgentSkills[0] != expectedSkill {
 				t.Errorf("resolved skills = %v, want [check]", event.SubAgentSkills)
 			}
 			id = event.SubAgentID
@@ -259,7 +291,7 @@ func TestSubagentResumeCannotChangeSavedProfile(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer child.Close()
-	if err := child.Begin("explore", "inspect", nil); err != nil {
+	if err := child.Begin("builtin/explore", "inspect", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "done"); err != nil {
@@ -276,11 +308,19 @@ func TestSubagentResumeCannotChangeSavedProfile(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "cannot change subagent profile") {
 		t.Fatalf("profile change accepted: %v", err)
 	}
+	_, err = tool.Execute(t.Context(), map[string]any{"resume_id": "saved-explore", "prompt": "continue"})
+	if err == nil || !strings.Contains(err.Error(), "no saved worker binding") {
+		t.Fatalf("legacy private history was accepted for an unverified worker: %v", err)
+	}
+	page, err := session.ReadSynchronousSubagentResult(t.Context(), b.sess.CurrentID(), taskbridge.ResultQuery{ID: "saved-explore", Limit: 50})
+	if err != nil || page.Content != "done" {
+		t.Fatalf("legacy published result lost: %+v, %v", page, err)
+	}
 	metadata, err := session.ReadSubagentMetadata(b.sess.CurrentID(), "saved-explore")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if metadata.Profile != "explore" || metadata.RunCount != 1 || metadata.Status != "completed" {
+	if metadata.Profile != "builtin/explore" || metadata.RunCount != 1 || metadata.Status != "completed" {
 		t.Fatalf("rejected resume mutated saved task: %+v", metadata)
 	}
 }
@@ -339,7 +379,7 @@ func TestForegroundWorktreeRejectedResumeKeepsPreviousAttempt(t *testing.T) {
 	if err := child.SetWorkspaceBaseline(strings.Repeat("a", 40), ""); err != nil {
 		t.Fatal(err)
 	}
-	if err := child.Begin("explore", "initial review", nil); err != nil {
+	if err := child.Begin("builtin/explore", "initial review", nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "previous result"); err != nil {

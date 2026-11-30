@@ -137,7 +137,7 @@ func TestRunRequiresStructuredResultSubmission(t *testing.T) {
 		{{Content: "I have enough to answer."}},
 		{{ToolCallDelta: &types.ToolCallDelta{
 			Index: 0, ID: "result-1", Name: submitResultToolName,
-			Arguments: `{"summary":"完整结论","evidence":["关键证据"],"files":["main.go"],"verification":"go test passed","unfinished":[],"risks":[]}`,
+			Arguments: `{"outcome":"complete","summary":"完整结论","evidence":["关键证据"],"files":["main.go"],"verification":"go test passed","unfinished":[],"risks":[]}`,
 		}}},
 	}}
 	engine := New(Config{LLM: llm, Tools: tools.New()})
@@ -200,10 +200,10 @@ func TestRunReportsPartialAfterCompletionProtocolRetries(t *testing.T) {
 func TestRunRejectsMixedSubmitBatchWithoutExecutingTools(t *testing.T) {
 	llm := &scriptedLLM{scripts: [][]types.StreamToken{
 		{
-			{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-1", Name: submitResultToolName, Arguments: `{"summary":"premature","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}},
+			{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-1", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"premature","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}},
 			{ToolCallDelta: &types.ToolCallDelta{Index: 1, ID: "inspect-1", Name: "inspect", Arguments: `{}`}},
 		},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"summary":"complete","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"complete","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
 	}}
 	inspect := &countingTool{name: "inspect"}
 	engine := New(Config{LLM: llm, Tools: tools.New(inspect)})
@@ -230,8 +230,8 @@ func TestRunRejectsMixedSubmitBatchWithoutExecutingTools(t *testing.T) {
 
 func TestRunRejectsIncompleteStructuredHandoff(t *testing.T) {
 	llm := &scriptedLLM{scripts: [][]types.StreamToken{
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-1", Name: submitResultToolName, Arguments: `{"summary":"only a summary"}`}}},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"summary":"complete","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-1", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"only a summary"}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"complete","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
 	}}
 	engine := New(Config{LLM: llm, Tools: tools.New()})
 
@@ -614,12 +614,12 @@ func TestSubagentKeepsCompactionModelWindow(t *testing.T) {
 func TestSubagentPermissionHooksUseParentObserverAndChildActor(t *testing.T) {
 	gov := policy.New()
 	observed := 0
-	if err := gov.Register(policy.Hook{Name: "denied", Point: policy.PermissionDenied, On: func(state policy.State) *policy.Result {
+	if err := gov.Register(policy.Hook{Name: "denied", Point: policy.PermissionDenied, Run: func(_ context.Context, state policy.State) (*policy.Result, error) {
 		observed++
 		if state.Facts().ActorID != "task-child" {
 			t.Errorf("actor=%q", state.Facts().ActorID)
 		}
-		return nil
+		return nil, nil
 	}}); err != nil {
 		t.Fatal(err)
 	}
@@ -637,7 +637,7 @@ func TestSubagentWithoutApprovalHandlerDoesNotReportUserDenial(t *testing.T) {
 	gov := policy.New()
 	events := 0
 	for _, point := range []policy.HookPoint{policy.PermissionRequest, policy.PermissionDenied} {
-		if err := gov.Register(policy.Hook{Name: string(point), Point: point, On: func(policy.State) *policy.Result { events++; return nil }}); err != nil {
+		if err := gov.Register(policy.Hook{Name: string(point), Point: point, Run: func(context.Context, policy.State) (*policy.Result, error) { events++; return nil, nil }}); err != nil {
 			t.Fatal(err)
 		}
 	}

@@ -86,7 +86,7 @@ func testTaskRunnerEvidenceHandoff(t *testing.T, includeIDs bool) {
 			submittedID = evidenceID
 			mu.Unlock()
 			name, id = "nekocode_submit_result", "submit-call"
-			args = map[string]any{"summary": "inspection done", "evidence": []string{"read fixture"}, "files": []string{}, "verification": "fixture read only", "unfinished": []string{}, "risks": []string{}}
+			args = map[string]any{"outcome": "complete", "summary": "inspection done", "evidence": []string{"read fixture"}, "files": []string{}, "verification": "fixture read only", "unfinished": []string{}, "risks": []string{}}
 			if includeIDs {
 				args["evidence_ids"] = []string{evidenceID}
 			}

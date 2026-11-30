@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"strings"
 
-	"nekocode/interaction/tui/components/message"
 	controlruntime "nekocode/runtime"
 )
 
@@ -52,11 +51,11 @@ func (m *Model) changeModelSetting(value string) bool {
 		return false
 	}
 	if m.state == stateProcessing {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "命令 " + value + " 需在任务结束后执行"})
+		m.showCommandResult(value, "命令 "+value+" 需在任务结束后执行")
 		return true
 	}
 	if err := change(); err != nil {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: err.Error()})
+		m.showCommandResult(value, err.Error())
 	}
 	m.refreshRuntimeStatus()
 	m.resizeMessages()

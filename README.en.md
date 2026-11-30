@@ -20,7 +20,7 @@
 
 NekoCode is an open-source **AI coding workspace**. Describe a task, then let it read your project, edit code, run commands, and verify results. Larger tasks can use parallel subagents, with progress, usage, and file changes available for inspection.
 
-Start with a terminal executable and a model configuration. Add skills, plugins, MCP services, and hooks as needed, or connect the same agent core to an editor, IM platform, or your own application.
+Start with a terminal executable and a model configuration. Add skills, MCP services, and custom roles as needed, or connect the same agent core to an editor, IM platform, or your own application.
 
 ## Why use NekoCode?
 
@@ -32,7 +32,7 @@ Press `Ctrl+G` or enter `/tasks` to inspect subtasks, past attempts, final resul
 
 ### Install one executable and configure your model
 
-The TUI ships as a single executable. Basic use requires no frontend deployment or database server. Configure an API key, model ID, and endpoint, then use commands to switch models, select sessions, manage permissions, and install extensions.
+The TUI ships as a single executable. Basic use requires no frontend deployment or database server. Configure an API key, model ID, and endpoint, then use commands to switch models, select sessions, manage permissions, and inspect extensions.
 
 Put project instructions in `NEKOCODE.md`. Project and user extensions have separate locations, and skill names follow a defined precedence order. Configure MCP services, language servers, and image models when you need them.
 
@@ -76,7 +76,9 @@ Connect model services through the implemented OpenAI or Anthropic protocol feat
 
 ### Extend the workflow or build your own application
 
-Use skills for workflows, custom agents for delegated tool scopes, hooks for lifecycle callbacks, and MCP for external tools. Package them as plugins for distribution. Claude Code-style extensions work within the supported compatibility subset.
+Use the same `role.yaml` to select built-in tools, skills, and MCP methods for a main or delegated agent. A role package can include private skills and MCP services or reference user and project definitions. Go hosts can also register lifecycle hooks.
+
+From the repository root, run `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml` to start the read-only reviewer. To delegate to the same role by ID in your own project, see the [reviewer example](examples/subagent-demo/README.md).
 
 Go developers can register tools, assemble a Runtime, or add interfaces and message channels. The `bot → runtime → interaction` layers separate inference, run management, and interaction code, with protocol references and tutorials in the repository.
 
@@ -95,7 +97,7 @@ Go developers can register tools, assemble a Runtime, or add interfaces and mess
 | File delivery | Send workspace artifacts through IM channels that support file delivery |
 | Planning, approvals, and sandboxing | Review plans, approve operations, constrain workspace access, cancel runs, and add instructions |
 | Models, caching, and usage | Configure and switch models, select supported reasoning levels, reuse stable prefixes, and inspect token usage and cache hits |
-| Extensions | Skills, plugins, custom agents, MCP, and hooks; optional Jev-assisted decisions and summary relevance filtering |
+| Extensions | Role packages, skills, MCP, and host hooks; optional Jev-assisted decisions and summary relevance filtering |
 | Code index | Built-in tree-sitter index for symbols, call relationships, package dependencies, and full-text search, updated incrementally on file changes |
 | Multiple interfaces | Terminal TUI, editor ACP, Headless, HTTP/SSE, Telegram, Feishu, QQ, and WeCom |
 | Embedding and observation | Runtime Go API, custom tools and channels, structured run events, diagnostic logs, and read-only hook inspection |
@@ -196,8 +198,8 @@ Use the [documentation index](docs/README.md) to choose a reading path. Detailed
 
 | Reader | Suggested guides |
 | --- | --- |
-| Users | [Installation and use](docs/users/USER_GUIDE.md), [troubleshooting](docs/users/TROUBLESHOOTING.md), [session recovery and backups](docs/users/SESSION_GUIDE.md), [release history](docs/users/CHANGELOG.md) |
-| Extension authors | [Skills](docs/developers/SKILL_GUIDE.md), [custom agents](docs/developers/AGENT_GUIDE.md), [plugins](docs/developers/PLUGIN_GUIDE.md), [hooks](docs/developers/HOOK_GUIDE.md) |
+| Users | [Installation and use](docs/users/USER_GUIDE.md), [troubleshooting](docs/users/support/TROUBLESHOOTING.md), [session recovery and backups](docs/users/daily/SESSION_GUIDE.md), [release history](docs/users/releases/CHANGELOG.md) |
+| Extension authors | [Skills](docs/developers/SKILL_GUIDE.md), [custom agents](docs/developers/AGENT_GUIDE.md), [hooks](docs/developers/HOOK_GUIDE.md) |
 | Application developers | [Custom tools](docs/developers/TOOL_GUIDE.md), [Runtime applications](docs/developers/RUNTIME_APP_GUIDE.md), [HTTP API](docs/developers/RUNTIME_HTTP_API.md), [Headless integration](headless/README.md) |
 | Project contributors and maintainers | [Contributing](docs/policy/CONTRIBUTING.en.md), [architecture](docs/maintainers/ARCHITECTURE.md), [module boundaries](docs/maintainers/ARCHITECTURE_BOUNDARIES.md), [CI/CD](docs/maintainers/CI_CD.md), [official releases](docs/maintainers/RELEASING.md) |
 
@@ -207,7 +209,7 @@ Releases provide Linux and macOS TUI binaries for amd64 and arm64. Linux require
 
 The task center is currently available in the TUI and defaults to the current parent session. Saved tasks can be inspected and resumed with their session; waiting work held in memory is not restored across processes. Checkpoints cover files recorded by supported write paths, rather than a transaction across the whole workspace or external services.
 
-Model, MCP, image, and interface capabilities depend on configuration and implemented protocol features. See [data storage](docs/users/DATA_DIRECTORY.md) and [image support](docs/users/IMAGES.md); future directions are collected in the [plan directory](docs/plan/README.md).
+Model, MCP, image, and interface capabilities depend on configuration and implemented protocol features. See [data storage](docs/users/support/DATA_DIRECTORY.md) and [image support](docs/users/daily/IMAGES.md); future directions are collected in the [plan directory](docs/plan/README.md).
 
 ## Contributing
 

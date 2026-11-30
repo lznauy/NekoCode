@@ -162,7 +162,7 @@ Provider 未返回 usage 时不得按 0 处理并变相无限执行：使用现�
 - sub-agent 请求组装与 usage：bot/agent/subagent/subagent_engine.go。
 - request-only 消息：bot/contextmgr/contextmgr_context.go 的 ModelRequest.ExtraMessages。
 - 配置与装配：bot/config/config.go、bot/core/bot.go、bot/core/bot_subagent.go。
-- sub-agent Profile：bot/extension/agentprofile/profile.go、load.go。
+- sub-agent Profile：bot/extension/roles/profile.go、load.go。
 - 终止摘要和宿主协议：protocol、runtime、headless 中现有 RunSummary/StopReason 路径。
 
 ## 实施阶段

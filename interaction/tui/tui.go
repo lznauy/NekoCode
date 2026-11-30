@@ -6,14 +6,20 @@ import (
 	"fmt"
 
 	"nekocode/interaction/tui/components/message"
+	"nekocode/interaction/tui/internal/clipboard"
 	"nekocode/runtime/standard"
 
 	tea "charm.land/bubbletea/v2"
 )
 
-func Run() (err error) {
+// RunClipboardHelper handles the clipboard subprocess before TUI startup.
+func RunClipboardHelper() (bool, int) { return clipboard.RunHelper() }
+
+func Run() error { return RunWithRole("") }
+
+func RunWithRole(rolePath string) (err error) {
 	message.Warmup()
-	rt, err := standard.New()
+	rt, err := standard.NewWithRole(rolePath)
 	if err != nil {
 		return fmt.Errorf("initialize runtime: %w", err)
 	}
@@ -26,6 +32,11 @@ func Run() (err error) {
 	}
 	defer model.Input.Clear()
 	defer model.clearQueue()
+	defer func() {
+		if model.manageTaskDraft != nil {
+			releaseQueueImages(model.manageTaskDraft, nil)
+		}
+	}()
 	p := tea.NewProgram(model)
 	if _, err := p.Run(); err != nil {
 		return err

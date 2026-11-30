@@ -1,4 +1,4 @@
-// Package extension composes plugins, skills, hooks, agents, and MCP servers
+// Package extension composes roles, skills, hooks, agents, and MCP servers
 // into one runtime owned by the bot.
 package extension
 
@@ -14,34 +14,36 @@ import (
 	"sync"
 
 	"nekocode/bot/command"
+	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/agentprofile"
+	"nekocode/bot/extension/a2a"
 	"nekocode/bot/extension/mcp"
-	"nekocode/bot/extension/plugin"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/skill"
 	"nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/builtin/capability"
-	"nekocode/bot/policy"
 	"nekocode/logger"
+	"nekocode/protocol"
 	"nekocode/util/fs"
 )
 
 // Manager is the public extension entry point. Child managers remain private
 // so extension activation always follows one lifecycle.
 type Manager struct {
+	projectRoot    string
+	setMCPEnabled  func(context.Context, string, bool, string) error
+	packageRole    bool
+	taskRole       func() protocol.TaskRoleScope
+	roles          roles.Catalog
 	mu             sync.Mutex
 	ops            sync.Mutex
 	skills         *skill.Manager
-	plugins        *plugin.Manager
+	a2a            *a2a.Manager
 	mcp            *mcp.Manager
-	policy         *policy.Policy
-	active         map[string]activePlugin
 	commands       *command.Handler
 	sessionMCP     map[string][]string
 	sessionConfigs map[string]map[string]mcp.ServerConfig
 	tools          *tools.Registry
-	agentErrors    map[string]string
-	hookErrors     map[string]string
 	configMCP      map[string]mcp.ServerConfig
 	configuredMCP  []ConfiguredMCP
 }
@@ -50,23 +52,20 @@ type Manager struct {
 type Snapshot struct {
 	Skills        []*skill.Skill
 	LoadedSkills  map[string]bool
-	Plugins       []*plugin.Plugin
 	MCPHealth     map[string]mcp.Health
-	AgentErrors   map[string]string
-	HookErrors    map[string]string
-	SkillErrors   map[string]string
-	Agents        []AgentInfo
 	ConfiguredMCP []ConfiguredMCP
 }
 
 // ConfiguredMCP describes a host definition without exposing environment secrets.
 type ConfiguredMCP struct {
-	URL     string
-	Name    string
-	Source  string
-	Command string
-	Args    []string
-	Enabled bool
+	Target   string `json:"-"`
+	Revision string `json:"-"`
+	URL      string
+	Name     string
+	Source   string
+	Command  string
+	Args     []string
+	Enabled  bool
 }
 
 func cloneConfiguredMCP(definitions []ConfiguredMCP) []ConfiguredMCP {
@@ -80,17 +79,15 @@ func cloneConfiguredMCP(definitions []ConfiguredMCP) []ConfiguredMCP {
 
 // Config contains the shared dependencies used by extension modules.
 type Config struct {
+	SetMCPEnabled func(context.Context, string, bool, string) error
+	PackageRole   bool
+	SessionID     func() string
+	TaskRole      func() protocol.TaskRoleScope
+	Ask           protocol.QuestionFunc
 	ProjectRoot   string
 	Context       *ctxmgr.Manager
 	Tools         *tools.Registry
-	Policy        *policy.Policy
 	ContextWindow int
-}
-
-type activePlugin struct {
-	plugin *plugin.Plugin
-	agents []agentprofile.Profile
-	mcpIDs []string
 }
 
 // New creates the unified extension manager.
@@ -100,22 +97,23 @@ func New(config Config) *Manager {
 		root, _ = os.Getwd()
 	}
 	m := &Manager{
+		setMCPEnabled: config.SetMCPEnabled, projectRoot: root, packageRole: config.PackageRole, taskRole: config.TaskRole,
 		skills:         skill.NewWithDirs(config.Context, config.Tools, config.ContextWindow, fs.NekocodeDirsAt(root, "skills")),
-		plugins:        plugin.NewWithDirs(fs.NekocodeDirsAt(root, "plugins")),
 		mcp:            mcp.New(),
-		policy:         config.Policy,
-		active:         make(map[string]activePlugin),
 		sessionMCP:     make(map[string][]string),
 		sessionConfigs: make(map[string]map[string]mcp.ServerConfig),
 		tools:          config.Tools,
-		agentErrors:    make(map[string]string),
-		hookErrors:     make(map[string]string),
 		configMCP:      make(map[string]mcp.ServerConfig),
 	}
 	// MCP tools reach the model through one constant-schema proxy registered
 	// once here — adding/removing servers never changes the tool list, which
 	// keeps the provider's cached prompt prefix stable.
-	if config.Tools != nil {
+	if !config.PackageRole {
+		m.a2a = a2a.New(fs.NekocodeHome(), config.SessionID, config.Ask)
+	}
+	if !config.PackageRole && config.Tools != nil {
+		config.Tools.RegisterWithOptions(&a2a.CatalogTool{Manager: m.a2a}, tools.RegistrationOptions{PlanAllowed: true})
+		config.Tools.RegisterWithOptions(&a2a.TaskTool{Manager: m.a2a}, tools.RegistrationOptions{StandardOnly: true})
 		config.Tools.RegisterWithOptions(&agentCatalogTool{manager: m}, tools.RegistrationOptions{CoordinatorAllowed: true})
 		config.Tools.RegisterWithOptions(capability.New(m.mcp), tools.RegistrationOptions{
 			ResolveTarget: capability.ResolveTarget,
@@ -124,30 +122,27 @@ func New(config Config) *Manager {
 	return m
 }
 
-// Load discovers plugins, activates enabled extensions, and loads the
-// resulting skill set.
+// Load discovers standalone roles and skills.
 func (m *Manager) Load() {
+	if m.packageRole {
+		return
+	}
 	m.ops.Lock()
 	defer m.ops.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.plugins.Load()
-	for _, p := range m.plugins.ListPlugins() {
-		if p.Enabled {
-			_ = m.activateLocked(context.Background(), p)
-		}
-	}
-	m.skills.Load(m.activeSkillDirsLocked())
+	m.roles = roles.Discover(m.projectRoot)
+	m.skills.Load()
 	m.syncSkillCommandsLocked()
 }
 
-// Reload rebuilds plugin runtime state from disk and preserves loaded skills.
+// Reload rescans roles and skills.
 func (m *Manager) Reload() {
 	m.reload(nil, nil)
 }
 
-// ReloadWithMCP applies the effective host configuration, then reloads plugins
+// ReloadWithMCP applies the effective host configuration, then reloads roles
 // and skills. Unchanged host servers and unrelated transport servers survive.
 func (m *Manager) ReloadWithMCP(configs map[string]mcp.ServerConfig) {
 	m.ReloadWithMCPDefinitions(configs, nil)
@@ -164,28 +159,25 @@ func (m *Manager) ReloadWithMCPDefinitions(configs map[string]mcp.ServerConfig, 
 }
 
 func (m *Manager) reload(configs map[string]mcp.ServerConfig, definitions []ConfiguredMCP) {
+	if m.packageRole {
+		return
+	}
 	m.ops.Lock()
 	defer m.ops.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	m.deactivateAllLocked()
+	m.roles = roles.Discover(m.projectRoot)
 	if configs != nil {
-		m.configureMCPLocked(configs)
+		m.configureMCPLocked(configs, true)
 		m.configuredMCP = cloneConfiguredMCP(definitions)
 	}
-	m.plugins.Reload()
-	for _, p := range m.plugins.ListPlugins() {
-		if p.Enabled {
-			_ = m.activateLocked(context.Background(), p)
-		}
-	}
-	m.skills.Reload(m.activeSkillDirsLocked())
+	m.skills.Reload()
 	m.syncSkillCommandsLocked()
 	m.restoreSessionMCPLocked()
 }
 
-// Close stops plugin runtime extensions and every MCP process.
+// Close stops managed MCP processes.
 func (m *Manager) Close() {
 	if m == nil {
 		return
@@ -194,13 +186,12 @@ func (m *Manager) Close() {
 	defer m.ops.Unlock()
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.deactivateAllLocked()
 	m.mcp.Close()
 }
 
 // SetMCPAuthNotifier forwards the callback invoked when a browser
 // authorization flow for a managed MCP server finishes.
-func (m *Manager) SetMCPAuthNotifier(fn func(message string)) {
+func (m *Manager) SetMCPAuthNotifier(fn func(server, message string)) {
 	m.mcp.SetAuthNotifier(fn)
 }
 
@@ -219,12 +210,7 @@ func (m *Manager) Snapshot() Snapshot {
 	return Snapshot{
 		Skills:        m.skills.List(),
 		LoadedSkills:  m.skills.LoadedSet(),
-		Plugins:       m.plugins.PluginSnapshots(),
 		MCPHealth:     m.mcp.Health(),
-		AgentErrors:   m.agentErrorsLocked(),
-		HookErrors:    maps.Clone(m.hookErrors),
-		SkillErrors:   m.skills.LoadErrors(),
-		Agents:        m.agentInfosLocked(),
 		ConfiguredMCP: cloneConfiguredMCP(m.configuredMCP),
 	}
 }
@@ -284,6 +270,29 @@ func (m *Manager) ClearLoadedSkills() {
 	m.skills.ClearLoaded()
 }
 
+// RestoreLoadedSkills carries session state across a settings rebuild only
+// when the same workflow is still available.
+func (m *Manager) RestoreLoadedSkills(previous Snapshot) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if len(previous.LoadedSkills) == 0 {
+		return
+	}
+	before := make(map[string]*skill.Skill, len(previous.Skills))
+	for _, sk := range previous.Skills {
+		before[sk.Name] = sk
+	}
+	for name, loaded := range previous.LoadedSkills {
+		old := before[name]
+		current, _ := m.skills.Get(name)
+		// The default agent also retains historical session markers for
+		// uncatalogued workflows, as long as no new skill claims the name.
+		if loaded && (current.SameWorkflow(old) || !m.packageRole && old == nil && current == nil) {
+			m.skills.MarkLoaded(name)
+		}
+	}
+}
+
 // RefreshSkillList re-renders the prompt's skill list from the registry.
 // The list is a pure function of the registry and the context window, so this
 // is safe to call at any time: it only changes the cached prefix when a skill
@@ -292,45 +301,6 @@ func (m *Manager) RefreshSkillList() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.skills.RefreshList()
-}
-
-// SetPluginEnabled persists and applies one plugin state transition.
-func (m *Manager) SetPluginEnabled(name string, enabled bool) error {
-	_, err := m.setPluginEnabled(context.Background(), name, enabled)
-	return err
-}
-
-func (m *Manager) setPluginEnabled(ctx context.Context, name string, enabled bool) (bool, error) {
-	m.ops.Lock()
-	defer m.ops.Unlock()
-	m.mu.Lock()
-	defer m.mu.Unlock()
-
-	if err := ctx.Err(); err != nil {
-		return false, err
-	}
-	current, ok := m.plugins.Get(name)
-	if !ok {
-		return false, fmt.Errorf("plugin not found: %s", name)
-	}
-	if current.Enabled == enabled && (!enabled || m.agentErrors[name] == "" && m.hookErrors[name] == "") {
-		return false, nil
-	}
-	next, err := m.plugins.SetEnabled(name, enabled)
-	if err != nil {
-		return false, err
-	}
-	if enabled {
-		if err := m.activateLocked(ctx, next); err != nil {
-			_, _ = m.plugins.SetEnabled(name, false)
-			return false, err
-		}
-	} else {
-		m.deactivateLocked(name)
-	}
-	m.skills.Reload(m.activeSkillDirsLocked())
-	m.syncSkillCommandsLocked()
-	return true, nil
 }
 
 // AddMCPServer starts a host-configured MCP server synchronously.
@@ -360,10 +330,21 @@ func (m *Manager) AddMCPServerBackground(name string, cfg mcp.ServerConfig) erro
 	return nil
 }
 
-func (m *Manager) configureMCPLocked(configs map[string]mcp.ServerConfig) {
+// SyncConfiguredMCP applies host changes without reloading roles or skills.
+func (m *Manager) SyncConfiguredMCP(configs map[string]mcp.ServerConfig, definitions []ConfiguredMCP) {
+	m.ops.Lock()
+	defer m.ops.Unlock()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.configureMCPLocked(configs, false)
+	m.configuredMCP = cloneConfiguredMCP(definitions)
+	m.restoreSessionMCPLocked()
+}
+
+func (m *Manager) configureMCPLocked(configs map[string]mcp.ServerConfig, retryFailed bool) {
 	health := m.mcp.Health()
 	for name, previous := range m.configMCP {
-		if next, ok := configs[name]; !ok || !reflect.DeepEqual(previous, next) || health[name].Status == mcp.StatusError {
+		if next, ok := configs[name]; !ok || !reflect.DeepEqual(previous, next) || (retryFailed && health[name].Status == mcp.StatusError) {
 			m.mcp.Remove("config:" + name)
 			delete(m.configMCP, name)
 		}
@@ -390,7 +371,7 @@ func (m *Manager) configureMCPLocked(configs map[string]mcp.ServerConfig) {
 	}
 }
 
-// Keep transport definitions while a host or plugin owns the same name.
+// Keep transport definitions while a host owns the same name.
 // Once that override disappears, restore only unoccupied names asynchronously.
 func (m *Manager) restoreSessionMCPLocked() {
 	health := m.mcp.Health()
@@ -424,6 +405,9 @@ func (m *Manager) restoreSessionMCPLocked() {
 // ReplaceSessionMCPServers atomically replaces all transport-supplied MCP
 // servers owned by source. Host-configured servers win name collisions.
 func (m *Manager) ReplaceSessionMCPServers(ctx context.Context, source string, configs map[string]mcp.ServerConfig) error {
+	if m.packageRole && len(configs) > 0 {
+		return fmt.Errorf("active role does not declare transport-provided MCP connections")
+	}
 	m.ops.Lock()
 	defer m.ops.Unlock()
 	m.mu.Lock()
@@ -433,7 +417,7 @@ func (m *Manager) ReplaceSessionMCPServers(ctx context.Context, source string, c
 		cfg.Args = slices.Clone(cfg.Args)
 		cfg.Env = maps.Clone(cfg.Env)
 		cfg.Headers = maps.Clone(cfg.Headers)
-		stored[name] = cfg
+		stored[name] = cfg.WithCredentialName(fmt.Sprintf("session/%d:%s/%s", len(source), source, name))
 	}
 	names := slices.Sorted(maps.Keys(stored))
 	registrations := make([]mcp.Registration, 0, len(names))
@@ -456,6 +440,9 @@ func (m *Manager) ReplaceSessionMCPServers(ctx context.Context, source string, c
 	if err := m.mcp.Replace(ctx, oldIDs, registrations); err != nil {
 		return err
 	}
+	for name, server := range stored {
+		config.RegisterMCPCredentials(name, server.OAuthClientSecret, server.Env, server.Headers)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if len(configs) == 0 {
@@ -471,101 +458,23 @@ func (m *Manager) ReplaceSessionMCPServers(ctx context.Context, source string, c
 	return nil
 }
 
-func (m *Manager) activateLocked(ctx context.Context, p *plugin.Plugin) error {
-	state := activePlugin{plugin: p}
-	seen := make(map[string]bool)
-	for _, path := range p.AgentPaths() {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		var hasTool func(string) bool
-		if m.tools != nil {
-			hasTool = m.tools.Has
-		}
-		profile, err := agentprofile.Load(p.Dir, path, hasTool)
-		if err == nil && seen[profile.Name] {
-			err = fmt.Errorf("duplicate agent name %q", profile.Name)
-		}
-		if err != nil {
-			err = fmt.Errorf("agent %s: %w", path, err)
-			m.agentErrors[p.Name] = err.Error()
-			logger.Log("plugin: %s: %v", p.Name, err)
-			return err
-		}
-		seen[profile.Name] = true
-		state.agents = append(state.agents, profile)
-	}
-	var hooks []policy.Hook
-	if hooksPath, ok := p.HooksPath(); ok && m.policy != nil {
-		var err error
-		hooks, err = policy.LoadPluginHooks(p.Dir, hooksPath)
-		if err != nil {
-			if m.hookErrors == nil {
-				m.hookErrors = map[string]string{}
-			}
-			m.hookErrors[p.Name] = err.Error()
-			return fmt.Errorf("plugin %s hooks: %w", p.Name, err)
-		}
-	}
-	delete(m.hookErrors, p.Name)
-	delete(m.agentErrors, p.Name)
-	m.active[p.Name] = state
-
-	if err := ctx.Err(); err != nil {
-		m.deactivateLocked(p.Name)
-		return err
-	}
-	for _, hook := range hooks {
-		m.policy.Register(hook)
-	}
-
-	for name, cfg := range p.MCPServers() {
-		if err := ctx.Err(); err != nil {
-			m.deactivateLocked(p.Name)
-			return err
-		}
-		id := "plugin:" + p.Name + ":" + name
-		state.mcpIDs = append(state.mcpIDs, id)
-		m.active[p.Name] = state
-		if err := m.mcp.AddBackground(id, name, plugin.ExpandPluginMCPConfig(cfg, p.Dir)); err != nil {
-			logger.Log("plugin: mcp %s: %v", name, err)
-			if ctx.Err() != nil {
-				m.deactivateLocked(p.Name)
-				return ctx.Err()
-			}
-		}
-	}
-	m.active[p.Name] = state
-	return nil
-}
-
-func (m *Manager) deactivateLocked(name string) {
-	delete(m.agentErrors, name)
-	delete(m.hookErrors, name)
-	state, ok := m.active[name]
-	if !ok {
-		return
-	}
-	for _, id := range state.mcpIDs {
-		m.mcp.Remove(id)
-	}
-	if m.policy != nil {
-		m.policy.UnregisterPrefix("plugin:" + state.plugin.Dir + ":")
-	}
-	delete(m.active, name)
-}
-
-func (m *Manager) deactivateAllLocked() {
-	clear(m.agentErrors)
-	clear(m.hookErrors)
-	for name := range m.active {
-		m.deactivateLocked(name)
-	}
-}
-
-func (m *Manager) MCPAuthorizationAction(name, action string) error {
+func (m *Manager) MCPAuthorizationAction(name, action, revision string) error {
 	m.ops.Lock()
 	defer m.ops.Unlock()
+	if revision != "" {
+		m.mu.Lock()
+		match := false
+		for _, def := range m.configuredMCP {
+			if def.Name == name && def.Revision == revision {
+				match = true
+				break
+			}
+		}
+		m.mu.Unlock()
+		if !match || m.mcp.Owner(name) != "config:"+name {
+			return fmt.Errorf("MCP %q 的菜单已过期，请重新打开 /mcp 并核对目标", name)
+		}
+	}
 	return m.mcp.AuthorizationAction(name, action)
 }
 

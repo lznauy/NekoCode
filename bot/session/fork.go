@@ -17,17 +17,44 @@ import (
 )
 
 // Fork persists an independent copy without changing the active identity.
-// The caller must save its live context first and activate only after success.
+// It reads the committed source and activates neither session.
 func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr error) {
-	m.persistMu.Lock()
-	defer m.persistMu.Unlock()
-	if err := ctx.Err(); err != nil {
+	if err := m.persistMu.lockContext(ctx); err != nil {
 		return nil, err
 	}
-	source, err := load(id)
+	defer m.persistMu.Unlock()
+	source, err := loadModeContext(ctx, id, false)
 	if err != nil {
 		return nil, err
 	}
+	return forkSnapshot(ctx, source)
+}
+
+// ForkCurrent consumes a detached live snapshot. Its working context and any
+// pending transcript tail belong to the new branch; the parent stays as saved.
+func (m *Manager) ForkCurrent(ctx context.Context, live *Snapshot) (*Snapshot, error) {
+	if err := m.persistMu.lockContext(ctx); err != nil {
+		return nil, err
+	}
+	defer m.persistMu.Unlock()
+	if live == nil || live.ID == "" || live.ID != m.CurrentID() {
+		return nil, fmt.Errorf("fork source is not the current session")
+	}
+	if live.TranscriptBase > 0 {
+		history := make([]types.Message, 0, live.TranscriptBase+len(live.Transcript))
+		if err := m.WalkHistoryContext(ctx, live.TranscriptBase, func(msg types.Message) error {
+			history = append(history, msg)
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		live.Transcript = append(history, live.Transcript...)
+	}
+	return forkSnapshot(ctx, live)
+}
+
+func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr error) {
+	id := source.ID
 	if source.Subagent != nil {
 		return nil, fmt.Errorf("cannot fork a delegated task as a main session")
 	}
@@ -36,11 +63,11 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 	}
 	identity := newSnapshot(source.CWD)
 	target := filepath.Join(dir(), identity.ID)
-	if err = os.MkdirAll(dir(), 0700); err != nil {
+	if err := os.MkdirAll(dir(), 0700); err != nil {
 		return nil, err
 	}
 	// Reserve the destination, never overwrite an existing session on collision.
-	if err = os.Mkdir(target, 0700); err != nil {
+	if err := os.Mkdir(target, 0700); err != nil {
 		return nil, err
 	}
 	imageDir, err := attachment.ImageDir(identity.ID)
@@ -63,18 +90,14 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 			runErr = errors.Join(runErr, os.RemoveAll(target), os.RemoveAll(imageDir))
 		}
 	}()
-	// load returns an independently owned snapshot. Reuse it instead of
+	// The caller supplies an independently owned snapshot. Reuse it instead of
 	// cloning every history message and nested slice a second time.
 	fork := source
-	fork.revision = nil
+	fork.revision = ""
 	fork.Goal = nil
 	fork.ID, fork.CreatedAt, fork.UpdatedAt = identity.ID, identity.CreatedAt, identity.UpdatedAt
 	fork.ForkedFrom = id
 	fork.ForkedAtSeq = len(source.Transcript)
-	if len(fork.Transcript) == 0 {
-		fork.Transcript = types.CloneMessages(fork.Messages)
-		fork.ForkedAtSeq = len(fork.Transcript)
-	}
 	fork.history = nil
 	fork.TranscriptSeq = 0
 	fork.CommittedTranscriptSeq = 0
@@ -85,7 +108,6 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 	fork.Ledger = ledger.Snapshot{}
 	fork.PromptTokens = 0
 	fork.CompletionTokens = 0
-	fork.TrackerCompletion = 0
 	fork.TrackerNewTokens = 0
 	fork.CacheHitTokens = 0
 	fork.CacheMissTokens = 0
@@ -96,8 +118,8 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 	fork.PrefixTurn = nil
 	fork.PrefixSystemHash = ""
 	fork.PrefixToolsHash = ""
-	oldTools, _ := ToolOutputDir(id)
-	newTools, _ := ToolOutputDir(fork.ID)
+	oldRoles := filepath.Join(dir(), id, "role-results")
+	newRoles := filepath.Join(target, "role-results")
 	oldImages, err := attachment.ImageDir(id)
 	if err != nil {
 		return nil, err
@@ -107,7 +129,7 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 		if replacement, ok := copied[path]; ok {
 			return replacement, nil
 		}
-		for _, pair := range [][2]string{{oldTools, newTools}, {oldImages, imageDir}} {
+		for _, pair := range [][2]string{{oldRoles, newRoles}, {oldImages, imageDir}} {
 			rel, err := filepath.Rel(pair[0], path)
 			if err != nil || rel == "." || rel == ".." || filepath.IsAbs(rel) || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 				continue
@@ -124,12 +146,22 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 	}
 	for _, messages := range [][]types.Message{fork.Messages, fork.Transcript} {
 		for i := range messages {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if path := messages[i].ToolOutput.Path; path != "" {
 				replacement, err := copyPath(path)
 				if err != nil {
 					return nil, err
 				}
 				messages[i].ToolOutput.Path = replacement
+			}
+			for j, path := range messages[i].ToolImagePaths {
+				replacement, err := copyPath(path)
+				if err != nil {
+					return nil, err
+				}
+				messages[i].ToolImagePaths[j] = replacement
 			}
 			for j := range messages[i].Images {
 				replacement, err := copyPath(messages[i].Images[j].Path)
@@ -165,6 +197,9 @@ func (m *Manager) Fork(ctx context.Context, id string) (_ *Snapshot, runErr erro
 		fork.Skills = r.Replace(fork.Skills)
 		for _, messages := range [][]types.Message{fork.Messages, fork.Transcript} {
 			for i := range messages {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				messages[i].Content = r.Replace(messages[i].Content)
 				messages[i].DeferredContent = r.Replace(messages[i].DeferredContent)
 			}

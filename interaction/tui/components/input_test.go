@@ -390,7 +390,7 @@ func TestSanitizeInputLimitBoundsLargeInputAndNormalizesCRLF(t *testing.T) {
 func TestPlanModeRemainsVisibleOnNarrowFooter(t *testing.T) {
 	for _, width := range []int{10, 20, 42, 80, 120} {
 		in := NewInput(width)
-		in.SetInteractionMode("Plan", false, true)
+		in.SetInteractionMode("Plan", false)
 		in.SetPermissionMode("full")
 		in.SetModel("provider/a-very-long-model-name")
 		clean := ansi.Strip(in.View())

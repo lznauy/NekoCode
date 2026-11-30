@@ -15,11 +15,11 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "NekoCode - Terminal AI Assistant",
   description:
-    "A cat-eared AI assistant in your terminal. Agent loop, multi-model, plugin ecosystem, sandbox security. One Go binary.",
+    "A cat-eared AI assistant in your terminal. Agent loop, multi-model, custom roles and MCP tools, sandbox security. One Go binary.",
   openGraph: {
     title: "NekoCode - Terminal AI Assistant",
     description:
-      "A cat-eared AI assistant in your terminal. Agent loop, multi-model, plugin ecosystem, sandbox security.",
+      "A cat-eared AI assistant in your terminal. Agent loop, multi-model, custom roles and MCP tools, sandbox security.",
     type: "website",
   },
 };

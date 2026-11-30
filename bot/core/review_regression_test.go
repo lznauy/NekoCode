@@ -9,6 +9,7 @@ import (
 
 	"nekocode/bot/agent/subagent"
 	"nekocode/bot/config"
+	"nekocode/bot/core/internal/delegation"
 	tools "nekocode/bot/extension/tool"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/permission"
@@ -95,7 +96,7 @@ func TestSubagentConfigCarriesJevPermissions(t *testing.T) {
 	parent.SetPermissionMode(permission.ModeAuto)
 	calls := 0
 	parent.SetBashAutoJudge(func(context.Context, string) (bool, bool) { calls++; return false, true })
-	cfg := buildSubagentRunConfig(context.Background(), taskbridge.TaskSpec{}, subagent.Profile{}, nil, 1000, 80, b.getAgent(), "test", nil, "attempt", 1)
+	cfg := delegation.RunConfig(context.Background(), taskbridge.TaskSpec{}, subagent.Profile{}, nil, 1000, 80, b.getAgent(), "test", nil, "attempt", 1)
 	if cfg.ConfigurePermissions == nil {
 		t.Fatal("delegation omitted permission configuration")
 	}
@@ -111,7 +112,7 @@ func TestSubagentCompletionForwardsEvidenceWithAttemptIdentity(t *testing.T) {
 	b := newPersistTestBot(t)
 	var got protocol.StepEvent
 	ctx := taskbridge.WithTaskCallback(t.Context(), func(event protocol.StepEvent) { got = event })
-	cfg := buildSubagentRunConfig(ctx, taskbridge.TaskSpec{}, subagent.Profile{}, nil, 1000, 80, b.getAgent(), "parent", nil, "attempt", 2)
+	cfg := delegation.RunConfig(ctx, taskbridge.TaskSpec{}, subagent.Profile{}, nil, 1000, 80, b.getAgent(), "parent", nil, "attempt", 2)
 	evidence := protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{{ID: "physical", Tool: "read", Status: "success"}}, ReturnedHash: "delivery"}
 	cfg.OnToolCall(subagent.ToolCallEvent{Action: protocol.StepActionExecuteTool, CallID: "call", ToolName: "read", Evidence: evidence})
 	if got.SubAgentAttemptID != "attempt" || got.SubAgentAttemptSeq != 2 || len(got.Evidence.Executions) != 1 || got.Evidence.Executions[0].ID != "physical" {
@@ -151,9 +152,11 @@ func TestBackgroundPermissionTracksCurrentSessionMode(t *testing.T) {
 	b.jevAvailable.Store(true)
 	risky := false
 	b.getAgent().Executor().SetBashAutoJudge(func(context.Context, string) (bool, bool) { return risky, true })
+	b.SetFullAccess(true)
 	authority := runner.NewExecutor(nil)
 	b.getAgent().Executor().ConfigureChildPermissions(authority)
 	b.permissionAuthority.ConfigureChildPermissionMode(authority)
+	authority.LimitPermissionMode()
 	worker := runner.NewExecutor(tools.New(approvalModeProbeTool{}))
 	authority.ConfigureChildPermissions(worker)
 	asked := 0
@@ -172,6 +175,7 @@ func TestBackgroundPermissionTracksCurrentSessionMode(t *testing.T) {
 			t.Fatalf("%s prompted %d times, want %d", want, got, wantAsked)
 		}
 	}
+	b.SetFullAccess(false)
 	check("manual", 1)
 	b.SetFullAccess(true)
 	check("full", 0)
@@ -207,6 +211,7 @@ func TestBackgroundPermissionsStayWithOriginSession(t *testing.T) {
 	b.SetFullAccess(true)
 	originalWorker := runner.NewExecutor(nil)
 	b.permissionAuthority.ConfigureChildPermissionMode(originalWorker)
+	originalWorker.LimitPermissionMode()
 	if _, err := b.NewSession(); err != nil {
 		t.Fatal(err)
 	}
@@ -216,9 +221,10 @@ func TestBackgroundPermissionsStayWithOriginSession(t *testing.T) {
 	}
 	otherWorker := runner.NewExecutor(nil)
 	b.permissionAuthority.ConfigureChildPermissionMode(otherWorker)
+	otherWorker.LimitPermissionMode()
 	b.SetFullAccess(true)
-	if !otherWorker.FullAccess() {
-		t.Fatal("current-session worker did not follow FULL")
+	if otherWorker.FullAccess() {
+		t.Fatal("current-session worker exceeded its original permission ceiling")
 	}
 	b.SetFullAccess(false)
 	if otherWorker.FullAccess() {

@@ -2,6 +2,7 @@ package components
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"nekocode/interaction/tui/styles"
@@ -20,7 +21,7 @@ type QuestionBar struct {
 	custom    []string
 	customPos []int
 	answers   [][]string
-	respond   func(controlruntime.QuestionReply)
+	respond   func(controlruntime.QuestionReply) bool
 }
 
 func NewQuestionBar(sty *styles.Styles) *QuestionBar {
@@ -28,6 +29,16 @@ func NewQuestionBar(sty *styles.Styles) *QuestionBar {
 }
 
 func (q *QuestionBar) SetRequest(req *controlruntime.QuestionRequest, respond func(controlruntime.QuestionReply)) {
+	q.SetRequestWithResult(req, func(reply controlruntime.QuestionReply) bool {
+		if respond != nil {
+			respond(reply)
+		}
+		return true
+	})
+}
+
+// SetRequestWithResult keeps the draft available if delivery fails.
+func (q *QuestionBar) SetRequestWithResult(req *controlruntime.QuestionRequest, respond func(controlruntime.QuestionReply) bool) {
 	q.req = req
 	q.activeQ = 0
 	q.activeOpt = 0
@@ -186,7 +197,7 @@ func (q *QuestionBar) Submit() bool {
 			}
 		}
 		if item.Multiple && item.Custom {
-			if text := strings.TrimSpace(q.custom[q.activeQ]); text != "" {
+			if text := strings.TrimSpace(q.custom[q.activeQ]); text != "" && !slices.Contains(answer, text) {
 				answer = append(answer, text)
 			}
 		}
@@ -200,25 +211,22 @@ func (q *QuestionBar) Submit() bool {
 		q.activeOpt = 0
 		return false
 	}
-	reply := controlruntime.QuestionReply{Answers: q.answers}
-	respond := q.respond
-	q.Clear()
-	if respond != nil {
-		respond(reply)
-	}
-	return true
+	return q.deliver(controlruntime.QuestionReply{Answers: q.answers})
 }
 
-func (q *QuestionBar) Reject() {
-	if q.req == nil {
-		return
+func (q *QuestionBar) Reject() bool {
+	return q.deliver(controlruntime.QuestionReply{Rejected: true})
+}
+
+func (q *QuestionBar) deliver(reply controlruntime.QuestionReply) bool {
+	req := q.req
+	if req == nil || (q.respond != nil && !q.respond(reply)) {
+		return false
 	}
-	reply := controlruntime.QuestionReply{Rejected: true}
-	if q.respond != nil {
-		q.respond(reply)
+	if q.req == req {
+		q.Clear()
 	}
-	q.req = nil
-	q.respond = nil
+	return true
 }
 
 func (q *QuestionBar) Height(width, termHeight int) int {

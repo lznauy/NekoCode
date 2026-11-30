@@ -128,8 +128,10 @@ func TestSaveCleansTemporaryFileOnReplacementFailure(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 1 || entries[0].Name() != "config.json" {
-		t.Fatal("failed save leaked temporary files")
+	for _, entry := range entries {
+		if entry.Name() != "config.json" && entry.Name() != "locks" {
+			t.Fatalf("failed save left %q", entry.Name())
+		}
 	}
 	data, err := os.ReadFile(marker)
 	if err != nil || string(data) != "original" {
@@ -173,7 +175,7 @@ func TestSaveResolvesDirectoryLinksBeforeParentTraversal(t *testing.T) {
 			}
 			target := "hop/../settings.json"
 			if linkedHome {
-				if err := os.Remove(filepath.Dir(Path())); err != nil {
+				if err := os.Rename(filepath.Dir(Path()), filepath.Join(t.TempDir(), "original")); err != nil {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(nested, filepath.Dir(Path())); err != nil {
@@ -200,5 +202,104 @@ func TestSaveResolvesDirectoryLinksBeforeParentTraversal(t *testing.T) {
 				t.Fatalf("saved configuration differs from linked target: active=%q", got.Active)
 			}
 		})
+	}
+}
+
+func TestMainSettingsConcurrentChanges(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	base, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	left, right := base.Clone(), base.Clone()
+	left.AutoCompactPercent = 72
+	right.MaxConcurrentSubagents = 3
+	if err := SaveChanges(*base, left); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := SaveMergedChanges(*base, right)
+	if err != nil || saved.AutoCompactPercent != base.AutoCompactPercent || saved.MaxConcurrentSubagents != 3 {
+		t.Fatalf("merged thresholds %d/%d: %v", saved.AutoCompactPercent, saved.MaxConcurrentSubagents, err)
+	}
+	right.AutoCompactPercent = 64
+	if err := SaveChanges(*base, right); err == nil {
+		t.Fatal("lost a concurrent edit")
+	}
+	cfg, err := Load()
+	if err != nil || cfg.AutoCompactPercent != 72 || cfg.MaxConcurrentSubagents != 3 {
+		t.Fatal("unexpected stored settings", err)
+	}
+}
+
+func TestRemovingLastImageModelPersistsAcrossReload(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	before := Default.Clone()
+	if err := Save(before); err != nil {
+		t.Fatal(err)
+	}
+	draft := before.Clone()
+	draft.ImageGenModels = nil
+	if err := SaveChanges(before, draft); err != nil {
+		t.Fatal(err)
+	}
+	after, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(after.ImageGenModels) != 0 {
+		t.Fatalf("removed models returned: %+v", after.ImageGenModels)
+	}
+}
+
+func TestSuppliedImageModelsReplaceDefaultEntries(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := os.MkdirAll(filepath.Dir(Path()), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), []byte(`{"image_gen_models":[{"name":"custom","provider":"jimeng"}]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if model := cfg.ImageGenModels[0]; model.BaseURL != "" || model.Model != "" {
+		t.Fatalf("inherited default fields: %+v", model)
+	}
+}
+
+func TestDeletedMainSettingsMergeAgainstDefaults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	old := Default.Clone()
+	old.MaxConcurrentSubagents = 3
+	if err := Save(old); err != nil {
+		t.Fatal(err)
+	}
+	base, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(Path()); err != nil {
+		t.Fatal(err)
+	}
+	conflict := base.Clone()
+	conflict.MaxConcurrentSubagents = 4
+	if err := SaveChanges(*base, conflict); err == nil {
+		t.Fatal("stale editor overwrote a reset of the same field")
+	}
+	if _, err := os.Stat(Path()); !os.IsNotExist(err) {
+		t.Fatalf("conflicting save recreated the main file: %v", err)
+	}
+	edit := base.Clone()
+	edit.AutoCompactPercent = 71
+	if err := SaveChanges(*base, edit); err != nil {
+		t.Fatal(err)
+	}
+	reopened, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reopened.AutoCompactPercent != 71 || reopened.MaxConcurrentSubagents != Default.MaxConcurrentSubagents {
+		t.Fatalf("unexpected settings after reset: percent=%d concurrent=%d", reopened.AutoCompactPercent, reopened.MaxConcurrentSubagents)
 	}
 }

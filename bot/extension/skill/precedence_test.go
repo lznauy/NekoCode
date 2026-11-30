@@ -8,8 +8,8 @@ import (
 
 func TestDiscoveryPrecedenceAndPinnedReload(t *testing.T) {
 	root := t.TempDir()
-	projectDir, userDir, pluginDir := filepath.Join(root, "z-project"), filepath.Join(root, "a-user"), filepath.Join(root, "plugin")
-	for _, dir := range []string{projectDir, userDir, pluginDir} {
+	projectDir, userDir := filepath.Join(root, "z-project"), filepath.Join(root, "a-user")
+	for _, dir := range []string{projectDir, userDir} {
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -18,7 +18,7 @@ func TestDiscoveryPrecedenceAndPinnedReload(t *testing.T) {
 		}
 	}
 	m := NewWithDirs(nil, nil, 32000, []string{projectDir, userDir})
-	m.Load([]string{pluginDir})
+	m.Load()
 	assertSource := func(want string) {
 		t.Helper()
 		sk, ok := m.Get("hunt")
@@ -28,13 +28,13 @@ func TestDiscoveryPrecedenceAndPinnedReload(t *testing.T) {
 	}
 	assertSource(projectDir)
 	t.Chdir(t.TempDir())
-	m.Reload([]string{pluginDir})
+	m.Reload()
 	assertSource(projectDir)
-	for _, pair := range [][2]string{{projectDir, userDir}, {userDir, pluginDir}, {pluginDir, ""}} {
+	for _, pair := range [][2]string{{projectDir, userDir}, {userDir, ""}} {
 		if err := os.Remove(filepath.Join(pair[0], "SKILL.md")); err != nil {
 			t.Fatal(err)
 		}
-		m.Reload([]string{pluginDir})
+		m.Reload()
 		assertSource(pair[1])
 	}
 }

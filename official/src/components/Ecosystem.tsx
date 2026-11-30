@@ -5,11 +5,11 @@ import { motion, useReducedMotion } from "motion/react";
 const ecosystem = [
   {
     title: "16+ Built-in Tools",
-    items: ["read / write / edit", "glob / grep / diff", "bash / web_search", "task / todo / index"],
+    items: ["read / write / edit", "glob / grep / diff", "shell / web_search", "task / todo / index"],
   },
   {
     title: "Hook System",
-    items: ["8 event points", "12 built-in hooks", "JS runner", "Plugin declaration"],
+    items: ["Lifecycle events", "Go callbacks", "JS actions", "Command actions"],
   },
   {
     title: "Context Engine",

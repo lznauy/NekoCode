@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"encoding/json"
 	"strings"
 	"testing"
@@ -8,7 +9,7 @@ import (
 )
 
 func diagnosticHook(name, version string) Hook {
-	return Hook{Name: name, Point: PreModel, BehaviorVersion: version, On: func(State) *Result { return nil }}
+	return Hook{Name: name, Point: PreModel, BehaviorVersion: version, Run: func(context.Context, State) (*Result, error) { return nil, nil }}
 }
 
 func TestConfigurationIsStableOrderedAndExplicit(t *testing.T) {
@@ -56,7 +57,7 @@ func TestConfigurationDoesNotExecuteOrExposeHookState(t *testing.T) {
 	p := New()
 	secret := "credential-sentinel"
 	invoked := false
-	p.Register(Hook{Name: "custom-" + secret, Point: PreModel, On: func(State) *Result { invoked = true; return nil }})
+	p.Register(Hook{Name: "custom-" + secret, Point: PreModel, Run: func(context.Context, State) (*Result, error) { invoked = true; return nil, nil }})
 	configuration := p.Configuration()
 	if invoked || !configuration.Incomplete {
 		t.Fatal("custom callback executed or claimed complete")

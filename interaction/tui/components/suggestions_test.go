@@ -5,10 +5,48 @@ import (
 	"testing"
 
 	"nekocode/interaction/tui/styles"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 
 	"github.com/charmbracelet/x/ansi"
 )
+
+func TestMenuActionsShareOneLineAndSelectTheIntendedCommand(t *testing.T) {
+	sty := styles.DefaultStyles()
+	s := NewSuggestions(&sty)
+	items := []protocol.CommandMenuItem{
+		{Label: "reviewer", Tag: "已启用", Actions: []protocol.CommandMenuAction{{Label: "检查", Value: "/a2a check reviewer"}, {Label: "停用", Value: "/a2a disable reviewer"}}},
+		{Label: "writer", Tag: "已停用", Actions: []protocol.CommandMenuAction{{Label: "启用", Value: "/a2a enable writer"}}},
+	}
+	s.OpenMenu("A2A", "", items)
+	view := strings.Split(ansi.Strip(s.View(55)), "\n")
+	if len(view) != s.Height() || !strings.Contains(view[1], "reviewer") || !strings.Contains(view[1], "已启用") ||
+		!strings.Contains(view[1], "[检查]") || !strings.Contains(view[1], "停用") || !strings.Contains(view[2], "writer") {
+		t.Fatalf("rows: %q", view)
+	}
+	if strings.Index(view[1], "[停用]") != strings.Index(view[2], "[启用]") {
+		t.Fatalf("toggle actions are not aligned: %q", view)
+	}
+	s.CycleAction(1)
+	for _, width := range []int{17, 24, 30, 32} {
+		row := strings.Split(ansi.Strip(s.View(width)), "\n")[1]
+		if ansi.StringWidth(row) > width || !strings.Contains(row, "reviewer") || !strings.Contains(row, "[停用]") {
+			t.Fatalf("%d columns lost the selected agent or action: %q", width, row)
+		}
+		if width >= 30 && !strings.Contains(row, "已启用") {
+			t.Fatalf("%d columns lost the agent state: %q", width, row)
+		}
+	}
+	if item, ok := s.Accept(); !ok || !item.Submit || item.Value != "/a2a disable reviewer" {
+		t.Fatalf("selected action: %+v", item)
+	}
+	s.OpenMenu("A2A", "", items)
+	s.CycleAction(1)
+	s.Cycle(1)
+	if item, ok := s.Accept(); !ok || item.Value != "/a2a enable writer" {
+		t.Fatalf("changed row: %+v", item)
+	}
+}
 
 func TestSuggestionsSeparateSlashAndDollarCommands(t *testing.T) {
 	sty := styles.DefaultStyles()

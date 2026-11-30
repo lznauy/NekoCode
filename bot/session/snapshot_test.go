@@ -1,7 +1,10 @@
 package session
 
 import (
+	"errors"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
+	"nekocode/bot/provider/types"
+	"nekocode/protocol"
 	"os"
 	"path/filepath"
 	"strings"
@@ -196,7 +199,8 @@ func TestLoadRejectsMismatchedSnapshotID(t *testing.T) {
 
 func TestToolOutputsFollowSessionDeletion(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	dir, err := ToolOutputDir("session-one")
+	role := types.RoleIdentity{ID: "builtin/default", Revision: "test"}
+	dir, err := RoleOutputDir("session-one", role)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +208,7 @@ func TestToolOutputsFollowSessionDeletion(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	otherDir, _ := ToolOutputDir("session-two")
+	otherDir, _ := RoleOutputDir("session-two", role)
 	otherPath, err := toolcore.NewOutputStore(otherDir).PreserveOutput("other output")
 	if err != nil {
 		t.Fatal(err)
@@ -218,7 +222,50 @@ func TestToolOutputsFollowSessionDeletion(t *testing.T) {
 	if _, err := os.Stat(otherPath); err != nil {
 		t.Fatal("session deletion removed another session's output")
 	}
-	if _, err := ToolOutputDir("../escape"); err == nil {
+	if _, err := RoleOutputDir("../escape", role); err == nil {
 		t.Fatal("accepted invalid session id")
 	}
+}
+
+func TestResumeClassifiesSnapshotFailures(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	m := New(t.TempDir())
+	check := func(id string, want protocol.SessionErrorCode) {
+		t.Helper()
+		_, err := m.LoadLazy(id)
+		var failure *protocol.SessionError
+		if !errors.As(err, &failure) || failure.Code != want {
+			t.Fatalf("%s: got %v; want %s", id, err, want)
+		}
+	}
+	check("missing", protocol.SessionUnavailable)
+	if err := os.MkdirAll(dir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	check("missing", protocol.SessionNotFound)
+	s := m.Current()
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	base := filepath.Join(dir(), s.ID)
+	if err := os.Remove(messagesPath(base, 0)); err != nil {
+		t.Fatal(err)
+	}
+	check(s.ID, protocol.SessionCorrupt)
+	for _, tc := range []struct {
+		data string
+		code protocol.SessionErrorCode
+	}{
+		{"{", protocol.SessionCorrupt},
+		{`{"id":"` + s.ID + `","format_version":1}`, protocol.SessionIncompatible},
+	} {
+		if err := os.WriteFile(filepath.Join(base, "session.json"), []byte(tc.data), 0600); err != nil {
+			t.Fatal(err)
+		}
+		check(s.ID, tc.code)
+	}
+	if err := os.Remove(filepath.Join(base, "session.json")); err != nil {
+		t.Fatal(err)
+	}
+	check(s.ID, protocol.SessionCorrupt)
 }

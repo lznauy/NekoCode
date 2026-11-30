@@ -43,11 +43,11 @@ func TestGarbledCircuitBreaker(t *testing.T) {
 	hook := GarbledCircuitBreaker()
 	state := newState()
 	state.facts.Response.GarbledCount = 4
-	if result := hook.On(state); result != nil {
+	if result, err := hook.Run(t.Context(), state); err != nil || result != nil {
 		t.Fatal("count=4 should not stop")
 	}
 	state.facts.Response.GarbledCount = 5
-	if result := hook.On(state); result == nil || result.Stop == nil || *result.Stop != policy.StopFormatError {
+	if result, err := hook.Run(t.Context(), state); err != nil || result == nil || result.Decision == nil || result.Decision.StopReason != policy.StopFormatError {
 		t.Fatalf("count=5 result = %+v, want format stop", result)
 	}
 }
@@ -57,16 +57,19 @@ func TestGarbledCircuitBreakerHintsReformat(t *testing.T) {
 	state := newState()
 	state.facts.Response.GarbledCount = 1
 	state.facts.Response.Intent = policy.FinalIntentFormatError
-	result := hook.On(state)
-	if result == nil || result.Hint == nil || result.Hint.Type == "" || result.Hint.Content == "" {
+	result, err := hook.Run(t.Context(), state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result == nil || len(result.Hints) == 0 || result.Hints[0].Type == "" || result.Hints[0].Content == "" {
 		t.Fatalf("format error should ask the model to redo the call: %+v", result)
 	}
-	if result.Stop != nil {
+	if result.Decision != nil {
 		t.Fatalf("a single format error must not stop the run: %+v", result)
 	}
 
 	state.facts.Response.Intent = policy.FinalIntentFinal
-	if result := hook.On(state); result != nil {
+	if result, err := hook.Run(t.Context(), state); err != nil || result != nil {
 		t.Fatalf("clean final answer should not be hinted: %+v", result)
 	}
 }
@@ -76,11 +79,11 @@ func TestReadBeforeWriteHook(t *testing.T) {
 	state := newState()
 	state.facts.Tool = policy.ToolFacts{Name: "edit", TargetPath: "main.go", TargetExists: true}
 
-	if result := hook.On(state); result == nil || result.BlockTool == nil || !strings.Contains(result.BlockTool.Reason, "main.go") {
+	if result, err := hook.Run(t.Context(), state); err != nil || result == nil || result.Decision == nil || !strings.Contains(result.Decision.Reason, "main.go") {
 		t.Fatalf("unread edit result = %+v, want block", result)
 	}
 	state.facts.Tool.TargetWasRead = true
-	if result := hook.On(state); result != nil {
+	if result, err := hook.Run(t.Context(), state); err != nil || result != nil {
 		t.Fatalf("read target should pass, got %+v", result)
 	}
 }
@@ -92,7 +95,7 @@ func TestReadBeforeWriteRejectsLongAnchorAsReadEvidence(t *testing.T) {
 		Name: "edit", TargetPath: "main.go", TargetExists: true,
 		Args: map[string]any{"oldString": strings.Repeat("known text ", 40)},
 	}
-	if result := hook.On(state); result == nil || result.BlockTool == nil {
+	if result, err := hook.Run(t.Context(), state); err != nil || result == nil || result.Decision == nil {
 		t.Fatalf("long edit anchor bypassed read-before-write: %+v", result)
 	}
 }

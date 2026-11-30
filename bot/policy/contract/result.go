@@ -7,29 +7,8 @@ import (
 
 func Control(r Result) (Decision, error) {
 	d := Decision{Action: Continue}
-	count := 0
-	set := func(next Decision) { count++; d = next }
 	if r.Decision != nil {
-		set(*r.Decision)
-	}
-	if r.Stop != nil {
-		set(Decision{Action: Terminate, StopReason: *r.Stop})
-	}
-	if r.BlockTool != nil {
-		set(Decision{Action: Reject, Reason: r.BlockTool.Reason, ReasonCode: r.BlockTool.ReasonCode})
-	}
-	if r.BlockFinal != nil {
-		set(Decision{Action: Reject, Reason: r.BlockFinal.Reason})
-	}
-	if r.RequireTool != nil {
-		reason := r.RequireTool.Reason
-		if r.RequireTool.Tool != "" {
-			reason = "必须先调用 " + r.RequireTool.Tool + "：" + reason
-		}
-		set(Decision{Action: Reject, Reason: reason})
-	}
-	if count > 1 {
-		return d, fmt.Errorf("multiple control decisions in one result")
+		d = *r.Decision
 	}
 	switch d.Action {
 	case Continue, Reject, Terminate:
@@ -88,9 +67,6 @@ func Merge(results []Result) (Result, error) {
 		if d.Action == Terminate && selected.Action == Terminate && terminalPriority(d.StopReason) > terminalPriority(selected.StopReason) {
 			selected.StopReason = d.StopReason
 		}
-		if r.Hint != nil {
-			out.Hints = append(out.Hints, *r.Hint)
-		}
 		out.Hints = append(out.Hints, r.Hints...)
 		if r.StatePatch != nil {
 			if out.StatePatch == nil {
@@ -148,10 +124,6 @@ func Validate(point string, r *Result) error {
 	}
 	spec, _ := Point(point).Spec()
 	if !spec.CanReject && d.Action == Reject {
-		// Preserve legacy post-tool requirements as advisory hints.
-		if (Point(point) == PostToolUse || Point(point) == PostToolBatch) && r.BlockTool == nil && r.Decision == nil {
-			return nil
-		}
 		if Point(point) == PostToolUse || Point(point) == PostToolBatch {
 			return fmt.Errorf("cannot reject a completed tool action")
 		}
@@ -160,25 +132,5 @@ func Validate(point string, r *Result) error {
 	if !spec.CanStop && d.Action == Terminate {
 		return fmt.Errorf("%s is an observation event", point)
 	}
-	if r.BlockTool != nil && point != "pre_tool_use" {
-		return fmt.Errorf("block_tool is only valid at pre_tool_use")
-	}
-	if (r.BlockFinal != nil || r.RequireTool != nil) && point != "stop" && point != "post_tool_use" && point != "post_tool_batch" {
-		return fmt.Errorf("final requirements are not valid at %s", point)
-	}
 	return nil
-}
-
-// Normalize applies event-specific legacy semantics before aggregation.
-func Normalize(point, tool string, r Result) Result {
-	if r.BlockTool != nil && r.BlockTool.Tool != "" && r.BlockTool.Tool != tool {
-		r.BlockTool = nil
-	}
-	if (point == "post_tool_use" || point == "post_tool_batch") && (r.RequireTool != nil || r.BlockFinal != nil) {
-		d, _ := Control(r)
-		r.Hints = append(r.Hints, Hint{Type: "legacy_requirement", Severity: "critical", Content: d.Reason})
-		r.RequireTool = nil
-		r.BlockFinal = nil
-	}
-	return r
 }

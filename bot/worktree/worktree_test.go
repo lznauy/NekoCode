@@ -12,6 +12,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"nekocode/util/filelock"
+	"nekocode/util/fs"
 )
 
 func fixture(t *testing.T) string {
@@ -54,6 +57,49 @@ func openTask(t *testing.T, ctx context.Context, root, id string) *Lease {
 	}
 	return l
 }
+
+func TestApplyReservesTargetsOutsideOriginalSubdirectory(t *testing.T) {
+	root := fixture(t)
+	for _, dir := range []string{"app", "library", "docs"} {
+		if err := os.Mkdir(filepath.Join(root, dir), 0700); err != nil {
+			t.Fatal(err)
+		}
+		put(t, filepath.Join(root, dir, "file"), "base\n")
+	}
+	rawGit(t, root, "add", ".")
+	rawGit(t, root, "commit", "-m", "subprojects")
+	task := openTask(t, t.Context(), filepath.Join(root, "app"), "integration")
+	put(t, filepath.Join(task.Info.Path, "library", "file"), "reviewed\n")
+	state := filepath.Join(fs.NekocodeDataDir("sessions"), "parent", "background.json")
+	own, err := filelock.WorkspaceWriter(state, filepath.Join(root, "app"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer own.Close()
+	ctx := own.Context(t.Context())
+	competing, err := filelock.WorkspaceWriter(state, filepath.Join(root, "library"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer competing.Close()
+	cp := new(recordingApplyCheckpoint)
+	if changed, err := task.Apply(ctx, cp); !errors.Is(err, filelock.ErrWorkspaceBusy) || changed || cp.begin != 0 {
+		t.Fatalf("apply reached busy sibling or checkpoint: changed=%v checkpoint=%d err=%v", changed, cp.begin, err)
+	}
+	if data, err := os.ReadFile(filepath.Join(root, "library", "file")); err != nil || string(data) != "base\n" {
+		t.Fatalf("busy apply changed source: %q, %v", data, err)
+	}
+	competing.Close()
+	unrelated, err := filelock.WorkspaceWriter(state, filepath.Join(root, "docs"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unrelated.Close()
+	if changed, err := task.Apply(ctx, cp); err != nil || !changed || cp.begin != 1 {
+		t.Fatalf("apply after release: changed=%v checkpoint=%d err=%v", changed, cp.begin, err)
+	}
+}
+
 func TestIsolatedConcurrentEditsResumeAndConflict(t *testing.T) {
 	root := fixture(t)
 	ctx := t.Context()
@@ -489,7 +535,7 @@ func TestApplyCheckpointSkippedForEmptyConflictAndUnsupportedType(t *testing.T) 
 
 func TestCheckpointPathsRejectGitlink(t *testing.T) {
 	raw := []byte(":160000 160000 1111111 2222222 M\x00submodule\x00")
-	if _, err := checkpointPaths(t.TempDir(), raw); err == nil || !strings.Contains(err.Error(), "checkpoint does not support") {
+	if _, err := applyPaths(t.TempDir(), raw, true); err == nil || !strings.Contains(err.Error(), "checkpoint does not support") {
 		t.Fatalf("gitlink plan err=%v", err)
 	}
 }
@@ -556,5 +602,245 @@ func TestWorktreePreservesTrailingSpaceInRepositoryPath(t *testing.T) {
 	want, err := canonical(moved)
 	if err != nil || l.Info.Repository != want {
 		t.Fatalf("repository=%q want=%q err=%v", l.Info.Repository, want, err)
+	}
+}
+
+func TestInventoryReportsOrphansAndChanges(t *testing.T) {
+	repo := fixture(t)
+	task := openTask(t, t.Context(), repo, "review")
+	check := func(reg, changes string) {
+		t.Helper()
+		rows, err := Inventory(t.Context())
+		if err != nil || len(rows) != 1 || rows[0].Parent != "parent" || rows[0].Task != "review" || rows[0].Session != "missing" || rows[0].Registration != reg || rows[0].Changes != changes {
+			t.Fatalf("inventory = %+v, %v", rows, err)
+		}
+	}
+	check("registered", "clean-at-base")
+	put(t, filepath.Join(task.Info.Path, "new.txt"), "retain")
+	check("registered", "working-copy-changed")
+	admin := rawGit(t, task.Info.Path, "rev-parse", "--absolute-git-dir")
+	if err := os.Rename(admin, admin+".missing"); err != nil {
+		t.Fatal(err)
+	}
+	check("missing", "unknown")
+}
+
+func TestMissingTaskLookupLeavesNoFilesAndOldLocksStayHidden(t *testing.T) {
+	fixture(t)
+	if _, err := AcquireExisting("parent", "mistyped"); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("missing lookup: %v", err)
+	}
+	if _, err := os.Stat(fs.NekocodeDataDir("worktrees")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("lookup created worktree storage: %v", err)
+	}
+	// Older clients left a permanent lock on a failed lookup.
+	l, err := Acquire("parent", "mistyped")
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Close()
+	rows, err := Inventory(t.Context())
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("read-only lookup added worktree: %+v, %v", rows, err)
+	}
+	put(t, filepath.Join(l.dir, "recovery.txt"), "retained data")
+	rows, err = Inventory(t.Context())
+	if err != nil || len(rows) != 1 || rows[0].Task != "mistyped" || rows[0].Registration != "unknown" {
+		t.Fatalf("unknown working data omitted: %+v, %v", rows, err)
+	}
+}
+
+func TestAcquireExistingRecoversLostLockForRetainedWorktree(t *testing.T) {
+	repo := fixture(t)
+	l := openTask(t, t.Context(), repo, "retained")
+	l.Close()
+	if err := os.Remove(filepath.Join(l.dir, "active.lock")); err != nil {
+		t.Fatal(err)
+	}
+	l, err := AcquireExisting("parent", "retained")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err := l.Load(t.Context(), repo, "retained"); err != nil {
+		t.Fatal(err)
+	}
+	other, err := AcquireExisting("parent", "retained")
+	if other != nil {
+		other.Close()
+	}
+	if err == nil {
+		t.Fatal("second reader admitted while retained checkout locked")
+	}
+}
+
+func TestRemovalProtectsDetachedHeadEvenForAnEmptyPatch(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Run(fmt.Sprintf("retry-%t", retry), func(t *testing.T) {
+			root := fixture(t)
+			l := openTask(t, t.Context(), root, "detached")
+			if retry {
+				rawGit(t, root, "worktree", "lock", l.Info.Path)
+				if err := l.Remove(t.Context(), false); err == nil || !l.Info.Removing {
+					t.Fatalf("setup interrupted removal: %v", err)
+				}
+				rawGit(t, root, "worktree", "unlock", l.Info.Path)
+			}
+			rawGit(t, l.Info.Path, "commit", "--allow-empty", "-m", "private milestone")
+			head := rawGit(t, l.Info.Path, "rev-parse", "HEAD")
+			if err := l.Remove(t.Context(), false); err == nil || !strings.Contains(err.Error(), "HEAD") {
+				t.Fatalf("removed unique commit: %v", err)
+			}
+			if retry {
+				rawGit(t, root, "tag", "saved-milestone", head)
+				if err := l.Remove(t.Context(), false); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := l.Remove(t.Context(), true); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestRemovalProtectsInitialHeadWhenOriginalRefIsGone(t *testing.T) {
+	root := fixture(t)
+	base := rawGit(t, root, "rev-parse", "HEAD")
+	rawGit(t, root, "commit", "--allow-empty", "-m", "milestone")
+	l := openTask(t, t.Context(), root, "milestone")
+	rawGit(t, root, "reset", "--hard", base)
+	if err := l.Remove(t.Context(), false); err == nil {
+		t.Fatal("removed last checkout pointing at original milestone")
+	}
+}
+
+func TestWorktreeInventoryReportsHiddenIndexChanges(t *testing.T) {
+	for _, flag := range []string{"--assume-unchanged", "--skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			root := fixture(t)
+			l := openTask(t, t.Context(), root, "flags")
+			rawGit(t, l.Info.Path, "update-index", flag, "same.txt")
+			put(t, filepath.Join(l.Info.Path, "same.txt"), "local edit\n")
+			rows, err := Inventory(t.Context())
+			if err != nil || len(rows) != 1 || rows[0].Changes != "index-flags-not-checked" {
+				t.Fatalf("inventory rows=%+v err=%v", rows, err)
+			}
+			if err := l.Remove(t.Context(), false); err == nil {
+				t.Fatal("removed hidden changes")
+			}
+		})
+	}
+}
+
+func TestRemovalRetryProtectsHeadOfMissingCheckout(t *testing.T) {
+	root := fixture(t)
+	l := openTask(t, t.Context(), root, "pending")
+	rawGit(t, root, "worktree", "lock", l.Info.Path)
+	if err := l.Remove(t.Context(), false); err == nil || !l.Info.Removing {
+		t.Fatalf("expected pending removal: %v", err)
+	}
+	rawGit(t, root, "worktree", "unlock", l.Info.Path)
+	rawGit(t, l.Info.Path, "commit", "--allow-empty", "-m", "work after interruption")
+	if err := os.Rename(l.Info.Path, filepath.Join(t.TempDir(), "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := l.Remove(t.Context(), false); err == nil || !strings.Contains(err.Error(), "HEAD") {
+		t.Fatalf("missing checkout registration lost: %v", err)
+	}
+	if !strings.Contains(rawGit(t, root, "worktree", "list", "--porcelain"), l.Info.Path) {
+		t.Fatal("registered HEAD lost")
+	}
+}
+
+func TestInventoryUsesSourceHeadForFreshSnapshot(t *testing.T) {
+	root := fixture(t)
+	l, err := Acquire("parent", "snapshot")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if _, err = l.OpenSnapshot(t.Context(), root, "snapshot"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := Inventory(t.Context())
+	if err != nil || len(rows) != 1 || rows[0].Changes != "clean-at-base" {
+		t.Fatalf("fresh snapshot: %+v %v", rows, err)
+	}
+}
+
+func TestRemovalDoesNotRelyOnAnotherLinkedWorktree(t *testing.T) {
+	root := fixture(t)
+	first := openTask(t, t.Context(), root, "first")
+	second := openTask(t, t.Context(), root, "second")
+	rawGit(t, first.Info.Path, "commit", "--allow-empty", "-m", "task-only milestone")
+	head := rawGit(t, first.Info.Path, "rev-parse", "HEAD")
+	rawGit(t, second.Info.Path, "checkout", "--detach", head)
+	start := make(chan struct{})
+	done := make(chan error, 2)
+	for _, l := range []*Lease{first, second} {
+		go func() { <-start; done <- l.Remove(t.Context(), false) }()
+	}
+	close(start)
+	for range 2 {
+		if err := <-done; err == nil || !strings.Contains(err.Error(), "HEAD") {
+			t.Errorf("removal relied on another task: %v", err)
+		}
+	}
+	if t.Failed() {
+		return
+	}
+	// The other registration no longer even has a checkout.
+	if err := os.Rename(second.Info.Path, filepath.Join(t.TempDir(), "moved")); err != nil {
+		t.Fatal(err)
+	}
+	if err := first.Remove(t.Context(), false); err == nil || !strings.Contains(err.Error(), "HEAD") {
+		t.Fatalf("removal accepted a prunable worktree: %v", err)
+	}
+	// An unbranched commit held by the main worktree is retained.
+	rawGit(t, root, "checkout", "--detach", head)
+	if err := first.Remove(t.Context(), false); err != nil {
+		t.Fatalf("commit retained by main worktree: %v", err)
+	}
+}
+
+func TestRemovalPreservesPopulatedSubmodule(t *testing.T) {
+	root := fixture(t)
+	module := t.TempDir()
+	rawGit(t, module, "init")
+	rawGit(t, module, "config", "user.email", "fixture@example.invalid")
+	rawGit(t, module, "config", "user.name", "Fixture")
+	put(t, filepath.Join(module, "doc"), "base\n")
+	put(t, filepath.Join(module, ".gitignore"), "local\n")
+	rawGit(t, module, "add", ".")
+	rawGit(t, module, "commit", "-m", "fixture")
+	rawGit(t, root, "-c", "protocol.file.allow=always", "submodule", "add", module, "library")
+	rawGit(t, root, "config", "-f", ".gitmodules", "submodule.library.ignore", "dirty")
+	rawGit(t, root, "add", ".")
+	rawGit(t, root, "commit", "-m", "add library")
+	untouched := openTask(t, t.Context(), root, "unpopulated")
+	if err := untouched.Remove(t.Context(), false); err != nil {
+		t.Fatalf("unpopulated submodule: %v", err)
+	}
+	task := openTask(t, t.Context(), root, "edited")
+	rawGit(t, task.Info.Path, "-c", "protocol.file.allow=always", "submodule", "update", "--init")
+	checkout := filepath.Join(task.Info.Path, "library")
+	for _, name := range []string{"doc", "local"} {
+		file := filepath.Join(checkout, name)
+		put(t, file, "keep\n")
+		if err := task.Remove(t.Context(), false); err == nil {
+			t.Fatal("ordinary removal accepted populated submodule")
+		}
+		if _, err := task.Load(t.Context(), root, "edited"); err != nil {
+			t.Fatalf("checkout no longer accessible for review: %v", err)
+		}
+		if data, err := os.ReadFile(file); err != nil || string(data) != "keep\n" {
+			t.Fatalf("submodule change missing: %q %v", data, err)
+		}
+		if name == "doc" {
+			rawGit(t, checkout, "restore", "doc")
+		}
+	}
+	if err := task.Remove(t.Context(), true); err != nil {
+		t.Fatalf("explicit discard: %v", err)
 	}
 }

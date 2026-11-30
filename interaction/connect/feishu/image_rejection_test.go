@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	lark "github.com/larksuite/oapi-sdk-go/v3"
@@ -17,32 +18,44 @@ import (
 
 type rejectImageRuntime struct {
 	controlruntime.ConnectorRuntime
-	path string
+	path     string
+	switched atomic.Bool
 }
 
-func (*rejectImageRuntime) CommandMenu(context.Context, string) (protocol.CommandMenu, bool) {
+func (*rejectImageRuntime) CommandMenuIfCurrent(context.Context, string, string) (protocol.CommandMenu, bool) {
 	return protocol.CommandMenu{}, false
 }
-func (*rejectImageRuntime) ExecuteLocalCommand(context.Context, string) (string, controlruntime.LocalCommandResult) {
-	return "", controlruntime.LocalCommandNotCommand
+func (s *rejectImageRuntime) CurrentSessionID() string {
+	if s.switched.Load() {
+		return "second"
+	}
+	return "first"
 }
-func (s *rejectImageRuntime) StartRun(_ context.Context, input controlruntime.Input) (controlruntime.RunID, error) {
+func (*rejectImageRuntime) ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error) {
+	return "", controlruntime.LocalCommandNotCommand, nil
+}
+func (s *rejectImageRuntime) StartConnectorRun(_ context.Context, sessionID string, input controlruntime.Input) (controlruntime.RunID, error) {
 	s.path = input.Images[0].Path
-	return "", errors.New("runtime busy")
+	if sessionID != s.CurrentSessionID() {
+		return "", errors.New("session changed")
+	}
+	return "run", nil
 }
-func TestRejectedImageReleasesDownload(t *testing.T) {
+func TestSessionSwitchDuringImageDownloadReleasesFile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	cfg := Config{AppID: "image-test", AppSecret: "secret"}
 	cfg.finishPairing("owner", "chat")
 	if err := saveConfig(cfg); err != nil {
 		t.Fatal(err)
 	}
+	rt := &rejectImageRuntime{}
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case strings.Contains(r.URL.Path, "tenant_access_token"):
 			w.Header().Set("Content-Type", "application/json")
 			w.Write([]byte(`{"code":0,"tenant_access_token":"local-test-token","expire":7200}`))
 		case strings.Contains(r.URL.Path, "/resources/"):
+			rt.switched.Store(true)
 			w.Header().Set("Content-Type", "image/png")
 			w.Header().Set("Content-Disposition", `attachment; filename="image.png"`)
 			w.Write([]byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
@@ -54,7 +67,6 @@ func TestRejectedImageReleasesDownload(t *testing.T) {
 	defer server.Close()
 	client := newFeishuClient(cfg.AppID, cfg.AppSecret)
 	client.api = lark.NewClient(cfg.AppID, cfg.AppSecret, lark.WithOpenBaseUrl(server.URL), lark.WithHttpClient(server.Client()))
-	rt := &rejectImageRuntime{}
 	c := New(rt)
 	c.api = client
 	c.handleMessage(t.Context(), client, &larkim.P2MessageReceiveV1{Event: &larkim.P2MessageReceiveV1Data{

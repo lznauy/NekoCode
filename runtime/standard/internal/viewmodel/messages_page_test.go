@@ -15,7 +15,7 @@ import (
 )
 
 func TestMessagePagesPreserveGroupingVisibilityAndImages(t *testing.T) {
-	imagePath := filepath.Join(t.TempDir(), "result.png")
+	imagePath := filepath.Join(t.TempDir(), "generated result.png")
 	f, err := os.Create(imagePath)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +38,7 @@ func TestMessagePagesPreserveGroupingVisibilityAndImages(t *testing.T) {
 		{Role: "system", Content: "notice"},
 		{Role: "user", Content: "image please"},
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "image", Function: types.FunctionCall{Name: "image_gen"}}}},
-		{Role: "tool", ToolCallID: "image", Content: imagePath},
+		{Role: "tool", ToolCallID: "image", Content: "Generated images:\n  => " + imagePath},
 		{Role: "user", Source: types.MessageSourceRuntimeContext, Content: "hidden boundary"},
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "missing", Function: types.FunctionCall{Name: "image_gen"}}}},
 		{Role: "tool", ToolCallID: "missing", Content: filepath.Join(t.TempDir(), "missing.png")},

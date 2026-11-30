@@ -100,22 +100,6 @@ func (g *Graph) GetChildren(nodeID int64) []*Node { return g.nodesToEdges(nodeID
 // GetParent returns the node that contains the given node.
 func (g *Graph) GetParent(nodeID int64) *Node { return g.firstFromEdge(nodeID, EdgeContains) }
 
-// QuerySymbol finds symbols matching a name.
-func (g *Graph) QuerySymbol(name string) []SymbolInfo {
-	nodes := g.FindNodesByName(name)
-	result := make([]SymbolInfo, 0, len(nodes))
-	for _, n := range nodes {
-		result = append(result, SymbolInfo{
-			Name:    n.Name,
-			Kind:    string(n.Kind),
-			File:    n.File,
-			Line:    n.Line,
-			PkgPath: n.PkgPath,
-		})
-	}
-	return result
-}
-
 // QueryDeps returns dependencies for a package.
 func (g *Graph) QueryDeps(pkgPath string) []string {
 	deps := make(map[string]bool)

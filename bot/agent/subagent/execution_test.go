@@ -1,6 +1,7 @@
 package subagent
 
 import (
+	"context"
 	"strings"
 	"testing"
 
@@ -45,7 +46,7 @@ func TestSubagentPolicyDiagnosticUsesGuardNotParent(t *testing.T) {
 	model := &scriptedLLM{scripts: [][]types.StreamToken{completionScript()}}
 	engine := New(Config{LLM: model, Tools: tools.New()})
 	parent := policy.New()
-	parent.Register(policy.Hook{Name: "custom-parent", Point: policy.PreModel, On: func(policy.State) *policy.Result { return nil }})
+	parent.Register(policy.Hook{Name: "custom-parent", Point: policy.PreModel, Run: func(context.Context, policy.State) (*policy.Result, error) { return nil, nil }})
 	ctx := protocol.WithPolicyConfiguration(t.Context(), parent.Configuration())
 	if _, err := engine.Run(ctx, RunConfig{Prompt: "check", Profile: Profile{Name: "explore"}, Policy: parent}); err != nil {
 		t.Fatal(err)

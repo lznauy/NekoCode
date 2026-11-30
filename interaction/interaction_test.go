@@ -50,6 +50,13 @@ func TestToolBriefUnquotesBashCommandPreview(t *testing.T) {
 	}
 }
 
+func TestToolBriefKeepsLiteralShellEscapesInJSON(t *testing.T) {
+	raw := `{"command":"echo a\\\\b"}`
+	if got := ToolBrief("shell", raw); got != `echo a\\b` {
+		t.Fatalf("structured command was unescaped twice: %q", got)
+	}
+}
+
 func TestToolBriefKeepsFullLongShellCommand(t *testing.T) {
 	cmd := `go test ./interaction/tui/... ./bot/... ./runtime/... ./interaction/gui/app/... ./bot/extension/tool/... ./bot/agent/... ./bot/contextmgr/...`
 	got := ToolBrief("shell", `{"command":"`+cmd+`"}`)
@@ -59,7 +66,7 @@ func TestToolBriefKeepsFullLongShellCommand(t *testing.T) {
 }
 
 func TestToolBriefTodoWrite(t *testing.T) {
-	got := ToolBrief("todo_write", `{"todos":"[{\"content\":\"a\",\"status\":\"done\"},{\"content\":\"b\",\"status\":\"pending\"}]"}`)
+	got := ToolBrief("todo_write", `{"todos":[{"content":"a","status":"completed","result":"checked"},{"content":"b","status":"pending"}]}`)
 	if got != "2 items" {
 		t.Fatalf("todo_write args = %q, want 2 items", got)
 	}

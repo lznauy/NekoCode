@@ -180,7 +180,7 @@ func TestMultipleTurnsAndCanonicalBlocks(t *testing.T) {
 
 func TestPermissionAndQuestionRoundTrip(t *testing.T) {
 	h := newHarness(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
-		if !host.Confirm(rt.ConfirmRequest{ToolName: "shell", CallID: "tool-1", Args: map[string]any{"command": "test"}}).Allowed {
+		if !host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", CallID: "tool-1", Args: map[string]any{"command": "test"}}).Allowed {
 			return "", errors.New("denied")
 		}
 		host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "tool-1", ToolName: "shell", ToolArgs: `{"command":"test"}`})
@@ -215,7 +215,7 @@ func TestPermissionAndQuestionRoundTrip(t *testing.T) {
 
 func TestEOFRejectsPendingAndFutureInteractions(t *testing.T) {
 	h := newHarness(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
-		if host.Confirm(rt.ConfirmRequest{ToolName: "shell"}).Allowed {
+		if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell"}).Allowed {
 			return "", errors.New("unexpected allow")
 		}
 		if !host.Ask(rt.QuestionRequest{Questions: []rt.QuestionItem{{Question: "yes?"}}}).Rejected {
@@ -273,7 +273,7 @@ func TestInterruptCancelsCurrentAndQueuedTurns(t *testing.T) {
 
 func TestChangedPermissionArgumentsAreRejected(t *testing.T) {
 	h := newHarness(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
-		allowed := host.Confirm(rt.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "safe"}}).Allowed
+		allowed := host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", Args: map[string]any{"command": "safe"}}).Allowed
 		if allowed {
 			return "unsafe", nil
 		}

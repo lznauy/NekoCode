@@ -20,15 +20,16 @@ type photoStubRuntime struct {
 	started []controlruntime.Input
 }
 
-func (s *photoStubRuntime) CommandMenu(context.Context, string) (protocol.CommandMenu, bool) {
+func (s *photoStubRuntime) CommandMenuIfCurrent(context.Context, string, string) (protocol.CommandMenu, bool) {
 	return protocol.CommandMenu{}, false
 }
 
-func (s *photoStubRuntime) ExecuteLocalCommand(context.Context, string) (string, controlruntime.LocalCommandResult) {
-	return "", controlruntime.LocalCommandNotCommand
+func (s *photoStubRuntime) CurrentSessionID() string { return "session" }
+func (s *photoStubRuntime) ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error) {
+	return "", controlruntime.LocalCommandNotCommand, nil
 }
 
-func (s *photoStubRuntime) StartRun(_ context.Context, in controlruntime.Input) (controlruntime.RunID, error) {
+func (s *photoStubRuntime) StartConnectorRun(_ context.Context, _ string, in controlruntime.Input) (controlruntime.RunID, error) {
 	s.started = append(s.started, in)
 	return controlruntime.RunID("run_1"), nil
 }

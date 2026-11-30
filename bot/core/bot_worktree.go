@@ -9,6 +9,7 @@ import (
 	"nekocode/bot/checkpoint"
 	"nekocode/bot/command"
 	"nekocode/bot/worktree"
+	"nekocode/util/filelock"
 )
 
 type worktreeApplyCheckpoint struct {
@@ -26,10 +27,31 @@ func (c *worktreeApplyCheckpoint) Begin() error {
 func (c *worktreeApplyCheckpoint) Capture(path string) error  { return c.manager.Capture(path) }
 func (c *worktreeApplyCheckpoint) Finalize(path string) error { return c.manager.Finalize(path) }
 
+func acquireTaskWorktree(parent, id string, resume bool) (*worktree.Lease, error) {
+	if resume {
+		return worktree.AcquireExisting(parent, id)
+	}
+	return worktree.Acquire(parent, id)
+}
+
 func (b *Bot) registerWorktreeCommands(p *command.Parser) {
 	p.RegisterInfo("worktree", "Manage isolated task results: list, diff, apply, remove", func(ctx context.Context, cmd *command.Command) (string, bool) {
-		usage := "Usage: /worktree list | diff <task-id> | apply <task-id> | remove <task-id> [--discard]"
+		usage := "Usage: /worktree list [--all] | diff <task-id> | apply <task-id> | remove <task-id> [--discard]"
 		args := cmd.Args
+		if len(args) == 2 && args[0] == "list" && args[1] == "--all" {
+			rows, err := worktree.Inventory(ctx)
+			if err != nil {
+				return err.Error(), true
+			}
+			if len(rows) == 0 {
+				return "No retained worktrees.", true
+			}
+			var out strings.Builder
+			for _, r := range rows {
+				fmt.Fprintf(&out, "%s/%s  session=%s  git=%s  changes=%s\n", r.Parent, r.Task, r.Session, r.Registration, r.Changes)
+			}
+			return out.String(), true
+		}
 		if len(args) == 0 || len(args) == 1 && args[0] == "list" {
 			items, err := worktree.List(b.sess.CurrentID())
 			if err != nil {
@@ -55,7 +77,7 @@ func (b *Bot) registerWorktreeCommands(p *command.Parser) {
 		if action != "diff" && action != "apply" && action != "remove" || len(args) == 3 && (!discard || action != "remove") {
 			return usage, true
 		}
-		lease, err := worktree.Acquire(b.sess.CurrentID(), id)
+		lease, err := worktree.AcquireExisting(b.sess.CurrentID(), id)
 		if err != nil {
 			return err.Error(), true
 		}
@@ -105,6 +127,11 @@ func (b *Bot) registerWorktreeCommands(p *command.Parser) {
 			}
 			return message, true
 		case "remove":
+			_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(b.sess.CurrentID()), []string{lease.Info.Path})
+			if err != nil {
+				return err.Error(), true
+			}
+			defer release()
 			if err = lease.Remove(ctx, discard); err != nil {
 				return err.Error(), true
 			}

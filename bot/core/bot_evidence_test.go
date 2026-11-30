@@ -60,6 +60,7 @@ func TestParentEvidenceQueryPinsTaskAttemptAndHandoffAssociations(t *testing.T) 
 	makeRecord := func(attempt string) types.Message {
 		return types.Message{Role: "tool", ToolCallID: "same-call", Content: "returned", ToolEvidence: protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{{ID: uuid.NewString(), Tool: "shell", Status: "error", Execution: protocol.ExecutionIdentity{TaskID: "child", AttemptID: attempt}, Artifact: protocol.ToolOutputArtifact{Path: "/private/child-artifact"}}}}}
 	}
+	child.SetDelegator(types.MessageActor{RoleIdentity: b.TaskRoleScope().Role})
 	if err := child.Begin("explore", "first", nil); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +163,7 @@ func TestModelEvidenceReferencesRestoreAndActorIsolation(t *testing.T) {
 	if page.Unavailable || len(page.Evidence) != 1 || page.Evidence[0].ID != id {
 		t.Fatalf("restored metadata: %+v", page)
 	}
-	messages, err := b.ctxMgr.PrepareRequest(t.Context(), contextmgr.ModelRequest{EvidenceReferences: page})
+	messages, err := b.ctxMgr.PrepareRequest(t.Context(), contextmgr.ModelRequest{})
 	if err != nil {
 		t.Fatal(err)
 	}

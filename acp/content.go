@@ -11,7 +11,7 @@ import (
 
 // promptContent renders the client's prompt blocks into runtime input.
 // Image blocks (base64 data, per the ACP spec) are stored in the session's
-// attachment directory — which is why sessionID must be the active session —
+// attachment directory named by the validated sessionID
 // and referenced from the text via the [Image #N] marker convention shared
 // with every other NekoCode entry point.
 func promptContent(blocks []contentBlock, sessionID string) (text string, attachments []controlruntime.ImageAttachment, failure *wireError) {

@@ -23,8 +23,9 @@ type Connector struct {
 	questions *connect.QuestionTracker
 	menus     *connect.CommandMenus
 
-	mu    sync.Mutex
-	chats map[string]chatSession // 已知会话（受理入站消息时记录）
+	startMu sync.Mutex
+	mu      sync.Mutex
+	chats   map[string]chatSession // 已知会话（受理入站消息时记录）
 }
 
 func New(rt controlruntime.ConnectorRuntime) *Connector {
@@ -40,6 +41,8 @@ func New(rt controlruntime.ConnectorRuntime) *Connector {
 func (c *Connector) Name() string { return "qqbot" }
 
 func (c *Connector) Start(ctx context.Context) error {
+	c.startMu.Lock()
+	defer c.startMu.Unlock()
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
@@ -51,16 +54,19 @@ func (c *Connector) Start(ctx context.Context) error {
 		return nil
 	}
 	// base 会脱离调用方 ctx（可能是单次 HTTP 请求）并取消上一轮运行。
-	runCtx, generation := c.base.Start(ctx)
 	client := newAPIClient(cfg.AppID, cfg.AppSecret, cfg.Sandbox)
+	runCtx, generation, err := c.base.StartDispatch(ctx, eventSink{c: c, client: client})
+	if err != nil {
+		return err
+	}
 
 	c.base.PublishStatus("running", "")
 	go c.wsLoop(runCtx, client, generation)
-	go c.eventLoop(runCtx, client)
 	return nil
 }
 
 func (c *Connector) Stop() error {
+	c.menus.Clear()
 	return c.base.Stop()
 }
 
@@ -114,13 +120,15 @@ func (c *Connector) wsLoop(ctx context.Context, client *apiClient, generation in
 
 func (c *Connector) handleMessage(ctx context.Context, client *apiClient, msg inboundMessage) {
 	// 受理后记录会话与触发消息 id，出站事件据此投递被动回复。
-	c.rememberChat(msg)
+	if !c.rememberChat(ctx, msg) {
+		return
+	}
 
 	text := msg.text
 	if text == "" && len(msg.imageURLs) == 0 {
 		return
 	}
-	menuResult := c.menus.HandleText(ctx, c.rt, msg.sourceID(), text)
+	menuResult := c.menus.HandleText(ctx, c.rt, msg.menuScope(), text)
 	if menuResult.Handled {
 		switch {
 		case menuResult.Prompt != nil:
@@ -128,14 +136,14 @@ func (c *Connector) handleMessage(ctx context.Context, client *apiClient, msg in
 		case menuResult.Message != "":
 			c.reply(ctx, client, msg, menuResult.Message)
 		case menuResult.Command != "":
-			if out, status := c.rt.ExecuteLocalCommand(ctx, menuResult.Command); status == controlruntime.LocalCommandExecuted {
+			out, local, err := menuResult.Submit(ctx, c.rt, controlruntime.Input{
+				Source: controlruntime.SourceRef{Kind: "qqbot", ID: msg.sourceID()},
+				Sender: controlruntime.SenderRef{ID: msg.authorID},
+			})
+			if local {
 				c.reply(ctx, client, msg, out)
 				return
 			}
-			_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
-				Source: controlruntime.SourceRef{Kind: "qqbot", ID: msg.sourceID()},
-				Sender: controlruntime.SenderRef{ID: msg.authorID}, Text: menuResult.Command,
-			})
 			if err != nil {
 				c.reply(ctx, client, msg, "错误: "+err.Error())
 			}
@@ -150,7 +158,12 @@ func (c *Connector) handleMessage(ctx context.Context, client *apiClient, msg in
 		c.reply(ctx, client, msg, reply)
 		return
 	}
-	if out, status := c.rt.ExecuteLocalCommand(ctx, text); status == controlruntime.LocalCommandExecuted {
+	out, start, err := menuResult.PrepareInput(ctx, c.rt, text)
+	if err != nil {
+		c.reply(ctx, client, msg, "错误: "+err.Error())
+		return
+	}
+	if start == nil {
 		c.reply(ctx, client, msg, out)
 		return
 	}
@@ -165,13 +178,13 @@ func (c *Connector) handleMessage(ctx context.Context, client *apiClient, msg in
 		}
 		marker := fmt.Sprintf("[Image #%s-%d]", msg.msgID, i)
 		text = connect.AppendMarker(text, marker)
-		images = append(images, controlruntime.ImageAttachment{Label: marker, Path: path, Release: connect.TemporaryImageRelease(path)})
+		images = append(images, connect.DownloadedImage(marker, path))
 	}
 	if text == "" {
 		c.reply(ctx, client, msg, "图片下载失败，请重发。")
 		return
 	}
-	_, err := c.rt.StartRun(context.WithoutCancel(ctx), controlruntime.Input{
+	_, err = start(controlruntime.Input{
 		Source: controlruntime.SourceRef{Kind: "qqbot", ID: msg.sourceID()},
 		Sender: controlruntime.SenderRef{ID: msg.authorID},
 		Text:   text,
@@ -199,11 +212,6 @@ func sendChat(ctx context.Context, client *apiClient, kind, id, text, msgID stri
 	return client.sendC2CMessage(ctx, id, text, msgID)
 }
 
-// eventLoop 通过 connect 协议层把 runtime 事件投递到已知会话。
-func (c *Connector) eventLoop(ctx context.Context, client *apiClient) {
-	_ = connect.Dispatch(ctx, c.rt, eventSink{c: c, client: client})
-}
-
 // eventSink 是 QQ 的 connect.Sink 实现：能力集为空（纯文本广播），
 // 问题意图顺带维护待答问题跟踪，/answer 因此可以省略 question id。
 type eventSink struct {
@@ -214,6 +222,11 @@ type eventSink struct {
 func (s eventSink) Caps() connect.Capabilities { return connect.Capabilities{} }
 
 func (s eventSink) Post(ctx context.Context, in connect.Intent) error {
+	s.c.mu.Lock()
+	if err := ctx.Err(); err != nil {
+		s.c.mu.Unlock()
+		return err
+	}
 	switch in.Kind {
 	case connect.IntentQuestion:
 		if in.Question != nil {
@@ -222,6 +235,7 @@ func (s eventSink) Post(ctx context.Context, in connect.Intent) error {
 	case connect.IntentQuestionResolved:
 		s.c.questions.Remove(in.ID)
 	}
+	s.c.mu.Unlock()
 	if in.Text == "" {
 		return nil
 	}
@@ -241,15 +255,19 @@ func (s eventSink) broadcast(ctx context.Context, text string) {
 	}
 }
 
-func (c *Connector) rememberChat(msg inboundMessage) {
+func (c *Connector) rememberChat(ctx context.Context, msg inboundMessage) bool {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if ctx.Err() != nil {
+		return false
+	}
 	c.chats[msg.sourceID()] = chatSession{
 		kind:  msg.chatKind,
 		id:    msg.chatID,
 		msgID: msg.msgID,
 		msgAt: time.Now(),
 	}
-	c.mu.Unlock()
+	return true
 }
 
 func (c *Connector) knownChats() []chatSession {

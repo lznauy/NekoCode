@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strings"
 
+	"nekocode/util/filelock"
 	"nekocode/util/fs"
 )
 
@@ -23,6 +24,31 @@ func ImageDir(sessionID string) (string, error) {
 		return "", fmt.Errorf("invalid attachment session id")
 	}
 	return filepath.Join(fs.NekocodeHome(), "tmp", "images", sessionID), nil
+}
+
+// CanonicalSessionFile returns the expected path under a real session
+// directory. A platform alias may name the storage root, never the session.
+func CanonicalSessionFile(sessionID, path string) (string, error) {
+	dir, err := ImageDir(sessionID)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Dir(path) != dir || filepath.Clean(path) != path {
+		return "", fmt.Errorf("image is outside this session")
+	}
+	parent, err := filepath.EvalSymlinks(filepath.Dir(dir))
+	if err != nil {
+		return "", err
+	}
+	expected := filepath.Join(parent, sessionID, filepath.Base(path))
+	resolved, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return "", err
+	}
+	if resolved != expected {
+		return "", fmt.Errorf("image attachment path changed")
+	}
+	return expected, nil
 }
 
 func SaveImage(sessionID string, data []byte) (string, error) {
@@ -128,6 +154,52 @@ func DeleteSession(sessionID string) error {
 		return err
 	}
 	return os.RemoveAll(dir)
+}
+
+// OpenImageStore runs recovery at the first window's startup. Other windows
+// can have unsaved drafts or a deletion in progress. Hold a shared lease until
+// close so neither can be mistaken for abandoned storage.
+func OpenImageStore(reconcile func()) (*os.File, error) {
+	dir := filepath.Join(fs.NekocodeHome(), "tmp")
+	unlock, err := filelock.Acquire(filepath.Join(dir, "images-startup.lock"))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	open := func() (*os.File, error) { return filelock.OpenInRoot(root, "images-active.lock") }
+	lease, err := open()
+	if err != nil {
+		return nil, err
+	}
+	first, err := filelock.TryLock(lease)
+	if err != nil {
+		lease.Close()
+		return nil, err
+	}
+	if first {
+		func() {
+			defer lease.Close()
+			reconcile()
+		}()
+		lease, err = open()
+		if err != nil {
+			return nil, err
+		}
+	}
+	ok, err := filelock.TryShared(lease)
+	if !ok || err != nil {
+		lease.Close()
+		if err == nil {
+			err = errors.New("attachment recovery is active")
+		}
+		return nil, err
+	}
+	return lease, nil
 }
 
 // ReconcileSessionImages recovers staged attachment transactions and

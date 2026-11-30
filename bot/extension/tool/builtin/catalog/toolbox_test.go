@@ -2,7 +2,7 @@ package catalog
 
 import (
 	"context"
-	"nekocode/bot/extension/agentprofile"
+	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/runner"
 	"os"
@@ -135,6 +135,7 @@ func TestReferenceToolSurvivesRebuildWithPlanReadOnlyRegistration(t *testing.T) 
 }
 
 func TestNavigationRemainsLazyAndIndexExecutesInPlanMode(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
 	root := t.TempDir()
 	for name, body := range map[string]string{"go.mod": "module fixture\n", "main.go": "package fixture\nfunc NavigationTarget() {}\n"} {
 		if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0600); err != nil {
@@ -144,7 +145,7 @@ func TestNavigationRemainsLazyAndIndexExecutesInPlanMode(t *testing.T) {
 	box := NewToolboxWithConfig(ToolboxConfig{Workspace: workspace.New(root, nil)})
 	defer box.Close()
 	for range 2 {
-		for _, profile := range agentprofile.Builtins() {
+		for _, profile := range roles.Discover(t.TempDir()).Profiles {
 			for _, name := range profile.Tools {
 				if _, err := box.Registry.Lookup(name); err != nil {
 					t.Fatalf("%s has unregistered tool %s", profile.Name, name)

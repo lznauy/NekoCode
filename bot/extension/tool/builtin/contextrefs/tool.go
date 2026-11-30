@@ -47,6 +47,8 @@ func (t *Tool) Parameters() []core.Parameter {
 		parameters = append(parameters,
 			core.Parameter{Name: "task_id", Type: "string", Description: "Parent actor only: saved subtask ID in this parent session. Must be paired with attempt_id."},
 			core.Parameter{Name: "attempt_id", Type: "string", Description: "Parent actor only: exact saved attempt ID of task_id. Omit both for own history."})
+	} else {
+		parameters[1].Description += " In a main session, message.<sequence> reads a bounded public conversation excerpt."
 	}
 	return parameters
 }

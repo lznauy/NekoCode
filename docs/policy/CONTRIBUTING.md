@@ -51,11 +51,11 @@ NEKOCODE_TASK_INTERACTIVE=1 NEKOCODE_TASK_PREVIEW_HUNDRED=1 /tmp/nekocode-tui-pr
 
 - **一个任务一个提交、可独立回滚**。
 - 提交信息简述改动与原因，并引用相关 issue。
-- 用户可见行为变化必须更新 `docs/users/CHANGELOG.md` 对应分节。
+- 用户可见行为变化必须更新 `docs/users/releases/CHANGELOG.md` 对应分节。
 - PR 按 `.github/PULL_REQUEST_TEMPLATE.md` 填写 Summary 与 Test Plan，确保：
   - [ ] Build passes（`go build ./...`）
   - [ ] Tests pass（`go test ./...`）
-  - [ ] `docs/users/CHANGELOG.md` updated（如有用户可见变化）
+  - [ ] `docs/users/releases/CHANGELOG.md` updated（如有用户可见变化）
   - [ ] 手动验证关键路径
 - 安全敏感改动需要在 PR 中说明威胁模型、信任边界和失败模式。
 

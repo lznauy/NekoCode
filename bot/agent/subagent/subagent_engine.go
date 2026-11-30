@@ -83,7 +83,7 @@ func (e *Engine) newExecutor(cfg RunConfig) (*runner.Executor, func()) {
 	if cfg.ConfigurePermissions != nil {
 		cfg.ConfigurePermissions(executor)
 	}
-	toolpolicy.ObservePermissions(executor, cfg.Policy, cfg.SubagentID)
+	toolpolicy.ObserveExecutor(executor, cfg.Policy, cfg.SubagentID)
 	if cfg.OnToolCall != nil {
 		executor.SetPreviewDecisionFn(func(callID, name string, args map[string]any, preview string, decision protocol.ToolDecision) {
 			cfg.OnToolCall(ToolCallEvent{Action: protocol.StepActionToolPreview, CallID: callID, ToolName: name, Output: preview, Decision: decision})
@@ -195,7 +195,7 @@ func (e *Engine) executeToolBatch(ctx context.Context, cfg RunConfig, ctxMgr *ct
 		if _, skipped := blocked[i]; !skipped && reviewWaits && isProcessWait(name, args) {
 			flush()
 			process, _ := e.toolRegistry.Get(name)
-			if state.processWait.deferWait(name, args, process) {
+			if state.processWait.deferWait(name, args, process, cfg.SubagentID) {
 				blocked[i] = core.NotExecuted(ctx, c, "dispatch", state.processWait.description())
 			}
 		}

@@ -33,6 +33,10 @@ func TestStdioProcessHelper(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 	defer cancel()
 	options := Options{InputFormat: "stream-json"}
+	if mode == "text-input" {
+		options.InputFormat = "text"
+		options.OutputFormat = "stream-json"
+	}
 	if mode == "prompt" || mode == "blocked-output" {
 		options.Prompt = "run"
 	}
@@ -50,7 +54,7 @@ func TestStdioProcessHelper(t *testing.T) {
 }
 
 func TestStdioProcessExitsWithOpenInput(t *testing.T) {
-	for _, mode := range []string{"prompt", "cancel", "blocked-output"} {
+	for _, mode := range []string{"prompt", "cancel", "text-input", "blocked-output"} {
 		t.Run(mode, func(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "-test.run=^TestStdioProcessHelper$")
 			cmd.Env = append(os.Environ(), "NEKOCODE_STREAM_TEST_HELPER="+mode)

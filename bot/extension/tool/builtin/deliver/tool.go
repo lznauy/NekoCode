@@ -36,7 +36,9 @@ func NewTool(deliverer Deliverer) *DeliverFileTool {
 	return &DeliverFileTool{deliverer: deliverer}
 }
 
-func (t *DeliverFileTool) Name() string { return "deliver_file" }
+const ToolName = "deliver_file"
+
+func (t *DeliverFileTool) Name() string { return ToolName }
 
 func (t *DeliverFileTool) Description() string {
 	return "Send a workspace file (e.g. generated archives, reports, datasets) to the user's chat via a configured IM connector (telegram or feishu). Only regular files in authorized readable workspace roots are allowed. Relative paths use the project root. Use it when the user asks you to send/give/transfer a file."

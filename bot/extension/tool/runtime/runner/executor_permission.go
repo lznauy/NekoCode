@@ -72,16 +72,23 @@ func (e *Executor) tryPermissionEscalation(ctx context.Context, privileged tools
 		}
 		return originalPrivileged(callCtx, args, request)
 	}
-	decision := permission.CapabilityDecision{}
-	if policy.store != nil {
-		decision = policy.store.Decide(permissionToolAliases(tc.Name), req)
+	checkGrant := func() (bool, escalationFailReason, error) {
+		if policy.store == nil {
+			return false, 0, nil
+		}
+		decision := policy.store.Decide(tc.Name, req)
+		if decision.Err != nil {
+			return false, failPermissionStore, decision.Err
+		}
+		if decision.Deny {
+			e.observePermissionDenial(ctx, tc, "denied by capability rule", &req)
+			return false, failDeniedByRule, execErr
+		}
+		return decision.Allow, 0, nil
 	}
-	if decision.Err != nil {
-		return core.ToolOutput{}, false, failPermissionStore, decision.Err
-	}
-	if decision.Deny {
-		e.observePermissionDenial(ctx, tc, "denied by capability rule", &req)
-		return core.ToolOutput{}, false, failDeniedByRule, execErr
+	allowed, denied, grantErr := checkGrant()
+	if grantErr != nil {
+		return core.ToolOutput{}, false, denied, grantErr
 	}
 
 	// All authorization paths share one privileged invocation and error mapping.
@@ -98,7 +105,7 @@ func (e *Executor) tryPermissionEscalation(ctx context.Context, privileged tools
 		}
 		return out, true, 0, nil
 	}
-	if policy.mode == permission.ModeFull || decision.Allow {
+	if policy.mode == permission.ModeFull || allowed {
 		return runAuthorized()
 	}
 	if hasPreApproval && preApproved.requestCoveredBy(req) {
@@ -118,11 +125,15 @@ func (e *Executor) tryPermissionEscalation(ctx context.Context, privileged tools
 	if confirmFn == nil {
 		return core.ToolOutput{}, false, failNoConfirmFn, execErr
 	}
+	approval := approvalContextFromPermission(req)
+	if approval.CanRemember() {
+		approval.RememberWorkspace = policy.workspace
+	}
 	confirmReq := protocol.NewApprovalRequest(
-		canonicalPermissionTool(tc.Name),
+		tc.Name,
 		protocol.ApprovalArgs(tc.Args),
 		protocol.ConfirmKindPermission,
-		approvalContextFromPermission(req),
+		approval,
 	)
 	confirmReq.CallID = tc.ID
 	canRemember := confirmReq.Approval.CanRemember()
@@ -139,6 +150,13 @@ func (e *Executor) tryPermissionEscalation(ctx context.Context, privileged tools
 	if err := validateFileTargetBinding(boundFileTargets); err != nil {
 		return core.ToolOutput{}, false, failFileTarget, err
 	}
+	// A project denial or revocation may arrive while the approval is open.
+	if _, denied, err := checkGrant(); err != nil {
+		if reply.Remember && denied == failPermissionStore {
+			denied = failSaveApproval
+		}
+		return core.ToolOutput{}, false, denied, err
+	}
 	if reply.Remember {
 		if err := e.rememberPermissionFor(policy, tc.Name, req, true); err != nil {
 			return core.ToolOutput{}, false, failSaveApproval, err
@@ -148,7 +166,7 @@ func (e *Executor) tryPermissionEscalation(ctx context.Context, privileged tools
 }
 
 // permissionFailureMessage renders the error string shown to the model when
-// a privileged bash/shell call could not be satisfied.
+// a privileged shell call could not be satisfied.
 //
 // Design rule: the confirm dialog is transparent to the model. The model
 // never sees "wait for the prompt", "ask the user in chat", or any hint that
@@ -230,7 +248,7 @@ func (e *Executor) permissionAllowed(toolName string, req core.PermissionRequest
 	if store == nil {
 		return false
 	}
-	decision := store.Decide(permissionToolAliases(toolName), req)
+	decision := store.Decide(toolName, req)
 	return decision.Err == nil && decision.Allow && !decision.Deny
 }
 
@@ -249,41 +267,10 @@ func (e *Executor) rememberPermissionFor(policy permissionSnapshot, toolName str
 	if policy.store == nil || !persistStore || req.Scope == string(protocol.ApprovalScopeOnce) {
 		return nil
 	}
-	if err := policy.store.Allow(canonicalPermissionTool(toolName), req); err != nil {
+	if err := policy.store.Allow(toolName, req); err != nil {
 		return fmt.Errorf("persist capability approval: %w", err)
 	}
 	return nil
-}
-
-func canonicalPermissionTool(toolName string) string {
-	switch toolName {
-	case "bash", "bg", "shell":
-		return "shell"
-	}
-	return toolName
-}
-
-func permissionToolAliases(toolName string) []string {
-	canonical := canonicalPermissionTool(toolName)
-	out := []string{canonical}
-	if toolName != canonical {
-		out = append(out, toolName)
-	}
-	if canonical == "shell" {
-		for _, legacy := range []string{"bash", "bg"} {
-			seen := false
-			for _, existing := range out {
-				if existing == legacy {
-					seen = true
-					break
-				}
-			}
-			if !seen {
-				out = append(out, legacy)
-			}
-		}
-	}
-	return out
 }
 
 func approvalContextFromPermission(req core.PermissionRequest) *protocol.ApprovalContext {
@@ -294,7 +281,7 @@ func approvalContextFromPermission(req core.PermissionRequest) *protocol.Approva
 		Reason:          req.Reason,
 		Capabilities:    append([]string(nil), req.Capabilities...),
 		Scope:           protocol.ApprovalScope(req.Scope),
-		WritePaths:      permission.WritePathsFromRequest(req),
+		WritePaths:      permission.NormalizeWritePaths(req.WritePaths),
 	}
 	if workspace, ok := req.Details["workspace"].(string); ok {
 		context.Workspace = workspace

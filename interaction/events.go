@@ -3,6 +3,7 @@ package interaction
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	controlruntime "nekocode/runtime"
@@ -13,8 +14,23 @@ type eventRuntime interface {
 	CancelRun(context.Context, controlruntime.RunID) error
 }
 
-type runSnapshotReader interface {
-	CurrentRun() (controlruntime.RunSnapshot, bool)
+// A run-scoped subscription uses the same run for recovery, even if another
+// foreground turn has started since the last event.
+func subscriptionSnapshot(rt eventRuntime, id controlruntime.RunID) (controlruntime.RunSnapshot, bool) {
+	if id != "" {
+		if reader, ok := rt.(interface {
+			LookupRun(controlruntime.RunID) (controlruntime.RunSnapshot, bool)
+		}); ok {
+			return reader.LookupRun(id)
+		}
+	}
+	if reader, ok := rt.(interface {
+		CurrentRun() (controlruntime.RunSnapshot, bool)
+	}); ok {
+		run, exists := reader.CurrentRun()
+		return run, exists && run.ID != "" && (id == "" || run.ID == id)
+	}
+	return controlruntime.RunSnapshot{}, false
 }
 
 // SubscribeRunEvents keeps interactive surfaces subscribed after an overflow.
@@ -25,12 +41,9 @@ func SubscribeRunEvents(ctx context.Context, rt eventRuntime, filter controlrunt
 	// Establish the baseline before subscribing so runs completed during a
 	// later reconnect can be distinguished from preexisting history.
 	var initialFinishedRun controlruntime.RunID
-	reader, canRead := rt.(runSnapshotReader)
-	if canRead {
-		if run, exists := reader.CurrentRun(); exists {
-			if _, terminal := terminalEventType(run.Status); terminal {
-				initialFinishedRun = run.ID
-			}
+	if run, exists := subscriptionSnapshot(rt, filter.RunID); exists {
+		if _, terminal := terminalEventType(run.Status); terminal {
+			initialFinishedRun = run.ID
 		}
 	}
 	events, err := rt.Events(streamCtx, filter)
@@ -84,17 +97,15 @@ func SubscribeRunEvents(ctx context.Context, rt eventRuntime, filter controlrunt
 					// gap. Its snapshot supplies the terminal event we missed.
 					affected := lastRun
 					var recovered *controlruntime.Event
-					if canRead {
-						if run, exists := reader.CurrentRun(); exists && run.ID != "" {
-							affected = run.ID
-							if typ, terminal := terminalEventType(run.Status); terminal {
-								if run.ID == initialFinishedRun && lastRun != run.ID {
+					if run, exists := subscriptionSnapshot(rt, filter.RunID); exists {
+						affected = run.ID
+						if typ, terminal := terminalEventType(run.Status); terminal {
+							if run.ID == initialFinishedRun && lastRun != run.ID {
+								affected = ""
+							} else {
+								recovered = terminalReceipt(rt, filter, run, typ)
+								if recovered == nil {
 									affected = ""
-								} else {
-									recovered = &controlruntime.Event{
-										Type: typ, RunID: run.ID, Source: controlruntime.SourceRef{Kind: "runtime"},
-										Payload: controlruntime.RunResult{Output: run.Output, Error: run.Error, EvidenceIncomplete: run.EvidenceIncomplete},
-									}
 								}
 							}
 						}
@@ -110,6 +121,11 @@ func SubscribeRunEvents(ctx context.Context, rt eventRuntime, filter controlrunt
 						if !send(*recovered) {
 							return
 						}
+						continue
+					}
+					// A filtered stream can observe a subset of events from many runs.
+					// Only a full lifecycle subscription owns interruption of lost controls.
+					if len(filter.Types) != 0 || len(filter.Sources) != 0 || filter.SubAgentID != "" || filter.After != 0 {
 						continue
 					}
 					stopCtx, stop := context.WithTimeout(streamCtx, time.Second)
@@ -150,6 +166,32 @@ func SubscribeRunEvents(ctx context.Context, rt eventRuntime, filter controlrunt
 		}
 	}()
 	return out, nil
+}
+
+// Prefer the original receipt: a run snapshot omits stop reason, execution
+// budget and event identity. Keep the subscriber's constraints on history reads.
+func terminalReceipt(rt eventRuntime, filter controlruntime.EventFilter, run controlruntime.RunSnapshot, typ controlruntime.EventType) *controlruntime.Event {
+	if len(filter.Types) != 0 && !slices.Contains(filter.Types, typ) {
+		return nil
+	}
+	if reader, ok := rt.(interface {
+		EventHistory(controlruntime.EventFilter) []controlruntime.Event
+	}); ok {
+		filter.RunID = run.ID
+		filter.Types = []controlruntime.EventType{typ}
+		if events := reader.EventHistory(filter); len(events) > 0 {
+			return &events[len(events)-1]
+		}
+	}
+	// The snapshot carries neither the terminal event's sequence nor its
+	// emitting source. Those filters can only be satisfied by an actual event.
+	if filter.After != 0 || len(filter.Sources) != 0 || filter.SubAgentID != "" {
+		return nil
+	}
+	return &controlruntime.Event{
+		SessionID: run.SessionID, Type: typ, RunID: run.ID, Source: controlruntime.SourceRef{Kind: "runtime"},
+		Payload: controlruntime.RunResult{Output: run.Output, Error: run.Error, EvidenceIncomplete: run.EvidenceIncomplete},
+	}
 }
 
 func terminalEventType(status controlruntime.RunStatus) (controlruntime.EventType, bool) {

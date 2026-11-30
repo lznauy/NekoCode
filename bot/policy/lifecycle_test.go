@@ -15,9 +15,9 @@ func TestLifecycleSeparatesRunAndSession(t *testing.T) {
 	p := New()
 	p.SetSessionID("a")
 	var starts, ends, runs int
-	p.Register(Hook{Name: "session", Point: SessionStart, On: func(s State) *Result { starts++; return nil }})
-	p.Register(Hook{Name: "end", Point: SessionEnd, On: func(s State) *Result { ends++; return nil }})
-	p.Register(Hook{Name: "run", Point: RunStart, On: func(s State) *Result { runs++; return nil }})
+	p.Register(Hook{Name: "session", Point: SessionStart, Run: func(_ context.Context, s State) (*Result, error) { starts++; return nil, nil }})
+	p.Register(Hook{Name: "end", Point: SessionEnd, Run: func(_ context.Context, s State) (*Result, error) { ends++; return nil, nil }})
+	p.Register(Hook{Name: "run", Point: RunStart, Run: func(_ context.Context, s State) (*Result, error) { runs++; return nil, nil }})
 	for i := 0; i < 2; i++ {
 		p.ResetRun()
 		p.StartRun(context.Background(), "hello")
@@ -38,9 +38,9 @@ func TestLifecycleSeparatesRunAndSession(t *testing.T) {
 
 func TestInvalidResultDoesNotCommitState(t *testing.T) {
 	e := newHookEngine()
-	e.register(Hook{Name: "invalid", Point: PreToolUse, Guard: true, On: func(s State) *Result {
+	e.register(Hook{Name: "invalid", Point: PreToolUse, Guard: true, Run: func(_ context.Context, s State) (*Result, error) {
 		s.SetInt("direct", 1)
-		return &Result{Decision: &Decision{Action: Reject}, BlockTool: &BlockTool{}, StatePatch: &contract.StatePatch{Ints: map[string]int64{"patch": 1}}}
+		return &Result{Decision: &Decision{Action: "unknown"}, StatePatch: &contract.StatePatch{Ints: map[string]int64{"patch": 1}}}, nil
 	}})
 	out := Resolve(e.evaluate(PreToolUse, Facts{}))
 	if out.Action != Reject || len(out.Hints) != 1 {
@@ -54,7 +54,7 @@ func TestInvalidResultDoesNotCommitState(t *testing.T) {
 func TestPanicAndTimeoutFollowFailureMode(t *testing.T) {
 	for _, guard := range []bool{false, true} {
 		e := newHookEngine()
-		e.register(Hook{Name: "panic", Point: PreToolUse, Guard: guard, On: func(State) *Result { panic("boom") }})
+		e.register(Hook{Name: "panic", Point: PreToolUse, Guard: guard, Run: func(context.Context, State) (*Result, error) { panic("boom") }})
 		out := Resolve(e.evaluate(PreToolUse, Facts{}))
 		if (out.Action == Reject) != guard || len(out.Hints) != 1 {
 			t.Fatalf("panic outcome=%+v guard=%v", out, guard)
@@ -70,7 +70,7 @@ func TestPanicAndTimeoutFollowFailureMode(t *testing.T) {
 func TestCanceledEvaluationDoesNotWaitForBusyEngine(t *testing.T) {
 	e := newHookEngine()
 	entered, release := make(chan struct{}), make(chan struct{})
-	e.register(Hook{Name: "busy", Point: PreModel, On: func(State) *Result { close(entered); <-release; return nil }})
+	e.register(Hook{Name: "busy", Point: PreModel, Run: func(context.Context, State) (*Result, error) { close(entered); <-release; return nil, nil }})
 	done := make(chan struct{})
 	go func() { defer close(done); e.evaluate(PreModel, Facts{}) }()
 	<-entered
@@ -87,9 +87,9 @@ func TestCanceledEvaluationDoesNotWaitForBusyEngine(t *testing.T) {
 
 func TestResolveRetainsHintsAndCombinesRejections(t *testing.T) {
 	out := Resolve([]Result{
-		{Hint: &Hint{Content: "first"}},
+		{Hints: []Hint{{Content: "first"}}},
 		{Decision: &Decision{Action: Reject, Reason: "one"}, Hints: []Hint{{Content: "second"}}},
-		{BlockFinal: &BlockFinal{Reason: "two"}},
+		{Decision: &Decision{Action: Reject, Reason: "two"}},
 	})
 	if out.Action != Reject || out.Reason != "one; two" || len(out.Hints) != 2 {
 		t.Fatalf("outcome=%+v", out)
@@ -120,7 +120,7 @@ func TestObserverErrorDoesNotConsumeOnce(t *testing.T) {
 
 func TestRegisterRejectsInvalidHooks(t *testing.T) {
 	p := New()
-	for _, h := range []Hook{{Name: "x", Point: PreModel}, {Name: "x", Point: "typo", On: func(State) *Result { return nil }}, {Name: "x", Point: PreModel, Timeout: -time.Second, On: func(State) *Result { return nil }}} {
+	for _, h := range []Hook{{Name: "x", Point: PreModel}, {Name: "x", Point: "typo", Run: func(context.Context, State) (*Result, error) { return nil, nil }}, {Name: "x", Point: PreModel, Timeout: -time.Second, Run: func(context.Context, State) (*Result, error) { return nil, nil }}} {
 		if err := p.Register(h); err == nil {
 			t.Fatalf("invalid hook accepted: %+v", h)
 		}
@@ -131,14 +131,14 @@ func TestHookStateLimitsRollBackEntireUpdate(t *testing.T) {
 	for _, kind := range []string{"entries", "bytes"} {
 		t.Run(kind, func(t *testing.T) {
 			e := newHookEngine()
-			e.register(Hook{Name: "quota", Point: PreToolUse, SessionScoped: true, Guard: true, On: func(s State) *Result {
+			e.register(Hook{Name: "quota", Point: PreToolUse, SessionScoped: true, Guard: true, Run: func(_ context.Context, s State) (*Result, error) {
 				s.SetInt("existing", 99)
 				if kind == "entries" {
 					s.SetInt("extra", 1)
 				} else {
 					s.SetString("huge", strings.Repeat("x", 64*1024))
 				}
-				return nil
+				return nil, nil
 			}})
 			memory := hookMemory{ints: map[string]int64{"existing": 1}}
 			if kind == "entries" {
@@ -162,11 +162,11 @@ func TestSessionChangeDiscardsInFlightStateAndDecision(t *testing.T) {
 	e := newHookEngine()
 	e.setSessionID("before")
 	entered, release := make(chan struct{}), make(chan struct{})
-	e.register(Hook{Name: "session", Point: PreModel, SessionScoped: true, On: func(s State) *Result {
+	e.register(Hook{Name: "session", Point: PreModel, SessionScoped: true, Run: func(_ context.Context, s State) (*Result, error) {
 		close(entered)
 		<-release
 		s.SetInt("old", 1)
-		return &Result{Hint: &Hint{Content: "stale"}}
+		return &Result{Hints: []Hint{{Content: "stale"}}}, nil
 	}})
 	done := make(chan []Result, 1)
 	go func() { done <- e.evaluate(PreModel, Facts{}) }()
@@ -187,7 +187,10 @@ func TestSessionChangeDiscardsInFlightStateAndDecision(t *testing.T) {
 
 func TestNoopHooksAreObservableAndAuditIsBounded(t *testing.T) {
 	e := newHookEngine()
-	e.register(Hook{Name: "noop", Point: PreModel, On: func(s State) *Result { s.SetInt("count", s.Int("count")+1); return nil }})
+	e.register(Hook{Name: "noop", Point: PreModel, Run: func(_ context.Context, s State) (*Result, error) {
+		s.SetInt("count", s.Int("count")+1)
+		return nil, nil
+	}})
 	e.reset()
 	for i := 0; i < maxHookAuditEvents+2; i++ {
 		if got := e.evaluate(PreModel, Facts{}); len(got) != 0 {

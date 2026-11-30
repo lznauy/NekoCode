@@ -29,7 +29,7 @@ type Splash struct {
 	blink  bool
 }
 
-func NewSplash(width, height int, _ string) *Splash {
+func NewSplash(width, height int) *Splash {
 	return &Splash{width: width, height: height}
 }
 

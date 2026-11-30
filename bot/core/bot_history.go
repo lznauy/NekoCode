@@ -16,7 +16,9 @@ func (b *Bot) HistoryPage(before, limit, maxBytes int) (session.HistoryPage, err
 	}
 	b.historyMu.RLock()
 	defer b.historyMu.RUnlock()
-	return b.historyPageLocked(before, limit, maxBytes)
+	page, err := b.historyPageLocked(before, limit, maxBytes)
+	page.SessionID = b.CurrentSessionID()
+	return page, err
 }
 
 // Caller holds historyMu to keep raw records bound to one session.

@@ -1,4 +1,4 @@
-export type SkillSourceKind = 'builtin' | 'local' | 'plugin'
+export type SkillSourceKind = 'builtin' | 'local'
 
 export interface SkillView {
   name: string
@@ -8,35 +8,16 @@ export interface SkillView {
   loaded: boolean
   source: string
   sourceKind: SkillSourceKind
-  plugin?: string
-}
-
-export interface PluginView {
-  name: string
-  version?: string
-  description?: string
-  source?: string
-  dir?: string
-  enabled: boolean
-  skills?: string[]
-  skillNames?: string[]
-  agents?: string[]
-  commands?: string[]
-  mcpServers?: string[]
-  hasHooks?: boolean
-  activeAgents?: string[]
-  agentError?: string
- hookError?: string
 }
 
 export interface MCPServerView {
   url?: string
   authUrl?: string
   name: string
-  plugin: string
+  source: string
   command: string
   args?: string[]
-  pluginEnabled: boolean
+  enabled: boolean
   status?: 'ready' | 'error' | 'disabled' | 'starting' | 'unknown' | string
   error?: string
   toolCount?: number
@@ -44,6 +25,5 @@ export interface MCPServerView {
 
 export interface SkillManagementView {
   skills: SkillView[]
-  plugins: PluginView[]
   mcp: MCPServerView[]
 }

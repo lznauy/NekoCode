@@ -33,6 +33,15 @@ func checkRegularFile(file *os.File) (*os.File, error) {
 	return file, nil
 }
 
+// OpenRegularFileAt opens a regular file without following paths outside root.
+func OpenRegularFileAt(root *os.Root, path string) (*os.File, error) {
+	file, err := openRegularFileInRoot(root, path)
+	if err != nil {
+		return nil, err
+	}
+	return checkRegularFile(file)
+}
+
 // ReadRegularFile bounds both existing files and files that grow while read.
 func ReadRegularFile(ctx context.Context, path string, maxBytes int64) ([]byte, error) {
 	return readRegularFile(ctx, path, maxBytes, OpenRegularFile)
@@ -48,12 +57,13 @@ func ReadRegularFileInRoot(ctx context.Context, rootPath, path string, maxBytes 
 		return nil, err
 	}
 	defer root.Close()
+	return ReadRegularFileAt(ctx, root, path, maxBytes)
+}
+
+// ReadRegularFileAt keeps reads anchored to an already-open directory.
+func ReadRegularFileAt(ctx context.Context, root *os.Root, path string, maxBytes int64) ([]byte, error) {
 	return readRegularFile(ctx, path, maxBytes, func(name string) (*os.File, error) {
-		file, err := openRegularFileInRoot(root, name)
-		if err != nil {
-			return nil, err
-		}
-		return checkRegularFile(file)
+		return OpenRegularFileAt(root, name)
 	})
 }
 

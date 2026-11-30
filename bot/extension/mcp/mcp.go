@@ -9,13 +9,17 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"nekocode/bot/extension/tool/runtime/core"
 )
 
 // Server health statuses reported by Manager.Health.
@@ -54,6 +58,7 @@ type authOverride struct {
 	interactive bool
 	scopes      []string
 	gen         uint64
+	target      ServerConfig
 }
 
 // Manager owns the lifecycle of every MCP server connection: spawning
@@ -67,7 +72,8 @@ type Manager struct {
 	health        map[string]Health
 	authOverrides map[string]authOverride
 	authorizing   map[string]string
-	authNotifier  func(message string)
+	roleSources   bool
+	authNotifier  func(server, message string)
 	overrideSeq   uint64
 	ctx           context.Context
 	cancel        context.CancelFunc
@@ -77,8 +83,18 @@ type Manager struct {
 
 // New creates an empty Manager that owns MCP server lifecycles.
 func New() *Manager {
+	return newManager(false)
+}
+
+// NewRoleManager uses the manifest's qualified service names for inspection.
+func NewRoleManager() *Manager {
+	return newManager(true)
+}
+
+func newManager(roleSources bool) *Manager {
 	ctx, cancel := context.WithCancel(context.Background())
 	m := &Manager{
+		roleSources:   roleSources,
 		servers:       make(map[string]*server),
 		owners:        make(map[string]string),
 		health:        make(map[string]Health),
@@ -95,7 +111,7 @@ func New() *Manager {
 // authorization finishes (successfully or not), so UIs can inform the user
 // without them re-checking status. The callback must not call back into the
 // Manager synchronously.
-func (m *Manager) SetAuthNotifier(fn func(message string)) {
+func (m *Manager) SetAuthNotifier(fn func(server, message string)) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.authNotifier = fn
@@ -112,7 +128,7 @@ func (m *Manager) watchAuthTransitions() {
 			return
 		case <-ticker.C:
 		}
-		var messages []string
+		messages := make(map[string]string)
 		m.mu.Lock()
 		if m.closed {
 			m.mu.Unlock()
@@ -126,7 +142,7 @@ func (m *Manager) watchAuthTransitions() {
 			lastURL, pending := m.authorizing[name]
 			if state.Status == StatusAuthorizing {
 				if lastURL != state.AuthURL && fn != nil && state.AuthURL != "" {
-					messages = append(messages, name+" 授权链接（浏览器未打开时在本机打开）：\n"+state.AuthURL)
+					messages[name] = name + " 授权链接（浏览器未打开时在本机打开）：\n" + state.AuthURL
 				}
 				m.authorizing[name] = state.AuthURL
 				continue
@@ -145,11 +161,11 @@ func (m *Manager) watchAuthTransitions() {
 			}
 			switch state.Status {
 			case StatusReady:
-				messages = append(messages, fmt.Sprintf("%s 授权成功 · %d 个工具", name, state.ToolCount))
+				messages[name] = fmt.Sprintf("%s 授权成功 · %d 个工具", name, state.ToolCount)
 			case StatusError:
-				messages = append(messages, fmt.Sprintf("%s 授权失败：%s", name, state.Error))
+				messages[name] = fmt.Sprintf("%s 授权失败：%s", name, state.Error)
 			case StatusAuthRequired:
-				messages = append(messages, fmt.Sprintf("%s 授权未完成，可在 /mcp 菜单重试", name))
+				messages[name] = fmt.Sprintf("%s 授权未完成，可在 /mcp 菜单重试", name)
 			}
 		}
 		// A server removed mid-flow (disabled, config change) ends its flow
@@ -160,8 +176,8 @@ func (m *Manager) watchAuthTransitions() {
 			}
 		}
 		m.mu.Unlock()
-		for _, message := range messages {
-			fn(message)
+		for server, message := range messages {
+			fn(server, message)
 		}
 	}
 }
@@ -169,9 +185,15 @@ func (m *Manager) watchAuthTransitions() {
 // applyAuthOverrideLocked merges the stored interactive login state for id
 // into cfg. Caller holds m.mu. The override's generation is returned so the
 // consuming start can later retire exactly that override.
-func (m *Manager) applyAuthOverrideLocked(id string, cfg ServerConfig) (ServerConfig, uint64) {
+func (m *Manager) applyAuthOverrideLocked(id, name string, cfg ServerConfig) (ServerConfig, uint64) {
 	o, ok := m.authOverrides[id]
 	if !ok {
+		return cfg, 0
+	}
+	if !reflect.DeepEqual(o.target, cfg) {
+		// A short name may now refer to another owner, tenant or endpoint.
+		delete(m.authOverrides, id)
+		delete(m.authorizing, name)
 		return cfg, 0
 	}
 	cfg.interactive = o.interactive
@@ -207,7 +229,7 @@ func (m *Manager) Add(ctx context.Context, id, name string, cfg ServerConfig) er
 			m.mu.Unlock()
 			return fmt.Errorf("server name %q is already owned by %s", name, owner)
 		}
-		merged, gen = m.applyAuthOverrideLocked(id, cfg)
+		merged, gen = m.applyAuthOverrideLocked(id, name, cfg)
 		if merged.interactive {
 			// Browser authorization must run outside the manager lock.
 			m.mu.Unlock()
@@ -427,7 +449,7 @@ func (m *Manager) AddBackground(id, name string, cfg ServerConfig) error {
 	}
 
 	ctx, cancel := context.WithCancel(m.ctx)
-	merged, gen := m.applyAuthOverrideLocked(id, cfg)
+	merged, gen := m.applyAuthOverrideLocked(id, name, cfg)
 	s := &server{name: name, client: newClient(name, merged), cancel: cancel, overrideGen: gen}
 	m.servers[id] = s
 	m.owners[name] = id
@@ -571,9 +593,8 @@ func (m *Manager) AuthorizationAction(name, action string) error {
 	// override is merged by applyAuthOverrideLocked at registration time.
 	if action == "login" {
 		m.authorizing[name] = ""
-		cfg.authorizationScopes = scopes
 		m.overrideSeq++
-		m.authOverrides[id] = authOverride{interactive: true, scopes: append([]string(nil), scopes...), gen: m.overrideSeq}
+		m.authOverrides[id] = authOverride{interactive: true, scopes: append([]string(nil), scopes...), gen: m.overrideSeq, target: cfg}
 	} else {
 		delete(m.authorizing, name)
 		delete(m.authOverrides, id)
@@ -710,14 +731,42 @@ func toolLine(def toolDef) string {
 	return fmt.Sprintf("- %s — %s", def.Name, desc)
 }
 
+// CheckMethods validates a role declaration using only this server's inventory.
+func (m *Manager) CheckMethods(serverName string, methods []string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s := m.servers[m.owners[serverName]]
+	if s == nil || m.health[serverName].Status != StatusReady {
+		return fmt.Errorf("MCP server %q is unavailable", serverName)
+	}
+	names := make(map[string]bool, len(s.tools))
+	for _, def := range s.tools {
+		names[def.Name] = true
+	}
+	for _, method := range methods {
+		if !names[method] {
+			return fmt.Errorf("method %q unavailable", method)
+		}
+	}
+	return nil
+}
+
 // InspectTool returns one tool's full description and input schema.
 func (m *Manager) InspectTool(serverName, toolName string) (string, error) {
 	_, def, err := m.findTool(serverName, toolName)
 	if err != nil {
 		return "", err
 	}
+	return m.describeTool(serverName, def)
+}
+
+func (m *Manager) describeTool(serverName string, def toolDef) (string, error) {
+	name := core.MCPTargetName
+	if m.roleSources {
+		name = core.MCPRoleTargetName
+	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "mcp__%s__%s\n", serverName, def.Name)
+	fmt.Fprintln(&b, name(serverName, def.Name))
 	if def.Description != "" {
 		b.WriteString(def.Description)
 		b.WriteString("\n")
@@ -736,7 +785,19 @@ func (m *Manager) CallServerTool(ctx context.Context, serverName, toolName strin
 	if err != nil {
 		return "", err
 	}
-	return client.CallTool(ctx, def.Name, args)
+	return m.callTool(ctx, client, def.Name, args)
+}
+
+func (m *Manager) callTool(ctx context.Context, client *client, method string, args map[string]any) (string, error) {
+	result, err := client.CallTool(ctx, method, args)
+	if errors.Is(err, errStdioRebind) {
+		m.mu.Lock()
+		if s := m.servers[m.owners[client.name]]; s != nil && s.client == client {
+			m.health[s.name] = Health{Status: StatusError, Error: err.Error()}
+		}
+		m.mu.Unlock()
+	}
+	return result, err
 }
 
 // findTool resolves a server.tool pair to its client and definition.

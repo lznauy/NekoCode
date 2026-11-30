@@ -10,6 +10,8 @@ import (
 // ExecutionState carries mutable tool execution state that must be isolated
 // per agent/sub-agent run.
 type ExecutionState struct {
+	// OnFileChanged is bound before the executor starts serving calls.
+	OnFileChanged func(ctx context.Context, tool, path string)
 	Reads         ReadEvidence
 	OutputStore   *core.OutputStore
 	FileCache     *FileStateCache

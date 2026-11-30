@@ -36,7 +36,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 		return map[string]any{"index": 0, "id": fmt.Sprint(name, time.Now().UnixNano()), "type": "function", "function": map[string]any{"name": name, "arguments": string(raw)}}
 	}
 	handoff := func(summary string) map[string]any {
-		return call("nekocode_submit_result", map[string]any{"summary": summary, "evidence": []string{"fixture report"}, "files": []string{}, "verification": "Read pinned task_result pages", "unfinished": []string{}, "risks": []string{}})
+		return call("nekocode_submit_result", map[string]any{"outcome": "complete", "summary": summary, "evidence": []string{"fixture report"}, "files": []string{}, "verification": "Read pinned task_result pages", "unfinished": []string{}, "risks": []string{}})
 	}
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {

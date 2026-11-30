@@ -141,7 +141,7 @@ func TestBatchImageApprovalStillBindsEveryInput(t *testing.T) {
 				}
 				return protocol.AllowOnce()
 			})
-			result := e.ExecuteBatch(t.Context(), []core.ToolCallItem{{ID: "batch-change", Name: "image_understand", Args: map[string]any{"paths": []string{first, second}}}})[0]
+			result := e.ExecuteBatch(t.Context(), []core.ToolCallItem{{ID: "batch-change", Name: "image_understand", Args: map[string]any{"model": "vision", "paths": []string{first, second}}}})[0]
 			if !approved || result.Error == "" || requests.Load() != 0 {
 				t.Fatalf("changed batch image reached remote request: approved=%v requests=%d result=%+v", approved, requests.Load(), result)
 			}

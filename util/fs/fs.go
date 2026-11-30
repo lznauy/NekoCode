@@ -2,11 +2,15 @@
 package fs
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
+	"regexp"
+	"runtime"
 )
 
 // UserHomeDir requires an absolute path for user-level state.
@@ -33,6 +37,23 @@ func NekocodeHome() string {
 		home = account.HomeDir
 	}
 	return filepath.Join(home, ".nekocode")
+}
+
+var worktreeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
+
+func ValidWorktreeID(id string) bool { return worktreeID.MatchString(id) }
+
+// WorktreeCheckoutPath identifies a task's private directory before Git creates
+// it. Both admission and the checkout owner must use the same location.
+func WorktreeCheckoutPath(parent, id string) (string, error) {
+	if !ValidWorktreeID(parent) || !ValidWorktreeID(id) {
+		return "", fmt.Errorf("invalid session or task ID")
+	}
+	home, err := UserHomeDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(home, ".nekocode", "worktrees", parent, id, "tree"), nil
 }
 
 // NekocodeLogDir returns the user-level ~/.nekocode/logs directory path.
@@ -82,16 +103,48 @@ func WritePrivateAtomic(path string, data []byte) error {
 		return err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err = tmp.Write(data); err == nil {
+	if err = tmp.Chmod(0o600); err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
 		err = tmp.Sync()
 	}
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
+	if err = errors.Join(err, tmp.Close()); err != nil {
 		return err
 	}
 	return os.Rename(tmp.Name(), path)
+}
+
+// MarshalBoundedJSON indents small documents and falls back to compact JSON
+// when the whitespace alone would exceed the file's read limit.
+func MarshalBoundedJSON(v any, maxBytes int) ([]byte, error) {
+	compact, err := json.Marshal(v)
+	if err != nil {
+		return nil, err
+	}
+	if len(compact) > maxBytes {
+		return nil, fmt.Errorf("JSON configuration exceeds %d bytes", maxBytes)
+	}
+	var formatted bytes.Buffer
+	if err := json.Indent(&formatted, compact, "", "  "); err != nil {
+		return nil, err
+	}
+	if formatted.Len() >= maxBytes {
+		return compact, nil
+	}
+	formatted.WriteByte('\n')
+	return formatted.Bytes(), nil
+}
+
+// SyncAndCloseDirectory publishes directory-entry changes on systems that
+// support fsync on a directory. Windows only supports flushing the file
+// contents, which writers must do before renaming a new file into place.
+func SyncAndCloseDirectory(dir *os.File) error {
+	var err error
+	if runtime.GOOS != "windows" {
+		err = dir.Sync()
+	}
+	return errors.Join(err, dir.Close())
 }
 
 // ReadJSONFile reads a JSON file and unmarshals it into T.

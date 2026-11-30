@@ -8,7 +8,7 @@ package capability
 import (
 	"context"
 	"fmt"
-	"strings"
+	"nekocode/bot/extension/mcp"
 
 	tools "nekocode/bot/extension/tool"
 	"nekocode/bot/extension/tool/runtime/core"
@@ -33,9 +33,50 @@ func New(manager Runtime) core.Tool {
 	return &tool{mcp: manager}
 }
 
+type methodCall struct {
+	*tool
+	snapshot *mcp.ToolSnapshot
+	digest   string
+}
+
+// BindCall pins the implementation before permission evaluation. A configuration
+// reload during the prompt must never redirect an already approved call.
+func (t *tool) BindCall(args map[string]any) (core.Tool, string) {
+	source, ok := t.mcp.(interface {
+		CaptureMethod(string, string) *mcp.ToolSnapshot
+	})
+	if !ok || args["action"] != "call" {
+		return t, ""
+	}
+	server, _ := args["server"].(string)
+	method, _ := args["tool"].(string)
+	snapshot := source.CaptureMethod(server, method)
+	bound := &methodCall{tool: &tool{snapshot}, snapshot: snapshot}
+	if len(snapshot.Identities()) > 0 {
+		bound.digest = snapshot.ApprovalDigest()
+	}
+	return bound, bound.digest
+}
+
+func (c *methodCall) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
+	if c.digest != "" && c.snapshot.ApprovalDigest() != c.digest {
+		return core.ToolOutput{}, fmt.Errorf("MCP binding changed since approval; review the current service")
+	}
+	return c.tool.Execute(ctx, args)
+}
+
 // ResolveTarget translates one delegated call to the concrete MCP tool name
 // used by permission rules, audit records, and confirmation UI.
 func ResolveTarget(args map[string]any) (tools.CallTarget, bool) {
+	return resolveTarget(args, TargetName)
+}
+
+// ResolveRoleTarget is installed only on the role's filtered MCP snapshot.
+func ResolveRoleTarget(args map[string]any) (tools.CallTarget, bool) {
+	return resolveTarget(args, core.MCPRoleTargetName)
+}
+
+func resolveTarget(args map[string]any, name func(string, string) string) (tools.CallTarget, bool) {
 	if action, _ := args["action"].(string); action != "call" {
 		return tools.CallTarget{}, false
 	}
@@ -48,12 +89,7 @@ func ResolveTarget(args map[string]any) (tools.CallTarget, bool) {
 	if err != nil {
 		return tools.CallTarget{}, false
 	}
-	return tools.CallTarget{Name: TargetName(server, toolName), Args: callArgs}, true
-}
-
-func escapeTargetPart(value string) string {
-	value = strings.ReplaceAll(value, "%", "%25")
-	return strings.ReplaceAll(value, "__", "%5F%5F")
+	return tools.CallTarget{Name: name(server, toolName), Args: callArgs}, true
 }
 
 func (t *tool) Name() string { return ToolName }
@@ -137,5 +173,5 @@ func callArguments(args map[string]any) (map[string]any, error) {
 
 // TargetName is the canonical authorization identity, including escaping.
 func TargetName(server, tool string) string {
-	return "mcp__" + escapeTargetPart(server) + "__" + escapeTargetPart(tool)
+	return core.MCPTargetName(server, tool)
 }

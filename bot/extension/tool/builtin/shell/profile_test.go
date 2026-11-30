@@ -2,7 +2,10 @@ package shell
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"nekocode/bot/extension/tool/runtime/core"
@@ -14,7 +17,7 @@ func TestPermissionPlanUsesShellSandboxSchema(t *testing.T) {
 	tool := &ShellTool{}
 	request := tool.PermissionPlan(map[string]any{
 		"network":        true,
-		"writable_roots": []any{"/cache"},
+		"writable_roots": []any{"/cache,staging"},
 	}, "/repo")
 	if request == nil {
 		t.Fatal("expected permission plan")
@@ -24,6 +27,10 @@ func TestPermissionPlanUsesShellSandboxSchema(t *testing.T) {
 	}
 	if request.Details["workspace"] != "/repo" {
 		t.Fatalf("details = %v", request.Details)
+	}
+	actual := permissionRequired("write", request.Capabilities, request.Scope, "/repo", []string{"/cache,staging"})
+	if !slices.Equal(request.WritePaths, []string{"/cache,staging"}) || !slices.Equal(actual.Request.WritePaths, request.WritePaths) {
+		t.Fatalf("write paths differ: planned %q, requested %q", request.WritePaths, actual.Request.WritePaths)
 	}
 }
 
@@ -82,5 +89,31 @@ func TestApplyWorkspaceRootsSkipsCwd(t *testing.T) {
 	if len(profile.WritePaths) != 0 || len(profile.ReadPaths) != 0 {
 		t.Fatalf("primary workspace must not be duplicated: write=%v read=%v",
 			profile.WritePaths, profile.ReadPaths)
+	}
+}
+
+func TestDelegatedShellUsesOwnRootAndRejectsHostExecution(t *testing.T) {
+	project, outputs, extra := t.TempDir(), t.TempDir(), t.TempDir()
+	own := filepath.Join(outputs, "subagents", "task")
+	if err := os.MkdirAll(own, 0700); err != nil {
+		t.Fatal(err)
+	}
+	parent := workspace.New(project, []workspace.Root{{Path: extra, Access: workspace.AccessReadWrite}, {Path: outputs, Access: workspace.AccessReadOnly}})
+	worker, err := parent.Delegate("task", own, outputs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := workspace.WithManager(t.Context(), worker)
+	profile := sandbox.Profile{Workspace: project}
+	if err := applyWorkspaceRoots(ctx, &profile, project); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(profile.ReadPaths, []string{own}) || !slices.Equal(profile.WritePaths, []string{extra}) || !slices.Equal(profile.PrivateFiles.Directories, []string{outputs}) || profile.PrivateFiles.Output != own {
+		t.Fatalf("incorrect effective delegated shell profile: %+v", profile)
+	}
+	sh := &ShellTool{}
+	_, err = sh.ExecuteWithPermission(ctx, map[string]any{"command": "true", "sandbox_mode": "host"}, core.PermissionRequest{Capabilities: []string{core.CapProcessHost}})
+	if err == nil || !strings.Contains(err.Error(), "private session-file isolation") {
+		t.Fatalf("delegated host authorization: %v", err)
 	}
 }

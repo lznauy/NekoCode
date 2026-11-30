@@ -1,4 +1,5 @@
 import { act, renderHook, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { useChat } from '../useChat'
 
@@ -36,6 +37,43 @@ describe('useChat', () => {
     ])
   })
 
+  it.each([true, false])('restores an unaccepted draft when the failure arrives before RPC acknowledgement (%s)', async (doneFirst) => {
+    let acknowledge!: () => void
+    const send = vi.fn((_text: string, _images: unknown[], _sessionID: string, _submissionID: string) =>
+      new Promise<void>(resolve => { acknowledge = resolve }))
+    const remove = vi.fn()
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SendMessageIfCurrent: send, DeleteClipboardImage: remove,
+      SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/retry.png'),
+    } } }
+    const {result} = renderHook(() => useChat())
+    act(() => result.current.setText('  retry this  '))
+    if (doneFirst) {
+      await act(async () => result.current.pasteImages([new File(['png'], 'shot.png', {type: 'image/png'})], 14, 14))
+    }
+    const draft = result.current.text
+    const images = result.current.imageAttachments
+    act(() => result.current.send())
+    if (!doneFirst) await act(async () => acknowledge())
+    act(() => emit('agent:done', {error: 'session busy', rejectedSubmission: send.mock.calls[0][3]}))
+    if (doneFirst) await act(async () => acknowledge())
+    expect(result.current.text).toBe(draft)
+    expect(result.current.imageAttachments).toEqual(images)
+    expect(result.current.msgs.map(m => m.text)).toEqual(['Error: session busy'])
+    expect(remove).not.toHaveBeenCalled()
+  })
+
+  it('keeps accepted input in the transcript after a later run error', async () => {
+    const {result} = renderHook(() => useChat())
+    await act(async () => result.current.send('sent'))
+    act(() => {
+      emit('agent:input_accepted', {source: {kind: 'gui'}})
+      emit('agent:done', {error: 'model failed'})
+    })
+    expect(result.current.text).toBe('')
+    expect(result.current.msgs.filter(m => m.role === 'user').map(m => m.text)).toEqual(['sent'])
+  })
+
   it('shows an incomplete recording alongside the final answer', () => {
     const { result } = renderHook(() => useChat())
     act(() => {
@@ -51,7 +89,7 @@ describe('useChat', () => {
   it.each(['edit', 'replace', 'stop'])('keeps submission ownership after automatic review and %s', async (action) => {
     let rejectSend!: (error: Error) => void
     ;(window as unknown as { go: unknown }).go = { main: { App: {
-      SendMessage: () => new Promise<void>((_, reject) => { rejectSend = reject }),
+      SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectSend = reject }),
       Abort: vi.fn().mockResolvedValue(undefined),
     } } }
     const { result } = renderHook(() => useChat())
@@ -73,7 +111,7 @@ describe('useChat', () => {
     let rejectSend!: (error: Error) => void
     const remove = vi.fn().mockResolvedValue(undefined)
     ;(window as unknown as { go: unknown }).go = { main: { App: {
-      SendMessage: () => new Promise<void>((_, reject) => { rejectSend = reject }),
+      SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectSend = reject }),
       SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/review-draft.png'),
       DeleteClipboardImage: remove,
     } } }
@@ -92,7 +130,7 @@ describe('useChat', () => {
 
   it.each([false, true])('restores a rejected command across automatic review (done first: %s)', async (doneFirst) => {
     let rejectSend!: (error: Error) => void
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: () => new Promise<void>((_, reject) => { rejectSend = reject }) } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectSend = reject }) } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.setText('/compact retry'))
     act(() => result.current.send())
@@ -161,7 +199,7 @@ describe('useChat', () => {
   it('does not cancel until the pending start has been acknowledged', async () => {
     let finishStart!: () => void
     const abort = vi.fn().mockResolvedValue(undefined)
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: () => new Promise<void>(resolve => { finishStart = resolve }), Abort: abort } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: () => new Promise<void>(resolve => { finishStart = resolve }), Abort: abort } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('pending'))
     act(() => result.current.stop())
@@ -176,7 +214,7 @@ describe('useChat', () => {
     let finishAbort!: () => void
     const send = vi.fn().mockResolvedValue(undefined)
     const abort = vi.fn(() => new Promise<void>(resolve => { finishAbort = resolve }))
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: send, Abort: abort } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: send, Abort: abort } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('old'))
     act(() => result.current.stop())
@@ -196,7 +234,7 @@ describe('useChat', () => {
     let finishAbort!: () => void
     const send = vi.fn().mockResolvedValue(undefined)
     ;(window as unknown as { go: unknown }).go = { main: { App: {
-      SendMessage: send, Abort: () => new Promise<void>(resolve => { finishAbort = resolve }),
+      SendMessageIfCurrent: send, Abort: () => new Promise<void>(resolve => { finishAbort = resolve }),
     } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('old'))
@@ -215,7 +253,7 @@ describe('useChat', () => {
   it('unlocks a cancelled submission when startup fails without terminal events', async () => {
     let rejectStart!: (error: Error) => void
     const abort = vi.fn().mockResolvedValue(undefined)
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: () => new Promise<void>((_, reject) => { rejectStart = reject }), Abort: abort } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectStart = reject }), Abort: abort } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('pending'))
     act(() => result.current.stop())
@@ -228,7 +266,7 @@ describe('useChat', () => {
 
   it('waits for cancellation completion before accepting another run', async () => {
     const send = vi.fn().mockResolvedValue(undefined)
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: send, Abort: vi.fn().mockResolvedValue(undefined) } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: send, Abort: vi.fn().mockResolvedValue(undefined) } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('old'))
     act(() => result.current.stop())
@@ -243,10 +281,48 @@ describe('useChat', () => {
     expect(result.current.busy).toBe(true)
   })
 
+  it.each([false, true])('uses the runtime busy state after replacing a pending menu submission (running=%s)', async (running) => {
+    let rejectOld!: (error: Error) => void
+    const send = vi.fn(() => new Promise<void>((_, reject) => { rejectOld = reject }))
+    vi.stubGlobal('go', { main: { App: { SendMessageIfCurrent: send } } })
+    const { result } = renderHook(() => useChat())
+    act(() => result.current.send('/a2a disable reviewer', 'first'))
+    expect(send).toHaveBeenCalledWith('/a2a disable reviewer', [], 'first', expect.any(String))
+    if (running) act(() => emit('agent:status', { status: 'running', source: 'goal_continuation' }))
+    act(() => result.current.setMessages([]))
+    await act(async () => rejectOld(new Error('session changed')))
+    expect(result.current.busy).toBe(running)
+    expect(result.current.error).toBeNull()
+    expect(result.current.text).toBe('')
+  })
+
+  it('keeps the message and its image when the displayed session no longer owns the draft', async () => {
+    const submit = vi.fn().mockRejectedValue(new Error('session has changed'))
+    const remove = vi.fn()
+    vi.stubGlobal('go', { main: { App: {
+      SendMessageIfCurrent: submit,
+      SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/scoped.png'),
+      DeleteClipboardImage: remove,
+    } } })
+    const { result } = renderHook(() => useChat())
+    act(() => result.current.setText('Review this picture '))
+    await act(async () => {
+      const end = result.current.text.length
+      await result.current.pasteImages([new File(['png'], 'shot.png', {type: 'image/png'})], end, end)
+    })
+    const draft = result.current.text
+    const images = result.current.imageAttachments
+    await act(async () => { result.current.send(undefined, 'first') })
+    expect(submit).toHaveBeenCalledWith(draft, images, 'first', expect.any(String))
+    expect(result.current.text).toBe(draft)
+    expect(result.current.imageAttachments).toEqual(images)
+    expect(remove).not.toHaveBeenCalled()
+  })
+
   it('ignores rejection from a replaced session after a new run starts', async () => {
     let rejectOld!: (reason: Error) => void
     const send = vi.fn().mockImplementationOnce(() => new Promise<void>((_, reject) => { rejectOld = reject })).mockResolvedValue(undefined)
-    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: send, Abort: vi.fn() } } }
+    ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: send, Abort: vi.fn() } } }
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('old'))
     act(() => result.current.setMessages([]))
@@ -269,7 +345,7 @@ describe('useChat', () => {
     expect(result.current.msgs[1].phase).toBe('running')
   })
 
-  it.each(['process', 'bash', 'task_batch'])('retains %s output and steps when the run finishes', (toolName) => {
+  it.each(['process', 'shell', 'task_batch'])('retains %s output and steps when the run finishes', (toolName) => {
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('run tool'))
     act(() => {
@@ -331,6 +407,27 @@ describe('useChat', () => {
     expect(result.current.error).toBeNull()
   })
 
+  it('keeps tool activity with its caller when parallel workers reuse the same ID', () => {
+    const { result } = renderHook(() => useChat())
+    act(() => result.current.send('inspect'))
+    const call = { id: 'same', toolName: 'shell', args: '{}', preview: '' }
+    act(() => {
+      emit('agent:tool_start', { ...call, subAgentId: 'left' })
+      emit('agent:tool_start', { ...call, subAgentId: 'right' })
+      emit('agent:tool_start', { ...call, subAgentId: '', blocked: true, reason: 'denied' })
+      emit('agent:tool_preview', { ...call, subAgentId: 'left', preview: 'left preview' })
+      emit('agent:tool_done', { ...call, subAgentId: 'right', isError: false, output: 'right result' })
+    })
+    const msg = result.current.msgs[1]
+    expect(msg.steps).toMatchObject([
+      { subAgentId: 'left', status: 'running', preview: 'left preview' },
+      { subAgentId: 'right', status: 'done', output: 'right result' },
+      { subAgentId: '', status: 'blocked', output: 'denied' },
+    ])
+    act(() => result.current.toggleStep(msg.id, msg.steps![1]))
+    expect(result.current.msgs[1].steps?.map((step) => step.collapsed)).toEqual([false, true, false])
+  })
+
 	it('matches concurrent tool previews by call ID and ignores stale IDs', () => {
 	  const { result } = renderHook(() => useChat())
 	  act(() => result.current.send('inspect'))
@@ -348,29 +445,38 @@ describe('useChat', () => {
 	  expect(result.current.msgs[1].steps?.map((step) => step.preview)).toEqual([undefined, 'second'])
 	})
 
-	it('retains latest-running preview matching for backends without call IDs', () => {
+	it('ignores previews and completions without a matching call ID', () => {
 	  const { result } = renderHook(() => useChat())
 	  act(() => result.current.send('inspect'))
 	  act(() => {
 	    emit('agent:tool_start', { id: 'a', toolName: 'edit', args: '', preview: 'first' })
 	    emit('agent:tool_start', { id: 'b', toolName: 'edit', args: '', preview: 'second' })
-	    emit('agent:tool_preview', { toolName: 'edit', preview: 'legacy preview' })
+	    emit('agent:tool_preview', { toolName: 'edit', preview: 'missing ID' })
+      emit('agent:tool_done', { id: 'unknown', toolName: 'edit', output: 'stale', isError: true })
 	  })
-	  expect(result.current.msgs[1].steps?.map((step) => step.preview)).toEqual(['first', 'legacy preview'])
+	  expect(result.current.msgs[1].steps?.map((step) => step.preview)).toEqual(['first', 'second'])
 	})
+
+  it('expands a later tool invocation when a provider reuses its ID', () => {
+    const { result } = renderHook(() => useChat())
+    const first = {id:'same', toolName:'edit', args:'', status:'done' as const, isError:false, collapsed:true}
+    act(() => result.current.setMessages([{id:'m', role:'assistant', text:'', streaming:false, steps:[first, {...first}]}]))
+    act(() => result.current.toggleStep('m', result.current.msgs[0].steps![1]))
+    expect(result.current.msgs[0].steps?.map(s => s.collapsed)).toEqual([true,false])
+  })
 
 	it('preserves unrelated messages when toggling a tool step', () => {
 	  const { result } = renderHook(() => useChat())
 	  act(() => result.current.setMessages([
-	    { id: 'first', role: 'assistant', text: 'older', streaming: false, steps: [{ id: 'a', toolName: 'edit', args: '', status: 'done', isError: false, collapsed: true }] },
+	    { id: 'first', role: 'assistant', text: 'older', streaming: false, steps: [{ id: 'b', toolName: 'edit', args: '', status: 'done', isError: false, collapsed: true }] },
 	    { id: 'second', role: 'assistant', text: 'newer', streaming: false, steps: [{ id: 'b', toolName: 'edit', args: '', status: 'done', isError: false, collapsed: true }] },
 	  ]))
 	  const before = result.current.msgs
-	  act(() => result.current.toggleStep('b'))
+	  act(() => result.current.toggleStep('second', before[1].steps![0]))
 	  expect(result.current.msgs[0]).toBe(before[0])
 	  expect(result.current.msgs[1].steps?.[0].collapsed).toBe(false)
 	  const unchanged = result.current.msgs
-	  act(() => result.current.toggleStep('missing'))
+	  act(() => result.current.toggleStep('second', before[0].steps![0]))
 	  expect(result.current.msgs).toBe(unchanged)
 	})
 	it('persists pasted images, inserts a placeholder, and sends the attachment', async () => {
@@ -380,7 +486,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: save,
 		DeleteClipboardImage: remove,
-		SendMessage: send,
+		SendMessageIfCurrent: send,
 	  } } }
 	  const { result } = renderHook(() => useChat())
 	  const image = new File(['png'], 'shot.png', { type: 'image/png' })
@@ -392,7 +498,7 @@ describe('useChat', () => {
 	  expect(result.current.imageAttachments).toEqual([{ label: '[Image #1]', path: '/tmp/paste.png' }])
 
 	  act(() => result.current.send())
-	  expect(send).toHaveBeenCalledWith('[Image #1]', [{ label: '[Image #1]', path: '/tmp/paste.png' }])
+	  expect(send).toHaveBeenCalledWith('[Image #1]', [{ label: '[Image #1]', path: '/tmp/paste.png' }], '', expect.any(String))
 	  expect(remove).not.toHaveBeenCalled()
 	})
 
@@ -401,7 +507,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/draft.png'),
 		DeleteClipboardImage: remove,
-		SendMessage: vi.fn().mockResolvedValue(undefined),
+		SendMessageIfCurrent: vi.fn().mockResolvedValue(undefined),
 	  } } }
 	  const { result } = renderHook(() => useChat())
 	  await act(async () => {
@@ -418,7 +524,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/accepted.png'),
 		DeleteClipboardImage: vi.fn().mockResolvedValue(undefined),
-		SendMessage: vi.fn().mockResolvedValue(undefined),
+		SendMessageIfCurrent: vi.fn().mockResolvedValue(undefined),
 	  } } }
 	  const { result } = renderHook(() => useChat())
 	  await act(async () => {
@@ -438,7 +544,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/stopped.png'),
 		DeleteClipboardImage: vi.fn().mockResolvedValue(undefined),
-		SendMessage: vi.fn().mockResolvedValue(undefined),
+		SendMessageIfCurrent: vi.fn().mockResolvedValue(undefined),
 		Abort: vi.fn(),
 	  } } }
 	  const { result } = renderHook(() => useChat())
@@ -472,7 +578,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/draft.png'),
 		DeleteClipboardImage: remove,
-		SendMessage: send,
+		SendMessageIfCurrent: send,
 	  } } }
 	  const { result } = renderHook(() => useChat())
 	  await act(async () => {
@@ -497,7 +603,7 @@ describe('useChat', () => {
 	  ;(window as unknown as { go: unknown }).go = { main: { App: {
 		SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/old-draft.png'),
 		DeleteClipboardImage: remove,
-		SendMessage: send,
+		SendMessageIfCurrent: send,
 	  } } }
 	  const { result } = renderHook(() => useChat())
 	  await act(async () => {
@@ -553,6 +659,32 @@ describe('useChat', () => {
 	  expect(log).toHaveBeenCalled()
 	  log.mockRestore()
 	})
+
+  it.each(['edit', 'session'])('deletes a discarded draft attachment once during %s', async (operation) => {
+    const remove = vi.fn().mockResolvedValue(undefined)
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/draft.png'), DeleteClipboardImage: remove,
+    } } }
+    const { result } = renderHook(() => useChat(), { wrapper: StrictMode })
+    await act(async () => result.current.pasteImages([new File(['png'], 'shot.png', {type: 'image/png'})], 0, 0))
+    act(() => operation === 'edit' ? result.current.setText('') : result.current.clearMessages())
+    expect(remove).toHaveBeenCalledTimes(1)
+  })
+
+  it('can replace a selected image when all eight attachment slots are in use', async () => {
+    const remove = vi.fn().mockResolvedValue(undefined)
+    let id = 0
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SaveClipboardImage: vi.fn(async () => `/tmp/draft-${++id}.png`), DeleteClipboardImage: remove,
+    } } }
+    const {result} = renderHook(() => useChat())
+    const file = new File(['png'], 'shot.png', {type: 'image/png'})
+    await act(async () => result.current.pasteImages(Array(8).fill(file), 0, 0))
+    await act(async () => result.current.pasteImages([file], 0, '[Image #1]'.length))
+    expect(result.current.imageAttachments).toHaveLength(8)
+    expect(result.current.text).toContain('[Image #9]')
+    expect(remove).toHaveBeenCalledWith('/tmp/draft-1.png')
+  })
 
 	it('replaces and cleans an image when another image is pasted over its marker', async () => {
 	  const remove = vi.fn().mockResolvedValue(undefined)
@@ -727,6 +859,7 @@ describe('useChat', () => {
     act(() => { emit('agent:delta', { id: 1, delta: 'injected', done: false }) })
     await waitFor(() => expect(result.current.msgs[1].streamText).toContain('injected'))
     act(() => {
+      emit('agent:tool_start', { id: 'child-call', subAgentId: 'child', toolName: 'read', args: '', preview: '' })
       emit('agent:delta', { id: 1, delta: ' tail', done: false })
       emit('agent:delta', { id: 1, delta: '', done: false, reset: true })
     })
@@ -966,7 +1099,8 @@ describe('useChat', () => {
     const output = [
       'Generated images:',
       '  https://p3-aiop-sign.byteimg.com/tos-cn-i-vuqhorh59i/example.jpg?x-expires=1784486738&x-signature=test',
-      '  => /tmp/nekocode_img_20260719_024538_1.jpg',
+      '  => /tmp/my images/nekocode_img_1.jpg',
+      '  C:\\My Images\\nekocode_img_2.png',
     ].join('\n')
 
     act(() => {
@@ -974,8 +1108,9 @@ describe('useChat', () => {
       emit('agent:tool_done', { id: 'img1', toolName: 'image_gen', args: '{}', output, isError: false })
     })
 
-    await waitFor(() => expect(result.current.msgs[1].images).toHaveLength(1))
-    expect(result.current.msgs[1].images![0].path).toBe('/tmp/nekocode_img_20260719_024538_1.jpg')
+    await waitFor(() => expect(result.current.msgs[1].images?.map(image => image.path)).toEqual([
+      '/tmp/my images/nekocode_img_1.jpg', 'C:\\My Images\\nekocode_img_2.png',
+    ]))
   })
 
   it('uses final edit diff on success and error output on failure', async () => {
@@ -1012,26 +1147,6 @@ describe('useChat', () => {
     await waitFor(() => expect(result.current.msgs[1].steps![1].status).toBe('error'))
     expect(result.current.msgs[1].steps![1].preview).toBeUndefined()
     expect(result.current.msgs[1].steps![1].output).toBe('error: cannot apply')
-  })
-
-  it('ignores chat/think legacy step actions', async () => {
-    const { result } = renderHook(() => useChat())
-
-    act(() => {
-      result.current.setText('hi')
-    })
-    act(() => {
-      result.current.send()
-    })
-    await waitFor(() => expect(result.current.msgs).toHaveLength(2))
-
-    act(() => {
-      emit('agent:step', { action: 'chat', toolName: '', toolArgs: '', output: '' })
-      emit('agent:step', { action: 'think', toolName: '', toolArgs: '', output: '' })
-    })
-
-    await new Promise((r) => setTimeout(r, 10))
-    expect(result.current.msgs).toHaveLength(2)  // only user + placeholder
   })
 
   it('reflects busy status from agent:status', async () => {
@@ -1092,7 +1207,7 @@ describe('useChat', () => {
     const remove = vi.fn().mockResolvedValue(undefined)
     const abort = vi.fn().mockResolvedValue(undefined)
     ;(window as unknown as { go: unknown }).go = { main: { App: {
-      SendMessage: () => new Promise<void>(resolve => { resolveSend = resolve }),
+      SendMessageIfCurrent: () => new Promise<void>(resolve => { resolveSend = resolve }),
       SaveClipboardImage: vi.fn().mockResolvedValue('/tmp/delayed-image.png'),
       DeleteClipboardImage: remove,
       Abort: abort,
@@ -1133,7 +1248,7 @@ describe('useChat', () => {
 it.each([false, true])('settles old cancellation after a queued run starts (new run finished: %s)', async (finished) => {
   let acknowledge!: () => void
   ;(window as unknown as { go: unknown }).go = { main: { App: {
-    SendMessage: vi.fn().mockResolvedValue(undefined),
+    SendMessageIfCurrent: vi.fn().mockResolvedValue(undefined),
     Abort: () => new Promise<void>(resolve => { acknowledge = resolve }),
   } } }
   const { result } = renderHook(() => useChat())
@@ -1159,7 +1274,7 @@ it.each([false, true])('settles old cancellation after a queued run starts (new 
 it.each([['gui', false], ['gui', true], ['gui_queue', true]] as const)('releases submission ownership after %s admission (queued: %s) and RPC acknowledgment', async (kind, queued) => {
   let acknowledge!: () => void
   const send = vi.fn(() => new Promise<void>(resolve => { acknowledge = resolve }))
-  ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessage: send } } }
+  ;(window as unknown as { go: unknown }).go = { main: { App: { SendMessageIfCurrent: send } } }
   const { result } = renderHook(() => useChat())
   act(() => result.current.send('first'))
   act(() => emit('agent:input_accepted', { queued, source: { kind }, content: 'first' }))
@@ -1175,7 +1290,7 @@ it.each([['gui', false], ['gui', true], ['gui_queue', true]] as const)('releases
 it.each([[false, 'queued local demand'], [true, 'queued local demand'], [false, '/tmp/report.txt'], [true, '/tmp/report.txt']] as const)('replaces an unadmitted local turn after an older run finishes (RPC first: %s, input: %s)', async (rpcFirst, input) => {
   let acknowledge!: () => void
   ;(window as unknown as { go: unknown }).go = { main: { App: {
-    SendMessage: () => new Promise<void>(resolve => { acknowledge = resolve }),
+    SendMessageIfCurrent: () => new Promise<void>(resolve => { acknowledge = resolve }),
   } } }
   const { result } = renderHook(() => useChat())
   act(() => result.current.send(input))
@@ -1198,7 +1313,7 @@ it.each([[false, 'queued local demand'], [true, 'queued local demand'], [false, 
 it('retains the older reply when the unadmitted local RPC later rejects', async () => {
   let rejectSend!: (error: Error) => void
   ;(window as unknown as { go: unknown }).go = { main: { App: {
-    SendMessage: () => new Promise<void>((_, reject) => { rejectSend = reject }),
+    SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectSend = reject }),
   } } }
   const { result } = renderHook(() => useChat())
   act(() => result.current.send('not accepted'))
@@ -1215,7 +1330,7 @@ it('retains the older reply when the unadmitted local RPC later rejects', async 
 it('keeps an older reply when the local RPC rejects after queued admission', async () => {
   let rejectSend!: (error: Error) => void
   ;(window as unknown as { go: unknown }).go = { main: { App: {
-    SendMessage: () => new Promise<void>((_, reject) => { rejectSend = reject }),
+    SendMessageIfCurrent: () => new Promise<void>((_, reject) => { rejectSend = reject }),
   } } }
   const { result } = renderHook(() => useChat())
   act(() => result.current.send('queued demand'))

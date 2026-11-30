@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"context"
 	"nekocode/protocol"
 	"testing"
 )
@@ -10,9 +11,9 @@ func TestRecordToolsPublishesConcreteToolOutcome(t *testing.T) {
 	var got ToolFacts
 	p.Register(Hook{
 		Name: "capture", Point: PostToolUse,
-		On: func(state State) *Result {
+		Run: func(_ context.Context, state State) (*Result, error) {
 			got = state.Facts().Tool
-			return nil
+			return nil, nil
 		},
 	})
 	p.RecordTools([]ToolResult{{Name: "shell", Args: map[string]any{"command": "false"}, Error: "exit 1"}})
@@ -58,7 +59,7 @@ func TestBeforeToolHasNoHeuristicQuota(t *testing.T) {
 func TestProcessFailureRemainsDistinctFromToolError(t *testing.T) {
 	p := New()
 	var got ToolFacts
-	p.Register(Hook{Name: "capture", Point: PostToolUse, On: func(s State) *Result { got = s.Facts().Tool; return nil }})
+	p.Register(Hook{Name: "capture", Point: PostToolUse, Run: func(_ context.Context, s State) (*Result, error) { got = s.Facts().Tool; return nil, nil }})
 	p.RecordTools([]ToolResult{{Name: "shell", Process: protocol.ProcessObservation{State: "exited", ExitCodeKnown: true, ExitCode: 7}}})
 	if got.Error || !got.Process.FailedExit() || got.Process.ExitCode != 7 {
 		t.Fatalf("unexpected post-tool facts: %+v", got)

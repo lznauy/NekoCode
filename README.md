@@ -20,7 +20,7 @@
 
 NekoCode 是一个开源的 **AI 编程工作台**。你可以直接描述需求，让它阅读项目、修改代码、运行命令和验证结果；较大的任务可以交给多个子 Agent 并行推进，过程、用量和文件改动都能查看。
 
-日常使用从一个终端程序和一份模型配置开始。需要更多能力时，可以逐步加入 Skill、Plugin、MCP 和 Hook，也可以把同一个 Agent 底座接入编辑器、IM 或自己的应用。
+日常使用从一个终端程序和一份模型配置开始。需要更多能力时，可以逐步加入 Skill、MCP 和自定义角色，也可以把同一个 Agent 底座接入编辑器、IM 或自己的应用。
 
 ## 为什么好用
 
@@ -76,7 +76,9 @@ TUI、编辑器 ACP、Headless、HTTP/SSE 和 Telegram、飞书、QQ、企业微
 
 ### 扩展和二次开发有明确入口
 
-用 Skill 定义流程，用自定义 Agent 限定子任务的工具范围，用 Hook 响应生命周期事件，用 MCP 接入外部工具，再通过 Plugin 打包分发。现有 Claude Code 风格扩展可按已支持的兼容子集使用。
+用一份 `role.yaml` 为主 Agent 或受托子 Agent 选择内置工具、Skill 和 MCP 方法。角色包可随附自己的 Skill 和 MCP 服务，也可引用用户或项目共享的定义。Go 宿主可另外注册生命周期 Hook。
+
+在源码仓库根目录运行 `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml`，即可用示例角色做只读审查。要在自己的项目中按 ID 委托它，见[审查员示例](examples/subagent-demo/README.md)。
 
 Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消息渠道。`bot → runtime → interaction` 分层让推理、运行管理和交互入口各自维护，公开协议与教程也随代码提供。
 
@@ -95,7 +97,7 @@ Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消�
 | 结果文件交付 | 通过支持文件发送的 IM 渠道交付工作区产物 |
 | 规划、审批与沙箱 | 先规划、按规则审批、限制工作区访问，并支持取消和追加指示 |
 | 模型、缓存与用量 | 多模型配置、模型切换、推理强度设置、稳定前缀复用，以及 token 和缓存命中统计 |
-| 扩展系统 | Skill、Plugin、自定义 Agent、MCP 和 Hook；可选 Jev 辅助判断与摘要相关性预筛 |
+| 扩展系统 | 角色包、Skill、MCP 和宿主 Hook；可选 Jev 辅助判断与摘要相关性预筛 |
 | 代码索引 | 内置 tree-sitter 索引：符号、调用关系、包依赖和全文搜索，按文件变更增量更新 |
 | 多端交互 | 终端 TUI、编辑器 ACP、Headless、HTTP/SSE、Telegram、飞书、QQ 和企业微信 |
 | 嵌入与观测 | Runtime Go API、自定义工具和渠道接入，结构化运行事件、诊断日志与 Hook 只读检查 |
@@ -189,7 +191,9 @@ nekocode-tui --headless
 会话管理、模型选择、检查点回滚和运行控制。接入开发指南见 [headless/README.md](headless/README.md)，
 完整消息契约见 [STREAM_JSON.md](docs/developers/STREAM_JSON.md)。
 
-### 作为 A2A Agent 使用
+### 通过 A2A 协作
+
+在用户配置 `~/.nekocode/.a2a.json` 中登记外部 Agent 后，NekoCode 可通过 JSON-RPC、HTTP+JSON 或 gRPC 派发文本、结构化 JSON 或文件，查询结果、转交追问或取消。输入 `/a2a` 查看配置示例、检查连接或找回本会话的最近任务。配置示例见 [A2A 使用指南](docs/users/integrations/A2A_GUIDE.md)。
 
 daemon 可通过 `-a2a` 显式启用 A2A 1.0 HTTP+JSON 接口；默认关闭，不改变已有 HTTP API 的行为。
 
@@ -198,7 +202,7 @@ NEKOCODE_DAEMON_TOKEN=change-me go run ./cmd/daemon -a2a
 curl http://127.0.0.1:8765/.well-known/agent-card.json
 ```
 
-支持文本任务、流式输出、任务查询与取消、审批和问题回答。启动与部署见 [A2A 使用指南](docs/users/A2A_GUIDE.md)，编写客户端见 [A2A 接入协议](docs/developers/A2A.md)。
+支持文本任务、流式输出、任务查询与取消、审批和问题回答。启动与部署见 [A2A 使用指南](docs/users/integrations/A2A_GUIDE.md)，编写客户端见 [A2A 接入协议](docs/developers/A2A.md)。
 
 ## 文档与教程
 
@@ -206,8 +210,8 @@ curl http://127.0.0.1:8765/.well-known/agent-card.json
 
 | 读者 | 建议阅读 |
 | --- | --- |
-| 使用者 | [安装与使用](docs/users/USER_GUIDE.md)、[故障排查](docs/users/TROUBLESHOOTING.md)、[会话恢复与备份](docs/users/SESSION_GUIDE.md)、[版本变化](docs/users/CHANGELOG.md) |
-| 扩展作者 | [Skill](docs/developers/SKILL_GUIDE.md)、[自定义 Agent](docs/developers/AGENT_GUIDE.md)、[Plugin](docs/developers/PLUGIN_GUIDE.md)、[Hook](docs/developers/HOOK_GUIDE.md) |
+| 使用者 | [安装与使用](docs/users/USER_GUIDE.md)、[故障排查](docs/users/support/TROUBLESHOOTING.md)、[会话恢复与备份](docs/users/daily/SESSION_GUIDE.md)、[版本变化](docs/users/releases/CHANGELOG.md) |
+| 扩展作者 | [Skill](docs/developers/SKILL_GUIDE.md)、[自定义 Agent](docs/developers/AGENT_GUIDE.md)、[Hook](docs/developers/HOOK_GUIDE.md) |
 | 二次开发者 | [工具开发](docs/developers/TOOL_GUIDE.md)、[Runtime 应用](docs/developers/RUNTIME_APP_GUIDE.md)、[HTTP API](docs/developers/RUNTIME_HTTP_API.md)、[Headless 接入](headless/README.md) |
 | 项目开发维护者 | [贡献指南](docs/policy/CONTRIBUTING.md)、[架构](docs/maintainers/ARCHITECTURE.md)、[架构边界](docs/maintainers/ARCHITECTURE_BOUNDARIES.md)、[CI/CD](docs/maintainers/CI_CD.md)、[官方发布](docs/maintainers/RELEASING.md) |
 
@@ -217,7 +221,7 @@ Release 提供 Linux、macOS 的 amd64/arm64 TUI 二进制；Linux 需要兼容�
 
 任务中心目前在 TUI 中提供，默认查看当前父会话的任务；已保存的任务可随会话查看和续跑，尚未开始的内存队列不会跨进程恢复。检查点覆盖受支持写入链路记录的文件，不是整个工作区或外部服务的事务回滚。
 
-模型、MCP、图片和各接入端的能力以实际配置和已实现协议为准。数据位置与管理方式见 [数据目录](docs/users/DATA_DIRECTORY.md)，图片能力见 [图片支持](docs/users/IMAGES.md)；后续方向集中记录在 [规划目录](docs/plan/README.md)。
+模型、MCP、图片和各接入端的能力以实际配置和已实现协议为准。数据位置与管理方式见 [数据目录](docs/users/support/DATA_DIRECTORY.md)，图片能力见 [图片支持](docs/users/daily/IMAGES.md)；后续方向集中记录在 [规划目录](docs/plan/README.md)。
 
 ## 开源
 

@@ -64,8 +64,8 @@ func (*tickFakeBot) WorkspaceChanges() controlruntime.WorkspaceChanges {
 func (*tickFakeBot) SwitchModel(string) (controlruntime.ModelSelection, error) {
 	return controlruntime.ModelSelection{}, nil
 }
-func (*tickFakeBot) SessionMessages() []controlruntime.DisplayMessage {
-	return nil
+func (*tickFakeBot) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
+	return controlruntime.SessionHistoryWindow{Before: 1}, nil
 }
 func (*tickFakeBot) CurrentSessionID() string                   { return "" }
 func (*tickFakeBot) ResumeSession(string) error                 { return nil }

@@ -31,7 +31,7 @@ func TestBatchPostHooksReceiveSerializableTaskArguments(t *testing.T) {
 	}
 	var checked int
 	for _, point := range []policy.HookPoint{policy.PostToolUse, policy.PostToolBatch} {
-		err := gov.Register(policy.Hook{Name: string(point), Point: point, On: func(s policy.State) *policy.Result {
+		err := gov.Register(policy.Hook{Name: string(point), Point: point, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			facts := s.Facts()
 			if facts.Tool.Name == "task" {
 				checkArgs(facts.Tool.Args)
@@ -43,7 +43,7 @@ func TestBatchPostHooksReceiveSerializableTaskArguments(t *testing.T) {
 					checked++
 				}
 			}
-			return nil
+			return nil, nil
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -65,7 +65,7 @@ func TestBatchPermissionDenialIsBlockedInPostHooks(t *testing.T) {
 	a.deps.toolExecutor.SetPermissionPolicy(permission.PermissionsDecl{Deny: []string{"task"}}, t.TempDir(), t.TempDir())
 	var after, blocked int
 	for _, point := range []policy.HookPoint{policy.PostToolUse, policy.PostToolBatch} {
-		if err := gov.Register(policy.Hook{Name: string(point), Point: point, On: func(s policy.State) *policy.Result {
+		if err := gov.Register(policy.Hook{Name: string(point), Point: point, Run: func(_ context.Context, s policy.State) (*policy.Result, error) {
 			facts := s.Facts()
 			if facts.Tool.Name == "task" {
 				after++
@@ -75,7 +75,7 @@ func TestBatchPermissionDenialIsBlockedInPostHooks(t *testing.T) {
 					blocked++
 				}
 			}
-			return nil
+			return nil, nil
 		}}); err != nil {
 			t.Fatal(err)
 		}
