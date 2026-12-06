@@ -1,10 +1,35 @@
 // @vitest-environment jsdom
 
-import { renderHook, act } from '@testing-library/react'
+import { renderHook, act, render } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { useAutoScroll } from '../useAutoScroll'
 
 describe('useAutoScroll', () => {
+  it('follows a large update from the bottom and respects scrolling back into history', () => {
+    vi.useFakeTimers()
+    function List({ height }: { height: number }) {
+      const { containerRef } = useAutoScroll([height])
+      return <div data-testid="viewport" ref={containerRef}><div style={{ height }} /></div>
+    }
+    const view = render(<List height={600} />)
+    const el = view.getByTestId('viewport')
+    Object.defineProperties(el, {
+      clientHeight: { value: 200 },
+      scrollHeight: { get: () => parseInt((el.firstChild as HTMLElement).style.height) },
+    })
+    el.scrollTop = 400
+    el.dispatchEvent(new Event('scroll'))
+    view.rerender(<List height={980} />)
+    act(() => vi.advanceTimersByTime(100))
+    expect(el.scrollTop).toBe(780)
+    el.scrollTop = 120
+    el.dispatchEvent(new Event('scroll'))
+    view.rerender(<List height={1400} />)
+    act(() => vi.advanceTimersByTime(100))
+    expect(el.scrollTop).toBe(120)
+    vi.useRealTimers()
+  })
+
   it('follow() scrolls to bottom via double-rAF', () => {
     vi.useFakeTimers()
     const el = document.createElement('div')
@@ -13,7 +38,7 @@ describe('useAutoScroll', () => {
     Object.defineProperty(el, 'clientHeight', { configurable: true, writable: true, value: 200 })
 
     const { result } = renderHook(() => useAutoScroll([0]))
-    ;(result.current.containerRef as any).current = el
+    result.current.containerRef(el)
 
     act(() => {
       result.current.follow()
@@ -35,7 +60,7 @@ describe('useAutoScroll', () => {
 
     let dep = 0
     const { result, rerender } = renderHook(() => useAutoScroll([dep]))
-    ;(result.current.containerRef as any).current = el
+    result.current.containerRef(el)
 
     // Change dep (simulate stream arrival) while user is up in history
     dep = 1
@@ -58,7 +83,7 @@ describe('useAutoScroll', () => {
 
     let dep = 0
     const { result, rerender } = renderHook(() => useAutoScroll([dep]))
-    ;(result.current.containerRef as any).current = el
+    result.current.containerRef(el)
 
     // Stream grows content → user stays near new bottom
     Object.defineProperty(el, 'scrollHeight', { configurable: true, writable: true, value: 3000 })

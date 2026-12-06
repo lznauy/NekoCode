@@ -2,6 +2,8 @@ package protocol
 
 import (
 	"encoding/json"
+	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -14,6 +16,55 @@ type ImageAttachment struct {
 	// DiscardOnReject transfers a one-shot download to the admitted run even if
 	// submission later fails. Retryable drafts keep ownership until adoption.
 	DiscardOnReject bool `json:"-"`
+}
+
+// ImagePromptPart holds either literal text or a local image path from a client.
+type ImagePromptPart struct {
+	Text      string
+	ImagePath string
+}
+
+var imageMarker = regexp.MustCompile(`\[Image #[1-9][0-9]*\]`)
+
+// NumberedImageLabels returns fresh labels in ascending order, skipping markers
+// that already appear literally in any of the supplied text blocks.
+func NumberedImageLabels(count int, text ...string) []string {
+	if count <= 0 {
+		return nil
+	}
+	reserved := make(map[string]bool)
+	for _, block := range text {
+		for _, label := range imageMarker.FindAllString(block, -1) {
+			reserved[label] = true
+		}
+	}
+	labels := make([]string, 0, count)
+	for n := 1; len(labels) < count; n++ {
+		label := "[Image #" + strconv.Itoa(n) + "]"
+		if !reserved[label] {
+			labels = append(labels, label)
+		}
+	}
+	return labels
+}
+
+// JoinImagePrompt renders ordered content blocks and their attachment bindings.
+func JoinImagePrompt(parts []ImagePromptPart) (string, []ImageAttachment) {
+	text := make([]string, len(parts))
+	var positions []int
+	for i, part := range parts {
+		text[i] = part.Text
+		if part.ImagePath != "" {
+			positions = append(positions, i)
+		}
+	}
+	var images []ImageAttachment
+	for i, label := range NumberedImageLabels(len(positions), text...) {
+		pos := positions[i]
+		text[pos] = label
+		images = append(images, ImageAttachment{Label: label, Path: parts[pos].ImagePath})
+	}
+	return strings.Join(text, "\n\n"), images
 }
 
 const imageAttachmentsStart = "\n\n<image_attachments>\n"

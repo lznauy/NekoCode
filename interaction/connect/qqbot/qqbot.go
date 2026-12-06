@@ -23,9 +23,10 @@ type Connector struct {
 	questions *connect.QuestionTracker
 	menus     *connect.CommandMenus
 
-	startMu sync.Mutex
-	mu      sync.Mutex
-	chats   map[string]chatSession // 已知会话（受理入站消息时记录）
+	lifecycleMu sync.Mutex
+	lastConfig  Config
+	mu          sync.Mutex
+	chats       map[string]chatSession // 已知会话（受理入站消息时记录）
 }
 
 func New(rt controlruntime.ConnectorRuntime) *Connector {
@@ -41,18 +42,29 @@ func New(rt controlruntime.ConnectorRuntime) *Connector {
 func (c *Connector) Name() string { return "qqbot" }
 
 func (c *Connector) Start(ctx context.Context) error {
-	c.startMu.Lock()
-	defer c.startMu.Unlock()
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	cfg, err := loadConfig()
 	if err != nil {
 		return err
 	}
+	return c.startLocked(ctx, cfg)
+}
+
+func (c *Connector) startLocked(ctx context.Context, cfg Config) error {
 	if !cfg.configured() {
 		return fmt.Errorf("qqbot app credentials are not configured")
 	}
-	if c.base.IsRunning() {
+	if c.base.IsRunning() && c.lastConfig.AppID == cfg.AppID && c.lastConfig.AppSecret == cfg.AppSecret && c.lastConfig.Sandbox == cfg.Sandbox {
 		return nil
 	}
+	if c.base.IsRunning() {
+		c.stopLocked()
+	}
+	if c.lastConfig.AppID != cfg.AppID || c.lastConfig.Sandbox != cfg.Sandbox {
+		c.clearRoutes()
+	}
+	c.lastConfig = cfg
 	// base 会脱离调用方 ctx（可能是单次 HTTP 请求）并取消上一轮运行。
 	client := newAPIClient(cfg.AppID, cfg.AppSecret, cfg.Sandbox)
 	runCtx, generation, err := c.base.StartDispatch(ctx, eventSink{c: c, client: client})
@@ -66,8 +78,22 @@ func (c *Connector) Start(ctx context.Context) error {
 }
 
 func (c *Connector) Stop() error {
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
+	return c.stopLocked()
+}
+
+func (c *Connector) stopLocked() error {
 	c.menus.Clear()
 	return c.base.Stop()
+}
+
+func (c *Connector) clearRoutes() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.chats)
+	c.questions.Clear()
+	c.menus.Clear()
 }
 
 func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
@@ -85,7 +111,7 @@ func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
 	view.Metadata["sandbox"] = cfg.Sandbox
 	if !view.Configured {
 		view.Status = "unconfigured"
-		view.Message = "Run /connect qqbot add <appid> <appsecret> first."
+		view.Message = "Run /im connect qqbot add <appid> <appsecret> first."
 	}
 	return view
 }
@@ -177,8 +203,7 @@ func (c *Connector) handleMessage(ctx context.Context, client *apiClient, msg in
 			continue
 		}
 		marker := fmt.Sprintf("[Image #%s-%d]", msg.msgID, i)
-		text = connect.AppendMarker(text, marker)
-		images = append(images, connect.DownloadedImage(marker, path))
+		text, images = connect.AppendDownloadedImage(text, images, marker, path)
 	}
 	if text == "" {
 		c.reply(ctx, client, msg, "图片下载失败，请重发。")

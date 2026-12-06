@@ -71,35 +71,45 @@ func (l *Lease) signalDrainedLocked() {
 	}
 }
 
-func (l *Lease) acquireInteraction(done <-chan struct{}) bool {
-	select {
-	case l.interaction <- struct{}{}:
-		return true
-	case <-done:
-		return false
-	}
-}
-
 // AcquireInteraction serializes interactive prompts. A queued child reports its wait
 // until the release callback commits, allowing observers to reenter the runtime.
 func (l *Lease) AcquireInteraction(done <-chan struct{}, publish func(uint64, bool, func())) (func(), bool) {
-	release := func() { <-l.interaction }
 	select {
-	case l.interaction <- struct{}{}:
-		return release, true
+	case <-done:
+		return nil, false
 	default:
 	}
-	if publish == nil {
-		return release, l.acquireInteraction(done)
+	var finishWait func(func())
+	select {
+	case l.interaction <- struct{}{}:
+	default:
+		if publish != nil {
+			id := l.interactionID.Add(1)
+			publish(id, true, nil)
+			finishWait = func(commit func()) { publish(id, false, commit) }
+		}
+		select {
+		case <-done:
+			if finishWait != nil {
+				finishWait(nil)
+			}
+			return nil, false
+		case l.interaction <- struct{}{}:
+		}
 	}
-	id := l.interactionID.Add(1)
-	publish(id, true, nil)
-	if !l.acquireInteraction(done) {
-		publish(id, false, nil)
+
+	unlock := func() { <-l.interaction }
+	release := unlock
+	if finishWait != nil {
+		// Release at commit so observers can synchronously request the next slot.
+		release = func() { finishWait(unlock) }
+	}
+	// Both cases may have been ready. Give cancellation precedence after acquisition.
+	select {
+	case <-done:
+		release()
 		return nil, false
+	default:
+		return release, true
 	}
-	// Keep the interval open through registration and reply, so the two
-	// sources of waiting evidence overlap across the queue-to-broker handoff.
-	// Release at commit so ordinary observers can synchronously request the next slot.
-	return func() { publish(id, false, release) }, true
 }

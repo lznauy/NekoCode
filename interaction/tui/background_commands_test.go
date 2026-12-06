@@ -3,6 +3,7 @@ package tui
 import (
 	"context"
 	controlruntime "nekocode/runtime"
+	"strings"
 	"testing"
 )
 
@@ -77,10 +78,58 @@ func TestTaskSearchCommandUsesServerCursorWithoutForegroundRun(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if handled, _ := m.tryLocalCommand("/task-find task-A --after=7 needle text"); !handled {
+	const query = "needle  text\nwith\ttabs"
+	if handled, _ := m.tryLocalCommand("/task-find task-A --after=7 " + query); !handled {
 		t.Fatal("search not handled")
 	}
-	if rt.after != 7 || rt.query != "needle text" || rt.id != "task-A" || rt.session != "parent" || rt.runs != 0 {
+	if rt.after != 7 || rt.query != query || rt.id != "task-A" || rt.session != "parent" || rt.runs != 0 {
 		t.Fatalf("wrong search routing: %+v", rt)
+	}
+	if m.panel == nil || m.panel.nextPage == nil {
+		t.Fatal("missing next page")
+	}
+	m.panel.nextPage()
+	if rt.query != query || rt.after != 9 {
+		t.Fatalf("next page query=%q after=%d", rt.query, rt.after)
+	}
+}
+
+type backgroundQueryFake struct{ backgroundFakeRuntime }
+
+func (f *backgroundQueryFake) BackgroundTasks(session string) ([]controlruntime.BackgroundTask, error) {
+	f.session = session
+	return []controlruntime.BackgroundTask{{ID: "child-A", Title: "compile", Status: "completed", Delivery: "delivered", DeliveryAttempts: 2}, {ID: "child-B", Title: "lint", Status: "queued"}}, nil
+}
+
+func (*backgroundQueryFake) CommandMenu(context.Context, string) (controlruntime.CommandMenu, bool) {
+	return controlruntime.CommandMenu{}, true
+}
+
+func TestLegacyBackgroundCommandRemainsLocal(t *testing.T) {
+	rt := &backgroundQueryFake{}
+	m, err := NewModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"/background", "/background child-A"} {
+		if m.loadCommandMenu(query, false) {
+			t.Fatalf("runtime menu intercepted %q", query)
+		}
+		m.startChat(query, nil)
+		if rt.runs != 0 || rt.session != "parent" || m.panel == nil || !strings.Contains(m.panel.content, "compile") || !strings.Contains(m.panel.content, "delivered") || strings.Contains(m.panel.content, "lint") != (query == "/background") {
+			t.Fatalf("query %q ran %d model calls or returned the wrong tasks: %+v", query, rt.runs, m.panel)
+		}
+	}
+}
+
+func TestLegacyBackgroundCommandUnsupportedRuntimeStaysLocal(t *testing.T) {
+	rt := &localFakeBot{}
+	m, err := NewModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.startChat("/background child-A", nil)
+	if rt.runs != 0 || m.panel == nil || m.panel.content == "" {
+		t.Fatalf("unsupported background query reached model: runs %d, panel %+v", rt.runs, m.panel)
 	}
 }

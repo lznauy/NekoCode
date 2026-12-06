@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"nekocode/bot/provider/types"
@@ -136,25 +137,11 @@ func TestRejectedRoleHistorySwitchKeepsCurrentSession(t *testing.T) {
 	if err := source.saveSession(); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := source.sess.LoadLazy(target); err != nil {
-		t.Fatal(err)
-	}
-	// A valid index lets lazy loading succeed, but reading the historical
-	// record for another role must still reject the corrupted transcript.
+	// A well-formed journal can be indexed but a historical assistant message
+	// without an attributed role must still fail during projection.
 	path := filepath.Join(fs.NekocodeDataDir("sessions"), target, "transcript.jsonl")
-	info, err := os.Stat(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0600)
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = f.WriteAt([]byte("x"), 0)
-	if closeErr := f.Close(); err != nil || closeErr != nil {
-		t.Fatalf("change transcript: %v %v", err, closeErr)
-	}
-	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+	record := `{"seq":1,"message":{"role":"assistant","content":"Review the outline"}}`
+	if err := os.WriteFile(path, []byte(record+"\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	writeRoleFixture(t, filepath.Join(".nekocode", "roles", "editor", "role.yaml"), "schema_version: 2\nid: editor\ninstructions: Edit.\ntools: [builtin/read]\n")
@@ -168,8 +155,8 @@ func TestRejectedRoleHistorySwitchKeepsCurrentSession(t *testing.T) {
 	if _, err := editor.sess.LoadLazy(target); err != nil {
 		t.Fatalf("failure occurred before role projection: %v", err)
 	}
-	if err := editor.ResumeSession(target); err == nil {
-		t.Fatal("opened corrupt role history")
+	if err := editor.ResumeSession(target); err == nil || !strings.Contains(err.Error(), "missing a complete role identity") {
+		t.Fatalf("expected role projection to reject the unattributed message, got %v", err)
 	}
 	if editor.CurrentSessionID() != old || editor.sessionOutput.id != old {
 		t.Fatalf("rejected switch selected %q, output belongs to %q, want %q", editor.CurrentSessionID(), editor.sessionOutput.id, old)

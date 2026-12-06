@@ -18,6 +18,9 @@ type taskSubscriptionHandler struct {
 
 func (h *taskSubscriptionHandler) SubscribeToTask(ctx context.Context, req *a2a.SubscribeToTaskRequest) iter.Seq2[a2a.Event, error] {
 	return func(yield func(a2a.Event, error) bool) {
+		if ctx.Err() != nil {
+			return
+		}
 		if req == nil || req.ID == "" {
 			yield(nil, a2a.ErrInvalidParams)
 			return
@@ -37,6 +40,9 @@ func (h *taskSubscriptionHandler) SubscribeToTask(ctx context.Context, req *a2a.
 			changed := h.store.changed
 			h.store.mu.RUnlock()
 			stored, err := entry.store.Get(ctx, req.ID)
+			if ctx.Err() != nil {
+				return
+			}
 			if err != nil {
 				yield(nil, err)
 				return

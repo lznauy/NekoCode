@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"slices"
 	"sort"
-	"strings"
 
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 	"nekocode/util/filelock"
+	utilfs "nekocode/util/fs"
 )
 
 // SubagentInfo is a bounded read model. It never carries active model context.
@@ -53,6 +53,8 @@ type SubagentAttemptPage struct {
 }
 
 type subagentProjection struct {
+	Revision      string       `json:"revision"`
+	Name          string       `json:"name,omitempty"`
 	FormatVersion int          `json:"format_version"`
 	SourceSize    int64        `json:"source_size"`
 	SourceTime    int64        `json:"source_time"`
@@ -84,32 +86,37 @@ func (s *SubagentSession) writeProjection() {
 	if err != nil {
 		return
 	}
-	data, err := json.Marshal(subagentProjection{FormatVersion: currentSnapshotVersion, SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s.snapshot)})
+	data, err := json.Marshal(subagentProjection{Revision: s.snapshot.revision, Name: s.snapshot.Name, FormatVersion: currentSnapshotVersion, SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s.snapshot)})
 	if err == nil {
 		_ = writeAtomic(filepath.Join(d, "observation.json"), data, 0600)
 	}
 }
 
-func readSubagentInfo(root, parentID, id string) (SubagentInfo, error) {
-	return readSubagentInfoSource(root, parentID, id, true)
-}
-
 func readSubagentInfoSource(root, parentID, id string, useProjection bool) (SubagentInfo, error) {
 	d := filepath.Join(root, id)
-	stat, err := os.Stat(filepath.Join(d, "session.json"))
+	path := filepath.Join(d, "session.json")
+	if err := checkSubagentVisible(root, id); err != nil {
+		return SubagentInfo{}, err
+	}
+	file, err := utilfs.OpenRegularFile(path)
+	if err != nil {
+		return SubagentInfo{}, err
+	}
+	defer file.Close()
+	stat, err := file.Stat()
 	if err != nil {
 		return SubagentInfo{}, err
 	}
 	if useProjection {
 		var projection subagentProjection
-		data, err := os.ReadFile(filepath.Join(d, "observation.json"))
-		if err == nil && json.Unmarshal(data, &projection) == nil && projection.FormatVersion == currentSnapshotVersion && projection.SourceSize == stat.Size() && projection.SourceTime == stat.ModTime().UnixNano() && projection.Info.ID == id && projection.Info.ParentSessionID == parentID {
+		data, err := readSessionFile(nil, filepath.Join(d, "observation.json"))
+		if err == nil && json.Unmarshal(data, &projection) == nil && projection.FormatVersion == currentSnapshotVersion && projection.SourceSize == stat.Size() && projection.SourceTime == stat.ModTime().UnixNano() && projection.Info.ID == id && projection.Info.ParentSessionID == parentID && projectionMatchesManifest(file, projection.Revision, projection.Name) {
 			projection.Info.UpdatedAtNano = stat.ModTime().UnixNano()
 			return observeOwnership(d, projection.Info)
 		}
 	}
 	// Decode only required fields on cache miss; active context is discarded.
-	header, err := readSubagentHeader(filepath.Join(d, "session.json"), parentID, id)
+	header, err := decodeSubagentHeader(file, parentID, id)
 	if err != nil {
 		return SubagentInfo{}, err
 	}
@@ -122,19 +129,11 @@ func observeOwnership(d string, info SubagentInfo) (SubagentInfo, error) {
 	if info.Status != "running" {
 		return info, nil
 	}
-	f, err := os.OpenFile(filepath.Join(d, ".active.lock"), os.O_RDWR, 0600)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
+	stopped, err := subagentOwnerAbsent(d)
+	if err != nil {
 		return info, err
 	}
-	acquired := f == nil
-	if f != nil {
-		defer f.Close()
-		acquired, err = filelock.TryLock(f)
-		if err != nil {
-			return info, err
-		}
-	}
-	if acquired {
+	if stopped {
 		info.Status = "interrupted"
 		if info.LatestAttempt != nil && info.LatestAttempt.Status == "running" {
 			info.LatestAttempt.Status = "interrupted"
@@ -143,13 +142,33 @@ func observeOwnership(d string, info SubagentInfo) (SubagentInfo, error) {
 	return info, nil
 }
 
+func subagentOwnerAbsent(d string) (bool, error) {
+	f, err := utilfs.OpenRegularFileWithFlags(filepath.Join(d, ".active.lock"), os.O_RDWR, 0600)
+	if errors.Is(err, os.ErrNotExist) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	defer f.Close()
+	return filelock.TryLock(f)
+}
+
 // AllowsRole checks every contributing attempt before resuming a child's unprojected private history. Single-report reads check only their pinned attempt.
 func (s SubagentInfo) AllowsRole(scope protocol.TaskRoleScope) bool {
+	return s.allHistoryOwners(scope.Allows)
+}
+
+func (s SubagentInfo) AllowsBackgroundResume(scope protocol.TaskRoleScope) bool {
+	return s.allHistoryOwners(scope.AllowsApprovalUpgrade)
+}
+
+func (s SubagentInfo) allHistoryOwners(allowed func(protocol.RoleIdentity) bool) bool {
 	if len(s.historyOwners) == 0 {
-		return scope.Allows(protocol.RoleIdentity{})
+		return allowed(protocol.RoleIdentity{})
 	}
 	for owner := range s.historyOwners {
-		if !scope.Allows(owner) {
+		if !allowed(owner) {
 			return false
 		}
 	}
@@ -158,14 +177,14 @@ func (s SubagentInfo) AllowsRole(scope protocol.TaskRoleScope) bool {
 
 // CheckExecutionBinding is used only with canonical metadata. Reports remain
 // separately readable even if this worker cannot reopen the private transcript.
-func (s SubagentInfo) CheckExecutionBinding(binding string, refs []string) error {
+func (s SubagentInfo) CheckExecutionBinding(binding string, refs []string, lowerBindings ...string) error {
 	if s.executionBinding == "" {
 		return fmt.Errorf("task has no saved worker binding; start a new task to continue from its published result")
 	}
 	if binding == "" {
 		return fmt.Errorf("cannot verify current worker permissions; resume when the permission store is readable")
 	}
-	if s.executionBinding != binding || len(s.ResultInputs) != len(refs) {
+	if (s.executionBinding != binding && !slices.Contains(lowerBindings, s.executionBinding)) || len(s.ResultInputs) != len(refs) {
 		return fmt.Errorf("worker execution scope changed; start a new task to continue from its published result")
 	}
 	for _, ref := range s.ResultInputs {
@@ -202,7 +221,7 @@ func listSubagents(parentID string, useProjection bool) ([]SubagentInfo, error) 
 	}
 	infos := make([]SubagentInfo, 0, len(entries))
 	for _, entry := range entries {
-		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") {
+		if !entry.IsDir() || validateSubagentID(entry.Name()) != nil {
 			continue
 		}
 		info, err := readSubagentInfoSource(root, parentID, entry.Name(), useProjection)
@@ -233,14 +252,14 @@ func SubagentAttempts(parentID, id string, before, limit int) (SubagentAttemptPa
 	if err != nil {
 		return SubagentAttemptPage{}, err
 	}
-	if err := validateID(id); err != nil {
-		return SubagentAttemptPage{}, err
-	}
-	info, err := readSubagentInfo(root, parentID, id)
-	if err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return SubagentAttemptPage{}, err
 	}
 	meta, err := readTaskAttempts(root, parentID, id)
+	if err != nil {
+		return SubagentAttemptPage{}, err
+	}
+	current, err := observeOwnership(filepath.Join(root, id), SubagentInfo{Status: meta.Status})
 	if err != nil {
 		return SubagentAttemptPage{}, err
 	}
@@ -251,7 +270,7 @@ func SubagentAttempts(parentID, id string, before, limit int) (SubagentAttemptPa
 		}
 		attempt.Prompt = protocol.SubagentTextPreview(attempt.Prompt, 1024)
 		attempt.Result = protocol.SubagentTextPreview(attempt.Result, 4096)
-		if info.Status == "interrupted" && info.LatestAttempt != nil && attempt.ID == info.LatestAttempt.ID && attempt.Status == "running" {
+		if current.Status == "interrupted" && attempt.ID == meta.CurrentAttemptID && attempt.Status == "running" {
 			attempt.Status = "interrupted"
 		}
 		eligible = append(eligible, attempt)
@@ -282,22 +301,22 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return HistoryPage{}, err
 	}
-	info, err := readSubagentInfo(root, parentID, id)
+	d := filepath.Join(root, id)
+	header, err := readSubagentHeader(filepath.Join(d, "session.json"), parentID, id)
 	if err != nil {
 		return HistoryPage{}, err
 	}
-	end := info.TranscriptSeq
+	end := header.TranscriptSeq
 	if before > 0 {
 		end = min(end, before-1)
 	}
 	if end == 0 {
-		return HistoryPage{Total: info.TranscriptSeq}, nil
+		return HistoryPage{Total: header.TranscriptSeq}, nil
 	}
-	d := filepath.Join(root, id)
-	f, err := os.Open(filepath.Join(d, transcriptFileName))
+	f, err := utilfs.OpenRegularFile(filepath.Join(d, transcriptFileName))
 	if err != nil {
 		return HistoryPage{}, err
 	}
@@ -307,29 +326,12 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 	var owner *types.Message
 	// The writer's index can lag the last committed batch. Seek to the nearest
 	// indexed record and scan forward through the watermark, never the live tail.
-	if idx, e := os.Open(filepath.Join(d, "transcript.idx")); e == nil {
-		if meta, e := readHistoryMeta(idx); e == nil && meta.count > 0 {
-			anchor := min(int64(first), meta.count)
-			if entry, e := readHistoryEntry(idx, anchor); e == nil {
-				if _, e := readHistoryRecord(f, entry, anchor); e == nil {
-					if _, e = f.Seek(entry.offset, 0); e == nil {
-						sequence = int(anchor) - 1
-					}
-					if entry.owner > 0 && entry.owner < anchor {
-						if oe, e := readHistoryEntry(idx, entry.owner); e == nil {
-							if msg, e := readHistoryRecord(f, oe, entry.owner); e == nil {
-								msg.Content = ""
-								owner = &msg
-							}
-						}
-					}
-				}
-			}
-		}
+	if idx, err := utilfs.OpenRegularFile(filepath.Join(d, "transcript.idx")); err == nil {
+		sequence, owner = seekSubagentHistory(f, idx, first)
 		idx.Close()
 	}
 	scanner := transcriptScanner(f)
-	page := HistoryPage{End: end, Total: info.TranscriptSeq}
+	page := HistoryPage{End: end, Total: header.TranscriptSeq}
 	bytes := 0
 	var sizes []int
 	for sequence < end && scanner.Scan() {
@@ -342,11 +344,10 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 		}
 		sequence++
 		if sequence < first {
-			if record.Message.Role == "assistant" {
-				msg := record.Message
-				msg.Content = ""
+			if record.Message.Role == "assistant" && len(record.Message.ToolCalls) > 0 {
+				msg := record.Message.ToolCallHeader()
 				owner = &msg
-			} else if record.Message.Role != "tool" {
+			} else if !record.Message.ContinuesToolBatch() {
 				owner = nil
 			}
 			continue
@@ -360,10 +361,11 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 		for bytes > HistoryPageBytes && len(page.Messages) > 1 {
 			bytes -= sizes[0]
 			sizes = sizes[1:]
-			if page.Messages[0].Role == "assistant" {
-				msg := page.Messages[0]
-				msg.Content = ""
+			if page.Messages[0].Role == "assistant" && len(page.Messages[0].ToolCalls) > 0 {
+				msg := page.Messages[0].ToolCallHeader()
 				owner = &msg
+			} else if !page.Messages[0].ContinuesToolBatch() {
+				owner = nil
 			}
 			page.Messages[0] = types.Message{}
 			page.Messages = page.Messages[1:]
@@ -376,11 +378,54 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 	if sequence != end {
 		return HistoryPage{}, fmt.Errorf("transcript watermark exceeds records")
 	}
-	if len(page.Messages) > 0 && page.Messages[0].Role == "tool" && owner != nil {
+	if len(page.Messages) > 0 && page.Messages[0].ContinuesToolBatch() && owner != nil {
 		page.Messages = append([]types.Message{*owner}, page.Messages...)
 	}
 	page.HasMore = page.Before > 1
 	return page, nil
+}
+
+// A damaged optional index must produce the same page as a missing index.
+func seekSubagentHistory(source, idx *os.File, first int) (int, *types.Message) {
+	meta, err := readHistoryMeta(idx)
+	if err != nil || meta.count < 1 {
+		return 0, nil
+	}
+	identity, revision := historyFileTokens(source)
+	if identity == 0 || meta.identity != identity {
+		return 0, nil
+	}
+	if meta.revision != revision {
+		info, err := source.Stat()
+		if err != nil || info.Size() <= meta.size {
+			return 0, nil
+		}
+	}
+	anchor := min(int64(first), meta.count)
+	entry, err := readHistoryEntry(idx, anchor)
+	if err != nil {
+		return 0, nil
+	}
+	if _, err := readHistoryRecord(source, entry, anchor); err != nil {
+		return 0, nil
+	}
+	var owner *types.Message
+	if entry.owner > 0 && entry.owner < anchor {
+		oe, err := readHistoryEntry(idx, entry.owner)
+		if err != nil {
+			return 0, nil
+		}
+		msg, err := readHistoryRecord(source, oe, entry.owner)
+		if err != nil || msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
+			return 0, nil
+		}
+		header := msg.ToolCallHeader()
+		owner = &header
+	}
+	if _, err := source.Seek(entry.offset, 0); err != nil {
+		return 0, nil
+	}
+	return int(anchor) - 1, owner
 }
 
 func readTaskAttempts(root, parentID, id string) (*SubagentMetadata, error) {

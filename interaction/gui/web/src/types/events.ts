@@ -9,6 +9,7 @@ export interface ToolCallRef {
 export type ToggleToolStep = (messageId: string, step: ToolStep) => void
 
 export interface ToolStep extends ToolCallRef {
+  fileChanged?: boolean
   toolName: string
   args: string
   preview?: string
@@ -41,6 +42,7 @@ export interface UIImageRef {
 }
 
 export interface Msg {
+  runFailed?: boolean
   roleId?: string
   roleDisplayName?: string
   compaction?: CompactionEvent
@@ -112,6 +114,7 @@ export interface ToolPreviewPayload extends ToolCallRef {
 }
 
 export interface ToolDonePayload extends ToolCallRef {
+  fileChanged?: boolean
   toolName: string
   args: string
   output: string

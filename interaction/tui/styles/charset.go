@@ -13,19 +13,24 @@ var (
 	Vertical   = "│"
 	Horizontal = "─"
 	HeavyVert  = "┃"
+	ToolStart  = "╭"
+	ToolResult = "╰─"
 	Warn       = "⚠"
 )
 
 // Agent bullets for tool attribution in activity/changes sections.
+const (
+	MainBullet = ">"
+	SubBullet  = "+"
+)
+
 var (
-	MainBullet = "ฅ"         // 猫爪 — main agent tools
-	SubBullet  = "೬"         // 猫屎 — sub-agent tools
-	MainCat    = "₍ᐢ ᗒ.ᗕ ᐢ₎" // main agent cat face
-	CatLeft    = "₍ᐢ"        // left ear/paw
-	CatLEye    = "ᗒ"         // left eye
-	CatNose    = "."         // nose
-	CatREye    = "ᗕ"         // right eye
-	CatRight   = " ᐢ₎"       // right paw/ear
+	MainCat  = "₍ᐢ ᗒ.ᗕ ᐢ₎" // main agent cat face
+	CatLeft  = "₍ᐢ"        // left ear/paw
+	CatLEye  = "ᗒ"         // left eye
+	CatNose  = "."         // nose
+	CatREye  = "ᗕ"         // right eye
+	CatRight = " ᐢ₎"       // right paw/ear
 )
 
 func init() {
@@ -35,9 +40,9 @@ func init() {
 		Vertical = "|"
 		Horizontal = "-"
 		HeavyVert = "|"
+		ToolStart = ","
+		ToolResult = "`-"
 		Warn = "!"
-		MainBullet = "*"
-		SubBullet = "*"
 		MainCat = "(=^.^=)"
 	}
 }

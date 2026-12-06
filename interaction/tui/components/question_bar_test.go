@@ -8,11 +8,13 @@ import (
 	controlruntime "nekocode/runtime"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 func newWrappedQuestionBar() *QuestionBar {
 	sty := styles.DefaultStyles()
 	qb := NewQuestionBar(&sty)
+	qb.Language = "zh"
 	qb.SetRequest(&controlruntime.QuestionRequest{
 		Questions: []controlruntime.QuestionItem{{
 			Header:   "loaded 标记的取舍",
@@ -38,7 +40,7 @@ func TestQuestionBarWrapsOptionTextWithinWidth(t *testing.T) {
 			t.Fatalf("line %d overflows bar width (%d > %d):\n%s", i, w, barW, view)
 		}
 	}
-	for _, want := range []string{"纯函数", "替换快照语义", "改动最小", "(custom)"} {
+	for _, want := range []string{"纯函数", "替换快照语义", "改动最小", "(自定义)"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("wrapped view missing %q:\n%s", want, view)
 		}
@@ -72,7 +74,7 @@ func TestQuestionBarCursorTracksWrappedCustomInput(t *testing.T) {
 	}
 	// Cursor column must fall on the custom row's text area, right after the
 	// typed value.
-	want := lipgloss.Width("  › (custom) ") + lipgloss.Width("自定义回答内容")
+	want := lipgloss.Width("  › (自定义) ") + lipgloss.Width("自定义回答内容")
 	if c.X != want {
 		t.Fatalf("cursor X = %d, want %d", c.X, want)
 	}
@@ -156,6 +158,7 @@ func TestQuestionBarCustomEditAtCursor(t *testing.T) {
 func TestQuestionBarCursorOnWrapBoundary(t *testing.T) {
 	sty := styles.DefaultStyles()
 	qb := NewQuestionBar(&sty)
+	qb.Language = "zh"
 	qb.SetRequest(&controlruntime.QuestionRequest{
 		Questions: []controlruntime.QuestionItem{{
 			Question: "q",
@@ -174,7 +177,7 @@ func TestQuestionBarCursorOnWrapBoundary(t *testing.T) {
 	lines := strings.Split(strings.TrimRight(qb.View(width, termHeight), "\n"), "\n")
 	firstRow, tailRow := -1, -1
 	for i, line := range lines {
-		if strings.Contains(line, "(custom)") {
+		if strings.Contains(line, "(自定义)") {
 			firstRow = i
 		}
 		if strings.Contains(line, "bcd") {
@@ -184,7 +187,7 @@ func TestQuestionBarCursorOnWrapBoundary(t *testing.T) {
 	if firstRow < 0 || tailRow <= firstRow {
 		t.Fatalf("wrapped custom row not found: first=%d tail=%d\n%s", firstRow, tailRow, strings.Join(lines, "\n"))
 	}
-	prefixW := lipgloss.Width("  › (custom) ")
+	prefixW := lipgloss.Width("  › (自定义) ")
 
 	// Boundary: the 27th rune starts the second display row.
 	qb.customPos[0] = 27
@@ -200,5 +203,74 @@ func TestQuestionBarCursorOnWrapBoundary(t *testing.T) {
 	qb.customPos[0] = len(value)
 	if c := qb.Cursor(width, termHeight); c == nil || c.Y != tailRow || c.X != prefixW+3 {
 		t.Fatalf("end cursor = %+v, want row %d col %d", c, tailRow, prefixW+3)
+	}
+}
+
+func TestQuestionHelpFitsAndCountsWrappedRows(t *testing.T) {
+	q := newWrappedQuestionBar()
+	q.Language = "en"
+	q.SetRequest(&controlruntime.QuestionRequest{Questions: []controlruntime.QuestionItem{{Question: "Choose A"}, {Question: "Choose B"}}}, nil)
+	for _, width := range []int{36, 60, 80} {
+		view := q.View(width, 24)
+		if lipgloss.Width(view) > width || lipgloss.Height(view) != q.Height(width, 24) || !strings.Contains(view, "dismiss") {
+			t.Errorf("width %d: measured %dx%d, reserved height %d\n%s", width, lipgloss.Width(view), lipgloss.Height(view), q.Height(width, 24), view)
+		}
+	}
+}
+
+func TestQuestionBarKeepsFocusAndCaretVisibleInSplitTerminal(t *testing.T) {
+	for _, width := range []int{28, 40, 80} {
+		q := newWrappedQuestionBar()
+		q.req.Questions[0].Multiple = true
+		q.Toggle()
+		for i, opt := range q.req.Questions[0].Options {
+			view := ansi.Strip(q.View(width, 18))
+			mark := "[ ]"
+			if i == 0 {
+				mark = "[x]"
+			}
+			if !strings.Contains(view, "› "+mark+" "+opt.Label[:2]) {
+				t.Fatalf("width %d: focused option %d missing:\n%s", width, i, view)
+			}
+			q.Move(1)
+		}
+
+		q.Type("头" + strings.Repeat("内容", 100) + "末")
+		checkCaret := func(atEnd bool) {
+			t.Helper()
+			view := ansi.Strip(q.View(width, 18))
+			lines := strings.Split(view, "\n")
+			c := q.Cursor(width, 18)
+			if c == nil || c.Y >= len(lines) || c.X >= width || !strings.Contains(view, "[←/→] 光标") {
+				t.Fatalf("width %d: custom field or cursor missing: %+v\n%s", width, c, view)
+			}
+			if !atEnd && !strings.Contains(lines[c.Y], "头") {
+				t.Fatalf("Home cursor is outside first answer row: %+v\n%s", c, view)
+			}
+			if atEnd && !strings.HasSuffix(strings.TrimRight(lines[c.Y], " "), "末") && !(strings.TrimSpace(lines[c.Y]) == "" && strings.HasSuffix(strings.TrimRight(lines[c.Y-1], " "), "末")) {
+				t.Fatalf("End cursor is outside last answer row: %+v\n%s", c, view)
+			}
+			if len(lines) != q.Height(width, 18) || lipgloss.Width(view) > width {
+				t.Fatalf("layout exceeds reserved space at width %d", width)
+			}
+		}
+		checkCaret(true)
+		q.CustomCursorHome()
+		checkCaret(false)
+		q.CustomCursorEnd()
+		checkCaret(true)
+		for i := 0; i < 100; i++ {
+			q.Scroll(-1, width, 18)
+		}
+		top := ansi.Strip(q.View(width, 18))
+		if !strings.Contains(top, "loaded 标记的取舍") || !strings.Contains(top, "PgDn") || q.Cursor(width, 18) != nil {
+			t.Fatalf("width %d: could not review the question above the caret:\n%s", width, top)
+		}
+		q.Scroll(1, width, 18)
+		if page := ansi.Strip(q.View(width, 18)); page == top || !strings.Contains(page, "PgUp") {
+			t.Fatalf("width %d: did not advance one page:\n%s", width, page)
+		}
+		q.Type("末")
+		checkCaret(true)
 	}
 }

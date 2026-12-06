@@ -34,3 +34,28 @@ func TestBackgroundTextPrefixBounds(t *testing.T) {
 		}
 	}
 }
+
+func TestNoticeTextTruncationMatchesDeliveredBytes(t *testing.T) {
+	b := NewNotice("group")
+	full := "literal text" + truncatedSuffix
+	b.AddResult(&backgroundstate.Task{ID: "one", ResultVersion: 1, Result: full, ResultRef: "stored"})
+	first := b.Results[0]
+	if !first.ResultComplete || first.ResultTruncated || first.ReadResult != nil {
+		t.Errorf("literal suffix in full report treated as truncation: %+v", first)
+	}
+	b.AddResult(&backgroundstate.Task{ID: "two", ResultVersion: 1, Result: strings.Repeat("x", TextLimit)})
+	b.AddResult(&backgroundstate.Task{ID: "three", ResultVersion: 1, Result: strings.Repeat("y", TextLimit), ResultRef: "third"})
+	last := b.Results[2]
+	if len(last.Result) >= TextLimit || !last.ResultTruncated || last.ResultComplete || last.ReadResult == nil || last.ReadResult.Ref != "third" {
+		t.Errorf("budget-clipped result: bytes=%d truncated=%v complete=%v read=%+v", len(last.Result), last.ResultTruncated, last.ResultComplete, last.ReadResult)
+	}
+}
+
+func TestNoticeRecognizesStoredPreviewWithoutTruncationFlag(t *testing.T) {
+	b := NewNotice("group")
+	b.AddResult(&backgroundstate.Task{ID: "legacy", Result: BoundedText(strings.Repeat("a", TextLimit+1))})
+	got := b.Results[0]
+	if got.ResultComplete || !got.ResultTruncated || got.ReadResult == nil {
+		t.Error("stored preview was reported as complete")
+	}
+}

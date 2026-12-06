@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"os"
 	"path/filepath"
@@ -13,7 +14,6 @@ import (
 
 	"nekocode/bot/modelcatalog"
 	"nekocode/logger"
-	"nekocode/util/filelock"
 	"nekocode/util/fs"
 )
 
@@ -51,12 +51,26 @@ func LoadWithProjectMCP(projectPath string, requireUserMCP bool) (*Config, MCPFi
 	return cfg, files, nil
 }
 
+// Read the selected file through one verified handle, including permission
+// tightening on load. Snapshot reads for saves and recovery leave its mode alone.
+func readMainConfigBytes(path string, tightenPermissions bool) ([]byte, error) {
+	file, err := fs.OpenRegularFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
+	if err == nil && tightenPermissions {
+		_ = file.Chmod(0600)
+	}
+	return data, err
+}
+
 func readMainConfig() (*Config, error) {
 	cfg := Default.Clone()
 	cfg.Catalog = modelcatalog.Load()
-	data, err := os.ReadFile(Path())
+	data, err := readMainConfigBytes(Path(), true)
 	if err == nil {
-		_ = os.Chmod(Path(), 0600)
 		if err := json.Unmarshal(data, &cfg); err != nil {
 			return nil, fmt.Errorf("config %s: %w", Path(), err)
 		}
@@ -134,7 +148,7 @@ func saveConfig(cfg *Config, previous *Config, saveMain, saveMCP bool) error {
 	}
 	defer unlock()
 
-	mainData, err := os.ReadFile(Path())
+	mainData, err := readMainConfigBytes(Path(), false)
 	missingMain := os.IsNotExist(err)
 	if err != nil && !missingMain {
 		return err
@@ -328,7 +342,7 @@ func lockUserMCP(ctx context.Context) (string, func(), error) {
 	if err != nil {
 		return "", nil, err
 	}
-	unlock, err := filelock.AcquireContext(ctx, path+".lock")
+	unlock, err := lockMCPManifest(ctx, path)
 	if err != nil {
 		return "", nil, err
 	}

@@ -5,14 +5,17 @@ import (
 	"fmt"
 	nethttp "net/http"
 	"slices"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"nekocode/bot/reasoning"
 	"nekocode/protocol"
 	"nekocode/util/attachment"
 	utilfs "nekocode/util/fs"
 	utilhttp "nekocode/util/http"
+	textutil "nekocode/util/text"
 )
 
 var SharedHTTPClientTimeout = &nethttp.Client{
@@ -36,22 +39,57 @@ type MessageActor struct {
 	RunID string `json:"run_id,omitempty"`
 }
 
+// SignedThinkingBlock keeps provider-issued text paired with its own signature.
+type SignedThinkingBlock struct {
+	Text      string `json:"text"`
+	Signature string `json:"signature"`
+}
+
+// SingleThinkingSignature projects structured blocks onto the legacy message field.
+func SingleThinkingSignature(blocks []SignedThinkingBlock, text string) string {
+	if len(blocks) == 1 && blocks[0].Text == text {
+		return blocks[0].Signature
+	}
+	return ""
+}
+
+// ReplayBlock describes the original Anthropic block order. Text and tool
+// arguments are taken from the current message so later edits remain effective.
+type ReplayBlock struct {
+	Type       string `json:"type"`
+	TextBytes  int    `json:"text_bytes,omitempty"`
+	ToolCallID string `json:"tool_call_id,omitempty"`
+	Data       string `json:"data,omitempty"`
+}
+
+// SplitText returns the text for this replay slot and the remaining content.
+// A stale length can consume the remainder, but cannot split a UTF-8 character.
+func (b ReplayBlock) SplitText(content string) (string, string) {
+	n := b.TextBytes
+	if n < 0 || n > len(content) || (n < len(content) && !utf8.RuneStart(content[n])) {
+		n = len(content)
+	}
+	return content[:n], content[n:]
+}
+
 type Message struct {
 	Actor MessageActor `json:"actor,omitzero"`
 	// TaskUpdateSequence is a local delivery receipt, omitted from provider wire types.
 	TaskUpdateSequence uint64 `json:"task_update_sequence,omitempty"`
 	// ReadID links a local read result to its executor's in-memory evidence.
 	// Restores/compaction invalidate it; providers and session JSON omit it.
-	ReadID             string     `json:"-"`
-	Role               string     `json:"role"`
-	Content            string     `json:"content,omitempty"`
-	ReasoningContent   string     `json:"reasoning_content,omitempty"`
-	ReasoningSignature string     `json:"reasoning_signature,omitempty"`
-	Name               string     `json:"name,omitempty"`
-	ToolCalls          []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID         string     `json:"tool_call_id,omitempty"`
-	IsError            bool       `json:"is_error,omitempty"`
-	Source             string     `json:"source,omitempty"` // internal routing metadata; provider wire structs omit it
+	ReadID             string                `json:"-"`
+	Role               string                `json:"role"`
+	Content            string                `json:"content,omitempty"`
+	ReasoningContent   string                `json:"reasoning_content,omitempty"`
+	ReasoningSignature string                `json:"reasoning_signature,omitempty"`
+	ReplayBlocks       []ReplayBlock         `json:"replay_blocks,omitempty"`
+	SignedThinking     []SignedThinkingBlock `json:"signed_thinking,omitempty"`
+	Name               string                `json:"name,omitempty"`
+	ToolCalls          []ToolCall            `json:"tool_calls,omitempty"`
+	ToolCallID         string                `json:"tool_call_id,omitempty"`
+	IsError            bool                  `json:"is_error,omitempty"`
+	Source             string                `json:"source,omitempty"` // internal routing metadata; provider wire structs omit it
 
 	// SkillName identifies a selected skill, not proof of complete admission.
 	// Like Source, it is persisted locally and omitted from provider wire types.
@@ -81,6 +119,8 @@ type Message struct {
 
 // Clone detaches mutable message fields at history and session boundaries.
 func (m Message) Clone() Message {
+	m.ReplayBlocks = slices.Clone(m.ReplayBlocks)
+	m.SignedThinking = slices.Clone(m.SignedThinking)
 	m.ToolCalls = slices.Clone(m.ToolCalls)
 	m.Images = slices.Clone(m.Images)
 	m.ToolImagePaths = slices.Clone(m.ToolImagePaths)
@@ -172,9 +212,28 @@ func (m Message) IsPublicUserInput() bool {
 // before a tool call. Provider reasoning and tool parameters are separate fields.
 func (m Message) PublicAssistantText() string {
 	if m.Role == "assistant" && (m.Source == "" || m.Source == "assistant") {
+		// Older transcripts can contain a placeholder alongside a tool call.
+		if len(m.ToolCalls) > 0 {
+			var decoder textutil.AssistantTextDecoder
+			content := decoder.Decode(m.Content) + decoder.Finish()
+			if strings.TrimSpace(content) == "." {
+				return ""
+			}
+		}
 		return m.Content
 	}
 	return ""
+}
+
+// ToolCallHeader identifies the calls that own results on a later history page.
+func (m Message) ToolCallHeader() Message {
+	return Message{Role: m.Role, Actor: m.Actor, ToolCalls: m.ToolCalls}
+}
+
+// ContinuesToolBatch reports which transcript records can lie between a tool
+// call and its results without starting a new exchange.
+func (m Message) ContinuesToolBatch() bool {
+	return m.Role == "tool" || (m.Role == "user" && m.Source == MessageSourceRuntimeEvent)
 }
 
 // IsConversationUser distinguishes real user turns from internal data/guidance.
@@ -219,6 +278,8 @@ type Response struct {
 }
 
 type StreamToken struct {
+	ReplayBlocks       []ReplayBlock
+	SignedThinking     []SignedThinkingBlock
 	Content            string
 	ReasoningContent   string
 	ReasoningSignature string
@@ -441,8 +502,18 @@ func ReasoningForRequest(message Message, settings ReasoningSettings) (string, b
 	switch settings.Replay {
 	case reasoning.ReplayToolCalls:
 		return message.ReasoningContent, len(message.ToolCalls) > 0
-	case reasoning.ReplaySigned:
-		return message.ReasoningContent, message.ReasoningSignature != ""
+	case reasoning.ReplaySigned, reasoning.ReplaySignedText:
+		if len(message.SignedThinking) == 1 {
+			return message.SignedThinking[0].Text, true
+		}
+		if len(message.SignedThinking) > 1 {
+			var text strings.Builder
+			for _, block := range message.SignedThinking {
+				text.WriteString(block.Text)
+			}
+			return text.String(), true
+		}
+		return message.ReasoningContent, message.ReasoningSignature != "" && len(message.ReplayBlocks) == 0
 	default:
 		return "", false
 	}
@@ -453,8 +524,15 @@ func ReasoningForRequest(message Message, settings ReasoningSettings) (string, b
 func ProjectReasoning(messages []Message, settings ReasoningSettings) []Message {
 	var projected []Message
 	for i, message := range messages {
-		if _, replay := ReasoningForRequest(message, settings); replay ||
-			(message.ReasoningContent == "" && message.ReasoningSignature == "") {
+		content, replay := ReasoningForRequest(message, settings)
+		if !replay {
+			content = ""
+		}
+		// Scalar replay still needs the signature provenance to select the
+		// eligible text when the adapter serializes this projection.
+		keepBlocks := (settings.Replay == reasoning.ReplaySigned || settings.Replay == reasoning.ReplaySignedText) && message.Role == "assistant"
+		dropBlocks := !keepBlocks && (message.ReasoningSignature != "" || len(message.SignedThinking) != 0 || len(message.ReplayBlocks) != 0)
+		if message.ReasoningContent == content && !dropBlocks {
 			if projected != nil {
 				projected = append(projected, message)
 			}
@@ -463,8 +541,12 @@ func ProjectReasoning(messages []Message, settings ReasoningSettings) []Message 
 		if projected == nil {
 			projected = append([]Message(nil), messages[:i]...)
 		}
-		message.ReasoningContent = ""
-		message.ReasoningSignature = ""
+		message.ReasoningContent = content
+		if dropBlocks {
+			message.ReasoningSignature = ""
+			message.SignedThinking = nil
+			message.ReplayBlocks = nil
+		}
 		projected = append(projected, message)
 	}
 	if projected == nil {

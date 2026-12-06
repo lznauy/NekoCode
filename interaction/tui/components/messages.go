@@ -10,6 +10,7 @@ import (
 	"nekocode/interaction/tui/components/processing"
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -19,6 +20,7 @@ type Messages struct {
 	Processing         bool
 	Follow             bool
 	sty                *styles.Styles
+	language           i18n.Language
 	processingItem     *processing.ProcessingItem
 	renderingSuspended bool
 	pendingFollow      bool
@@ -81,6 +83,19 @@ func (m *Messages) Render() string {
 	return m.List.Render()
 }
 
+func (m *Messages) SetLanguage(language i18n.Language) {
+	if m.language == language {
+		return
+	}
+	m.language = language
+	for _, item := range m.Items() {
+		if localized, ok := item.(interface{ SetLanguage(i18n.Language) }); ok {
+			localized.SetLanguage(language)
+		}
+	}
+	m.Invalidate()
+}
+
 func (m *Messages) SetSize(width, height int) {
 	m.List.SetSize(width, height)
 }
@@ -91,6 +106,7 @@ func (m *Messages) SetProcessing(on bool) {
 	follow := m.Follow
 	if on && m.processingItem == nil {
 		m.processingItem = processing.NewProcessingItem(m.sty)
+		m.processingItem.SetLanguage(m.language)
 		m.AppendItems(m.processingItem)
 		if m.Follow {
 			m.followToBottom()
@@ -115,6 +131,9 @@ func (m *Messages) SetProcessing(on bool) {
 			// Removing the live status item must not reset an explicit
 			// reading position in the preceding conversation.
 			m.RestoreViewportAnchor(anchorIndex, anchorLine)
+			if m.ScrollY() > max(0, m.TotalContentHeight()-m.Height()) {
+				m.ScrollToBottom()
+			}
 		}
 	}
 	m.mu.Unlock()
@@ -136,6 +155,7 @@ func (m *Messages) MoveProcessingFrom(previous *Messages) {
 	previous.SetProcessing(false)
 	m.mu.Lock()
 	m.processingItem = item
+	item.SetLanguage(m.language)
 	m.Processing = true
 	m.AppendItems(item)
 	if m.Follow {
@@ -337,6 +357,7 @@ func (m *Messages) messageItem(msg message.ChatMessage) Item {
 		return message.NewUserMessageItem(m.sty, msg.Content)
 	case "assistant":
 		a := message.NewAssistantMessageItem(m.sty, msg.Content)
+		a.SetLanguage(m.language)
 		a.SetRoleLabel(msg.Title)
 		a.SetReasoning(msg.Reasoning)
 		if msg.RenderedContent != "" {

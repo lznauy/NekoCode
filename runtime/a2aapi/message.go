@@ -23,12 +23,15 @@ func messageText(message *a2a.Message) (string, error) {
 		if part == nil {
 			return "", a2a.NewError(a2a.ErrInvalidParams, "message contains an empty part")
 		}
-		if text := strings.TrimSpace(part.Text()); text != "" {
+		if text, ok := part.Content.(a2a.Text); ok {
+			if len(texts) > 0 {
+				totalBytes++ // separator between text parts
+			}
 			totalBytes += len(text)
 			if totalBytes > maxMessagePartBytes {
 				return "", a2a.NewError(a2a.ErrInvalidParams, "message text exceeds size limit")
 			}
-			texts = append(texts, text)
+			texts = append(texts, string(text))
 			continue
 		}
 		if data := part.Data(); data != nil {
@@ -40,8 +43,11 @@ func messageText(message *a2a.Message) (string, error) {
 		}
 		return "", a2a.NewError(a2a.ErrUnsupportedContentType, "NekoCode A2A currently accepts text/plain and structured interaction replies")
 	}
-	text := strings.TrimSpace(strings.Join(texts, "\n"))
-	if text == "" && !hasDataPart(message) {
+	text := strings.Join(texts, "\n")
+	if strings.TrimSpace(text) == "" {
+		if hasDataPart(message) {
+			return "", nil
+		}
 		return "", a2a.NewError(a2a.ErrInvalidParams, "message contains no text")
 	}
 	return text, nil

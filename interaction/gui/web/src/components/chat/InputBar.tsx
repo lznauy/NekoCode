@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { isHooksBrowserInput } from '../../lib/commandInput'
+import { isHooksBrowserInput, trimUserInput } from '../../lib/commandInput'
 import { cn } from '../../lib/classnames'
 import type { GUICommandMenu, GUIInteractionMode } from '../../lib/wails'
 import type { SkillView } from '../../types/skills'
@@ -80,10 +80,10 @@ export function InputBar({
 	}, [commandMenu])
   const browseRoot = commandMenu?.browse_root
   const browsing = Boolean(browseRoot) || (!imageAttachments.length && isHooksBrowserInput(text))
-  const detail = Boolean(browseRoot && text.trim().toLowerCase() !== browseRoot)
+  const detail = Boolean(browseRoot && trimUserInput(text).toLowerCase() !== browseRoot)
   const previousPage = useRef('')
   const returnFromBrowser = useCallback(() => {
-    if (detail) previousPage.current = text.trim().toLowerCase()
+    if (detail) previousPage.current = trimUserInput(text).toLowerCase()
     onChange(detail && browseRoot ? browseRoot : '')
     textareaRef.current?.focus()
   }, [browseRoot, detail, onChange, text, textareaRef])
@@ -101,8 +101,8 @@ export function InputBar({
     [onChange, onTextareaChange],
   )
 
-  const replaceAtomicSelection = useCallback((start: number, end: number, inserted: string) => {
-    const range = expandImageSelection(text, imageAttachments, start, end)
+  const replaceAtomicSelection = useCallback((start: number, end: number, inserted: string, key?: 'Backspace' | 'Delete') => {
+    const range = expandImageSelection(text, imageAttachments, start, end, key)
     if (range.start === start && range.end === end) return false
     const next = text.slice(0, range.start) + inserted + text.slice(range.end)
     onChange(next)
@@ -159,19 +159,13 @@ export function InputBar({
     (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
       if (busy || controlsLocked || pastingImages) return
       if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return
-	  const atomic = imageMarkerForKey(text, imageAttachments, e.currentTarget.selectionStart, e.currentTarget.selectionEnd, e.key)
-	  if (atomic) {
-		e.preventDefault()
-		const textarea = e.currentTarget
-		const next = text.slice(0, atomic.start) + text.slice(atomic.end)
-		onChange(next)
-		requestAnimationFrame(() => {
-		  textarea.setSelectionRange(atomic.start, atomic.start)
-		  onTextareaChange()
-		})
-		return
-	  }
-	  if (cursorInsideImageMarker(text, imageAttachments, e.currentTarget.selectionStart) && e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
+      if ((e.key === 'Backspace' || e.key === 'Delete') &&
+          replaceAtomicSelection(e.currentTarget.selectionStart, e.currentTarget.selectionEnd, '', e.key)) {
+        e.preventDefault()
+        return
+      }
+	  if (e.currentTarget.selectionStart === e.currentTarget.selectionEnd &&
+        cursorInsideImageMarker(text, imageAttachments, e.currentTarget.selectionStart) && e.key.length === 1 && !e.ctrlKey && !e.metaKey) {
 		e.preventDefault()
 		return
 	  }
@@ -181,6 +175,7 @@ export function InputBar({
 	  const row = items[rowIndex]
       if (e.key === 'Enter' && !e.shiftKey) {
         e.preventDefault()
+        if (e.repeat) return
 		if (row?.actions?.length && actionIndex === null) {
 		  focusMenuButton(rowIndex, 0)
 		  return
@@ -191,7 +186,7 @@ export function InputBar({
 		else if (!browsing) onSend()
       }
     },
-	[busy, controlsLocked, pastingImages, browsing, commandIndex, actionIndex, commandMenu, imageAttachments, menuDismissed, navigateMenu, onChange, onSelectCommand, onSend, onTextareaChange, text],
+	[busy, controlsLocked, pastingImages, browsing, commandIndex, actionIndex, commandMenu, imageAttachments, menuDismissed, navigateMenu, replaceAtomicSelection, onSelectCommand, onSend, text],
   )
 
   const handlePaste = useCallback((e: React.ClipboardEvent<HTMLTextAreaElement>) => {
@@ -225,7 +220,8 @@ export function InputBar({
       if (!type?.startsWith('insert') && !type?.startsWith('delete')) return
       const lineBreak = type === 'insertLineBreak' || type === 'insertParagraph'
       const inserted = lineBreak ? '\n' : (event.data ?? '')
-      if (replaceAtomicSelection(textarea.selectionStart, textarea.selectionEnd, inserted)) {
+      const key = type === 'deleteContentBackward' ? 'Backspace' : type === 'deleteContentForward' ? 'Delete' : undefined
+      if (replaceAtomicSelection(textarea.selectionStart, textarea.selectionEnd, inserted, key)) {
         event.preventDefault()
       }
     }
@@ -380,7 +376,7 @@ export function InputBar({
             <button
               type="button"
               onClick={browsing ? returnFromBrowser : onSend}
-              disabled={controlsLocked || !text.trim() || pastingImages}
+              disabled={controlsLocked || !trimUserInput(text) || pastingImages}
               className="flex h-7 min-w-20 items-center justify-center gap-1.5 rounded-md bg-primary px-3 text-[12.5px] font-semibold leading-none text-black transition-all hover:brightness-110 active:scale-95 disabled:cursor-default disabled:opacity-25 disabled:active:scale-100"
             >
               {browsing ? (detail ? '返回' : '关闭') : <>发送 <SendIcon /></>}
@@ -392,39 +388,26 @@ export function InputBar({
   )
 }
 
-function imageMarkerForKey(text: string, images: ImageInputAttachment[], selectionStart: number, selectionEnd: number, key: string) {
-  if (key !== 'Backspace' && key !== 'Delete') return null
-  for (const image of images) {
-    const start = text.indexOf(image.label)
-    if (start < 0) continue
-    const end = start + image.label.length
-    const selected = selectionStart < end && selectionEnd > start
-    const backward = selectionStart === selectionEnd && key === 'Backspace' && selectionStart > start && selectionStart <= end
-    const forward = selectionStart === selectionEnd && key === 'Delete' && selectionStart >= start && selectionStart < end
-    if (selected || backward || forward) return { start, end }
-  }
-  return null
-}
-
 function cursorInsideImageMarker(text: string, images: ImageInputAttachment[], cursor: number): boolean {
-  return images.some((image) => {
-    const start = text.indexOf(image.label)
-    return start >= 0 && cursor > start && cursor < start + image.label.length
-  })
+  return expandImageSelection(text, images, cursor, cursor).start < cursor
 }
 
-function expandImageSelection(text: string, images: ImageInputAttachment[], selectionStart: number, selectionEnd: number) {
+function expandImageSelection(text: string, images: ImageInputAttachment[], selectionStart: number, selectionEnd: number, key?: 'Backspace' | 'Delete') {
   let start = selectionStart
   let end = selectionEnd
   for (const image of images) {
-    const markerStart = text.indexOf(image.label)
-    if (markerStart < 0) continue
-    const markerEnd = markerStart + image.label.length
-    const overlaps = start < markerEnd && end > markerStart
-    const inside = start === end && start > markerStart && start < markerEnd
-    if (overlaps || inside) {
-      start = Math.min(start, markerStart)
-      end = Math.max(end, markerEnd)
+    if (!image.label) continue
+    let markerStart = text.indexOf(image.label)
+    while (markerStart >= 0 && markerStart <= selectionEnd) {
+      const markerEnd = markerStart + image.label.length
+      const overlaps = selectionStart < markerEnd && selectionEnd > markerStart
+      const atDeletionEdge = selectionStart === selectionEnd &&
+        ((key === 'Backspace' && selectionStart === markerEnd) || (key === 'Delete' && selectionStart === markerStart))
+      if (overlaps || atDeletionEdge) {
+        start = Math.min(start, markerStart)
+        end = Math.max(end, markerEnd)
+      }
+      markerStart = text.indexOf(image.label, markerEnd)
     }
   }
   return { start, end }

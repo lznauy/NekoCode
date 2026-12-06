@@ -1,6 +1,7 @@
 package attachment
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -17,13 +18,51 @@ import (
 
 const MaxImageBytes = 20 << 20
 
-var safeSessionID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+// Preserve existing attachment paths. Other valid session names live in a
+// separate directory so they cannot collide with legacy deletion markers.
+var legacyImageID = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+const (
+	namedSessions  = ".named"
+	pendingDeletes = ".pending"
+)
+
+func imageRoot() string {
+	return filepath.Join(fs.NekocodeHome(), "tmp", "images")
+}
+
+// A storage namespace may be absent before first use. An existing namespace
+// must be a real directory, as session paths are also used for access grants.
+func imageNamespace(name string) (string, error) {
+	dir := filepath.Join(imageRoot(), name)
+	info, err := os.Lstat(dir)
+	if os.IsNotExist(err) {
+		return dir, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() {
+		return "", fmt.Errorf("invalid attachment storage directory %s", dir)
+	}
+	return dir, nil
+}
 
 func ImageDir(sessionID string) (string, error) {
-	if !safeSessionID.MatchString(sessionID) {
+	if err := fs.ValidateSessionID(sessionID); err != nil {
+		return "", err
+	}
+	if !filepath.IsLocal(sessionID) {
 		return "", fmt.Errorf("invalid attachment session id")
 	}
-	return filepath.Join(fs.NekocodeHome(), "tmp", "images", sessionID), nil
+	if legacyImageID.MatchString(sessionID) {
+		return filepath.Join(imageRoot(), sessionID), nil
+	}
+	dir, err := imageNamespace(namedSessions)
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, sessionID), nil
 }
 
 // CanonicalSessionFile returns the expected path under a real session
@@ -51,6 +90,33 @@ func CanonicalSessionFile(sessionID, path string) (string, error) {
 	return expected, nil
 }
 
+// ReadSessionFile reads a managed attachment while keeping the file lookup
+// inside the same session directory that passed validation.
+func ReadSessionFile(ctx context.Context, sessionID, path string, maxBytes int64) ([]byte, error) {
+	canonical, err := CanonicalSessionFile(sessionID, path)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(canonical)
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	opened, err := root.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || !os.SameFile(info, opened) {
+		return nil, errors.New("attachment directory changed")
+	}
+	return fs.ReadRegularFileAt(ctx, root, filepath.Base(canonical), maxBytes)
+}
+
 func SaveImage(sessionID string, data []byte) (string, error) {
 	if len(data) == 0 {
 		return "", fmt.Errorf("clipboard image is empty")
@@ -73,8 +139,7 @@ func SaveImage(sessionID string, data []byte) (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", fmt.Errorf("create attachment directory: %w", err)
 	}
-	root := filepath.Join(fs.NekocodeHome(), "tmp", "images")
-	if allowed, err := pathWithinResolvedRoot(root, dir); err != nil || !allowed {
+	if allowed, err := pathWithinResolvedRoot(imageRoot(), dir); err != nil || !allowed {
 		if err != nil {
 			return "", fmt.Errorf("resolve attachment directory: %w", err)
 		}
@@ -105,7 +170,7 @@ func SaveImage(sessionID string, data []byte) (string, error) {
 }
 
 func DeleteImage(path string) error {
-	root := filepath.Join(fs.NekocodeHome(), "tmp", "images")
+	root := imageRoot()
 	abs, err := filepath.Abs(path)
 	if err != nil {
 		return err
@@ -206,7 +271,10 @@ func OpenImageStore(reconcile func()) (*os.File, error) {
 // removes ordinary image directories whose owning session was never persisted.
 // If session state cannot be determined, attachments are preserved fail-closed.
 func ReconcileSessionImages(sessionExists func(string) (bool, error)) error {
-	root := filepath.Join(fs.NekocodeHome(), "tmp", "images")
+	if sessionExists == nil {
+		return nil
+	}
+	root := imageRoot()
 	entries, err := os.ReadDir(root)
 	if os.IsNotExist(err) {
 		return nil
@@ -215,52 +283,50 @@ func ReconcileSessionImages(sessionExists func(string) (bool, error)) error {
 		return fmt.Errorf("list session image storage: %w", err)
 	}
 	var cleanupErrors []error
+	reconcile := func(id, path string, staged bool) {
+		exists, err := sessionExists(id)
+		if err == nil {
+			switch {
+			case !exists:
+				err = os.RemoveAll(path)
+			case staged:
+				var target string
+				target, err = ImageDir(id)
+				if err == nil {
+					err = os.Rename(path, target)
+				}
+			}
+		}
+		if err != nil {
+			cleanupErrors = append(cleanupErrors, fmt.Errorf("recover session attachments %s: %w", path, err))
+		}
+	}
 	for _, entry := range entries {
-		sessionID, ok := stagedSessionID(entry.Name())
-		if !ok {
-			if !entry.IsDir() || !safeSessionID.MatchString(entry.Name()) || sessionExists == nil {
+		name := entry.Name()
+		path := filepath.Join(root, name)
+		switch {
+		case name == namedSessions || name == pendingDeletes:
+			if !entry.IsDir() {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("invalid attachment storage directory %s", path))
 				continue
 			}
-			exists, checkErr := sessionExists(entry.Name())
-			if checkErr != nil {
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("check attachment session %s: %w", entry.Name(), checkErr))
-				continue
-			}
-			if exists {
-				continue
-			}
-			dir, dirErr := ImageDir(entry.Name())
-			if dirErr != nil {
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("resolve orphaned attachment session %s: %w", entry.Name(), dirErr))
-				continue
-			}
-			if removeErr := os.RemoveAll(dir); removeErr != nil {
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("remove orphaned attachment session %s: %w", entry.Name(), removeErr))
-			}
-			continue
-		}
-		staged := filepath.Join(root, entry.Name())
-		exists := false
-		if sessionExists != nil {
-			var checkErr error
-			exists, checkErr = sessionExists(sessionID)
-			if checkErr != nil {
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("check pending attachment delete %s: %w", entry.Name(), checkErr))
-				continue
-			}
-		}
-		if exists {
-			dir, err := ImageDir(sessionID)
-			if err == nil {
-				err = os.Rename(staged, dir)
-			}
+			children, err := os.ReadDir(path)
 			if err != nil {
-				cleanupErrors = append(cleanupErrors, fmt.Errorf("restore pending attachment delete %s: %w", entry.Name(), err))
+				cleanupErrors = append(cleanupErrors, err)
+				continue
 			}
-			continue
-		}
-		if err := os.RemoveAll(staged); err != nil {
-			cleanupErrors = append(cleanupErrors, fmt.Errorf("remove pending attachment delete %s: %w", entry.Name(), err))
+			for _, child := range children {
+				id := child.Name()
+				if child.IsDir() && fs.ValidateSessionID(id) == nil && (name == pendingDeletes || !legacyImageID.MatchString(id)) {
+					reconcile(id, filepath.Join(path, id), name == pendingDeletes)
+				}
+			}
+		case entry.IsDir() && legacyImageID.MatchString(name):
+			reconcile(name, path, false)
+		case entry.IsDir():
+			if id, ok := stagedSessionID(name); ok {
+				reconcile(id, path, true)
+			}
 		}
 	}
 	return errors.Join(cleanupErrors...)
@@ -280,7 +346,7 @@ func stagedSessionID(name string) (string, bool) {
 		return "", false
 	}
 	sessionID := rest[:separator]
-	return sessionID, safeSessionID.MatchString(sessionID)
+	return sessionID, legacyImageID.MatchString(sessionID)
 }
 
 // SessionDelete stages a session attachment directory with an atomic rename,
@@ -295,16 +361,28 @@ func BeginSessionDelete(sessionID string) (*SessionDelete, error) {
 	if err != nil {
 		return nil, err
 	}
-	if _, err := os.Lstat(dir); os.IsNotExist(err) {
+	if info, err := os.Lstat(dir); os.IsNotExist(err) {
 		return &SessionDelete{dir: dir}, nil
 	} else if err != nil {
 		return nil, err
+	} else if !info.IsDir() {
+		return nil, fmt.Errorf("invalid attachment session directory %s", dir)
 	}
-	random := make([]byte, 8)
-	if _, err := rand.Read(random); err != nil {
-		return nil, fmt.Errorf("stage session attachments: %w", err)
+	// The owning session serializes deletion. Keep the complete session ID in
+	// its own component, including when it already fills a filesystem name.
+	pending, err := imageNamespace(pendingDeletes)
+	if err != nil {
+		return nil, err
 	}
-	staged := filepath.Join(filepath.Dir(dir), ".deleting-"+sessionID+"-"+hex.EncodeToString(random))
+	if err := os.MkdirAll(pending, 0700); err != nil {
+		return nil, err
+	}
+	staged := filepath.Join(pending, sessionID)
+	if _, err := os.Lstat(staged); err == nil {
+		return nil, fmt.Errorf("attachment deletion already pending for %q", sessionID)
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
 	if err := os.Rename(dir, staged); err != nil {
 		return nil, fmt.Errorf("stage session attachments: %w", err)
 	}

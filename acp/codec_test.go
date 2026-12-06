@@ -354,3 +354,28 @@ func TestCodecOversizeNotificationDoesNotEmitResponse(t *testing.T) {
 		t.Fatalf("notification response=%s err=%v", out.Bytes(), err)
 	}
 }
+
+func TestFlushWritesWaitsForSpaceInFullQueue(t *testing.T) {
+	var wire bytes.Buffer
+	c := newConnection(&wire)
+	c.writeQ = make(chan outboundMessage, 1)
+	c.stopQ = make(chan struct{})
+	defer close(c.stopQ)
+	c.writeQ <- outboundMessage{body: []byte("last response")}
+	done := make(chan struct{})
+	go func() { c.flushWrites(time.Second); close(done) }()
+	select {
+	case <-done:
+		t.Fatal("flush returned while the last response was still queued")
+	case <-time.After(25 * time.Millisecond):
+	}
+	go c.writeLoop()
+	select {
+	case <-done:
+		if got := wire.String(); got != "last response" {
+			t.Fatalf("flushed %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("flush did not complete after writer resumed")
+	}
+}

@@ -1,5 +1,7 @@
 package permission
 
+import "nekocode/protocol"
+
 // Builtin rules: the default policy baked into NekoCode. User/project rules
 // are evaluated alongside these (deny from any source wins; user/project can
 // add ask/allow to override the builtin defaults for unmatched calls).
@@ -86,7 +88,8 @@ var builtinRules = []Rule{
 	{Tool: "diff", Effect: EffectAllow, Source: "builtin"},
 
 	// --- Other tools: default allow (stateless / non-destructive) ---
-	{Tool: "todo_write", Effect: EffectAllow, Source: "builtin"},
+	{Tool: protocol.TodoCreateTool, Effect: EffectAllow, Source: "builtin"},
+	{Tool: protocol.TodoUpdateTool, Effect: EffectAllow, Source: "builtin"},
 	{Tool: "task", Effect: EffectAllow, Source: "builtin"},
 	{Tool: "task_batch", Effect: EffectAllow, Source: "builtin"},
 	{Tool: "web_search", Effect: EffectAllow, Source: "builtin"},

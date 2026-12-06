@@ -26,10 +26,12 @@ const (
 )
 
 type ShellTool struct {
-	registryInit sync.Once
-	registry     *taskRegistry
-	sessionMu    sync.RWMutex
-	sessionID    string
+	// RecordProcess is wired before the toolbox is published. The owner is captured at launch.
+	RecordProcess func(owner string, row protocol.ShellProcess)
+	registryInit  sync.Once
+	registry      *taskRegistry
+	sessionMu     sync.RWMutex
+	sessionID     string
 
 	permEngine  *permission.Engine
 	initialWait time.Duration
@@ -193,6 +195,9 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 	}
 	initial, err := t.registryOnce().start(ctx, startRequest{
 		outputStore: outputStore,
+		record:      t.RecordProcess,
+		execution:   protocol.ExecutionFromContext(ctx),
+		callID:      core.ToolCallIDFromContext(ctx),
 		name:        optStringArg(args, "name"),
 		owner:       t.processOwnerForContext(ctx),
 		actor:       taskbridge.TaskIDFromCtx(ctx),

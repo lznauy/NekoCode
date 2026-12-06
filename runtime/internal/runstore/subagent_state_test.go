@@ -44,6 +44,39 @@ func TestResumedBackgroundRunTracksLatestAttempt(t *testing.T) {
 	emit(core.EventSubAgentEnded, "second", "interrupted", core.RunCancelled)
 }
 
+func TestResumedBackgroundRunDoesNotReuseInterruptedTool(t *testing.T) {
+	store := NewRunStore(1)
+	now := time.Now()
+	emit := func(kind core.EventType, payload any) {
+		now = now.Add(time.Second)
+		store.Record(core.Event{RunID: "task_worker", Type: kind, Payload: payload, Time: now})
+	}
+	first := core.SubAgentPayload{ID: "worker", AttemptID: "first", Status: "running"}
+	emit(core.EventSubAgentStarted, first)
+	call := core.ToolPayload{SubAgentID: "worker", ToolName: "read", CallID: "call", AttemptID: "first"}
+	emit(core.EventToolStarted, call)
+	first.Status = "interrupted"
+	emit(core.EventSubAgentEnded, first)
+	interruptedAt := now
+
+	second := core.SubAgentPayload{ID: "worker", AttemptID: "second", Status: "running"}
+	emit(core.EventSubAgentStarted, second)
+	// A completion can be the first available event for a resumed tool call.
+	call.AttemptID, call.Output = "second", "result"
+	emit(core.EventToolCompleted, call)
+	second.Status = "completed"
+	emit(core.EventSubAgentEnded, second)
+	run, ok := store.Lookup("task_worker")
+	if !ok || run.Status != core.RunDone || len(run.Tools) != 2 {
+		t.Fatalf("resumed run = %+v", run)
+	}
+	old, resumed := run.Tools[0], run.Tools[1]
+	if old.Status != core.ToolInterrupted || old.FinishedAt == nil || !old.FinishedAt.Equal(interruptedAt) ||
+		resumed.Status != core.ToolDone || resumed.Output != "result" {
+		t.Fatalf("tools across attempts = %+v", run.Tools)
+	}
+}
+
 func TestRepeatedRejectedResumeEndsActivePlaceholder(t *testing.T) {
 	store := NewRunStore(0)
 	for range 2 {
@@ -161,6 +194,173 @@ func TestLateWaitRequestDoesNotReopenCompletedRun(t *testing.T) {
 		snapshot, _ := store.Lookup("run")
 		if snapshot.Status != core.RunDone {
 			t.Fatalf("%s reopened completed run: %s", kind, snapshot.Status)
+		}
+	}
+}
+
+func TestDelayedToolResultDoesNotFinishResumedAttemptCall(t *testing.T) {
+	store := NewRunStore(1)
+	emit := func(kind core.EventType, attempt, body string) {
+		store.Record(core.Event{RunID: "task_child", Type: kind, Time: time.Now(), Payload: core.ToolPayload{
+			SubAgentID: "child", ToolName: "read", CallID: "call", AttemptID: attempt, Preview: body, Output: body,
+		}})
+	}
+	emit(core.EventToolStarted, "first", "")
+	emit(core.EventToolStarted, "second", "")
+	emit(core.EventToolPreview, "first", "old preview")
+	emit(core.EventToolCompleted, "first", "old result")
+	emit(core.EventToolCompleted, "second", "new result")
+	run, _ := store.Lookup("task_child")
+	if len(run.Tools) != 2 || run.Tools[0].Preview != "old preview" || run.Tools[0].Output != "old result" || run.Tools[1].Output != "new result" {
+		t.Fatalf("callbacks combined two attempts: %+v", run.Tools)
+	}
+}
+
+func TestBackgroundAttemptsStayWithOwningSession(t *testing.T) {
+	store := NewRunStore(1)
+	emit := func(session, attempt, status string, kind core.EventType) {
+		store.Record(core.Event{RunID: "task_worker", SessionID: session, Time: time.Now(), Type: kind,
+			Payload: core.SubAgentPayload{ID: "worker", AttemptID: attempt, Status: status}})
+	}
+	emit("first", "", "queued", core.EventSubAgentStarted)
+	emit("second", "", "queued", core.EventSubAgentStarted)
+	emit("first", "attempt", "running", core.EventSubAgentStarted)
+	emit("second", "attempt", "running", core.EventSubAgentStarted)
+	tool := func(session string, kind core.EventType, output string) {
+		store.Record(core.Event{RunID: "task_worker", SessionID: session, Time: time.Now(), Type: kind,
+			Payload: core.ToolPayload{SubAgentID: "worker", AttemptID: "attempt", CallID: "call", ToolName: "read", Output: output}})
+	}
+	tool("first", core.EventToolStarted, "")
+	tool("second", core.EventToolStarted, "")
+	tool("first", core.EventToolCompleted, "first output")
+	tool("first", core.EventToolStarted, "")
+	emit("second", "attempt", "completed", core.EventSubAgentEnded)
+	if first := store.Subagents("first", nil); len(first) != 1 || !first[0].Active {
+		t.Fatalf("finishing the second session interrupted the first: %+v", first)
+	}
+	store.Record(core.Event{RunID: "other", Time: time.Now(), Type: core.EventRunDone})
+	tool("first", core.EventToolCompleted, "later output")
+	tool("first", core.EventToolStarted, "")
+	emit("first", "attempt", "failed", core.EventSubAgentEnded)
+	run, _ := store.Lookup("task_worker")
+	if len(run.Tools) != 4 || run.Tools[3].Status != core.ToolInterrupted || run.Tools[0].Output != "first output" || run.Tools[1].Status != core.ToolInterrupted || run.Tools[2].Output != "later output" {
+		t.Errorf("tool results crossed sessions: %+v", run.Tools)
+	}
+	for session, status := range map[string]string{"first": "failed", "second": "completed"} {
+		views := store.Subagents(session, nil)
+		if len(views) != 1 || views[0].Status != status || views[0].AttemptID != "attempt" {
+			t.Errorf("session %s: %+v", session, views)
+		}
+	}
+	if run.SessionID != "second" || run.Status != core.RunDone {
+		t.Fatalf("late event changed current run: %+v", run)
+	}
+}
+
+func TestLateAttemptEndInterruptsOnlyItsPendingTools(t *testing.T) {
+	store := NewRunStore(0)
+	emit := func(kind core.EventType, p any) {
+		store.Record(core.Event{RunID: "task_child", SessionID: "session", Type: kind, Time: time.Now(), Payload: p})
+	}
+	for _, attempt := range []string{"first", "second"} {
+		emit(core.EventSubAgentStarted, core.SubAgentPayload{ID: "child", AttemptID: attempt, Status: "running"})
+		emit(core.EventToolStarted, core.ToolPayload{SubAgentID: "child", AttemptID: attempt, CallID: "call", ToolName: "read"})
+	}
+	emit(core.EventSubAgentEnded, core.SubAgentPayload{ID: "child", AttemptID: "first", Status: "interrupted"})
+	run, _ := store.Lookup("task_child")
+	if run.Status != core.RunRunning || run.Tools[0].Status != core.ToolInterrupted || run.Tools[1].Status != core.ToolRunning {
+		t.Fatalf("late end: run=%v tools=%+v", run.Status, run.Tools)
+	}
+}
+
+func TestReplayedBackgroundStartKeepsFinishedAttempt(t *testing.T) {
+	store := NewRunStore(0)
+	start := core.Event{RunID: "task_child", SessionID: "parent", Type: core.EventSubAgentStarted,
+		Time: time.Now(), Payload: core.SubAgentPayload{ID: "child", AttemptID: "one", Status: "running"}}
+	end := start
+	end.Time = start.Time.Add(time.Second)
+	end.Type = core.EventSubAgentEnded
+	end.Payload = core.SubAgentPayload{ID: "child", AttemptID: "one", Status: "completed"}
+	store.Record(start)
+	store.Record(end)
+	store.Record(start)
+	snapshot, _ := store.Lookup(start.RunID)
+	if snapshot.Status != core.RunDone || len(snapshot.SubAgents) != 1 || snapshot.SubAgents[0].Active ||
+		snapshot.SubAgents[0].FinishedAt == nil || !snapshot.SubAgents[0].FinishedAt.Equal(end.Time) {
+		t.Fatalf("replayed start reopened finished attempt: %+v", snapshot)
+	}
+	start.Time = end.Time.Add(time.Second)
+	start.Payload = core.SubAgentPayload{ID: "child", AttemptID: "two", Status: "running"}
+	store.Record(start)
+	snapshot, _ = store.Lookup(start.RunID)
+	if snapshot.Status != core.RunRunning || len(snapshot.SubAgents) != 2 || !snapshot.SubAgents[1].Active {
+		t.Fatalf("new attempt failed to start: %+v", snapshot)
+	}
+}
+
+func TestQueuedSubagentTracksActualAttemptStart(t *testing.T) {
+	for _, attempt := range []core.SubAgentPayload{
+		{Status: "running", AttemptID: "first", AttemptSeq: 1},
+		{Status: "running"}, // Runners without an attempt ID still publish a start.
+	} {
+		store := NewRunStore(0)
+		queued := time.Unix(100, 0)
+		started := queued.Add(time.Minute)
+		emit := func(at time.Time, payload core.SubAgentPayload) {
+			payload.ID, payload.SessionID = "child", "parent"
+			store.Record(core.Event{RunID: "run", Type: core.EventSubAgentStarted, Time: at, Payload: payload})
+		}
+		emit(queued, core.SubAgentPayload{Status: "queued"})
+		emit(started, attempt)
+		emit(started.Add(time.Second), attempt)
+		agents := store.Subagents("parent", nil)
+		if len(agents) != 1 || !agents[0].StartedAt.Equal(started) {
+			t.Errorf("attempt %q after queue and repeated start = %+v, want start %v", attempt.AttemptID, agents, started)
+		}
+	}
+}
+
+func TestSessionScopedWaitsForSameBackgroundTask(t *testing.T) {
+	s := NewRunStore(1)
+	emit := func(session string, kind core.EventType, payload any) {
+		s.Record(core.Event{RunID: "task_worker", SessionID: session, Time: time.Now(), Type: kind, Payload: payload})
+	}
+	for _, session := range []string{"a", "b"} {
+		emit(session, core.EventSubAgentStarted, core.SubAgentPayload{ID: "worker", AttemptID: "attempt", Status: "running"})
+	}
+	emit("a", core.EventApprovalRequested, core.ApprovalView{ID: "approve", SubAgentID: "worker", Status: core.ApprovalPending})
+	emit("b", core.EventQuestionRequested, core.QuestionView{ID: "ask", SubAgentID: "worker", Status: core.QuestionPending})
+	check := func(a, b string, parent core.RunStatus) {
+		t.Helper()
+		run, _ := s.Lookup("task_worker")
+		if run.SubAgents[0].Status != a || run.SubAgents[1].Status != b || run.Status != parent {
+			t.Errorf("waits: %s/%s, parent %s; want %s/%s, parent %s", run.SubAgents[0].Status, run.SubAgents[1].Status, run.Status, a, b, parent)
+		}
+	}
+	check("waiting_approval", "waiting_question", core.RunWaitingQuestion)
+	emit("b", core.EventQuestionResolved, core.QuestionView{ID: "ask", SubAgentID: "worker", Status: core.QuestionAnswered})
+	check("waiting_approval", "running", core.RunRunning)
+}
+
+func TestQueuedBackgroundRunIgnoresPriorAttemptWaits(t *testing.T) {
+	for _, kind := range []core.EventType{core.EventApprovalRequested, core.EventQuestionRequested} {
+		store := NewRunStore(1)
+		emit := func(event core.EventType, payload any) {
+			store.Record(core.Event{RunID: "task_worker", SessionID: "session", Time: time.Now(), Type: event, Payload: payload})
+		}
+		first := core.SubAgentPayload{ID: "worker", AttemptID: "first", AttemptSeq: 1, Status: "running"}
+		emit(core.EventSubAgentStarted, first)
+		first.Status = "interrupted"
+		emit(core.EventSubAgentEnded, first)
+		emit(core.EventSubAgentStarted, core.SubAgentPayload{ID: "worker", Status: "queued"})
+		if kind == core.EventApprovalRequested {
+			emit(kind, core.ApprovalView{ID: "old", SubAgentID: "worker", AttemptID: "first", Status: core.ApprovalPending})
+		} else {
+			emit(kind, core.QuestionView{ID: "old", SubAgentID: "worker", AttemptID: "first", Status: core.QuestionPending})
+		}
+		run, _ := store.Lookup("task_worker")
+		if run.Status != core.RunRunning {
+			t.Errorf("late %s marked queued submission %s", kind, run.Status)
 		}
 	}
 }

@@ -9,6 +9,7 @@ import (
 
 	"nekocode/interaction/tui/styles"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"
@@ -51,14 +52,15 @@ func NewTextDraft(text string) *InputDraft {
 }
 
 type Input struct {
+	Language        i18n.Language
 	modeLabel       string
 	modeOneShot     bool
 	taskObserver    bool
+	activityHistory bool
 	textarea        textarea.Model
 	width           int
 	cachedLayout    *inputLayout
 	preferredColumn int
-	follow          bool
 	permissionMode  string
 	model           string
 	reasoningEffort string
@@ -96,7 +98,26 @@ func NewInput(width int) *Input {
 	ta.SetPromptFunc(promptCols, func(info textarea.PromptInfo) string { return prompt })
 	ta.SetWidth(max(1, width))
 
-	return &Input{textarea: ta, width: width, follow: true, preferredColumn: -1}
+	return &Input{textarea: ta, width: width, preferredColumn: -1}
+}
+
+// NewInlineEditor is a multiline field for a panel that draws its own footer.
+func NewInlineEditor(width int) *Input {
+	i := NewInput(width)
+	i.textarea.Placeholder = ""
+	i.textarea.MaxHeight = 0
+	i.textarea.DynamicHeight = false
+	i.textarea.SetVirtualCursor(true)
+	s := i.textarea.Styles()
+	s.Cursor.Blink = false
+	i.textarea.SetStyles(s)
+	return i
+}
+
+func (i *Input) InlineEditorView(width, height int) string {
+	i.SetWidth(width)
+	i.textarea.SetHeight(max(1, min(height, maxInputLines)))
+	return i.textarea.View()
 }
 
 // NewDraftEditor binds Enter to a newline while its parent handles saving.
@@ -108,6 +129,8 @@ func NewDraftEditor(width int) *Input {
 }
 
 func (i *Input) SetTaskObserver(enabled bool) { i.taskObserver = enabled }
+
+func (i *Input) SetActivityHistory(enabled bool) { i.activityHistory = enabled }
 
 func (i *Input) SetWidth(width int) {
 	if i.width != width {
@@ -308,6 +331,11 @@ func (i *Input) SetSending(sending bool) {
 	i.textarea.SetPromptFunc(promptCols, func(info textarea.PromptInfo) string { return text })
 }
 
+func (i *Input) SetLanguage(language i18n.Language) {
+	i.Language = language
+	i.textarea.Placeholder = language.Text("输入消息…", "Type a message...")
+}
+
 func (i *Input) SetInteractionMode(label string, oneShot bool) {
 	i.modeLabel, i.modeOneShot = label, oneShot
 }
@@ -318,23 +346,20 @@ func (i *Input) modeControl(compact bool) string {
 		label = "Standard"
 	}
 	if i.modeOneShot {
-		label += "*"
+		label = i.Language.Option(label) + "*"
 	}
-	prefix := "Mode: "
+	prefix := i.Language.Text("模式：", "Mode: ")
 	if compact {
-		prefix = "M:"
+		prefix = i.Language.Text("模:", "M:")
 	}
 	style := styles.TealStyle
 	if label != "Standard" {
 		style = styles.YellowStyle.Bold(true)
 	}
-	return styles.SubtleStyle.Render(prefix) + style.Render(label)
+	return styles.SubtleStyle.Render(prefix) + style.Render(i.Language.Option(label))
 }
 
-func (i *Input) SetFollow(follow bool) { i.follow = follow }
-
-// SetPermissionMode sets the permission mode shown next to Follow in the
-// footer ("manual"/"full"; empty hides the field).
+// SetPermissionMode sets the permission mode shown in the footer.
 func (i *Input) SetPermissionMode(mode string) { i.permissionMode = mode }
 
 // SetModel sets the current model shown in the footer after Perm.
@@ -397,15 +422,41 @@ func (i *Input) updatePaste(content string) (*Input, tea.Cmd) {
 		cmd, _ := i.applyTextareaUpdate(tea.PasteMsg{Content: content})
 		return i, cmd
 	}
+	cmd, _ := i.insertPasteMarker(marker, content)
+	return i, cmd
+}
+
+// PasteVerbatim inserts the entire clipboard text or leaves the draft unchanged.
+// A marker holds text the terminal editor would transform, such as literal tabs.
+func (i *Input) PasteVerbatim(content string) (tea.Cmd, bool) {
+	remaining := charLimit - utf8.RuneCountInString(i.UntrimmedValue())
+	if utf8.RuneCountInString(content) > remaining {
+		return nil, false
+	}
+	visible := content
+	if strings.Count(content, "\n") >= maxInputLines || sanitizeInputLimit(content, remaining) != content || strings.ContainsRune(content, utf8.RuneError) {
+		visible = i.newPasteMarker(content)
+	}
+	// The underlying widget counts existing wide characters by display width.
+	if i.textarea.Length()+utf8.RuneCountInString(visible) > i.textarea.CharLimit {
+		return nil, false
+	}
+	if visible != content {
+		return i.insertPasteMarker(visible, content)
+	}
+	return i.applyTextareaUpdate(tea.PasteMsg{Content: content})
+}
+
+func (i *Input) insertPasteMarker(marker, content string) (tea.Cmd, bool) {
 	start := i.cursorRuneOffset()
 	i.nextPasteID++
 	cmd, accepted := i.applyTextareaUpdate(tea.PasteMsg{Content: marker})
 	if !accepted {
-		return i, cmd
+		return cmd, false
 	}
 	i.pastedBlocks = append(i.pastedBlocks, pastedBlock{marker: marker, content: content, start: start})
 	i.syncDisplayCharLimit()
-	return i, cmd
+	return cmd, true
 }
 
 func (i *Input) setValueCollapsingLargeContent(value string) {
@@ -702,65 +753,97 @@ func (i *Input) View() string { return i.ViewWithQueueHint(i.sending) }
 
 func (i *Input) ViewWithQueueHint(showQueue bool) string {
 	w := max(20, i.width)
-	line := styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, w))
 
 	tv := i.TextView()
 
-	txt := "Auto"
-	if !i.follow {
-		txt = "Manual"
-	}
 	prefix := styles.BorderStyle.Render(styles.Vertical + " ")
 	if showQueue {
-		prefix += styles.TealStyle.Render("Tab 排队") + styles.SubtleStyle.Render("  ·  ")
+		prefix += styles.TealStyle.Render(i.Language.Text("Tab 排队", "Tab queue")) + styles.SubtleStyle.Render(" · ")
 	}
-	footer := prefix + i.modeControl(false) + styles.SubtleStyle.Render(" · ") +
-		styles.SubtleStyle.Render("Follow:") + " " +
-		styles.TealStyle.Render(txt)
+	footer := prefix + i.modeControl(false)
 	permission := "Manual"
 	permissionStyle := styles.TealStyle
 	switch i.permissionMode {
 	case "full":
 		permission = "FULL"
 		permissionStyle = styles.RedStyle.Bold(true)
-		footer += styles.SubtleStyle.Render(" · Perm: ") + permissionStyle.Render(permission)
+		footer += styles.SubtleStyle.Render(i.Language.Text(" · 权限：", " · Perm: ")) + permissionStyle.Render(i.Language.Option(permission))
 	case "manual", "":
-		footer += styles.SubtleStyle.Render(" · Perm: ") + permissionStyle.Render(permission)
+		footer += styles.SubtleStyle.Render(i.Language.Text(" · 权限：", " · Perm: ")) + permissionStyle.Render(i.Language.Option(permission))
 	default:
 		permission = i.permissionMode
 		// Auto mode delegates approval decisions to the judge: make it stand
 		// out (muted gray read as "inactive") without the alarm-red of FULL.
 		permissionStyle = styles.YellowStyle.Bold(true)
-		footer += styles.SubtleStyle.Render(" · Perm: ") + permissionStyle.Render(permission)
+		footer += styles.SubtleStyle.Render(i.Language.Text(" · 权限：", " · Perm: ")) + permissionStyle.Render(i.Language.Option(permission))
 	}
 	if i.model != "" {
 		effort := i.displayReasoningEffort()
-		footer += styles.SubtleStyle.Render(" · Effort: ") + styles.YellowStyle.Render(effort)
-		footer += styles.SubtleStyle.Render(" · Model: ") + styles.CatEyeStyle.Render(i.model)
+		footer += styles.SubtleStyle.Render(i.Language.Text(" · 推理：", " · Effort: ")) + styles.YellowStyle.Render(i.Language.Option(effort))
+		footer += styles.SubtleStyle.Render(i.Language.Text(" · 模型：", " · Model: ")) + styles.CatEyeStyle.Render(i.model)
 	}
 
 	if lipgloss.Width(footer) > w-1 {
-		compact := prefix + i.modeControl(true) + styles.SubtleStyle.Render(" · ") + styles.SubtleStyle.Render("F:") + styles.TealStyle.Render(txt) +
-			styles.SubtleStyle.Render(" · P:") + permissionStyle.Render(permission)
+		compact := prefix + i.modeControl(true)
+		compact += styles.SubtleStyle.Render(i.Language.Text(" · 权:", " · P:")) + permissionStyle.Render(i.Language.Option(permission))
+		// Keep unrestricted permissions visible even when the row is too
+		// narrow for the other metadata.
+		if i.permissionMode == "full" && lipgloss.Width(compact) > w-1 {
+			perm := permissionStyle.Render(i.Language.Option(permission))
+			compact = prefix + i.modeControl(true) + " " + perm
+			if lipgloss.Width(compact) > w-1 {
+				compact = i.modeControl(true) + " " + perm
+			}
+		}
 		if i.model != "" {
-			compact += styles.SubtleStyle.Render(" · E:") + styles.YellowStyle.Render(i.displayReasoningEffort()) +
+			compact += styles.SubtleStyle.Render(i.Language.Text(" · 推:", " · E:")) + styles.YellowStyle.Render(i.Language.Option(i.displayReasoningEffort())) +
 				styles.SubtleStyle.Render(" · ") + styles.CatEyeStyle.Render(i.model)
 		}
 		footer = compact
-	}
-	hint := styles.SubtleStyle.Render(" · Ctrl+G 子任务")
-	if i.taskObserver && lipgloss.Width(footer)+lipgloss.Width(hint) < w-1 {
-		footer += hint
 	}
 	footer = ansi.Truncate(footer, max(1, w-1), "")
 	pad := max(0, w-lipgloss.Width(footer)-1)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n", line)
+	fmt.Fprintf(&b, "%s\n", i.topBorder(w))
 	fmt.Fprintf(&b, "%s\n\n", tv)
 	fmt.Fprintf(&b, "%s%s%s\n", footer, strings.Repeat(" ", pad), styles.BorderStyle.Render(styles.Vertical))
-	b.WriteString(line)
+	b.WriteString(styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, w)))
 	return b.String()
+}
+
+func (i *Input) topBorder(width int) string {
+	rule := func(n int) string { return styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, n)) }
+	tr := i.Language.Text
+	var hints, keys []string
+	add := func(label, key string) {
+		key = styles.TealStyle.Render(key)
+		hints = append(hints, styles.BaseStyle.Render(label)+" "+key)
+		keys = append(keys, key)
+	}
+	if i.activityHistory {
+		add(tr("轮次", "Turns"), "Alt+T")
+	}
+	if i.taskObserver {
+		add(tr("子任务", "Subtasks"), "Ctrl+G")
+	}
+	add(tr("待办", "Todos"), "Alt+P")
+	row := strings.Join(hints, "   ")
+	if lipgloss.Width(row) > width {
+		row = strings.Join(hints, " ")
+	}
+	if lipgloss.Width(row) > width {
+		row = strings.Join(keys, "   ")
+	}
+	if lipgloss.Width(row) > width {
+		row = strings.Join(keys, " ")
+	}
+	spare := width - lipgloss.Width(row)
+	if spare < 4 {
+		return strings.Repeat(" ", spare) + row
+	}
+	right := min(2, (spare-2)/2)
+	return rule(spare-right-2) + " " + row + " " + rule(right)
 }
 
 func (i *Input) displayReasoningEffort() string {

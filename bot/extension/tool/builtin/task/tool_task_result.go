@@ -204,10 +204,20 @@ func pendingResultOutput(err error) (core.ToolOutput, bool) {
 // Preserve the error and exact attempt. Recovery is explicit: never retry against
 // mutable latest state or silently replace a mismatched reference.
 func resultReadError(err error, q taskbridge.ResultQuery) error {
-	if q.ID == "" || q.AttemptID == "" {
+	if q.Ref == "" && (q.ID == "" || q.AttemptID == "") {
 		return err
 	}
-	recovery, _ := json.Marshal(map[string]any{"id": q.ID, "attempt_id": q.AttemptID, "offset": 0, "limit": q.Limit})
+	args := map[string]any{"offset": 0, "limit": q.Limit}
+	if q.Ref != "" {
+		args["result_ref"] = q.Ref
+	}
+	if q.ID != "" {
+		args["id"] = q.ID
+	}
+	if q.AttemptID != "" {
+		args["attempt_id"] = q.AttemptID
+	}
+	recovery, _ := json.Marshal(args)
 	return fmt.Errorf("%w; recovery_call (reread pinned first page): %s", err, recovery)
 }
 

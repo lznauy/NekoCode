@@ -11,7 +11,7 @@ import (
 
 func TestModelClientProtocol(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != "POST" || r.URL.Path != "/v1/chat/completions" || r.Header.Get("Authorization") != "Bearer explicit-test-key" {
+		if r.Method != "POST" || r.URL.EscapedPath() != "/team%2Facme/v1/chat/completions" || r.URL.Query().Get("deployment") != "a/" || r.Header.Get("Authorization") != "Bearer explicit-test-key" {
 			t.Errorf("incorrect request routing or credentials")
 		}
 		var request struct {
@@ -32,7 +32,7 @@ func TestModelClientProtocol(t *testing.T) {
 		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","content":"done"}}]}`))
 	}))
 	defer server.Close()
-	client := newModel(modelConfig{Model: "test-model", BaseURL: server.URL + "/v1/", APIKey: "explicit-test-key", MaxTokens: 4096})
+	client := newModel(modelConfig{Model: "test-model", BaseURL: server.URL + "/team%2Facme/v1/?deployment=a/", APIKey: "explicit-test-key", MaxTokens: 4096})
 	result, err := client.Chat(context.Background(), []message{{Role: "tool", Content: "failed", ToolCallID: "call-1", IsError: true}}, behaviorTools())
 	if err != nil || len(result.Choices) != 1 || result.Choices[0].Message.Content != "done" {
 		t.Fatalf("response decoding failed: %v", err)

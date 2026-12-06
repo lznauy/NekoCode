@@ -26,7 +26,7 @@ export function Architecture() {
             Clean <span className="text-[var(--accent-cyan)]">architecture</span>
           </h2>
           <p className="mt-4 text-[var(--muted)] text-lg max-w-2xl mx-auto">
-            纯 Go 单二进制，零 CGO 依赖。模块化分层，窄接口通信。
+            终端版以单个可执行文件发布。源码构建时，代码索引通过 CGO 接入 Tree-sitter。
           </p>
         </motion.div>
 
@@ -72,7 +72,7 @@ export function Architecture() {
           transition={{ duration: 0.6, delay: 0.4 }}
           className="mt-12 flex flex-wrap justify-center gap-3"
         >
-          {["Go 1.25+", "SQLite (zero CGO)", "Tree-sitter", "Bubble Tea", "Wails v2", "React 18", "Tailwind CSS 4"].map(
+          {["Go 1.26.11+", "SQLite (zero CGO)", "Tree-sitter", "Bubble Tea", "Wails v2", "React 18", "Tailwind CSS 4"].map(
             (tech) => (
               <span
                 key={tech}

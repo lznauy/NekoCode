@@ -412,6 +412,9 @@ func matchPathPattern(spec, target, workspace, home string) bool {
 	var root, pat string
 	switch {
 	case strings.HasPrefix(spec, "//"):
+		if native := filepath.FromSlash(spec[2:]); filepath.IsAbs(native) {
+			return matchGlob(filepath.Clean(native), target)
+		}
 		root = "/"
 		pat = spec[1:] // "//abs" → "/abs"
 	case strings.HasPrefix(spec, "~/"):
@@ -433,7 +436,7 @@ func matchPathPattern(spec, target, workspace, home string) bool {
 func matchGitignoreAnyDepth(spec, target, workspace string) bool {
 	if strings.ContainsAny(spec, `/\`) {
 		if workspace != "" {
-			if rel, err := filepath.Rel(workspace, target); err == nil && !strings.HasPrefix(rel, "..") {
+			if rel, err := filepath.Rel(workspace, target); err == nil && filepath.IsLocal(rel) {
 				if matchGlob(filepath.ToSlash(spec), filepath.ToSlash(rel)) {
 					return true
 				}
@@ -461,7 +464,7 @@ func matchGlob(pattern, name string) bool {
 	pattern = filepath.ToSlash(pattern)
 	name = filepath.ToSlash(name)
 	if !strings.Contains(pattern, "**") {
-		ok, _ := filepath.Match(pattern, name)
+		ok, _ := path.Match(pattern, name)
 		return ok
 	}
 	re, err := regexp.Compile("^" + globToRegex(pattern) + "$")

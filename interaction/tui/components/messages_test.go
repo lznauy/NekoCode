@@ -80,3 +80,19 @@ func TestMoveProcessingFromPreservesRenderingSuspension(t *testing.T) {
 		}
 	}
 }
+
+func TestPausedChatViewportAfterProcessingIsRemoved(t *testing.T) {
+	sty := styles.DefaultStyles()
+	m := NewMessages(80, 8, &sty)
+	m.AppendItems(fixedHeightListItem{height: 15})
+	m.SetProcessing(true)
+	m.ScrollToBottom()
+	m.SetFollow(false)
+	m.SetProcessing(false)
+	if got, want := m.ScrollY(), m.TotalContentHeight()-m.Height(); got != want {
+		t.Fatalf("top line %d, want %d", got, want)
+	}
+	if got := len(strings.Split(m.Render(), "\n")); got != 8 {
+		t.Fatalf("visible lines = %d", got)
+	}
+}

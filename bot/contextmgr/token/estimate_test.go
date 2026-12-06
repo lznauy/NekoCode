@@ -108,3 +108,19 @@ func TestEstimateTokens_MultipleMessages(t *testing.T) {
 		t.Errorf("2 msgs (%d) should have more tokens than 1 (%d)", n2, n1)
 	}
 }
+
+func TestEstimateSignedReplayExcludesUnsignedThinking(t *testing.T) {
+	settings := types.ReasoningSettings{Replay: reasoning.ReplaySigned}
+	msg := types.Message{Role: "assistant", Content: "ok", ReplayBlocks: []types.ReplayBlock{
+		{Type: "redacted_thinking", Data: "opaque data"}, {Type: "text", TextBytes: 2},
+	}}
+	want := EstimateModelTokens([]types.Message{msg}, settings, false)
+	msg.ReasoningContent = "unsigned thinking that the next request omits"
+	if got := EstimateModelTokens([]types.Message{msg}, settings, false); got != want {
+		t.Fatalf("estimated %d tokens, want %d", got, want)
+	}
+	projected := types.ProjectReasoning([]types.Message{msg}, settings)
+	if projected[0].ReasoningContent != "" || len(projected[0].ReplayBlocks) != 2 || msg.ReasoningContent == "" {
+		t.Fatalf("projected signed history: %+v", projected)
+	}
+}

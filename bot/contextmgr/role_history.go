@@ -3,6 +3,7 @@ package contextmgr
 import (
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"unicode/utf8"
 
@@ -205,10 +206,11 @@ func NeedsHistoryRepair(messages []types.Message, role types.RoleIdentity) bool 
 // RoleTodoState is the private plan saved for an inactive role revision.
 // Only the active plan is used to build a model request.
 type RoleTodoState struct {
-	Owner types.RoleIdentity  `json:"owner"`
-	Group string              `json:"group,omitempty"`
-	Items []protocol.TodoItem `json:"items,omitempty"`
-	Plans TodoPlans           `json:"plans,omitempty"`
+	Owner           types.RoleIdentity  `json:"owner"`
+	Group           string              `json:"group,omitempty"`
+	Items           []protocol.TodoItem `json:"items,omitempty"`
+	SequentialPlans map[string]bool     `json:"sequential_plans,omitempty"`
+	Plans           TodoPlans           `json:"plans,omitempty"`
 }
 
 type RoleTodos []RoleTodoState
@@ -217,13 +219,14 @@ func (r RoleTodos) Clone() RoleTodos {
 	out := slices.Clone(r)
 	for i := range out {
 		out[i].Items = slices.Clone(out[i].Items)
+		out[i].SequentialPlans = maps.Clone(out[i].SequentialPlans)
 		out[i].Plans = out[i].Plans.Clone()
 	}
 	return out
 }
 
 func (s *managerState) switchTodoOwner(owner types.RoleIdentity) {
-	old := RoleTodoState{Owner: s.actor.RoleIdentity, Items: s.ctx.TodoItems, Group: s.ctx.TodoGroup, Plans: s.ctx.TodoPlans}
+	old := RoleTodoState{Owner: s.actor.RoleIdentity, Items: s.ctx.TodoItems, Group: s.ctx.TodoGroup, Plans: s.ctx.TodoPlans, SequentialPlans: s.ctx.SequentialPlans}
 	var next RoleTodoState
 	for i, saved := range s.roleTodos {
 		if saved.Owner == owner {
@@ -235,6 +238,7 @@ func (s *managerState) switchTodoOwner(owner types.RoleIdentity) {
 	if len(old.Items) != 0 || old.Group != "" || len(old.Plans) != 0 {
 		s.roleTodos = append(s.roleTodos, old)
 	}
+	s.ctx.SequentialPlans = next.SequentialPlans
 	s.ctx.TodoItems, s.ctx.TodoGroup, s.ctx.TodoPlans = next.Items, next.Group, next.Plans
 }
 

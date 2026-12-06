@@ -107,7 +107,7 @@ func trimPath(path string) string {
 	path = filepath.ToSlash(path)
 	if cwd, err := os.Getwd(); err == nil {
 		cwd = filepath.ToSlash(cwd)
-		if rel, err := filepath.Rel(cwd, path); err == nil && !strings.HasPrefix(rel, "..") {
+		if rel, err := filepath.Rel(cwd, path); err == nil && filepath.IsLocal(rel) {
 			return filepath.ToSlash(rel)
 		}
 	}

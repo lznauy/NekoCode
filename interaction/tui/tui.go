@@ -32,11 +32,7 @@ func RunWithRole(rolePath string) (err error) {
 	}
 	defer model.Input.Clear()
 	defer model.clearQueue()
-	defer func() {
-		if model.manageTaskDraft != nil {
-			releaseQueueImages(model.manageTaskDraft, nil)
-		}
-	}()
+
 	p := tea.NewProgram(model)
 	if _, err := p.Run(); err != nil {
 		return err

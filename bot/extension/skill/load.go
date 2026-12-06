@@ -64,20 +64,18 @@ func loadSkill(path string) (*Skill, error) {
 		return nil, err
 	}
 
-	dir := filepath.Dir(path)
-	walkRoot := dir
-	if realPath, err := filepath.EvalSymlinks(path); err == nil {
-		walkRoot = filepath.Dir(realPath)
+	realPath, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return nil, fmt.Errorf("resolve skill files: %w", err)
 	}
-
-	sk.Dir = dir
-	sk.Files = auxiliaryFiles(walkRoot, dir)
+	sk.Dir = filepath.Dir(realPath)
+	sk.Files = auxiliaryFiles(sk.Dir)
 	return sk, nil
 }
 
-func auxiliaryFiles(walkRoot, dir string) []string {
+func auxiliaryFiles(dir string) []string {
 	var files []string
-	_ = filepath.WalkDir(walkRoot, func(p string, d os.DirEntry, err error) error {
+	_ = filepath.WalkDir(dir, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
 		}
@@ -85,7 +83,7 @@ func auxiliaryFiles(walkRoot, dir string) []string {
 		if strings.EqualFold(name, "skill.md") || name == ".gitignore" || name == "README.md" || name == "LICENSE" {
 			return nil
 		}
-		files = append(files, strings.Replace(p, walkRoot, dir, 1))
+		files = append(files, p)
 		return nil
 	})
 	return files
@@ -109,7 +107,7 @@ func parseSkillContent(content string) (*Skill, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse: %w", err)
 	}
-	if fm.Name == "" || fm.Description == "" {
+	if fm.Name == "" || strings.TrimSpace(fm.Description) == "" {
 		return nil, fmt.Errorf("missing required field: name or description")
 	}
 	if strings.IndexFunc(fm.Name, unicode.IsSpace) >= 0 {
@@ -118,7 +116,7 @@ func parseSkillContent(content string) (*Skill, error) {
 	return &Skill{
 		Name:                   fm.Name,
 		Description:            fm.Description,
-		Content:                strings.TrimSpace(body),
+		Content:                body,
 		Context:                fm.Context,
 		AgentProfile:           fm.Agent,
 		AllowedTools:           fm.AllowedTools,

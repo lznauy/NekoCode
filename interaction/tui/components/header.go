@@ -8,6 +8,7 @@ import (
 
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 	"nekocode/util/text"
 
 	"charm.land/lipgloss/v2"
@@ -20,8 +21,9 @@ var (
 )
 
 type Header struct {
-	Width   int
-	Version string
+	Language i18n.Language
+	Width    int
+	Version  string
 
 	cacheHit      int
 	cacheMiss     int
@@ -29,6 +31,7 @@ type Header struct {
 	contextBudget int
 	compactionAt  int
 	workspace     protocol.WorkspaceChanges
+	topTrack      string
 }
 
 type headerStatusProfile struct {
@@ -49,7 +52,12 @@ func NewHeader(width int, version string) *Header {
 }
 
 func (h *Header) SetWidth(width int) { h.Width = width }
-func (h *Header) Height() int        { return 2 }
+func (h *Header) Height() int {
+	if h.Width >= 16 {
+		return 3
+	}
+	return 2
+}
 
 func (h *Header) SetContext(used, budget, compactionAt, cacheHit, cacheMiss int) {
 	h.contextTokens = used
@@ -61,49 +69,90 @@ func (h *Header) SetContext(used, budget, compactionAt, cacheHit, cacheMiss int)
 
 func (h *Header) SetWorkspace(changes protocol.WorkspaceChanges) { h.workspace = changes }
 
+// SetTopTrack embeds a pre-rendered horizontal scrollbar track (width-2 cells)
+// into the framed header's top border. Pass "" to render a plain top border.
+func (h *Header) SetTopTrack(track string) { h.topTrack = track }
+
 func (h *Header) View() string {
 	w := max(1, h.Width)
-	content := h.fitContent(w)
-	inset := 0
-	if w >= 3 && lipgloss.Width(content) <= w-2 {
-		inset = 1
+	if w < 16 {
+		content := h.fitContent(w)
+		inset := 0
+		if w >= 3 && lipgloss.Width(content) <= w-2 {
+			inset = 1
+		}
+		innerWidth := w - inset*2
+		content = ansi.Truncate(content, innerWidth, "…")
+		margin := strings.Repeat(" ", inset)
+		line := styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, w))
+		return margin + content + strings.Repeat(" ", max(0, innerWidth-lipgloss.Width(content))) + margin +
+			"\n" + line + "\n"
 	}
-	innerWidth := w - inset*2
-	content = ansi.Truncate(content, innerWidth, "…")
-	margin := strings.Repeat(" ", inset)
-	line := styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, innerWidth))
-	return margin + content + strings.Repeat(" ", max(0, innerWidth-lipgloss.Width(content))) + margin +
-		"\n" + margin + line + margin + "\n"
+
+	innerWidth := w - 2
+	pad := ""
+	if innerWidth >= 4 {
+		pad = " "
+	}
+	contentWidth := innerWidth - 2*len(pad)
+	content := ansi.Truncate(h.fitContent(contentWidth), contentWidth, "…")
+	trail := strings.Repeat(" ", max(0, contentWidth-lipgloss.Width(content)))
+
+	topLeft, topRight, bottomLeft, bottomRight := "╭", "╮", "╰", "╯"
+	if styles.Horizontal == "-" {
+		topLeft, topRight, bottomLeft, bottomRight = "+", "+", "+", "+"
+	}
+	top := styles.BorderStyle.Render(topLeft + strings.Repeat(styles.Horizontal, innerWidth) + topRight)
+	if h.topTrack != "" && lipgloss.Width(h.topTrack) == innerWidth {
+		top = styles.BorderStyle.Render(topLeft) + h.topTrack + styles.BorderStyle.Render(topRight)
+	}
+	vert := styles.BorderStyle.Render(styles.Vertical)
+	mid := vert + pad + content + trail + pad + vert
+	bot := styles.BorderStyle.Render(bottomLeft + strings.Repeat(styles.Horizontal, innerWidth) + bottomRight)
+	return top + "\n" + mid + "\n" + bot + "\n"
 }
 
 func (h *Header) fitContent(width int) string {
 	profiles := []headerStatusProfile{
-		{averageLabel: "平均命中 ", workspace: workspaceVerbose},
-		{averageLabel: "平均 ", compact: true, workspace: workspaceCompact},
-		{averageLabel: "均", compact: true, tight: true, workspace: workspaceCompact},
-		{averageLabel: "平均 ", compact: true},
-		{averageLabel: "均", compact: true, tight: true},
+		{averageLabel: h.Language.Text("平均命中 ", "Average hit rate "), workspace: workspaceVerbose},
+		{averageLabel: h.Language.Text("平均 ", "Avg "), compact: true, workspace: workspaceCompact},
+		{averageLabel: h.Language.Text("均", "Avg"), compact: true, tight: true, workspace: workspaceCompact},
+		{averageLabel: h.Language.Text("平均 ", "Avg "), compact: true},
+		{averageLabel: h.Language.Text("均", "Avg"), compact: true, tight: true},
 		{compact: true},
 	}
-	if !h.workspace.Available {
-		profiles = profiles[3:]
-	}
-	for _, showVersion := range []bool{true, false} {
-		brand := h.brand(showVersion)
-		for _, profile := range profiles {
-			content := brand + separator() + h.status(profile)
+	for _, profile := range profiles {
+		status := separator() + h.status(profile)
+		for _, showVersion := range []bool{true, false} {
+			content := h.brand(showVersion) + status
 			if lipgloss.Width(content) <= width {
 				return content
 			}
 		}
 	}
-	return h.brand(false)
+	// In a split pane, keep the context reading as a complete unit.
+	cat := headerCat()
+	label := h.Language.Text("上下文 ", "Ctx ")
+	value := text.FormatTokens(h.contextTokens)
+	if h.contextBudget > 0 {
+		value = fmt.Sprintf("%d%%", percentOf(h.contextTokens, h.contextBudget))
+	}
+	context := headerReading(label, value)
+	for _, content := range []string{h.brand(false) + separator() + context, cat + separator() + context, context, cat} {
+		if lipgloss.Width(content) <= width {
+			return content
+		}
+	}
+	return styles.PrimaryStyle.Render(styles.MainBullet)
+}
+
+func headerCat() string {
+	return styles.CatBodyStyle.Render("(=") + styles.CatEyeStyle.Render("^.^") + styles.CatBodyStyle.Render("=)")
 }
 
 func (h *Header) brand(showVersion bool) string {
-	cat := styles.CatBodyStyle.Render("(=") + styles.CatEyeStyle.Render("^.^") + styles.CatBodyStyle.Render("=)")
-	brand := cat + " " + styles.PrimaryStyle.Bold(true).Render("NEKOCODE")
-	if showVersion {
+	brand := headerCat() + " " + styles.PrimaryStyle.Bold(true).Render("NEKOCODE")
+	if showVersion && h.Version != "" {
 		// Version already carries its tag prefix ("v0.4.8", or "dev" for
 		// local builds); prepending another "v" printed "vv0.4.8".
 		brand += " " + styles.SubtleStyle.Render(h.Version)
@@ -114,35 +163,41 @@ func (h *Header) brand(showVersion bool) string {
 func (h *Header) status(profile headerStatusProfile) string {
 	parts := make([]string, 0, 4)
 	if profile.averageLabel != "" {
-		parts = append(parts, profile.averageLabel+hitRatio(h.cacheHit, h.cacheMiss, h.cacheHit+h.cacheMiss > 0))
+		parts = append(parts, headerReading(profile.averageLabel, hitRatio(h.cacheHit, h.cacheMiss, h.cacheHit+h.cacheMiss > 0)))
 	}
-	contextLabel := h.contextLabel(profile.compact)
-	compactionLabel := h.compactionLabel(profile.compact)
-	if profile.tight {
-		contextLabel = strings.Replace(contextLabel, " ", "", 1)
-		compactionLabel = strings.Replace(compactionLabel, " ", "", 1)
-	}
-	parts = append(parts, contextLabel, compactionLabel)
+	parts = append(parts, h.contextLabel(profile), h.compactionLabel(profile))
 	if h.workspace.Available && profile.workspace != workspaceHidden {
 		parts = append(parts, h.workspaceLabel(profile.workspace == workspaceVerbose))
 	}
-	return styles.MutedStyle.Render(strings.Join(parts, " · "))
+	return strings.Join(parts, separator())
 }
 
-func (h *Header) contextLabel(compact bool) string {
+func headerReading(label, value string) string {
+	return styles.MutedStyle.Render(label) + styles.BaseStyle.Render(value)
+}
+
+func (h *Header) contextLabel(profile headerStatusProfile) string {
 	percent := percentOf(h.contextTokens, h.contextBudget)
-	if compact {
-		return fmt.Sprintf("上下文 %s/%d%%", text.FormatTokens(h.contextTokens), percent)
+	if profile.compact {
+		label := h.Language.Text("上下文 ", "Ctx ")
+		if profile.tight {
+			label = strings.TrimSpace(label)
+		}
+		return headerReading(label, fmt.Sprintf("%s/%d%%", text.FormatTokens(h.contextTokens), percent))
 	}
-	return fmt.Sprintf("上下文 %s (%d%%)", text.FormatTokens(h.contextTokens), percent)
+	return headerReading(h.Language.Text("上下文 ", "Context "), fmt.Sprintf("%s (%d%%)", text.FormatTokens(h.contextTokens), percent))
 }
 
-func (h *Header) compactionLabel(compact bool) string {
+func (h *Header) compactionLabel(profile headerStatusProfile) string {
 	remaining := max(0, h.compactionAt-h.contextTokens)
-	if compact {
-		return fmt.Sprintf("距压 %d%%", percentOf(remaining, h.contextBudget))
+	if profile.compact {
+		label := h.Language.Text("距压 ", "To cmp ")
+		if profile.tight {
+			label = strings.TrimSpace(label)
+		}
+		return headerReading(label, fmt.Sprintf("%d%%", percentOf(remaining, h.contextBudget)))
 	}
-	return fmt.Sprintf("距压缩 %d%%", percentOf(remaining, h.contextBudget))
+	return headerReading(h.Language.Text("距压缩 ", "To compaction "), fmt.Sprintf("%d%%", percentOf(remaining, h.contextBudget)))
 }
 
 func (h *Header) workspaceLabel(verbose bool) string {
@@ -150,8 +205,8 @@ func (h *Header) workspaceLabel(verbose bool) string {
 	deleted := headerDeletedStyle.Render("−" + formatCount(h.workspace.Deleted))
 	if verbose {
 		untracked := styles.YellowStyle.Render(formatCount(h.workspace.Untracked))
-		return styles.SubtleStyle.Render("工作区 ") + added + " " + deleted +
-			styles.BorderStyle.Render(" · ") + styles.SubtleStyle.Render("未跟踪 ") + untracked
+		return styles.SubtleStyle.Render(h.Language.Text("工作区 ", "Workspace ")) + added + " " + deleted +
+			styles.BorderStyle.Render(" · ") + styles.SubtleStyle.Render(h.Language.Text("未跟踪 ", "Untracked ")) + untracked
 	}
 	untracked := styles.YellowStyle.Render("?" + formatCount(h.workspace.Untracked))
 	return styles.SubtleStyle.Render("git ") + strings.Join([]string{added, deleted, untracked}, " ")

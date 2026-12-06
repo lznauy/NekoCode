@@ -37,7 +37,7 @@ func ParseArgs(args []string) (Options, bool, error) {
 	for _, arg := range args {
 		key, _, _ := strings.Cut(arg, "=")
 		switch key {
-		case "--headless", "--stream-json", "--verbose", "-p", "--print", "--input-format", "--output-format", "--output-schema":
+		case "--headless", "--stream-json", "--verbose", "-p", "--print", "--input-format", "--output-format", "--output-schema", "--resume", "--new-if-missing", "--include-partial-messages":
 			selected = true
 		}
 	}
@@ -115,7 +115,7 @@ func ParseArgs(args []string) (Options, bool, error) {
 			options.IncludePartialMessages = true
 			partial = true
 		case "--":
-			if !execMode || promptSet || i+2 != len(args) {
+			if inline || !execMode || promptSet || i+2 != len(args) {
 				return options, true, errors.New("exec expects one quoted prompt after --")
 			}
 			i++

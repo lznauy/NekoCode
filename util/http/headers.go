@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"net/textproto"
 	"strings"
+
+	"golang.org/x/net/http/httpguts"
 )
 
 // hopByHopHeaders must not be set through configuration: the transport
@@ -28,15 +30,15 @@ func NormalizeHeaders(headers map[string]string) (map[string]string, error) {
 		if key == "" {
 			return nil, fmt.Errorf("header name must not be empty")
 		}
-		if !isValidHeaderName(key) {
+		if !httpguts.ValidHeaderFieldName(key) {
 			return nil, fmt.Errorf("header %q: invalid name", key)
 		}
 		canonical := textproto.CanonicalMIMEHeaderKey(key)
 		if hopByHopHeaders[strings.ToLower(canonical)] {
 			return nil, fmt.Errorf("header %q must not be set manually", canonical)
 		}
-		if strings.ContainsAny(canonical, "\r\n\x00") || strings.ContainsAny(value, "\r\n\x00") {
-			return nil, fmt.Errorf("header %q contains newline or NUL", canonical)
+		if !httpguts.ValidHeaderFieldValue(value) {
+			return nil, fmt.Errorf("header %q contains an invalid control character", canonical)
 		}
 		if _, found := normalized[canonical]; found {
 			return nil, fmt.Errorf("duplicate header %q", canonical)
@@ -44,19 +46,4 @@ func NormalizeHeaders(headers map[string]string) (map[string]string, error) {
 		normalized[canonical] = strings.TrimSpace(value)
 	}
 	return normalized, nil
-}
-
-// isValidHeaderName reports whether key only contains token characters
-// allowed by RFC 9110. textproto.CanonicalMIMEHeaderKey canonicalizes any
-// such name, so matching is case-insensitive on the wire.
-func isValidHeaderName(key string) bool {
-	for _, r := range key {
-		switch {
-		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case strings.ContainsRune("!#$%&'*+-.^_`|~", r):
-		default:
-			return false
-		}
-	}
-	return true
 }

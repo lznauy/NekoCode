@@ -466,3 +466,25 @@ func TestRetiredResumeUsageDoesNotDoubleAfterRestart(t *testing.T) {
 		t.Fatalf("repeated retirement lost canonical checkpoint: %+v %v", total, err)
 	}
 }
+
+func TestDeleteHistoryChecksCancellationAfterAcquiringSession(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	path := services.Sessions.BackgroundStatePath
+	services.Sessions.BackgroundStatePath = func(id string) string {
+		cancel()
+		return path(id)
+	}
+	deleted := false
+	services.Sessions.DeleteSubagent = func(string, string) error {
+		deleted = true
+		return nil
+	}
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
+	defer rt.Close()
+	err := rt.DeleteSubagent(ctx, "session", "child")
+	if !errors.Is(err, context.Canceled) || deleted {
+		t.Fatalf("cancelled deletion: storage called=%v err=%v", deleted, err)
+	}
+}

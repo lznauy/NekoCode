@@ -1,6 +1,7 @@
 package components
 
 import (
+	"math"
 	"strings"
 	"testing"
 )
@@ -152,5 +153,50 @@ func TestShrinkingLiveItemKeepsViewportValid(t *testing.T) {
 	}
 	if list.ScrollPercent() > 1 {
 		t.Fatalf("shrink left scroll beyond bottom: %v", list.ScrollPercent())
+	}
+}
+
+func TestInsertIntoEmptyListShowsFirstItem(t *testing.T) {
+	list := NewList()
+	list.SetSize(20, 2)
+	list.InsertItem(0, fixedHeightListItem{height: 1})
+	if got := list.Render(); got != "item" || list.ScrollY() != 0 {
+		t.Fatalf("first insert rendered %q at offset %d", got, list.ScrollY())
+	}
+}
+
+func TestSetGapUpdatesHeightAndViewport(t *testing.T) {
+	item := fixedHeightListItem{height: 1}
+	list := NewList(item, item, item)
+	list.SetSize(20, 2)
+	list.TotalContentHeight()
+	list.SetGap(2)
+	if got := list.TotalContentHeight(); got != 7 {
+		t.Errorf("expanded height = %d, want 7", got)
+	}
+	list.RestoreViewportAnchor(1, 2)
+	list.ScrollY()
+	list.SetGap(0)
+	if got := list.ScrollY(); got != 1 || list.Render() != "item\nitem" {
+		t.Fatalf("after removing gaps: offset %d, rendered %q", got, list.Render())
+	}
+}
+
+func TestRenderOmitsGapAfterFinalItem(t *testing.T) {
+	list := NewList(fixedHeightListItem{height: 1})
+	list.SetSize(20, 5)
+	list.SetGap(2)
+	if got := list.Render(); got != "item" {
+		t.Fatalf("single item rendered %q", got)
+	}
+}
+
+func TestLargeScrollFromMiddleClampsToBottom(t *testing.T) {
+	list := NewList(fixedHeightListItem{height: 8})
+	list.SetSize(20, 2)
+	list.ScrollBy(1)
+	list.ScrollBy(math.MaxInt)
+	if got := list.ScrollY(); got != 6 {
+		t.Fatalf("oversized scroll left offset %d, want 6", got)
 	}
 }

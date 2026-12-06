@@ -163,6 +163,75 @@ func (b *imageCommandFakeBot) SteerRun(_ context.Context, _ controlruntime.RunID
 	return nil
 }
 
+type slashInputBot struct{ imageCommandFakeBot }
+
+func (*slashInputBot) IsSlashCommand(input string) bool { return strings.EqualFold(input, "/model") }
+
+func TestSlashTextUsesNormalIdleAndBusySubmission(t *testing.T) {
+	for _, state := range []chatState{stateReady, stateProcessing} {
+		for _, input := range []string{"/tmp", "/tmp/example.go 查看", "/未注册", "/se"} {
+			bot := &slashInputBot{}
+			bot.commands = []string{"/sessions"}
+			m, err := NewModel(bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.transitionTo(state)
+			m.Input.SetValue(input)
+			m.refreshSuggestions()
+			if input == "/se" {
+				if !m.Suggestions.Visible() {
+					t.Fatal("expected /sessions completion")
+				}
+				m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEsc}))
+				if m.Suggestions.Visible() || m.Input.Value() != input {
+					t.Fatal("Escape should dismiss suggestions and preserve the draft")
+				}
+			}
+			m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+			got := bot.submittedInputs()
+			if state == stateProcessing {
+				for _, message := range bot.steered {
+					got = append(got, message.Text)
+				}
+			}
+			if len(got) != 1 || got[0] != input || m.panel != nil || m.runPanel != nil {
+				t.Fatalf("state %v input %q: submitted %+v, panel %v", state, input, got, m.panel)
+			}
+		}
+	}
+}
+
+func TestEnterCompletesPartialSlashAndOpensAvailableMenu(t *testing.T) {
+	for _, state := range []chatState{stateReady, stateProcessing} {
+		for _, tc := range []struct {
+			input, command string
+			wantMenu       bool
+		}{
+			{"/se", "/sessions", true},
+			{"/com", "/compact", false},
+		} {
+			bot := &slashInputBot{}
+			bot.commands = []string{"/sessions", "/compact"}
+			bot.menus = map[string]controlruntime.CommandMenu{"/sessions": {Title: "Sessions", Items: []controlruntime.CommandMenuItem{{Value: "/sessions example", Label: "Example"}}}}
+			m, err := NewModel(bot)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.transitionTo(state)
+			m.Input.SetValue(tc.input)
+			m.refreshSuggestions()
+			m.Update(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
+			if m.Input.Value() != tc.command || m.Suggestions.Visible() != tc.wantMenu || m.Suggestions.IsMenu() != tc.wantMenu || len(bot.submittedInputs())+len(bot.steered) != 0 {
+				t.Fatalf("state %v after Enter on %s: draft %q, menu %v", state, tc.input, m.Input.Value(), m.Suggestions.IsMenu())
+			}
+			if tc.wantMenu && m.sessionMenu != tc.command {
+				t.Fatalf("opened %q, want %q", m.sessionMenu, tc.command)
+			}
+		}
+	}
+}
+
 type localMenuFakeBot struct{ localFakeBot }
 
 func (*localMenuFakeBot) CommandMenu(_ context.Context, input string) (controlruntime.CommandMenu, bool) {
@@ -178,7 +247,7 @@ func (b *statusFakeBot) CurrentModel() controlruntime.ModelSelection { return b.
 
 func TestSystemEventRefreshesInputModelFooter(t *testing.T) {
 	bot := &statusFakeBot{selection: controlruntime.ModelSelection{Provider: "openai", Model: "old", ReasoningEffort: "low"}}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
@@ -186,7 +255,7 @@ func TestSystemEventRefreshesInputModelFooter(t *testing.T) {
 	bot.selection.ReasoningEffort = "high"
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSystemMessage})
 	footer := ansi.Strip(m.Input.View())
-	if !strings.Contains(footer, "openai/new") || (!strings.Contains(footer, "Effort: high") && !strings.Contains(footer, "E:high")) || strings.Contains(footer, "openai/old") || strings.Contains(footer, "Effort: low") {
+	if !strings.Contains(footer, "openai/new") || (!strings.Contains(footer, "推理：高") && !strings.Contains(footer, "推:高")) || strings.Contains(footer, "openai/old") || strings.Contains(footer, "推理：低") {
 		t.Fatalf("model footer was not refreshed:\n%s", footer)
 	}
 }
@@ -373,7 +442,7 @@ func (b *a2aToggleMenuFakeBot) ExecuteLocalCommand(_ context.Context, input stri
 
 func TestA2AToggleRefreshesMenuWithoutClosingIt(t *testing.T) {
 	bot := &a2aToggleMenuFakeBot{enabled: true}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -402,7 +471,7 @@ func TestEnterOpensCommandMenuAndSubmitsLeafChoice(t *testing.T) {
 			},
 		},
 	}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
@@ -415,7 +484,7 @@ func TestEnterOpensCommandMenuAndSubmitsLeafChoice(t *testing.T) {
 	if cmd := m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter})); cmd != nil {
 		t.Fatal("opening a command menu started a run")
 	}
-	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "Choose model") {
+	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "选择模型") {
 		t.Fatalf("model menu did not open:\n%s", m.Suggestions.View(80))
 	}
 
@@ -532,7 +601,7 @@ func TestEnterOnCurrentMenuItemHighlightsWithoutSubmitting(t *testing.T) {
 			},
 		},
 	}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
@@ -553,12 +622,12 @@ func TestEnterOnCurrentMenuItemHighlightsWithoutSubmitting(t *testing.T) {
 	if !m.Suggestions.IsMenu() {
 		t.Fatal("menu should stay open after refusing the current model")
 	}
-	if view := m.Suggestions.View(80); !strings.Contains(view, "already current") {
+	if view := m.Suggestions.View(80); !strings.Contains(view, "已是当前选项") {
 		t.Fatalf("missing 'already current' hint:\n%s", view)
 	}
 
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: tea.KeyDown}))
-	if view := m.Suggestions.View(80); strings.Contains(view, "already current") {
+	if view := m.Suggestions.View(80); strings.Contains(view, "已是当前选项") {
 		t.Fatalf("hint should clear after moving:\n%s", view)
 	} else if !strings.Contains(view, "✓") {
 		t.Fatalf("current model row should keep its check mark after moving:\n%s", view)
@@ -606,13 +675,13 @@ func TestSessionMenuDeletesHighlightedSessionAfterConfirmation(t *testing.T) {
 			},
 		},
 	}}}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
 	m.Input.SetValue("/sessions")
 	m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	if !strings.Contains(m.Suggestions.View(80), "d delete") {
+	if !strings.Contains(m.Suggestions.View(80), "d 删除") {
 		t.Fatalf("session menu does not advertise delete action:\n%s", m.Suggestions.View(80))
 	}
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: tea.KeyDown}))
@@ -647,6 +716,14 @@ func TestSessionDeleteConfirmationCanBeCancelled(t *testing.T) {
 	m.Input.SetValue("/sessions")
 	m.handleIdleKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: 'd', Text: "d"}))
+	m.handleConfirmKey(tea.KeyPressMsg{Code: tea.KeyRight})
+	if m.ConfirmBar.Selected() != 1 || len(bot.deleted) != 0 {
+		t.Fatal("right arrow should focus the delete option")
+	}
+	m.handleConfirmKey(tea.KeyPressMsg{Code: tea.KeyLeft})
+	if m.ConfirmBar.Selected() != 0 {
+		t.Fatal("left arrow should restore cancel focus")
+	}
 	m.handleConfirmKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEscape}))
 
 	if len(bot.deleted) != 0 {
@@ -692,7 +769,7 @@ func TestCommittedSessionDeleteCleanupFailureIsShownAsWarning(t *testing.T) {
 		}},
 		deleteErr: committedSessionDeleteError{errors.New("attachment cleanup failed")},
 	}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
@@ -831,6 +908,78 @@ func TestJevPreviewRoutesByCallIDAndSurvivesCompletion(t *testing.T) {
 	}
 	if !strings.Contains(view.String(), "Jev 判定安全") || !strings.Contains(view.String(), "second result") {
 		t.Fatalf("settled verdict missing: %s", view.String())
+	}
+}
+
+func TestChildToolPreviewAndBlockedResultReachConversation(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+	send := func(kind controlruntime.EventType, payload controlruntime.ToolPayload) {
+		m.handleRuntimeEvent(controlruntime.Event{Type: kind, Payload: payload})
+	}
+	send(controlruntime.EventToolStarted, controlruntime.ToolPayload{CallID: "call", ToolName: "edit", Preview: "parent preview"})
+	child := controlruntime.ToolPayload{CallID: "call", ToolName: "edit", SubAgentID: "child", SubAgentColor: 3, Preview: "child preview"}
+	send(controlruntime.EventToolStarted, child)
+	blocks := m.Messages.ProcessingBlocks()
+	if len(blocks) != 2 || blocks[1].Content != child.Preview {
+		t.Errorf("tool previews = %+v", blocks)
+	}
+	child.CallID, child.Output = "blocked", "This task is read-only."
+	send(controlruntime.EventToolBlocked, child)
+	blocks = m.Messages.ProcessingBlocks()
+	if len(blocks) != 3 || blocks[0].Done || !blocks[2].Done || !blocks[2].IsError ||
+		blocks[2].SubID != child.SubAgentID || blocks[2].SubColor != child.SubAgentColor || blocks[2].Content != child.Output {
+		t.Fatalf("child tool denial = %+v", blocks)
+	}
+}
+
+func TestReadFailureStaysVisibleAfterRunDone(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+	read := controlruntime.ToolPayload{CallID: "read", ToolName: "read"}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolStarted, Payload: read})
+	read.IsError, read.Output = true, "Example file was not found."
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: read})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone, Payload: controlruntime.RunResult{Output: "Finished"}})
+	for _, item := range m.Messages.Items() {
+		if strings.Contains(ansi.Strip(item.Render(100)), read.Output) {
+			return
+		}
+	}
+	t.Fatal("the read failure disappeared when the run finished")
+}
+
+func TestChildToolDoesNotSplitParentStream(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+	text := func(delta string) {
+		m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventAssistantDelta, Payload: controlruntime.DeltaPayload{Delta: delta}})
+	}
+	text("Hello ")
+	child := controlruntime.ToolPayload{CallID: "read", ToolName: "read", SubAgentID: "child"}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolStarted, Payload: child})
+	text("world")
+	if got := m.Messages.AccumulatedText(); got != "Hello world" {
+		t.Fatalf("parent stream after child activity = %q", got)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventAssistantReset})
+	text("replacement")
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunCancelled})
+	var view strings.Builder
+	for _, item := range m.Messages.Items() {
+		view.WriteString(ansi.Strip(item.Render(100)))
+	}
+	if !strings.Contains(view.String(), "replacement") || strings.Contains(view.String(), "Hello") {
+		t.Fatalf("settled retry = %s", view.String())
 	}
 }
 
@@ -1100,6 +1249,63 @@ func TestComposerCtrlJInsertsNewline(t *testing.T) {
 		m.Update(tea.PasteMsg{Content: "第二行"})
 		if got := m.Input.Value(); got != "第一行\n第二行" || len(bot.submitted) != 0 {
 			t.Fatalf("processing=%v: draft=%q submitted=%v", processing, got, bot.submitted)
+		}
+	}
+}
+
+func TestSteeringKeepsCompletedToolInProcessingFrame(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+	tool := controlruntime.ToolPayload{CallID: "1", ToolName: "edit", Output: "saved"}
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolStarted, Payload: tool})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: tool})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventAssistantDelta, Payload: controlruntime.DeltaPayload{Delta: "interrupted draft"}})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventInputAccepted, Payload: controlruntime.MessagePayload{Steering: true, Content: "check again"}})
+	blocks := m.Messages.ProcessingBlocks()
+	if len(blocks) != 1 || !blocks[0].Done || blocks[0].Content != tool.Output {
+		t.Fatalf("tool result after steering: %+v", blocks)
+	}
+	m.Messages.UpdateProcessing(func(item *processing.ProcessingItem) {
+		if text := item.OutputText(); text != "" {
+			t.Errorf("interrupted draft still visible: %q", text)
+		}
+	})
+}
+
+type labelledRoleRuntime struct {
+	statusFakeBot
+	id, display string
+}
+
+func (r *labelledRoleRuntime) CurrentAssistantRole() (string, string) { return r.id, r.display }
+
+func TestLiveTerminalReplyShowsItsRole(t *testing.T) {
+	for _, role := range []struct{ id, display, want string }{
+		{"builtin/default", "", "Default"},
+		{"user/debugger", "调试助手", "调试助手"},
+	} {
+		for _, terminal := range []controlruntime.EventType{controlruntime.EventRunDone, controlruntime.EventRunCancelled, controlruntime.EventRunFailed} {
+			t.Run(role.id+"/"+string(terminal), func(t *testing.T) {
+				m, err := NewModel(&labelledRoleRuntime{id: role.id, display: role.display})
+				if err != nil {
+					t.Fatal(err)
+				}
+				m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+				m.handleRuntimeEvent(controlruntime.Event{Type: terminal, Payload: controlruntime.RunResult{Output: "visible reply"}})
+				for _, item := range m.Messages.Items() {
+					lines := strings.Split(ansi.Strip(item.Render(80)), "\n")
+					if strings.Contains(strings.Join(lines, "\n"), "visible reply") {
+						if !strings.Contains(lines[0], role.want) {
+							t.Fatalf("reply heading = %q, want %q", lines[0], role.want)
+						}
+						return
+					}
+				}
+				t.Fatal("missing reply")
+			})
 		}
 	}
 }

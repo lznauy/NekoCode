@@ -120,6 +120,7 @@ func TestReviewInitializeAfterCompletedTurnRejected(t *testing.T) {
 func TestReviewInterleavedTextCanonicalDoesNotDuplicate(t *testing.T) {
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
 		host.Text("A")
+		host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "read", SubAgentID: "worker", ToolName: "read"})
 		host.Reason("think")
 		host.Text("B")
 		host.Step(protocol.StepEvent{Action: protocol.StepActionChat, Output: "AB"})
@@ -223,6 +224,7 @@ func TestReviewSubagentPermissionUsesScopedWireID(t *testing.T) {
 func TestReviewCorrectedCanonicalReplacesEarlierText(t *testing.T) {
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
 		host.Text("old")
+		host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "read", SubAgentID: "worker", ToolName: "read"})
 		host.Reason("think")
 		host.Text("tail")
 		host.Step(protocol.StepEvent{Action: protocol.StepActionChat, Output: "correct"})

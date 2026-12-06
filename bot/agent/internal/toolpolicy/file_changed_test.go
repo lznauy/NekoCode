@@ -46,6 +46,9 @@ func TestFileChangedObservesCommittedContent(t *testing.T) {
 				events = nil
 				tc.args["path"] = "file.txt"
 				r := executor.ExecuteBatch(t.Context(), []core.ToolCallItem{{ID: tc.id, Name: tc.tool, Args: tc.args}})[0]
+				if r.Evidence.FileChanged != tc.wantEvent {
+					t.Errorf("%s: recorded file change = %v, want %v", tc.id, r.Evidence.FileChanged, tc.wantEvent)
+				}
 				if (r.Error != "") != tc.wantFailure || len(events) > 1 || (len(events) == 1) != tc.wantEvent {
 					t.Fatalf("%s: error=%q events=%+v", tc.id, r.Error, events)
 				}

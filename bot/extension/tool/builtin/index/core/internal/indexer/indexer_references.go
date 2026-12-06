@@ -1,75 +1,72 @@
 package indexer
 
 import (
-	"strings"
+	"path/filepath"
 
 	graphpkg "nekocode/bot/extension/tool/builtin/index/core/internal/graph"
 )
 
-// ResolveReferences resolves cross-file call and import references.
-// Exported so the Syncer can call it after incremental updates.
-func (i *Indexer) ResolveReferences(g *graphpkg.Graph) {
-	resolveReferences(g)
-}
-
-func resolveReferences(g *graphpkg.Graph) {
-	nameIndex := make(map[string][]*graphpkg.Node)
-	packageIndex := make(map[string]*graphpkg.Node)
-	for _, n := range g.Nodes {
-		nameIndex[n.Name] = append(nameIndex[n.Name], n)
-		if n.PkgPath != "" {
-			if old := packageIndex[n.PkgPath]; old == nil || n.ID < old.ID {
-				packageIndex[n.PkgPath] = n
-			}
+func resolveReferences(g *graphpkg.Graph, root string) {
+	// Zero marks an ambiguous name. Keep package-local and global matches
+	// separately so a changed definition can rebind an existing call.
+	type symbol struct{ language, name string }
+	type packageSymbol struct {
+		pkg string
+		symbol
+	}
+	globalTargets := make(map[symbol]int64)
+	localTargets := make(map[packageSymbol]int64)
+	imports := newImportIndex(g, root)
+	g.ModulePath = ""
+	if root != "" {
+		if module := imports.goPackages.module(root); module != nil {
+			g.ModulePath = module.path
 		}
 	}
+	for _, n := range g.Nodes {
+		if n.Kind == graphpkg.KindFile {
+			continue
+		}
+		name := symbol{callLanguage(n.File), n.Name}
+		recordCallTarget(globalTargets, name, n.ID)
+		recordCallTarget(localTargets, packageSymbol{n.PkgPath, name}, n.ID)
+	}
 
-	for _, e := range g.Edges {
-		oldToID := e.ToID
-
+	g.ResolveEdgeTargets(func(e *graphpkg.Edge) int64 {
 		switch e.Kind {
 		case graphpkg.EdgeCalls:
-			if e.CalleeName == "" || e.ToID != 0 {
-				continue
+			if e.CalleeName == "" {
+				return e.ToID
 			}
-			candidates := nameIndex[e.CalleeName]
-			if len(candidates) == 0 {
-				continue
-			}
-			caller := g.Nodes[e.FromID]
-			var best *graphpkg.Node
-			for _, c := range candidates {
-				if caller != nil && c.PkgPath == caller.PkgPath {
-					best = c
-					break
+			if caller := g.Nodes[e.FromID]; caller != nil {
+				name := symbol{callLanguage(caller.File), e.CalleeName}
+				if local, found := localTargets[packageSymbol{caller.PkgPath, name}]; found {
+					return local
 				}
+				return globalTargets[name]
 			}
-			if best == nil {
-				best = candidates[0]
-			}
-			e.ToID = best.ID
-
+			return 0
 		case graphpkg.EdgeImports:
-			if e.ImportPath == "" || e.ToID != 0 {
-				continue
-			}
-			// Prefer an exact package path, then the longest slash-delimited
-			// suffix. External packages cost path lookups rather than a graph scan.
-			for suffix := e.ImportPath; suffix != ""; {
-				if n := packageIndex[suffix]; n != nil {
-					e.ToID = n.ID
-					break
-				}
-				_, rest, ok := strings.Cut(suffix, "/")
-				if !ok {
-					break
-				}
-				suffix = rest
+			if e.ImportPath != "" {
+				return imports.target(e)
 			}
 		}
+		return e.ToID
+	})
+}
 
-		if e.ToID != oldToID {
-			g.ReindexEdgeTo(e, oldToID)
-		}
+func recordCallTarget[K comparable](targets map[K]int64, key K, id int64) {
+	if _, exists := targets[key]; exists {
+		id = 0
 	}
+	targets[key] = id
+}
+
+// JavaScript and TypeScript sources can call into the same module graph.
+func callLanguage(file string) string {
+	lang := graphpkg.LanguageForFile(filepath.Ext(file))
+	if lang == "typescript" {
+		return "javascript"
+	}
+	return lang
 }

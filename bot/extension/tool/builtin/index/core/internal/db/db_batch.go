@@ -36,3 +36,38 @@ func (d *DB) ReplaceFile(path, hash, lang string, nodes []*graphpkg.Node, edges 
 	}
 	return saveFile(conn, path, hash, lang)
 }
+
+// ReplaceGraph publishes a complete rebuild, including its format version and
+// full-text entries, in one transaction. Readers can keep using the old graph
+// until the replacement commits.
+func (d *DB) ReplaceGraph(g *graphpkg.Graph, version string) (err error) {
+	conn, err := d.pool.Take(context.Background())
+	if err != nil {
+		return err
+	}
+	defer d.pool.Put(conn)
+	end, err := sqlitex.ImmediateTransaction(conn)
+	if err != nil {
+		return err
+	}
+	defer end(&err)
+	if err := clearGraph(conn); err != nil {
+		return err
+	}
+	for _, node := range g.Nodes {
+		if err := saveNode(conn, node); err != nil {
+			return err
+		}
+	}
+	for _, edge := range g.Edges {
+		if err := saveEdge(conn, edge); err != nil {
+			return err
+		}
+	}
+	for file := range g.Files() {
+		if err := saveFile(conn, file.Path, file.ContentHash, file.Language); err != nil {
+			return err
+		}
+	}
+	return setMetadata(conn, "index_version", version)
+}

@@ -41,7 +41,7 @@ func (r *toolRunner) executeAndFeedback(calls []core.ToolCallItem, textContent s
 	r.agent.run.hasToolResults = true
 	r.agent.observeShellRetry(results)
 	for _, result := range results {
-		if result.Name == "todo_write" {
+		if protocol.IsTodoTool(result.Name) {
 			var err error
 			if result.Error != "" {
 				err = fmt.Errorf("%s", result.Error)
@@ -51,7 +51,7 @@ func (r *toolRunner) executeAndFeedback(calls []core.ToolCallItem, textContent s
 		if result.Error != "" {
 			continue
 		}
-		if result.Name == "todo_write" {
+		if protocol.IsTodoTool(result.Name) {
 			r.agent.run.todoTouched = true
 		}
 		if result.Name == "task_submit" {
@@ -129,7 +129,7 @@ func (a *Agent) observeTodoProgress(results []core.ToolCallResult) {
 	}
 	executed := false
 	for _, result := range results {
-		if result.Name == "todo_write" && result.Error == "" {
+		if protocol.IsTodoTool(result.Name) && result.Error == "" {
 			a.run.todoBatches = 0
 			return
 		}
@@ -145,7 +145,7 @@ func (a *Agent) todoProgressReminder() []types.Message {
 	if a.run.todoBatches < todoReminderBatches {
 		return nil
 	}
-	return []types.Message{{Role: "user", Source: types.MessageSourceHint, Content: "[todo_progress] 已有未完成待办，连续多轮工具执行后尚未更新。请核对当前步骤：若已完成或计划变化，先用 todo_write 更新再继续；仍在同一步则继续工作，无需重复提交相同列表。工具成功不等于交付完成，不要为清空列表虚报完成。"}}
+	return []types.Message{{Role: "user", Source: types.MessageSourceHint, Content: "[todo_progress] 用 todo_update 在开工时把对应 step 标为 in_progress，再执行该步；排队中的项保持 pending。核实结果后写 completed 和实际 result，受阻时写 blocked 和 reason。并行开工或完成可合并更新；逐项执行时可同时完成当前项并开始下一项。状态未变就继续工作。"}}
 }
 
 func (r *toolRunner) applyPolicyResults(results []policy.Result) bool {
@@ -260,7 +260,7 @@ func emitResultCallbacks(calls []core.ToolCallItem, blocked map[int]string, resu
 	msgs := make([]types.Message, len(results))
 	for i, r := range results {
 		call := effectiveToolCall(calls[i])
-		content := r.EffectiveOutput()
+		content := r.EventOutput()
 		msgs[i] = toolpolicy.Message(r)
 		if callback != nil {
 			if _, isBlocked := blocked[i]; isBlocked {

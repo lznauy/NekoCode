@@ -78,33 +78,33 @@ export async function fetchAllStargazers({
   endpoint.searchParams.set('per_page', '100');
   endpoint.searchParams.set('page', '1');
 
-  const firstResponse = await requestPage(endpoint, token, fetchImpl);
-  const links = parseLinkHeader(firstResponse.headers.get('link'));
-  const lastPage = links.last
-    ? Number.parseInt(new URL(links.last).searchParams.get('page') || '1', 10)
-    : 1;
-
-  if (!Number.isInteger(lastPage) || lastPage < 1) {
-    throw new Error(`GitHub returned an invalid last page: ${lastPage}`);
-  }
-
-  const timestamps = await readStargazerPage(firstResponse, 1);
-  for (let page = 2; page <= lastPage; page += 1) {
+  const timestamps = [];
+  let lastPage = 1;
+  let page = 1;
+  while (true) {
     endpoint.searchParams.set('page', String(page));
     const response = await requestPage(endpoint, token, fetchImpl);
     timestamps.push(...(await readStargazerPage(response, page)));
-
-    if (page % 50 === 0 || page === lastPage) {
-      console.log(`Fetched stargazer page ${page}/${lastPage}`);
+    const links = parseLinkHeader(response.headers.get('link'));
+    if (links.last) {
+      lastPage = Number(new URL(links.last).searchParams.get('page'));
+      if (!Number.isSafeInteger(lastPage) || lastPage < 1) {
+        throw new Error(`GitHub returned an invalid last page: ${links.last}`);
+      }
     }
+    if (!links.next && page >= lastPage) break;
+    const next = links.next ? Number(new URL(links.next).searchParams.get('page')) : page + 1;
+    if (!Number.isSafeInteger(next) || next <= page) {
+      throw new Error(`GitHub returned an invalid next page: ${links.next}`);
+    }
+    if (page % 50 === 0) console.log(`Fetched stargazer page ${page}`);
+    page = next;
   }
 
   return timestamps;
 }
 
 export function buildDailySeries(timestamps, asOf = new Date()) {
-  if (timestamps.length === 0) throw new Error('The repository has no stargazers');
-
   const byDay = new Map();
   for (const timestamp of timestamps) {
     const instant = new Date(timestamp);
@@ -124,7 +124,7 @@ export function buildDailySeries(timestamps, asOf = new Date()) {
     });
 
   const today = asOf.toISOString().slice(0, 10);
-  if (today > series.at(-1).date) series.push({ date: today, count: total });
+  if (series.length === 0 || today > series.at(-1).date) series.push({ date: today, count: total });
   return series;
 }
 
@@ -183,11 +183,11 @@ export function renderStarHistorySvg(
   const plotHeight = height - margin.top - margin.bottom;
   const firstTime = Date.parse(`${series[0].date}T00:00:00Z`);
   const lastTime = Date.parse(`${series.at(-1).date}T00:00:00Z`);
-  const timeSpan = Math.max(86_400_000, lastTime - firstTime);
+  const timeSpan = lastTime - firstTime;
   const spanDays = timeSpan / 86_400_000;
   const total = series.at(-1).count;
-  const yMaximum = niceMaximum(total);
-  const xFor = (timestamp) => margin.left + ((timestamp - firstTime) / timeSpan) * plotWidth;
+  const yMaximum = Math.max(1, niceMaximum(total));
+  const xFor = (timestamp) => margin.left + (timeSpan ? (timestamp - firstTime) / timeSpan : 0.5) * plotWidth;
   const yFor = (count) => margin.top + plotHeight - (count / yMaximum) * plotHeight;
 
   const points = series.map(({ date, count }) => ({
@@ -201,16 +201,19 @@ export function renderStarHistorySvg(
     margin.top + plotHeight
   ).toFixed(2)} L${points[0].x.toFixed(2)},${(margin.top + plotHeight).toFixed(2)} Z`;
 
-  const yTicks = Array.from({ length: 6 }, (_, index) => {
-    const value = (yMaximum / 5) * index;
+  const yIntervals = Math.min(5, yMaximum);
+  const yTicks = Array.from({ length: yIntervals + 1 }, (_, index) => {
+    const value = Math.round(yMaximum * index / yIntervals);
     const y = yFor(value);
     return `
       <line x1="${margin.left}" y1="${y.toFixed(2)}" x2="${width - margin.right}" y2="${y.toFixed(2)}" stroke="${palette.grid}" stroke-width="1" />
-      <text x="${margin.left - 12}" y="${(y + 4).toFixed(2)}" text-anchor="end" fill="${palette.muted}" font-size="12">${Math.round(value).toLocaleString('en-US')}</text>`;
+      <text x="${margin.left - 12}" y="${(y + 4).toFixed(2)}" text-anchor="end" fill="${palette.muted}" font-size="12">${value.toLocaleString('en-US')}</text>`;
   }).join('');
 
-  const xTicks = Array.from({ length: 6 }, (_, index) => {
-    const timestamp = firstTime + (timeSpan * index) / 5;
+  const dayIntervals = Math.min(5, spanDays);
+  const xTicks = Array.from({ length: dayIntervals + 1 }, (_, index) => {
+    const day = dayIntervals ? Math.round(spanDays * index / dayIntervals) : 0;
+    const timestamp = firstTime + day * 86_400_000;
     const x = xFor(timestamp);
     return `
       <line x1="${x.toFixed(2)}" y1="${margin.top}" x2="${x.toFixed(2)}" y2="${margin.top + plotHeight}" stroke="${palette.grid}" stroke-width="1" />

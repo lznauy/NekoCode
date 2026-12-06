@@ -269,6 +269,14 @@ func (r *Runtime) ResolveModelProfile(model api.ModelSpec) api.ModelProfile {
 	return service(model)
 }
 
+// CurrentAssistantRole identifies the process role used for live replies.
+func (r *Runtime) CurrentAssistantRole() (id, displayName string) {
+	if source, ok := r.runner.(interface{ CurrentAssistantRole() (string, string) }); ok {
+		return source.CurrentAssistantRole()
+	}
+	return "", ""
+}
+
 func (r *Runtime) CurrentSessionID() string {
 	r.mu.Lock()
 	service, closed := r.services.Sessions.CurrentSessionID, r.closed

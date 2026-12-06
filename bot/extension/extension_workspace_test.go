@@ -10,7 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/bot/command"
 	"nekocode/bot/extension/mcp"
+	"nekocode/util/i18n"
 )
 
 // A real subprocess whose missing dependency can be repaired without changing
@@ -180,6 +182,33 @@ func TestExtensionsStayInConfiguredProject(t *testing.T) {
 		load()
 		if _, err := m.AgentProfile("project/local"); err != nil {
 			t.Fatal(err)
+		}
+	}
+}
+
+func TestMCPMenuLocalizesReadyCountAndPreservesMetadata(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+	m := New(Config{ProjectRoot: root, SetMCPEnabled: func(context.Context, string, bool, string) error { return nil }})
+	defer m.Close()
+	executable, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	const name = "服务 demo"
+	cfg := mcp.ServerConfig{Command: executable, Args: []string{"-test.run=^TestWorkspaceMCPProcess$"}, Env: map[string]string{"NEKOCODE_TEST_MCP_DEPENDENCY": root}}
+	if err := m.AddMCPServerBackground(name, cfg); err != nil {
+		t.Fatal(err)
+	}
+	waitWorkspaceMCPStatus(t, m, name, mcp.StatusReady)
+	m.SetConfiguredMCPDefinitions([]ConfiguredMCP{{Name: name, Source: "工作区/扩展", Enabled: true, Revision: "rev"}})
+	for _, tc := range []struct {
+		language    i18n.Language
+		description string
+	}{{i18n.English, "Ready · 0 tools · 工作区/扩展"}, {i18n.Chinese, "已就绪 · 0 个工具 · 工作区/扩展"}} {
+		menu, ok := m.mcpMenu(i18n.WithLanguage(t.Context(), tc.language), &command.Command{})
+		if !ok || len(menu.Items) != 1 || menu.Items[0].Label != name || menu.Items[0].Description != tc.description || menu.Items[0].Value != "/mcp --if-match=rev disable "+name {
+			t.Fatalf("%s menu = %+v", tc.language, menu)
 		}
 	}
 }

@@ -7,21 +7,25 @@ import (
 
 	"nekocode/interaction/tui/styles"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 type QuestionBar struct {
-	req       *controlruntime.QuestionRequest
-	sty       *styles.Styles
-	activeQ   int
-	activeOpt int
-	selected  map[int]map[int]bool
-	custom    []string
-	customPos []int
-	answers   [][]string
-	respond   func(controlruntime.QuestionReply) bool
+	Language   i18n.Language
+	req        *controlruntime.QuestionRequest
+	sty        *styles.Styles
+	activeQ    int
+	activeOpt  int
+	pageOffset int
+	selected   map[int]map[int]bool
+	custom     []string
+	customPos  []int
+	answers    [][]string
+	respond    func(controlruntime.QuestionReply) bool
 }
 
 func NewQuestionBar(sty *styles.Styles) *QuestionBar {
@@ -42,6 +46,7 @@ func (q *QuestionBar) SetRequestWithResult(req *controlruntime.QuestionRequest, 
 	q.req = req
 	q.activeQ = 0
 	q.activeOpt = 0
+	q.pageOffset = 0
 	q.selected = make(map[int]map[int]bool)
 	q.answers = make([][]string, len(req.Questions))
 	q.custom = make([]string, len(req.Questions))
@@ -55,6 +60,7 @@ func (q *QuestionBar) Clear() {
 }
 
 func (q *QuestionBar) Move(delta int) {
+	q.pageOffset = 0
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return
 	}
@@ -70,6 +76,7 @@ func (q *QuestionBar) Move(delta int) {
 }
 
 func (q *QuestionBar) Toggle() {
+	q.pageOffset = 0
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return
 	}
@@ -92,6 +99,7 @@ func (q *QuestionBar) Toggle() {
 }
 
 func (q *QuestionBar) Type(text string) {
+	q.pageOffset = 0
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return
 	}
@@ -107,6 +115,7 @@ func (q *QuestionBar) Type(text string) {
 }
 
 func (q *QuestionBar) Backspace() {
+	q.pageOffset = 0
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return
 	}
@@ -124,6 +133,7 @@ func (q *QuestionBar) Backspace() {
 }
 
 func (q *QuestionBar) DeleteForward() {
+	q.pageOffset = 0
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return
 	}
@@ -144,6 +154,7 @@ func (q *QuestionBar) DeleteForward() {
 }
 
 func (q *QuestionBar) MoveCustomCursor(delta int) {
+	q.pageOffset = 0
 	if !q.CustomActive() {
 		return
 	}
@@ -152,6 +163,7 @@ func (q *QuestionBar) MoveCustomCursor(delta int) {
 }
 
 func (q *QuestionBar) CustomCursorHome() {
+	q.pageOffset = 0
 	if !q.CustomActive() {
 		return
 	}
@@ -159,6 +171,7 @@ func (q *QuestionBar) CustomCursorHome() {
 }
 
 func (q *QuestionBar) CustomCursorEnd() {
+	q.pageOffset = 0
 	if !q.CustomActive() {
 		return
 	}
@@ -209,6 +222,7 @@ func (q *QuestionBar) Submit() bool {
 	if q.activeQ+1 < len(q.req.Questions) {
 		q.activeQ++
 		q.activeOpt = 0
+		q.pageOffset = 0
 		return false
 	}
 	return q.deliver(controlruntime.QuestionReply{Answers: q.answers})
@@ -229,113 +243,220 @@ func (q *QuestionBar) deliver(reply controlruntime.QuestionReply) bool {
 	return true
 }
 
+// Give up the outer margin on small screens before narrowing the question text.
+func questionBarWidths(width int) (bar, content int) {
+	bar = max(2, min(width, max(40, width-4)))
+	return bar, min(bar, max(40, width-6))
+}
+
 func (q *QuestionBar) Height(width, termHeight int) int {
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return 0
 	}
-	contentW := max(40, width-6)
-	lines, _ := q.contentLines(contentW, confirmMaxLines(termHeight))
-	return len(lines) + 4
+	barW, contentW := questionBarWidths(width)
+	lines, _, _ := q.contentLines(contentW, confirmMaxLines(termHeight))
+	return len(lines) + 3 + len(q.helpLines(barW))
 }
 
 func (q *QuestionBar) View(width, termHeight int) string {
 	if q.req == nil || len(q.req.Questions) == 0 {
 		return ""
 	}
-	barW := max(40, width-4)
-	contentW := max(40, width-6)
+	barW, contentW := questionBarWidths(width)
 	maxLines := confirmMaxLines(termHeight)
 
-	title := q.sty.Primary.Bold(true).Render("  Question")
-	prefix := "┌─  Question "
-	rightLen := max(0, barW-lipgloss.Width(prefix)-1)
-	titleBar := q.sty.Border.Render("┌─") + title + " " + q.sty.Border.Render(strings.Repeat(styles.Horizontal, rightLen)+"┐")
-	sep := q.sty.Border.Render("├" + strings.Repeat(styles.Horizontal, barW-2) + "┤")
-	bottom := q.sty.Border.Render("└" + strings.Repeat(styles.Horizontal, barW-2) + "┘")
-
-	lines, _ := q.contentLines(contentW, maxLines)
-	enter := "answer"
-	if q.activeQ+1 < len(q.req.Questions) {
-		enter = "next question"
+	topLeft, topRight, teeLeft, teeRight, bottomLeft, bottomRight := "╭", "╮", "├", "┤", "╰", "╯"
+	if styles.Horizontal == "-" {
+		topLeft, topRight, teeLeft, teeRight, bottomLeft, bottomRight = "+", "+", "+", "+", "+", "+"
 	}
-	help := "  " + q.sty.Muted.Render("[↑/↓] option  [space] select  [enter] "+enter+"  [esc] dismiss")
+	title := q.sty.Primary.Bold(true).Render(q.Language.Text(" 提问", " Question"))
+	prefix := q.Language.Text("╭─ 提问 ", "╭─ Question ")
+	rightLen := max(0, barW-lipgloss.Width(prefix)-1)
+	titleBar := q.sty.Border.Render(topLeft+styles.Horizontal) + title + " " + q.sty.Border.Render(strings.Repeat(styles.Horizontal, rightLen)+topRight)
+	sep := q.sty.Border.Render(teeLeft + strings.Repeat(styles.Horizontal, barW-2) + teeRight)
+	bottom := q.sty.Border.Render(bottomLeft + strings.Repeat(styles.Horizontal, barW-2) + bottomRight)
+
+	lines, _, _ := q.contentLines(contentW, maxLines)
 
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s\n", titleBar)
+	fmt.Fprintf(&b, "%s\n", ansi.Truncate(titleBar, barW, ""))
 	for _, line := range lines {
-		fmt.Fprintf(&b, "%s%s\n", line, strings.Repeat(" ", max(0, barW-lipgloss.Width(line))))
+		fmt.Fprintf(&b, "%s%s\n", ansi.Truncate(line, barW, ""), strings.Repeat(" ", max(0, barW-lipgloss.Width(line))))
 	}
 	fmt.Fprintf(&b, "%s\n", sep)
-	fmt.Fprintf(&b, "%s%s\n", help, strings.Repeat(" ", max(0, barW-lipgloss.Width(help))))
+	for _, line := range q.helpLines(barW) {
+		help := ansi.Truncate("  "+line, barW, "")
+		fmt.Fprintln(&b, q.sty.Muted.Render(help)+strings.Repeat(" ", barW-lipgloss.Width(help)))
+	}
 	b.WriteString(bottom)
 	return b.String()
 }
 
-func (q *QuestionBar) contentLines(contentW, maxLines int) ([]string, int) {
+func (q *QuestionBar) helpLines(width int) []string {
+	enter := q.Language.Text("回答", "answer")
+	if q.activeQ+1 < len(q.req.Questions) {
+		enter = q.Language.Text("下一题", "next question")
+	}
+	item := q.req.Questions[q.activeQ]
+	var actions []string
+	if len(item.Options) > 1 || (len(item.Options) > 0 && item.Custom) {
+		actions = append(actions, q.Language.Text("[↑/↓] 移动", "[↑/↓] option"))
+	}
+	if q.CustomActive() {
+		actions = append(actions, q.Language.Text("[←/→] 光标", "[←/→] cursor"))
+	} else if len(item.Options) > 0 {
+		actions = append(actions, q.Language.Text("[空格] 选择", "[space] select"))
+	}
+	actions = append(actions, q.Language.Text("[Enter] ", "[enter] ")+enter,
+		q.Language.Text("[Esc] 关闭", "[esc] dismiss"))
+	lines := []string{}
+	line := ""
+	for _, action := range actions {
+		if line != "" && lipgloss.Width(line+"  "+action) > width-2 {
+			lines = append(lines, wrapText(line, max(1, width-2))...)
+			line = ""
+		}
+		if line != "" {
+			line += "  "
+		}
+		line += action
+	}
+	return append(lines, wrapText(line, max(1, width-2))...)
+}
+
+func (q *QuestionBar) contentLines(contentW, maxLines int) ([]string, *tea.Cursor, int) {
 	item := q.req.Questions[q.activeQ]
 	header := strings.TrimSpace(item.Header)
 	if header == "" {
-		header = fmt.Sprintf("Question %d/%d", q.activeQ+1, len(q.req.Questions))
+		header = fmt.Sprintf(q.Language.Text("问题 %d/%d", "Question %d/%d"), q.activeQ+1, len(q.req.Questions))
 	} else if len(q.req.Questions) > 1 {
 		header = fmt.Sprintf("%s (%d/%d)", header, q.activeQ+1, len(q.req.Questions))
 	}
-	lines := []string{}
-	for _, line := range wrapText("  "+header, contentW) {
-		lines = append(lines, q.sty.Primary.Render(line))
+	var lines []string
+	for _, line := range wrapText(header, max(1, contentW-2)) {
+		lines = append(lines, q.sty.Primary.Bold(true).Render("  "+line))
 	}
-	for _, line := range wrapText("  "+item.Question, contentW) {
-		lines = append(lines, q.sty.Base.Render(line))
+	for _, line := range wrapText(item.Question, max(1, contentW-2)) {
+		lines = append(lines, q.sty.Base.Render("  "+line))
 	}
+	focusRow := 0
 	for i, opt := range item.Options {
 		mark := "( )"
+		if item.Multiple {
+			mark = "[ ]"
+		}
 		if q.selected[q.activeQ][i] {
 			mark = "(*)"
+			if item.Multiple {
+				mark = "[x]"
+			}
+			mark = q.sty.Green.Render(mark)
 		}
-		cursor := " "
+		pointer := " "
+		labelStyle := q.sty.Base
 		if i == q.activeOpt {
-			cursor = "›"
+			focusRow = len(lines)
+			pointer = q.sty.Primary.Render("›")
+			labelStyle = q.sty.Primary.Bold(true)
 		}
-		label := opt.Label
-		if opt.Description != "" {
-			label += " - " + opt.Description
-		}
-		prefix := fmt.Sprintf("  %s %s ", cursor, mark)
-		maxW := max(10, contentW-lipgloss.Width(prefix))
+		prefix := "  " + pointer + " " + mark + " "
 		indent := strings.Repeat(" ", lipgloss.Width(prefix))
-		for j, line := range wrapText(label, maxW) {
-			if j == 0 {
-				lines = append(lines, q.sty.Base.Render(prefix+line))
-			} else {
-				lines = append(lines, q.sty.Base.Render(indent+line))
-			}
+		textWidth := max(1, contentW-len(indent))
+		for _, line := range wrapText(opt.Label, textWidth) {
+			lines = append(lines, prefix+labelStyle.Render(line))
+			prefix = indent
+		}
+		for _, line := range wrapText(opt.Description, textWidth) {
+			lines = append(lines, prefix+q.sty.Muted.Render(line))
+			prefix = indent
 		}
 	}
-	customIdx := -1
+	var caret *tea.Cursor
 	if item.Custom {
-		prefix := customRowPrefix(q.activeOpt == len(item.Options))
-		value := q.custom[q.activeQ]
-		customIdx = len(lines)
-		if value == "" {
-			lines = append(lines, q.sty.Muted.Render(prefix+"type custom answer"))
+		active := q.CustomActive()
+		prefix := q.customRowPrefix(active)
+		if lipgloss.Width(prefix) >= contentW {
+			prefix = "  "
+			if active {
+				prefix = "› "
+			}
+		}
+		prefixW := lipgloss.Width(prefix)
+		if active {
+			prefix = q.sty.Primary.Bold(true).Render(prefix)
+		}
+		rs := []rune(q.custom[q.activeQ])
+		if len(rs) == 0 {
+			if active {
+				caret = tea.NewCursor(prefixW, len(lines))
+			}
+			lines = append(lines, prefix+q.sty.Muted.Render(q.Language.Text("输入自定义回答", "type custom answer")))
 		} else {
-			maxW := max(10, contentW-lipgloss.Width(prefix))
-			indent := strings.Repeat(" ", lipgloss.Width(prefix))
-			for j, seg := range customSegments([]rune(value), maxW) {
-				if j == 0 {
-					lines = append(lines, q.sty.Muted.Render(prefix+string(seg)))
-				} else {
-					lines = append(lines, q.sty.Muted.Render(indent+string(seg)))
+			pos := min(q.customPos[q.activeQ], len(rs))
+			consumed := 0
+			for _, seg := range customSegments(rs, max(1, contentW-prefixW)) {
+				if active && pos >= consumed && pos <= consumed+len(seg) {
+					// At a wrap boundary the next segment places the caret at its start.
+					caret = tea.NewCursor(prefixW+lipgloss.Width(string(seg[:pos-consumed])), len(lines))
 				}
+				lines = append(lines, prefix+q.sty.Base.Render(string(seg)))
+				prefix = strings.Repeat(" ", prefixW)
+				consumed += len(seg)
+			}
+			if caret != nil && caret.X >= contentW {
+				caret = tea.NewCursor(prefixW, len(lines))
+				lines = append(lines, "")
 			}
 		}
 	}
-	if len(lines) > maxLines {
-		lines = append(lines[:maxLines], q.sty.Muted.Render("  ... (truncated)"))
-		if customIdx >= maxLines {
-			customIdx = -1
-		}
+	if caret != nil {
+		focusRow = caret.Y
 	}
-	return lines, customIdx
+	offset := 0
+	if len(lines) > maxLines+1 {
+		// Reserve a row on each clipped edge and keep context around the focus.
+		start := 0
+		if focusRow >= maxLines {
+			start = min(focusRow-maxLines/2, len(lines)-maxLines)
+		}
+		autoStart := start
+		start = min(max(0, autoStart+q.pageOffset), len(lines)-maxLines)
+		offset = start - autoStart
+		visible := maxLines
+		if start > 0 && start+visible < len(lines) {
+			visible--
+		}
+		window := lines[start : start+visible]
+
+		if caret != nil && (caret.Y < start || caret.Y >= start+visible) {
+			caret = nil
+		}
+		if start > 0 {
+			window = append([]string{q.sty.Muted.Render(q.Language.Text("  PgUp 上翻", "  PgUp more above"))}, window...)
+			if caret != nil {
+				caret.Y += 1 - start
+			}
+		}
+		if start+visible < len(lines) {
+			window = append(window, q.sty.Muted.Render(q.Language.Text("  PgDn 下翻", "  PgDn more below")))
+		}
+		lines = window
+	}
+	if caret != nil {
+		caret.Y++ // Title row.
+	}
+	return lines, caret, offset
+}
+
+// Scroll lets the reader inspect overflow without changing the active answer.
+func (q *QuestionBar) Scroll(direction, width, termHeight int) {
+	if q.req == nil || len(q.req.Questions) == 0 {
+		return
+	}
+	_, contentW := questionBarWidths(width)
+	rows := confirmMaxLines(termHeight)
+	q.pageOffset += direction * (rows - 2)
+	_, _, q.pageOffset = q.contentLines(contentW, rows)
 }
 
 // customSegments splits text into display segments that fit within maxW
@@ -358,12 +479,12 @@ func customSegments(rs []rune, maxW int) [][]rune {
 	return append(segs, rs[start:])
 }
 
-func customRowPrefix(active bool) string {
+func (q *QuestionBar) customRowPrefix(active bool) string {
 	cursor := " "
 	if active {
 		cursor = "›"
 	}
-	return fmt.Sprintf("  %s (custom) ", cursor)
+	return fmt.Sprintf(q.Language.Text("  %s (自定义) ", "  %s (custom) "), cursor)
 }
 
 // Cursor returns the terminal cursor position within the bar's View when the
@@ -373,34 +494,7 @@ func (q *QuestionBar) Cursor(width, termHeight int) *tea.Cursor {
 	if !q.CustomActive() {
 		return nil
 	}
-	contentW := max(40, width-6)
-	lines, customIdx := q.contentLines(contentW, confirmMaxLines(termHeight))
-	if customIdx < 0 {
-		return nil
-	}
-	prefix := customRowPrefix(true)
-	prefixW := lipgloss.Width(prefix)
-	rs := []rune(q.custom[q.activeQ])
-	pos := min(q.customPos[q.activeQ], len(rs))
-	segs := customSegments(rs, max(10, contentW-prefixW))
-	consumed := 0
-	for j, seg := range segs {
-		// A position exactly on a wrap boundary belongs to the following row:
-		// that is where the rune it precedes is rendered, so the caret sits
-		// where the next typed rune will appear. The final segment also takes
-		// the end-of-text position.
-		if pos < consumed+len(seg) || j == len(segs)-1 {
-			y := 1 + customIdx + j // title bar occupies row 0
-			if y > len(lines) {
-				return nil // cursor row got truncated
-			}
-			return tea.NewCursor(prefixW+lipgloss.Width(string(rs[consumed:pos])), y)
-		}
-		consumed += len(seg)
-	}
-	// Empty input: the caret sits at the start of the placeholder row.
-	if customIdx >= len(lines) {
-		return nil
-	}
-	return tea.NewCursor(prefixW, 1+customIdx)
+	_, contentW := questionBarWidths(width)
+	_, caret, _ := q.contentLines(contentW, confirmMaxLines(termHeight))
+	return caret
 }

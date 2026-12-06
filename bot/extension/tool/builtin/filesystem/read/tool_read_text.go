@@ -54,13 +54,23 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 	if fullLines == nil {
 		fullLines = strings.Split(toolutil.NormalizeText(string(data)), "\n")
 	}
-	if startLine > len(fullLines) {
-		return core.ToolOutput{}, fmt.Errorf("startLine %d is past the end of the file; choose a line from 1 to %d", startLine, len(fullLines))
+	displayLines := fullLines
+	if n := len(fullLines); n > 1 && fullLines[n-1] == "" {
+		// Split keeps the separator's trailing field for snapshot reconstruction.
+		displayLines = fullLines[:n-1]
+	}
+	if startLine > len(displayLines) {
+		return core.ToolOutput{}, fmt.Errorf("startLine %d is past the end of the file; choose a line from 1 to %d", startLine, len(displayLines))
 	}
 	if endLine < startLine {
 		return core.ToolOutput{}, fmt.Errorf("endLine %d must be at least startLine %d", endLine, startLine)
 	}
-	result := formatReadOutput(ctx, path, fullLines, startLine, endLine)
+	fullText := strings.Join(fullLines, "\n")
+	tag := execution.RecordSnapshotInContext(ctx, path, fullText)
+	if tag == "" {
+		tag = toolutil.ComputeFileHash(fullText)
+	}
+	result := formatReadOutput(path, tag, displayLines, startLine, endLine)
 	if cache != nil {
 		cache.Put(path, fullLines, version)
 	}
@@ -78,24 +88,11 @@ func readFileData(ctx context.Context, path string) ([]byte, error) {
 	return data, nil
 }
 
-func formatReadOutput(ctx context.Context, path string, lines []string, startLine, endLine int) string {
+func formatReadOutput(path, tag string, lines []string, startLine, endLine int) string {
 	total := len(lines)
-	if startLine < 1 {
-		startLine = 1
-	}
-	if endLine < startLine {
-		return fmt.Sprintf("[%s#ERR] endLine (%d) < startLine (%d)", filepath.Base(path), endLine, startLine)
-	}
-	if startLine > total {
-		return fmt.Sprintf("[%s#ERR] startLine %d out of range (total %d)", filepath.Base(path), startLine, total)
-	}
 	start := startLine - 1
 	count := min(min(endLine, total)-startLine+1, maxReadLines)
 	end := min(start+count, total)
-
-	fullText := strings.Join(lines, "\n")
-	execution.RecordSnapshotInContext(ctx, path, fullText)
-	tag := toolutil.ComputeFileHash(fullText)
 
 	var out strings.Builder
 	fmt.Fprintf(&out, "[%s#%s]\n", path, tag)

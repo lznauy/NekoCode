@@ -26,6 +26,7 @@ type ServiceGroups struct {
 
 // CommandsServices contains optional commands callbacks supplied by the application.
 type CommandsServices struct {
+	IsSlashCommand      func(string) bool
 	ExecuteCommand      func(ctx context.Context, input string, host RunHost) (CommandResult, error)
 	ExecuteLocalCommand func(context.Context, string) (string, protocol.LocalCommandResult)
 	CommandMenu         func(context.Context, string) (CommandMenu, bool)
@@ -77,6 +78,7 @@ type ConfigServices struct {
 
 // SessionsServices contains optional sessions callbacks supplied by the application.
 type SessionsServices struct {
+	Activity                  SessionActivityReader
 	SubagentsForAuthorization func(string) ([]SubagentSummary, error)
 	SubagentUsage             func(string, string) (BackgroundUsage, error)
 	SubagentDeleted           func(string, string) bool
@@ -110,6 +112,9 @@ type SessionsServices struct {
 
 // ToolsServices contains optional tools callbacks supplied by the application.
 type ToolsServices struct {
+	ShellProcesses      func(session, detail string) []protocol.ShellProcess
+	ShellProcessPage    func(session, detail string, offset, limit int) (protocol.ShellProcessPage, error)
+	StopShellProcess    func(session, id string) error
 	WorkspaceRoot       func() string
 	WorkspaceWriteRoots func() []string
 	Checkpoints         func() ([]protocol.CheckpointInfo, error)

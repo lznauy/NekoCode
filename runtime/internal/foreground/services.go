@@ -282,7 +282,7 @@ func (r *Runtime) deleteSessionLocked(id, op string) error {
 // ReplaceMCPServers atomically replaces transport-supplied MCP servers owned
 // by source. The request context cancels process startup and discovery.
 func (r *Runtime) ReplaceMCPServers(ctx context.Context, source string, servers []api.MCPServerSpec) error {
-	return r.mutation("replace_mcp_servers", r.services.MCP.ReplaceMCPServers != nil, func() error {
+	return r.mutationForSession(ctx, nil, "replace_mcp_servers", r.services.MCP.ReplaceMCPServers != nil, func() error {
 		return r.services.MCP.ReplaceMCPServers(ctx, source, servers)
 	})
 }

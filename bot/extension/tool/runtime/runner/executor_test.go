@@ -267,7 +267,7 @@ func TestPlanModeToolAllowlist(t *testing.T) {
 			t.Errorf("%q should be allowed in plan mode", name)
 		}
 	}
-	for _, name := range []string{"write", "edit", "shell", "process", "task", "todo_write", "index", "mcp__unknown"} {
+	for _, name := range []string{"write", "edit", "shell", "process", "task", "todo_create", "todo_update", "index", "mcp__unknown"} {
 		if e.planAllows(name, false) {
 			t.Errorf("%q should be blocked in plan mode", name)
 		}

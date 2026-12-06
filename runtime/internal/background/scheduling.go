@@ -3,6 +3,8 @@ package background
 import (
 	"errors"
 
+	"nekocode/protocol"
+
 	"nekocode/runtime/internal/taskview"
 )
 
@@ -49,7 +51,9 @@ func (b *Service) admissions(sessionID string, limit int, local bool) map[string
 			out[id] = taskview.Admission{
 				ID: id, SessionID: sessionID, Owner: e.Owner, AttemptID: e.AttemptID, AttemptSeq: e.AttemptSeq, Running: e.cancel != nil,
 				Status: e.Status, QueueReason: reason, SchedulingNote: e.SchedulingNote,
-				Delivery: e.Delivery, Notified: e.Notified, Isolation: e.Isolation, Profile: e.Profile, Title: e.Title, Prompt: e.Prompt, Result: e.Result, Error: e.Error,
+				DeliveryError: protocol.SubagentTextPreview(e.DeliveryError, 1024), DeliveryAttempts: e.DeliveryAttempts,
+				PendingInstructions: len(e.PendingUpdates), BackgroundTokens: e.Usage.TotalTokens,
+				Delivery: e.DeliveryStatus(), Notified: e.Notified, Isolation: e.Isolation, Profile: e.Profile, Title: e.Title, Prompt: e.Prompt, Result: e.Result, Error: e.Error,
 			}
 		}
 	}

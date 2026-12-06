@@ -15,6 +15,7 @@ interface SkillPanelProps {
   open: boolean
   busy?: boolean
   onClose: () => void
+  onRefreshed?: () => void
   onConfigureMcp?: () => void
 }
 
@@ -22,7 +23,7 @@ type Tab = 'skills' | 'mcp'
 type Filter = 'all' | 'loaded' | 'builtin' | 'local'
 type McpFilter = 'all' | 'enabled' | 'disabled' | 'config'
 
-export function SkillPanel({ open, busy = false, onClose, onConfigureMcp }: SkillPanelProps) {
+export function SkillPanel({ open, busy = false, onClose, onRefreshed, onConfigureMcp }: SkillPanelProps) {
   const [view, setView] = useState<SkillManagementView | null>(null)
   const [tab, setTab] = useState<Tab>('skills')
   const [query, setQuery] = useState('')
@@ -45,6 +46,7 @@ export function SkillPanel({ open, busy = false, onClose, onConfigureMcp }: Skil
         return
       }
       const next = await (rescan ? safeRefreshSkillManagement() : safeSkillManagementView())
+      if (rescan && next) onRefreshed?.()
       if (generation !== requestGeneration.current) return
       if (next) setView(next)
       else setError('无法读取 skill 管理数据：Wails 接口没有返回数据')
@@ -56,7 +58,7 @@ export function SkillPanel({ open, busy = false, onClose, onConfigureMcp }: Skil
         setRefreshing(false)
       }
     }
-  }, [])
+  }, [onRefreshed])
 
   useEffect(() => {
     if (!open) return

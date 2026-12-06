@@ -297,7 +297,7 @@ func TestDirectTextFailureOnlyRestoresUnacknowledgedInput(t *testing.T) {
 
 func TestQueueHintTracksAvailableTabAfterLocalCommand(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
-	m, err := NewModel(&localFakeBot{})
+	m, err := newChineseTestModel(&localFakeBot{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -325,7 +325,7 @@ func TestQueueHintTracksAvailableTabAfterLocalCommand(t *testing.T) {
 }
 
 func TestSingleQueuedDraftShowsManagementShortcut(t *testing.T) {
-	m, err := NewModel(&tickFakeBot{})
+	m, err := newChineseTestModel(&tickFakeBot{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -336,7 +336,7 @@ func TestSingleQueuedDraftShowsManagementShortcut(t *testing.T) {
 		t.Fatal("single draft should show the shortcut beside its preview")
 	}
 	m.Update(tea.WindowSizeMsg{Width: 24, Height: 14})
-	if !strings.Contains(ansi.Strip(m.View().Content), queueManageHint) {
+	if !strings.Contains(ansi.Strip(m.View().Content), m.queueManageHint()) {
 		t.Fatal("missing shortcut in the narrow view")
 	}
 	queueKey(m, tea.KeyTab, tea.ModShift)
@@ -359,7 +359,7 @@ func TestQueueHeaderKeepsManagementHintOnNarrowScreens(t *testing.T) {
 			m.queue.needsEdit = m.queue.items[0]
 		}
 		panel, _ := m.queueView()
-		if !strings.Contains(ansi.Strip(panel), queueManageHint) {
+		if !strings.Contains(ansi.Strip(panel), m.queueManageHint()) {
 			t.Errorf("needsEdit=%v: missing shortcut in %q", needsEdit, ansi.Strip(panel))
 		}
 		if len(strings.Split(panel, "\n")) != m.queueHeight() {
@@ -369,7 +369,7 @@ func TestQueueHeaderKeepsManagementHintOnNarrowScreens(t *testing.T) {
 }
 
 func TestQueueEditorBlankDraftHelpMatchesSave(t *testing.T) {
-	m, err := NewModel(&tickFakeBot{})
+	m, err := newChineseTestModel(&tickFakeBot{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -388,7 +388,7 @@ func TestQueueEditorBlankDraftHelpMatchesSave(t *testing.T) {
 }
 
 func TestQueueSpacingFitsViewport(t *testing.T) {
-	m, err := NewModel(&tickFakeBot{})
+	m, err := newChineseTestModel(&tickFakeBot{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,10 +401,10 @@ func TestQueueSpacingFitsViewport(t *testing.T) {
 		if len(lines) != m.queueHeight() {
 			t.Fatalf("panel uses %d rows, reserved %d", len(lines), m.queueHeight())
 		}
-		if !strings.HasPrefix(lines[0], "  待发送  一条") || !strings.HasSuffix(strings.TrimSpace(strings.Join(lines, "\n")), queueManageHint) {
+		if !strings.HasPrefix(lines[0], "  待发送  一条") || !strings.HasSuffix(strings.TrimSpace(strings.Join(lines, "\n")), m.queueManageHint()) {
 			t.Fatalf("unexpected alignment: %q", lines)
 		}
-		if (strings.Contains(lines[0], queueManageHint)) != (size.Width == 80) {
+		if (strings.Contains(lines[0], m.queueManageHint())) != (size.Width == 80) {
 			t.Fatalf("unexpected shortcut placement: %q", lines)
 		}
 		if (lines[len(lines)-1] == "") != (size.Height == 30) {
@@ -643,5 +643,88 @@ func TestQueueRejectsDraftFromAnotherSession(t *testing.T) {
 		} else if len(m.queue.items) != 1 || m.queue.items[0].Value() != "for A" {
 			t.Fatal("other session's draft entered the original queue")
 		}
+	}
+}
+
+func TestQueueFocusUsesSpareRowForLongDraft(t *testing.T) {
+	m, err := NewModel(&tickFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 32, Height: 36})
+	m.transitionTo(stateProcessing)
+	for _, draft := range []string{"first", "second", "第三条消息 first half second half and a longer ending", "next", "last"} {
+		enqueueText(m, draft)
+	}
+	queueKey(m, tea.KeyTab, tea.ModShift)
+	queueKey(m, tea.KeyUp, 0)
+	queueKey(m, tea.KeyUp, 0)
+	for _, size := range []tea.WindowSizeMsg{{Width: 32, Height: 36}, {Width: 24, Height: 14}} {
+		m.Update(size)
+		panel, _ := m.queueView()
+		lines := strings.Split(ansi.Strip(panel), "\n")
+		if len(lines) != m.queueHeight() {
+			t.Fatalf("reserved %d rows for %q", m.queueHeight(), lines)
+		}
+		selected := -1
+		for i, line := range lines {
+			if ansi.StringWidth(line) > size.Width {
+				t.Fatalf("%d columns: overflowing line %q", size.Width, line)
+			}
+			if strings.Contains(line, "› 3  第三条") {
+				selected = i
+			}
+		}
+		if selected < 0 {
+			t.Fatalf("selected draft missing: %q", lines)
+		}
+		if size.Height == 36 {
+			if selected < 1 || selected+2 >= len(lines) || !strings.Contains(lines[selected-1], "second") ||
+				!strings.HasPrefix(lines[selected+1], "       ") || strings.TrimSpace(lines[selected+1]) == "" ||
+				!strings.Contains(lines[selected+2], "next") {
+				t.Fatalf("selected preview lost its alignment or neighboring drafts: %q", lines)
+			}
+		} else if !strings.HasSuffix(lines[selected], "…") || strings.HasPrefix(lines[selected+1], "       ") {
+			t.Fatalf("short terminal should use a single preview row: %q", lines)
+		}
+	}
+}
+
+func TestQueuePreviewClipsAtDisplayCells(t *testing.T) {
+	for _, tc := range []struct {
+		text  string
+		width int
+		want  string
+	}{
+		{"👩‍💻👩‍💻", 4, "👩‍💻👩‍💻"},
+		{"👩‍💻👩‍💻x", 4, "👩‍💻…"},
+		{"ééé", 3, "ééé"},
+		{"你\r\n   好", 5, "你 好"},
+		{"abc", 0, ""},
+	} {
+		if got := queuePreview(tc.text, tc.width); got != tc.want {
+			t.Errorf("preview(%q, %d) = %q, want %q", tc.text, tc.width, got, tc.want)
+		}
+	}
+}
+
+func TestEmptyQueueShowsUndoAndResume(t *testing.T) {
+	m, err := NewModel(&tickFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.transitionTo(stateProcessing)
+	enqueueText(m, "draft")
+	queueKey(m, tea.KeyTab, tea.ModShift)
+	queueKey(m, tea.KeyDelete, 0)
+	help := strings.Join(m.queueHelp(), " ")
+	if !strings.Contains(help, "Ctrl+Z") || !strings.Contains(help, "Esc") ||
+		strings.Contains(help, "↑↓") || strings.Contains(help, "Enter") || strings.Contains(help, "Del") {
+		t.Fatalf("unexpected empty queue shortcuts: %s", help)
+	}
+	queueKey(m, 'z', tea.ModCtrl)
+	help = strings.Join(m.queueHelp(), " ")
+	if strings.Contains(help, "Ctrl+Z") || !strings.Contains(help, "Enter") || !strings.Contains(help, "Del") {
+		t.Fatalf("shortcuts did not follow undo: %s", help)
 	}
 }

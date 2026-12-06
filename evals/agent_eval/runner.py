@@ -10,7 +10,7 @@ import threading
 import time
 
 from .storage import copy_tree, digest, tree_hash, workspace_change_ns, write_json, evaluator_fingerprint, json_hash, EVALUATION_CONTRACT_VERSION
-from .telemetry import coordination_audit, Telemetry, protocol_tool_cost
+from .telemetry import coordination_audit, Telemetry, comparable_cost, protocol_tool_cost
 from . import verifier_sandbox
 from .verification import verify, stop_process
 from .layout import TrialLayout
@@ -38,15 +38,26 @@ def version(*args):
 def model_observation(selection, calls):
     # Avoiding a worker/compaction is a valid harness improvement. Compare
     # primary model identities without requiring identical actor inventories.
-    identity = lambda c: (c.get("model") or "", c.get("requested_effort") or "", c.get("effective_effort") or "")
-    primary = sorted({identity(c) for c in calls if c.get("source") in {"main", "subagent"}})
+    primary = set()
     auxiliary = {}
+    complete = True
     for call in calls:
-        if call.get("source") not in {"main", "subagent"}:
-            auxiliary.setdefault(call.get("source", "unknown"), set()).add(identity(call))
-    auxiliary = {k: sorted(v) for k, v in auxiliary.items()}
-    known = primary and selection and all(isinstance(c.get("model"), str) and c["model"].strip() for c in calls)
-    return (json_hash({"selection": selection, "primary": primary}) if known else None), auxiliary
+        source = call.get("source", "unknown")
+        model = call.get("model")
+        requested = call.get("requested_effort")
+        effective = call.get("effective_effort")
+        if (not isinstance(source, str) or not isinstance(model, str) or not model.strip()
+                or (requested is not None and not isinstance(requested, str))
+                or (effective is not None and not isinstance(effective, str))):
+            complete = False
+            continue
+        identity = (model, requested or "", effective or "")
+        if source in {"main", "subagent"}:
+            primary.add(identity)
+        else:
+            auxiliary.setdefault(source, set()).add(identity)
+    fingerprint = json_hash({"selection": selection, "primary": sorted(primary)}) if complete and primary and selection else None
+    return fingerprint, {source: sorted(models) for source, models in auxiliary.items()}
 
 
 def run_trial(case, binary, model, mode, telemetry_root, directory, repeat, policy="deny", config_fingerprint=None, parallel_step_sharing=False, no_execution_budget=False):
@@ -58,7 +69,7 @@ def run_trial(case, binary, model, mode, telemetry_root, directory, repeat, poli
 def _preparation_failed(case, directory, receipt, telemetry, started, exc):
     error = f'{type(exc).__name__}: {exc}'
     if not (directory / 'trace/preparation.log').exists():
-        (directory / 'trace/preparation.log').write_text(error + '\n')
+        (directory / 'trace/preparation.log').write_text(error + '\n', encoding="utf-8")
     receipt['preparation_elapsed_s'] = round(time.monotonic() - started, 3)
     write_json(directory / 'receipt.json', receipt)
     verification = {'schema_version': 1, 'error': 'input preparation failed', 'required_passed': 0,
@@ -74,15 +85,28 @@ def _preparation_failed(case, directory, receipt, telemetry, started, exc):
                'integrity': {'calls_observed': False, 'all_call_ids_present': False},
                'public_initial_answer_present': False, 'public_final_answer_present': False}
     write_json(directory / 'outcome.json', outcome)
-    write_json(directory / 'state.json', {'status': 'finished'})
-    (directory / 'answer.txt').write_text('')
-    (directory / 'report.md').write_text(f"# {case['manifest']['title']} / {directory.name}\n\nInput preparation failed before the Agent started.\n\n{error}\n\nSee [preparation log](trace/preparation.log) and [receipt](receipt.json).\n")
+    (directory / 'answer.txt').write_text('', encoding="utf-8")
+    (directory / 'report.md').write_text(f"# {case['manifest']['title']} / {directory.name}\n\nInput preparation failed before the Agent started.\n\n{error}\n\nSee [preparation log](trace/preparation.log) and [receipt](receipt.json).\n", encoding="utf-8")
+    write_json(directory / "state.json", {"status": "finished"})
     return outcome
+
+
+def usage_budget_stop(cost, budgets, native_budget):
+    calls = cost["model_calls"]
+    call_limit = budgets["model_calls"]
+    if call_limit is not None and calls is not None:
+        if calls > call_limit or (calls == call_limit and not native_budget):
+            return "call_budget"
+    tokens = cost["observed_total_tokens"]
+    token_limit = budgets["total_tokens"]
+    if token_limit is not None and tokens is not None and tokens >= token_limit:
+        return "token_budget"
+    return None
 
 
 def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout):
     """Drive the public protocol and collect execution evidence before verification."""
-    trace = layout.trace("protocol.jsonl").open("w")
+    trace = layout.trace("protocol.jsonl").open("w", encoding="utf-8")
     errors = layout.trace("stderr.log").open("w")
     inbox = queue.Queue(maxsize=2048)
     trace_lock = threading.Lock()
@@ -115,7 +139,7 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
         send({"type": "control_request", "request_id": uid, "request": {"subtype": subtype, **fields}})
     try:
         proc = subprocess.Popen([str(Path(binary).resolve()), "--headless"], cwd=workspace, stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE, stderr=errors, text=True, bufsize=1, start_new_session=True)
+                                stdout=subprocess.PIPE, stderr=errors, encoding="utf-8", bufsize=1, start_new_session=True)
         def reader():
             try:
                 for line in proc.stdout:
@@ -200,7 +224,13 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     pending_poll = False
                     if response.get("subtype") != "success":
                         raise RuntimeError("context.snapshot unavailable; refusing to guess settlement")
-                    view = response.get("response", {})
+                    view = response.get("response")
+                    if (not isinstance(view, dict) or not isinstance(view.get("context"), dict)
+                            or not telemetry.session or view.get("session_id") != telemetry.session):
+                        raise RuntimeError("context.snapshot missing context or bound session")
+                    if any(not isinstance(view[key], str) for key in ("run_id", "user_message_uuid") if key in view):
+                        raise RuntimeError("invalid turn identity in context.snapshot")
+                    turn_active = bool(view.get("run_id") or view.get("user_message_uuid"))
                     native_budget = view.get("execution_budget", native_budget)
                     telemetry.refresh(live=True)
                     telemetry_updated = True
@@ -213,12 +243,12 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     # Standard-mode runs settle by their public result; Super also
                     # needs background deliveries and the coordinator to settle.
                     state_known = mode != "super-agent" or background is not None
-                    if state_known and not view.get("run_id") and not active and not waiting and failed_deliveries:
+                    if state_known and not turn_active and not active and not waiting and failed_deliveries:
                         failed = failed_deliveries[0]
                         stop = "delivery_failed"
                         failure = "background result notification failed for task " + str(failed.get("id", "unknown")) + ": " + str(failed.get("delivery_error", "unknown delivery error"))
                         break
-                    settled = state_known and task_result_seen and not view.get("run_id") and not active and not waiting
+                    settled = state_known and task_result_seen and not turn_active and not active and not waiting
                     if settled:
                         quiet_since = quiet_since or time.monotonic()
                         if time.monotonic() - quiet_since >= 3:
@@ -245,11 +275,14 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"], "response": answer}})
             if frame.get("type") == "result" and (frame.get("user_message_uuid") == "task" or
                                                   frame.get("user_message_uuid") in coordinator_turns):
+                result = frame.get("result", "")
+                if not isinstance(result, str):
+                    raise ValueError("protocol result must be a string")
                 task_result_seen = True
                 # Keep final delivery settlement responsive even after a long
                 # background wait has increased the status-poll interval.
                 poll_interval = CONTEXT_SNAPSHOT_INTERVAL
-                final_text = frame.get("result", "")
+                final_text = result
                 if frame.get("user_message_uuid") == "task":
                     final_visible = bool(final_text.strip())
                 if frame.get("is_error"):
@@ -266,14 +299,9 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     telemetry.refresh(live=True)
                 cost = telemetry.model_cost()
                 last_budget_check = time.monotonic()
-                if cost["model_calls"] is not None and cost["model_calls"] >= receipt["budgets"]["model_calls"]:
-                    # Native admission owns the exact ceiling. Let admitted
-                    # work settle under the configured wall-clock budget.
-                    if not native_budget or cost["model_calls"] > receipt["budgets"]["model_calls"]:
-                        stop = "call_budget"
-                        break
-                if cost["observed_total_tokens"] is not None and cost["observed_total_tokens"] >= receipt["budgets"]["total_tokens"]:
-                    stop = "token_budget"
+                budget_stop = usage_budget_stop(cost, budgets, native_budget)
+                if budget_stop:
+                    stop = budget_stop
                     break
 
             if task_sent and not pending_poll and time.monotonic() - last_poll >= poll_interval:
@@ -311,7 +339,7 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
     copy_tree(case['directory'], directory / 'case')
     case = {**case, 'paths': {k: directory / 'case' / v.relative_to(case['directory']) if v is not None else None
                             for k, v in case['paths'].items()}, 'directory': directory / 'case'}
-    prompt = case["paths"]["prompt"].read_text()
+    prompt = case["paths"]["prompt"].read_text(encoding="utf-8")
     receipt = {"schema_version": 1, "layout_version": 2, "trial_id": directory.name, "case_id": case["manifest"]["id"],
                "case_version": case["manifest"]["version"], "case_fingerprint": case["fingerprint"],
                "case_receipt": case["receipt"], "workspace": str(workspace.resolve()), "repeat": repeat, "model_requested": model, "mode": mode,
@@ -334,7 +362,7 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
         else:
             copy_tree(case['paths']['fixture'], workspace)
         with layout.trace('preparation.log').open('a') as log:
-            for args in [['init', '-q'], ['add', '-f', '.'], ['-c', 'user.name=Eval', '-c', 'user.email=eval@localhost', 'commit', '-qm', 'eval seed']]:
+            for args in [['init', '-q'], ['add', '-f', '.'], ['-c', 'user.name=Eval', '-c', 'user.email=eval@localhost', 'commit', '--allow-empty', '-qm', 'eval seed']]:
                 run_git('-C', str(workspace), *args, log=log)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return _preparation_failed(case, directory, receipt, telemetry, preparation_started, exc)
@@ -356,10 +384,10 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
     receipt["auxiliary_models"] = auxiliary_models
     receipt["observed_model_fingerprint"] = observed_model_fingerprint
     write_json(directory / "receipt.json", receipt)
-    (directory / "answer.txt").write_text(execution['final_text'])
+    (directory / "answer.txt").write_text(execution['final_text'], encoding="utf-8")
     write_json(layout.trace("observed.json"), {"model": execution['model_selection'], "server": execution['server_info'], "extensions": execution['config_observed'], "session": telemetry.session})
     for filename, rows in [("calls.jsonl", telemetry.safe_calls()), ("events.jsonl", telemetry.event_rows())]:
-        with layout.trace(filename).open("w") as stream:
+        with layout.trace(filename).open("w", encoding="utf-8") as stream:
             for row in rows:
                 stream.write(json.dumps(row, ensure_ascii=False) + "\n")
     if repository:
@@ -379,10 +407,12 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
     write_json(layout.trace("tasks.json"), background_snapshot if background_snapshot is not None else {"available": False})
     coordination = coordination_audit(telemetry.event_rows(), background_snapshot)
     cost = telemetry.cost()
+    if execution['stop'] == "settled":
+        execution['stop'] = usage_budget_stop(cost, receipt["budgets"], execution['native_budget']) or "settled"
     cost.update(protocol_tool_cost(layout.trace("protocol.jsonl"), telemetry.session))
     completeness = {"calls_observed": bool(telemetry.calls), "events_observed": cost["tool_started"] is not None,
                     "public_task_result": execution['task_result_seen'], "background_state_observed": background_snapshot is not None,
-                    "all_call_ids_present": bool(telemetry.calls) and all(c.get("call_id") for c in telemetry.calls.values()),
+                    "all_call_ids_present": telemetry.all_call_ids_present,
                     "tool_counter_scope": {"repeated_tool_requests": "same name and JSON arguments with a distinct call ID in the same root run; includes legitimate rechecks", "tool_requests": "root task protocol, unique run/call IDs", "tool_result_errors": "root task protocol is_error results", "tool_started": "local session runtime events", "tool_blocked": "local session runtime events"},
                     "limitations": ["image_understand attempts are logged; providers can omit usage. Unknown usage is not zero, and token caps use the observed subtotal as a lower bound. Other uninstrumented model tools may still be absent.", "Local journal/calllog adapter; rotating or disabled logs can undercount.",
                                     ("Usage observed without execution cutoffs." if no_execution_budget else "Native model admission counts in-flight requests; admitted work settles under the wall-clock budget. Token cap still polls observed usage and can overshoot." if execution['native_budget'] else "Call/token caps are checked after completed physical calls; in-flight calls can overshoot."),
@@ -398,7 +428,7 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
                "public_initial_answer_present": execution['final_visible'], "public_final_answer_present": bool(execution['final_text'].strip()),
                "failed_runtime_runs": failed_runs}
     write_json(directory / "outcome.json", outcome)
-    write_json(directory / "state.json", {"status": "finished"})
+    cost = comparable_cost(outcome)
     report = [f"# {case['manifest']['title']} / {directory.name}", "", f"- End: {execution['stop']}", f"- Successful delivery: {outcome['success']}",
               f"- Required checks: {verification['required_passed']}/{verification['required_total']}",
               f"- Model calls: {cost['model_calls']}; total tokens: {cost['total_tokens']}; fresh: {cost['fresh_tokens']}",
@@ -425,5 +455,6 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
     report += ['- [Agent answer](answer.txt)', '- [Trace](trace/)',
                '- [Verification](verification/v1/results/verification.json)']
     report += ["", "## Interpretation", "", "Product acceptance, runtime settlement and observation completeness are separate. Inspect trace/ for execution evidence."]
-    (directory / "report.md").write_text("\n".join(report) + "\n")
+    (directory / "report.md").write_text("\n".join(report) + "\n", encoding="utf-8")
+    write_json(directory / "state.json", {"status": "finished"})
     return outcome

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 )
 
 const macKeyName = ".auth-key"
@@ -29,6 +30,14 @@ func (m *Manager) acquireAuthKey() ([]byte, error) {
 		return nil, err
 	}
 	path := filepath.Join(m.root, macKeyName)
+	// Older versions could leave an empty directory here after a failed
+	// first turn named ".auth-key". Rmdir cannot unlink a concurrently
+	// published key or discard a nonempty directory.
+	if info, err := os.Lstat(path); err == nil && info.IsDir() {
+		if err := syscall.Rmdir(path); err != nil && !errors.Is(err, os.ErrNotExist) && !errors.Is(err, syscall.ENOTDIR) {
+			return nil, fmt.Errorf("remove obsolete key directory: %w", err)
+		}
+	}
 	key, err := readAuthKey(path)
 	if !errors.Is(err, os.ErrNotExist) {
 		return key, err
@@ -68,7 +77,7 @@ func readAuthKey(path string) ([]byte, error) {
 }
 
 func publishAuthKey(root, target string, key []byte) error {
-	file, err := os.CreateTemp(root, ".auth-key-*")
+	file, err := os.CreateTemp(root, ".auth-key~*")
 	if err != nil {
 		return err
 	}

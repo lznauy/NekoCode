@@ -334,7 +334,7 @@ func TestRebuildManagerInitFailureRestoresBackup(t *testing.T) {
 	originalInit := initializeManager
 	t.Cleanup(func() { initializeManager = originalInit })
 	injected := errors.New("injected init failure")
-	initializeManager = func(*Manager) error { return injected }
+	initializeManager = func(*Manager, context.Context) error { return injected }
 
 	manager, backup, err := RebuildManager(root)
 	if manager != nil || !errors.Is(err, injected) || backup == "" {
@@ -367,7 +367,7 @@ func TestRebuildManagerInitFailureQuarantinesNewDatabaseWithoutBackup(t *testing
 	originalInit := initializeManager
 	t.Cleanup(func() { initializeManager = originalInit })
 	injected := errors.New("injected init failure")
-	initializeManager = func(*Manager) error { return injected }
+	initializeManager = func(*Manager, context.Context) error { return injected }
 
 	manager, backup, err := RebuildManager(root)
 	if manager != nil || !errors.Is(err, injected) || backup != "" {
@@ -407,7 +407,7 @@ func TestRebuildManagerRestoreFailureJoinsErrorsAndPreservesFiles(t *testing.T) 
 	})
 	initFailure := errors.New("injected init failure")
 	restoreFailure := errors.New("injected restore failure")
-	initializeManager = func(*Manager) error { return initFailure }
+	initializeManager = func(*Manager, context.Context) error { return initFailure }
 	backup := ""
 	renameIndexDBFile = func(oldPath, newPath string) error {
 		if backup == "" && filepath.Base(newPath) == "index.db" && strings.HasPrefix(filepath.Base(filepath.Dir(newPath)), "index-backup-") {

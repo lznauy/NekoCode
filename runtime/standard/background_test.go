@@ -130,7 +130,7 @@ func testSuperAgentBackgroundRealBot(t *testing.T, general, dirty bool) {
 		} else {
 			for _, tool := range req.Tools {
 				switch tool.Function.Name {
-				case "task_result", "task_submit", "task_cancel", "task_list", "agent_profiles", "question", "todo_write":
+				case "task_result", "task_submit", "task_cancel", "task_list", "agent_profiles", "question", "todo_create", "todo_update":
 				default:
 					t.Errorf("coordinator exposed execution tool %q", tool.Function.Name)
 				}

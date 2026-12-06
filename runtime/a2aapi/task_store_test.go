@@ -2,6 +2,7 @@ package a2aapi
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"testing"
 
@@ -64,6 +65,30 @@ func TestRetainedTaskStoreCreateDoesNotEvictWhenBudgetCannotBeSatisfied(t *testi
 	}
 	if _, err := store.Get(ctx, "terminal"); err != nil {
 		t.Fatalf("failed create evicted terminal task: %v", err)
+	}
+}
+
+func TestRetainedTaskListPropagatesReadFailureAndCancellation(t *testing.T) {
+	readFailure := errors.New("identity lookup unavailable")
+	calls := 0
+	store := newRetainedTaskStore(2, func(context.Context) (string, error) {
+		calls++
+		if calls == 2 {
+			return "", readFailure
+		}
+		return "owner", nil
+	})
+	if _, err := store.Create(t.Context(), storedTaskForTest("task", a2a.TaskStateCompleted)); err != nil {
+		t.Fatal(err)
+	}
+	calls = 0
+	if page, err := store.List(t.Context(), &a2a.ListTasksRequest{}); !errors.Is(err, readFailure) || page != nil {
+		t.Errorf("list with failed identity lookup = %v, %v", page, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if page, err := store.List(ctx, &a2a.ListTasksRequest{}); !errors.Is(err, context.Canceled) || page != nil {
+		t.Errorf("canceled list = %v, %v", page, err)
 	}
 }
 
@@ -204,5 +229,88 @@ func TestPageCursorSurvivesTaskUpdate(t *testing.T) {
 	}
 	if len(next.Tasks) != 1 || next.Tasks[0].ID == cursorID {
 		t.Fatalf("wrong next page: %#v", next)
+	}
+}
+
+func TestRetainedTaskStoreKeepsCallerHistory(t *testing.T) {
+	store := newRetainedTaskStore(4, func(context.Context) (string, error) { return "owner", nil })
+	task := storedTaskForTest("long", a2a.TaskStateWorking)
+	for range maxTaskHistoryEntries + 2 {
+		task.History = append(task.History, a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("note")))
+	}
+	update := *task
+	version, err := store.Create(t.Context(), task)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(task.History) != maxTaskHistoryEntries+2 {
+		t.Error("create modified caller history")
+	}
+	if _, err := store.Update(t.Context(), &taskstore.UpdateRequest{Task: &update, PrevVersion: version + 1}); !errors.Is(err, taskstore.ErrConcurrentModification) {
+		t.Fatal(err)
+	}
+	if len(update.History) != maxTaskHistoryEntries+2 {
+		t.Error("rejected update modified caller history")
+	}
+	stored, err := store.Get(t.Context(), task.ID)
+	if err != nil || len(stored.Task.History) != maxTaskHistoryEntries {
+		t.Fatalf("retained history: %v, %v", stored, err)
+	}
+}
+
+func TestRetainedTaskListRejectsIncompleteCursor(t *testing.T) {
+	store := newRetainedTaskStore(4, func(context.Context) (string, error) { return "owner", nil })
+	valid := base64.RawURLEncoding.EncodeToString([]byte(`{"updated":12,"taskId":"task"}`))
+	for _, token := range []string{" ", "\t", valid[:4] + "\r\n" + valid[4:]} {
+		if _, err := store.List(t.Context(), &a2a.ListTasksRequest{PageToken: token}); !errors.Is(err, a2a.ErrInvalidRequest) {
+			t.Errorf("accepted whitespace in cursor %q: %v", token, err)
+		}
+	}
+	for _, jsonToken := range []string{"null", "{}", `{"taskId":"task"}`, `{"updated":12}`} {
+		token := base64.RawURLEncoding.EncodeToString([]byte(jsonToken))
+		if _, err := store.List(t.Context(), &a2a.ListTasksRequest{PageToken: token}); !errors.Is(err, a2a.ErrInvalidRequest) {
+			t.Errorf("accepted %s: %v", jsonToken, err)
+		}
+	}
+}
+
+func TestRetainedTaskStoreRejectsEmptyID(t *testing.T) {
+	store := newRetainedTaskStore(1, func(context.Context) (string, error) { return "user", nil })
+	task := storedTaskForTest("", a2a.TaskStateCompleted)
+	if _, err := store.Create(context.Background(), task); !errors.Is(err, a2a.ErrInvalidParams) {
+		t.Errorf("create error = %v", err)
+	}
+	if _, err := store.Update(context.Background(), &taskstore.UpdateRequest{Task: task}); !errors.Is(err, a2a.ErrInvalidParams) {
+		t.Errorf("update error = %v", err)
+	}
+	if len(store.tasks) != 0 {
+		t.Fatal("invalid task retained")
+	}
+}
+
+func TestCancelledTaskWritesPreserveRetainedState(t *testing.T) {
+	for _, op := range []string{"update", "create"} {
+		t.Run(op, func(t *testing.T) {
+			store := newRetainedTaskStore(1, func(context.Context) (string, error) { return "user", nil })
+			original := storedTaskForTest("keep", a2a.TaskStateCompleted)
+			version, err := store.Create(t.Context(), original)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			if op == "create" {
+				_, err = store.Create(ctx, storedTaskForTest("new", a2a.TaskStateSubmitted))
+			} else {
+				_, err = store.Update(ctx, &taskstore.UpdateRequest{Task: storedTaskForTest("keep", a2a.TaskStateWorking), PrevVersion: version})
+			}
+			if !errors.Is(err, context.Canceled) {
+				t.Errorf("canceled write returned %v", err)
+			}
+			got, err := store.Get(t.Context(), "keep")
+			if err != nil || got.Version != version || got.Task.Status.State != a2a.TaskStateCompleted {
+				t.Fatalf("original task after cancellation = %v, %v", got, err)
+			}
+		})
 	}
 }

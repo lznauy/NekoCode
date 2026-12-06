@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "go-embed-path",
-  "version": 1,
+  "version": 2,
   "title": "Go 工具链 embed 数据流",
   "tags": [
     "architecture",

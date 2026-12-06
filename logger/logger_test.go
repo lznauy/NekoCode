@@ -93,3 +93,14 @@ func TestLoggerRotatesWhileOpen(t *testing.T) {
 		t.Fatalf("unexpected current log: %q", data)
 	}
 }
+
+func TestTrimPathKeepsWorkspacePrefixForDotNames(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := trimPath(filepath.Join(cwd, "..generated", "pkg", "types.go")); got != "..generated/pkg/types.go" {
+		t.Fatal(got)
+	}
+}

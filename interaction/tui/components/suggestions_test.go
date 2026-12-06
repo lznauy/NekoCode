@@ -7,6 +7,7 @@ import (
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -94,13 +95,14 @@ func menuItems(values ...string) []controlruntime.CommandMenuItem {
 func TestSuggestionsRenderNestedMenuWithAlignedThemeRail(t *testing.T) {
 	sty := styles.DefaultStyles()
 	s := NewSuggestions(&sty)
+	s.Language = "zh"
 	s.OpenMenu("Choose model", "", []controlruntime.CommandMenuItem{
 		{Value: "/model fast", Label: "fast", Description: "openai / gpt-fast · current", Submit: true},
 		{Value: "/model deep", Label: "deep-reasoner", Description: "anthropic / claude"},
 	})
 
 	view := s.View(72)
-	for _, want := range []string{"Choose model · 2", styles.HeavyVert, "▸ fast", "gpt-fast", "↑↓ move", "esc close"} {
+	for _, want := range []string{"Choose model · 2", styles.HeavyVert, "▸ fast", "gpt-fast", "↑↓ 移动", "Esc 关闭"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("menu missing %q:\n%s", want, view)
 		}
@@ -133,7 +135,7 @@ func TestSuggestionsRenderTagAfterStableLabelAndInlineFooter(t *testing.T) {
 	if idAt < 0 || tagAt <= idAt || footerAt <= tagAt {
 		t.Fatalf("tag or footer not after ID:\n%s", view)
 	}
-	if strings.Contains(view, "enter select") {
+	if strings.Contains(view, "Enter 选择") {
 		t.Fatal("editor retained select hints")
 	}
 	t.Log("\n" + view)
@@ -142,6 +144,7 @@ func TestSuggestionsRenderTagAfterStableLabelAndInlineFooter(t *testing.T) {
 func TestSessionSuggestionsKeepActionsAndFitNarrowTerminal(t *testing.T) {
 	sty := styles.DefaultStyles()
 	s := NewSuggestions(&sty)
+	s.Language = "zh"
 	s.OpenMenu("Sessions", "", []controlruntime.CommandMenuItem{
 		{Key: "first", Label: "first", Current: true},
 		{Key: "second", Label: "20261118T150405-123456789", Tag: "认证修复与登录检查"},
@@ -150,12 +153,12 @@ func TestSessionSuggestionsKeepActionsAndFitNarrowTerminal(t *testing.T) {
 	s.Accept()
 	s.Cycle(1)
 	view := ansi.Strip(s.View(32))
-	for _, want := range []string{"r tag  d delete", "↑↓  enter  esc", "[认证修复与登录…]"} {
+	for _, want := range []string{"r tag  d delete", "↑↓  Enter  Esc", "[认证修复与登录…]"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("missing %q:\n%s", want, view)
 		}
 	}
-	if strings.Contains(view, "already current") || strings.Count(view, "✓") != 1 {
+	if strings.Contains(view, "已是当前选项") || strings.Count(view, "✓") != 1 {
 		t.Fatalf("stale status or duplicate marker:\n%s", view)
 	}
 	for _, width := range []int{1, 10, 16, 32, 80} {
@@ -166,4 +169,100 @@ func TestSessionSuggestionsKeepActionsAndFitNarrowTerminal(t *testing.T) {
 		}
 	}
 	t.Log("\n" + view)
+}
+
+func TestNarrowCommandMenuShowsExitKey(t *testing.T) {
+	sty := styles.DefaultStyles()
+	s := NewSuggestions(&sty)
+	s.OpenMenu("Commands", "", menuItems("/help"))
+	for _, lang := range []i18n.Language{"en", "zh"} {
+		s.Language = lang
+		view := strings.Split(ansi.Strip(s.View(24)), "\n")
+		if hint := view[len(view)-1]; !strings.Contains(hint, "Esc") || ansi.StringWidth(hint) > 24 {
+			t.Fatalf("%s hints: %q", lang, hint)
+		}
+	}
+}
+
+func TestLongSkillDescriptionsStayInTheirColumnWhenSelected(t *testing.T) {
+	sty := styles.DefaultStyles()
+	s := NewSuggestions(&sty)
+	s.OpenMenu("技能", "", []controlruntime.CommandMenuItem{
+		{Label: "诊断", Description: strings.Repeat("检查代码。", 40)},
+		{Label: "open-code-review", Description: strings.Repeat("Review code changes. ", 20)},
+	})
+	for _, width := range []int{40, 155} {
+		for _, name := range []string{"诊断", "open-code-review"} {
+			s.SelectValue(name)
+			lines := strings.Split(ansi.Strip(s.View(width)), "\n")
+			if len(lines) != s.Height() || lines[len(lines)-2] != "" {
+				t.Fatalf("%d columns, selected %q: unexpected footer or height: %q", width, name, lines)
+			}
+			column := -1
+			for i, start := range []string{"检查代码", "Review code"} {
+				row := lines[i+1]
+				prefix, _, ok := strings.Cut(row, start)
+				if !ok || !strings.HasSuffix(row, "…") || ansi.StringWidth(row) > width {
+					t.Fatalf("%d columns, selected %q: expected inline preview in %q", width, name, row)
+				}
+				if col := ansi.StringWidth(prefix); column < 0 {
+					column = col
+				} else if col != column {
+					t.Fatalf("description columns differ: %d and %d", column, col)
+				}
+			}
+		}
+	}
+}
+
+func TestSuggestionDetailAndStatusShareReservedRow(t *testing.T) {
+	sty := styles.DefaultStyles()
+	for _, lang := range []i18n.Language{"en", "zh"} {
+		s := NewSuggestions(&sty)
+		s.Language = lang
+		items := menuItems("/one", "/two", "/three", "/four", "/five", "/six", "/seven")
+		item := &items[6]
+		item.Key = "agent"
+		item.Description = lang.Text("检查连接并查看任务", "Inspect task history")
+		item.Actions = []protocol.CommandMenuAction{{Label: "Check"}, {Label: "Disable"}}
+		s.OpenMenu("Agents", "", items)
+		s.Cycle(-1)
+		for _, width := range []int{24, 32, 80} {
+			lines := strings.Split(ansi.Strip(s.View(width)), "\n")
+			if len(lines) != s.Height() || !strings.Contains(lines[0], "7/7") {
+				t.Fatalf("%d columns: unexpected layout %q", width, lines)
+			}
+			preview := lines[len(lines)-2]
+			if width == 80 {
+				if preview != "" || !strings.Contains(lines[len(lines)-3], item.Description) {
+					t.Fatalf("wide row lost its inline description: %q", lines)
+				}
+			} else if preview != item.Description {
+				t.Fatalf("%d columns: selected description = %q", width, preview)
+			}
+		}
+		s.SetStatusHint("Check failed\nretry later")
+		lines := strings.Split(ansi.Strip(s.View(24)), "\n")
+		if len(lines) != s.Height() || lines[len(lines)-2] != "Check failed retry later" ||
+			!strings.Contains(lines[len(lines)-1], "←→") || !strings.Contains(lines[len(lines)-1], "Esc") {
+			t.Fatalf("status displaced navigation: %q", lines)
+		}
+		s.Cycle(1)
+		if view := ansi.Strip(s.View(24)); !strings.Contains(view, "1/7") || strings.Contains(view, "retry later") {
+			t.Fatalf("stale status after moving focus:\n%s", view)
+		}
+	}
+}
+
+func TestPartialSlashHintExplainsLiteralSubmission(t *testing.T) {
+	sty := styles.DefaultStyles()
+	s := NewSuggestions(&sty)
+	s.Language = i18n.Chinese
+	s.Refresh("/se", menuItems("/sessions"))
+	for _, width := range []int{32, 80} {
+		view := ansi.Strip(s.View(width))
+		if !strings.Contains(view, "补全") || !strings.Contains(view, "原文") {
+			t.Fatalf("width %d: %s", width, view)
+		}
+	}
 }

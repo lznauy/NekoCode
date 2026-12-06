@@ -10,6 +10,28 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
+type stopCommandRuntime struct {
+	controlruntime.ConnectorRuntime
+	cancelErr error
+}
+
+func (s stopCommandRuntime) CancelRun(context.Context, controlruntime.RunID) error {
+	return s.cancelErr
+}
+
+func TestStopCommandReportsRuntimeResult(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{{nil, "已请求停止。"}, {context.DeadlineExceeded, "错误: context deadline exceeded"}} {
+		handler := CommandHandler{RT: stopCommandRuntime{cancelErr: tc.err}}
+		reply, handled := handler.Handle(t.Context(), "/stop")
+		if !handled || reply != tc.want {
+			t.Fatalf("cancel returned %v, /stop replied %q, handled=%v", tc.err, reply, handled)
+		}
+	}
+}
+
 func TestBaseLifecycle(t *testing.T) {
 	base := NewBase(nil, "test", "Test")
 	ctx, generation := base.Start(context.Background())
@@ -148,5 +170,37 @@ func TestStoppedOrReplacedStartupCannotBecomeReady(t *testing.T) {
 				t.Fatal("late subscription changed the current generation")
 			}
 		})
+	}
+}
+
+type answerCommandRuntime struct {
+	stopCommandRuntime
+	id    string
+	reply controlruntime.QuestionReply
+}
+
+func (r *answerCommandRuntime) AnswerQuestion(_ context.Context, id string, reply controlruntime.QuestionReply) error {
+	r.id, r.reply = id, reply
+	return nil
+}
+
+func TestSharedCommandsAcceptWhitespaceAfterCommand(t *testing.T) {
+	for _, space := range []string{"\t", "\n", "\u3000"} {
+		rt := &answerCommandRuntime{}
+		h := CommandHandler{RT: rt, Questions: NewQuestionTracker()}
+		h.Questions.Add(controlruntime.QuestionView{ID: "q_7", Questions: []controlruntime.QuestionItem{{Question: "Which?"}}})
+		reply, handled := h.Handle(t.Context(), "/answer"+space+"q_7 first\nsecond")
+		if !handled || rt.id != "q_7" || rt.reply.Answers[0][0] != "first\nsecond" {
+			t.Fatalf("separator %q: handled=%v response=%q", space, handled, reply)
+		}
+	}
+}
+
+func TestMissingApprovalIDShowsUsage(t *testing.T) {
+	h := CommandHandler{}
+	for _, cmd := range []string{"/approve", "/always", "/reject"} {
+		if reply, handled := h.Handle(t.Context(), cmd); !handled || reply == "" {
+			t.Fatalf("missing ID for %s fell through to chat", cmd)
+		}
 	}
 }

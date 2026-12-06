@@ -44,3 +44,28 @@ func TestSummarizeRunningRunUsesLiveDuration(t *testing.T) {
 		t.Fatalf("duration = %d", out.DurationMS)
 	}
 }
+
+type singleRunSource struct {
+	Source
+	run core.RunSnapshot
+}
+
+func (s singleRunSource) LookupRun(core.RunID) (core.RunSnapshot, bool) { return s.run, true }
+
+func TestMissingStartHasNoObservableDuration(t *testing.T) {
+	end := time.Now()
+	for _, run := range []core.RunSnapshot{
+		{Status: core.RunRunning}, {Status: core.RunWaitingQuestion},
+		{Status: core.RunDone, FinishedAt: &end, Tools: []core.ToolView{{FinishedAt: &end}}},
+	} {
+		detail, _ := New(singleRunSource{run: run}).ObservedRun("recorded")
+		if detail.Run.DurationMS != 0 {
+			t.Errorf("%s without start: duration %d", run.Status, detail.Run.DurationMS)
+		}
+		for _, tool := range detail.Tools {
+			if tool.DurationMS != 0 {
+				t.Errorf("tool without start: duration %d", tool.DurationMS)
+			}
+		}
+	}
+}

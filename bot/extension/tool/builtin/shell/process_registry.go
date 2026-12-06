@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/google/uuid"
 	"io"
 	"nekocode/util/secrets"
 	"os"
@@ -18,6 +19,7 @@ import (
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/sandbox"
+	"nekocode/protocol"
 )
 
 const (
@@ -51,6 +53,10 @@ func newTaskRegistry() *taskRegistry {
 }
 
 type startRequest struct {
+	record    func(string, protocol.ShellProcess)
+	execution protocol.ExecutionIdentity
+	callID    string
+
 	outputStore *core.OutputStore
 	name        string
 	owner       string
@@ -77,7 +83,6 @@ func (r *taskRegistry) start(ctx context.Context, req startRequest) (processResu
 	}
 	if reused {
 		t.mu.Lock()
-		t.managed = true
 		result := t.resultLocked("reused_running", tailCopy(t.logs, logsReturnBytes), true, false)
 		t.mu.Unlock()
 		return result, nil
@@ -139,7 +144,7 @@ func (r *taskRegistry) startOrReuse(ctx context.Context, req startRequest) (*she
 			t.mu.Lock()
 			running := t.status == taskRunning
 			if running {
-				t.managed = true
+				t.manageLocked()
 			}
 			t.mu.Unlock()
 			if running {
@@ -168,6 +173,7 @@ func (r *taskRegistry) startOrReuse(ctx context.Context, req startRequest) (*she
 	}
 
 	t := &shellTask{
+		id: uuid.NewString(), actor: req.actor, record: req.record, identity: req.execution, callID: req.callID,
 		directory: req.directory, testName: req.testName,
 		name: name, owner: req.owner, cmd: req.command, launchKey: launchKey,
 		startedAt: time.Now(), status: taskRunning, proc: proc, cancel: cancel,

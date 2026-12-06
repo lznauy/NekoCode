@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 	controlruntime "nekocode/runtime"
 )
 
@@ -137,23 +138,22 @@ func TestTaskOverlayDefersHiddenMainRendering(t *testing.T) {
 	}
 }
 
-func TestTaskBackgroundRefreshesForResizeAndFocusedControls(t *testing.T) {
+func TestTaskPanelResizesAndYieldsToFocusedControls(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
 	m.Messages.SetProcessing(true)
 	_ = m.View()
 	m.Messages.ProcessStreamText("new main text")
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 30})
-	_ = m.View()
-	if m.tasks.backgroundWidth != 100 || m.tasks.backgroundHeight != 30 {
-		t.Fatal("resized overlay retained old background dimensions")
+	frame := m.View().Content
+	if lipgloss.Width(frame) != 100 || lipgloss.Height(frame) != 30 {
+		t.Fatal("task panel did not resize")
 	}
 	m.Messages.ProcessStreamText(" after resize")
 	for _, state := range []chatState{stateQuestioning, stateConfirming} {
 		m.state = state
-		_ = m.View()
-		if m.tasks.background != "" {
-			t.Fatal("focused controls reused a stale task background")
+		if view := m.View().Content; !strings.Contains(view, "after resize") {
+			t.Fatal("focused controls did not restore the live conversation")
 		}
 		m.state = stateProcessing
 		_ = m.View()

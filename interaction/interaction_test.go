@@ -1,6 +1,9 @@
 package interaction
 
-import "testing"
+import (
+	"nekocode/util/i18n"
+	"testing"
+)
 
 func TestToolBriefParsesJSONToolArgs(t *testing.T) {
 	if got := ToolBrief("edit", `{"path":"/tmp/a.go","oldString":"a","newString":"b"}`); got != "/tmp/a.go" {
@@ -69,5 +72,66 @@ func TestToolBriefTodoWrite(t *testing.T) {
 	got := ToolBrief("todo_write", `{"todos":[{"content":"a","status":"completed","result":"checked"},{"content":"b","status":"pending"}]}`)
 	if got != "2 items" {
 		t.Fatalf("todo_write args = %q, want 2 items", got)
+	}
+}
+
+func TestToolBriefPreservesFormattedValues(t *testing.T) {
+	for _, tc := range []struct{ tool, args, want string }{
+		{"edit", `path="C:\\work\\a,b.go",oldString=x`, `C:\work\a,b.go`},
+		{"shell", `command=type \\server\share\readme`, `type \\server\share\readme`},
+		{"shell", "command=`date`", "`date`"},
+		{"read", "path=\"a,\nb\"", "a,\nb"},
+	} {
+		if got := ToolBrief(tc.tool, tc.args); got != tc.want {
+			t.Errorf("ToolBrief(%q, %q) = %q, want %q", tc.tool, tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestToolBriefKeepsExactStructuredNumbers(t *testing.T) {
+	for _, tc := range []struct{ args, want string }{
+		{`{"id":9007199254740993}`, "9007199254740993"},
+		{`{"ids":[1,9007199254740993]}`, "[1 9007199254740993]"},
+		{`{"id":1e400}`, "1e400"},
+	} {
+		if got := ToolBrief("lookup", tc.args); got != tc.want {
+			t.Errorf("summary for %s = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+}
+
+func TestCustomToolBriefUsesStableVisibleArgument(t *testing.T) {
+	for _, input := range []string{
+		`{"z":"later","a":"first","_preview":"internal"}`,
+		`z=later,a=first,_sub_callback=internal`,
+		`a=,z=first`,
+		`{"a":"   ","z":"first"}`,
+	} {
+		for range 32 {
+			if got := ToolBrief("custom", input); got != "first" {
+				t.Fatalf("summary for %q = %q", input, got)
+			}
+		}
+	}
+}
+
+func TestActivityBriefForEmptySummary(t *testing.T) {
+	for _, tc := range []struct{ tool, args, zh, en string }{
+		{"task_list", "{ \n }", "列出当前会话的任务", "List tasks in this session"},
+		{"task_list", `{"query":"git"}`, "git", "git"},
+		{"task_list", `{"limit":100}`, "列出当前会话的任务", "List tasks in this session"},
+		{"task_list", "limit=100, status=running", "running", "running"},
+		{"agent_profiles", "{}", "列出可用角色", "List available roles"},
+		{"agent_profiles", "null", "列出可用角色", "List available roles"},
+		{"custom", "{}", "—", "—"},
+		{"task_submit", "", "—", "—"},
+		{"task_submit", `{"resume_id":"example"}`, "查看参数详情", "View arguments"},
+		{"task_submit", `{"title":`, "查看参数详情", "View arguments"},
+	} {
+		for lang, want := range map[i18n.Language]string{i18n.Chinese: tc.zh, i18n.English: tc.en} {
+			if got := ToolActivityBrief(tc.tool, tc.args, lang); got != want {
+				t.Errorf("%s(%s), %s: got %q, want %q", tc.tool, tc.args, lang, got, want)
+			}
+		}
 	}
 }

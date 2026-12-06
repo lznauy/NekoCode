@@ -10,11 +10,11 @@ import (
 )
 
 const (
-	usageAdd     = "Usage: /connect qqbot add <appid> <appsecret>"
-	usageSandbox = "Usage: /connect qqbot sandbox on|off"
+	usageAdd     = "Usage: /im connect qqbot add <appid> <appsecret>"
+	usageSandbox = "Usage: /im connect qqbot sandbox on|off"
 )
 
-const usage = `Usage: /connect qqbot <command>
+const usage = `Usage: /im connect qqbot <command>
 Commands:
   add <appid> <appsecret>  保存 QQ 机器人开放平台凭证并启动连接
   sandbox on|off           切换沙箱 / 生产环境
@@ -37,16 +37,16 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 		case "sandbox":
 			return c.setSandbox(ctx, args[1:])
 		case "reset":
-			if err := c.Stop(); err != nil {
+			c.lifecycleMu.Lock()
+			defer c.lifecycleMu.Unlock()
+			if err := c.stopLocked(); err != nil {
 				return "", err
 			}
 			if err := saveConfig(Config{}); err != nil {
 				return "", err
 			}
-			c.mu.Lock()
-			c.questions.Clear()
-			clear(c.chats)
-			c.mu.Unlock()
+			c.clearRoutes()
+			c.lastConfig = Config{}
 			return "QQBot configuration reset.", nil
 		case "start":
 			if err := c.Start(ctx); err != nil {
@@ -75,6 +75,8 @@ func (c *Connector) add(ctx context.Context, args []string) (string, error) {
 	if len(args) < 2 || strings.TrimSpace(args[0]) == "" || strings.TrimSpace(args[1]) == "" {
 		return usageAdd, nil
 	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	cfg, err := loadConfig()
 	if err != nil {
 		return "", err
@@ -85,9 +87,9 @@ func (c *Connector) add(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 	if c.base.IsRunning() {
-		_ = c.Stop()
+		_ = c.stopLocked()
 	}
-	if err := c.Start(ctx); err != nil {
+	if err := c.startLocked(ctx, cfg); err != nil {
 		return "", err
 	}
 	return fmt.Sprintf("QQBot 凭证已保存，正在连接（%s）。", envName(cfg.Sandbox)), nil
@@ -107,19 +109,24 @@ func (c *Connector) setSandbox(ctx context.Context, args []string) (string, erro
 	default:
 		return usageSandbox, nil
 	}
+	c.lifecycleMu.Lock()
+	defer c.lifecycleMu.Unlock()
 	cfg, err := loadConfig()
 	if err != nil {
 		return "", err
 	}
+	changed := cfg.Sandbox != sandbox
 	cfg.Sandbox = sandbox
 	if err := saveConfig(cfg); err != nil {
 		return "", err
 	}
 	if c.base.IsRunning() {
-		_ = c.Stop()
-		if err := c.Start(ctx); err != nil {
+		_ = c.stopLocked()
+		if err := c.startLocked(ctx, cfg); err != nil {
 			return "", err
 		}
+	} else if changed {
+		c.clearRoutes()
 	}
 	return fmt.Sprintf("QQBot 已切换到%s环境。", envName(sandbox)), nil
 }

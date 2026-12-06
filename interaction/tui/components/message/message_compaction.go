@@ -10,15 +10,19 @@ import (
 
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 const maxStreamLines = 8
 
 // CompactionItem remains in the display transcript after the run settles.
 type CompactionItem struct {
-	Event protocol.CompactionEvent
-	sty   *styles.Styles
+	Event    protocol.CompactionEvent
+	sty      *styles.Styles
+	language i18n.Language
 }
+
+func (m *CompactionItem) SetLanguage(language i18n.Language) { m.language = language }
 
 func NewCompactionItem(sty *styles.Styles, event protocol.CompactionEvent) *CompactionItem {
 	m := &CompactionItem{sty: sty}
@@ -42,25 +46,32 @@ func (m *CompactionItem) Update(event protocol.CompactionEvent) {
 
 func (m *CompactionItem) Render(width int) string {
 	w := max(1, width-4)
-	label := "Compacting context"
+	tr := m.language.Text
+	label := tr("正在压缩上下文", "Compacting context")
 	nameStyle := m.sty.Blue.Bold(true)
 	if m.Event.Status == protocol.CompactionCompleted {
-		label = "Compacted"
+		label = tr("上下文已压缩", "Compacted")
 	}
 	if m.Event.Status == protocol.CompactionFailed {
-		label = "Compaction incomplete"
+		label = tr("上下文压缩未完成", "Compaction incomplete")
 		nameStyle = m.sty.Red.Bold(true)
 	}
-	meta := fmt.Sprintf("%s · %d messages · ~%d tokens", m.Event.Trigger, m.Event.BeforeMessages, m.Event.BeforeTokens)
+	trigger := string(m.Event.Trigger)
+	switch m.Event.Trigger {
+	case protocol.CompactionManual:
+		trigger = tr("手动", trigger)
+	case protocol.CompactionAuto:
+		trigger = tr("自动", trigger)
+	}
+	meta := fmt.Sprintf(tr("%s · %d 条消息 · ~%d tokens", "%s · %d messages · ~%d tokens"), trigger, m.Event.BeforeMessages, m.Event.BeforeTokens)
 	if m.Event.Status == protocol.CompactionCompleted {
-		meta = fmt.Sprintf("%s · %d → %d messages · ~%d → ~%d tokens · %.1fs", m.Event.Trigger, m.Event.BeforeMessages, m.Event.AfterMessages, m.Event.BeforeTokens, m.Event.AfterTokens, float64(m.Event.ElapsedMs)/1000)
+		meta = fmt.Sprintf(tr("%s · %d → %d 条消息 · ~%d → ~%d tokens · %.1fs", "%s · %d → %d messages · ~%d → ~%d tokens · %.1fs"), trigger, m.Event.BeforeMessages, m.Event.AfterMessages, m.Event.BeforeTokens, m.Event.AfterTokens, float64(m.Event.ElapsedMs)/1000)
 	}
 	wrap := func(s string) string { return ansi.Hardwrap(ansi.Strip(s), max(1, w-7), true) }
 
 	// Head line renders like a tool call: bullet + bold name + inline meta.
 	// Falls back to two lines when the terminal is too narrow to fit.
-	bullet, bulletStyle := styles.BulletForBlock("", -1, m.sty.Teal)
-	head := "  " + bulletStyle.Render(bullet) + " " + nameStyle.Render(label)
+	head := "  " + m.sty.Teal.Render(styles.MainBullet) + " " + nameStyle.Render(label)
 	var lines []string
 	if inline := head + " " + m.sty.Muted.Render(meta); lipgloss.Width(inline) <= w {
 		lines = []string{inline}

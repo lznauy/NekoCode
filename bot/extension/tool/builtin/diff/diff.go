@@ -137,7 +137,7 @@ func ComputeDiff(oldText, newText string, context int) []Hunk {
 	if len(oldLines) == 0 && len(newLines) == 0 {
 		return nil
 	}
-	if len(oldLines)*len(newLines) > maxExactDiffCells {
+	if len(oldLines) != 0 && len(newLines) > maxExactDiffCells/len(oldLines) {
 		return computeGreedyDiff(oldLines, newLines, context)
 	}
 	return buildHunks(lcsOps(oldLines, newLines), context)
@@ -195,7 +195,8 @@ func buildHunks(ops []DiffLine, context int) []Hunk {
 		for ; j < len(ops); j++ {
 			if ops[j].Kind == LineCtx {
 				trailingContext++
-				if trailingContext > context {
+				// Split only when the context on either side leaves a gap.
+				if trailingContext-context > context {
 					break
 				}
 				continue
@@ -213,53 +214,49 @@ func buildHunks(ops []DiffLine, context int) []Hunk {
 }
 
 func computeGreedyDiff(oldLines, newLines []string, context int) []Hunk {
-	// Simple greedy diff: walk both inputs, emit adds/dels/context.
 	var hunks []Hunk
-	var cur *Hunk
+	var cur Hunk
+	appendContext := func(oldStart, newStart, count int) {
+		for j := range count {
+			cur.Lines = append(cur.Lines, makeDiffLine(LineCtx, oldStart+j+1, newStart+j+1, oldLines[oldStart+j]))
+		}
+	}
+	finish := func() {
+		finalizeHunk(&cur)
+		hunks = append(hunks, cur)
+		cur = Hunk{}
+	}
 
 	oi, ni := 0, 0
 	for oi < len(oldLines) || ni < len(newLines) {
-		if oi < len(oldLines) && ni < len(newLines) && oldLines[oi] == newLines[ni] {
-			// Context line
-			if cur != nil {
-				cur.Lines = append(cur.Lines, makeDiffLine(LineCtx, oi+1, ni+1, oldLines[oi]))
-				if len(cur.Lines) > context*2+1 {
-					// Close hunk if too much context
-					finalizeHunk(cur)
-					hunks = append(hunks, *cur)
-					cur = nil
-				}
-			}
+		oldStart, newStart := oi, ni
+		for oi < len(oldLines) && ni < len(newLines) && oldLines[oi] == newLines[ni] {
 			oi++
 			ni++
-			continue
 		}
-
-		// Start new hunk if needed
-		if cur == nil {
-			cur = &Hunk{
-				OldStart: maxInt(1, oi+1-context),
-				NewStart: maxInt(1, ni+1-context),
-			}
-			// Prepend context lines
-			for i := cur.OldStart - 1; i < oi; i++ {
-				cur.Lines = append(cur.Lines, makeDiffLine(LineCtx, i+1, ni+(i-(cur.OldStart-1))+1, oldLines[i]))
-			}
+		common := oi - oldStart
+		atEnd := oi == len(oldLines) && ni == len(newLines)
+		if len(cur.Lines) > 0 && (atEnd || common-context > context) {
+			appendContext(oldStart, newStart, min(common, context))
+			finish()
 		}
-
-		// Decide: delete from old or add from new
+		if atEnd {
+			break
+		}
+		if len(cur.Lines) == 0 {
+			common = min(common, context)
+		}
+		appendContext(oi-common, ni-common, common)
 		if oi < len(oldLines) && (ni >= len(newLines) || !containsAt(newLines, ni, oldLines, oi)) {
 			cur.Lines = append(cur.Lines, makeDiffLine(LineDel, oi+1, 0, oldLines[oi]))
 			oi++
-		} else if ni < len(newLines) {
+		} else {
 			cur.Lines = append(cur.Lines, makeDiffLine(LineAdd, 0, ni+1, newLines[ni]))
 			ni++
 		}
 	}
-
-	if cur != nil {
-		finalizeHunk(cur)
-		hunks = append(hunks, *cur)
+	if len(cur.Lines) > 0 {
+		finish()
 	}
 	return hunks
 }

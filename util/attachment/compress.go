@@ -6,9 +6,10 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
-	"os"
 
 	_ "image/gif" // register the GIF decoder for DecodeConfig (InspectImage)
+
+	"nekocode/util/fs"
 
 	"golang.org/x/image/draw"
 	_ "golang.org/x/image/webp" // register the webp decoder for DecodeConfig/Decode
@@ -137,7 +138,7 @@ func imageIsOpaque(img image.Image) bool {
 // image file. It reads only the header, so it is safe to call when building
 // message metadata.
 func InspectImage(path string) (mime string, width, height int, err error) {
-	file, err := os.Open(path)
+	file, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return "", 0, 0, fmt.Errorf("open image for inspection: %w", err)
 	}

@@ -144,16 +144,50 @@ func TestDecodeCardActionValue(t *testing.T) {
 
 type stubRuntime struct {
 	controlruntime.ConnectorRuntime
-	approveID  string
-	decision   controlruntime.ApprovalDecision
-	approveErr error
-	published  []controlruntime.Event
+	approveID      string
+	decision       controlruntime.ApprovalDecision
+	approveErr     error
+	duringDecision func()
+	published      []controlruntime.Event
 }
 
 func (s *stubRuntime) DecideApproval(_ context.Context, approvalID string, decision controlruntime.ApprovalDecision) error {
 	s.approveID = approvalID
 	s.decision = decision
+	if s.duringDecision != nil {
+		s.duringDecision()
+	}
 	return s.approveErr
+}
+
+func TestResolvedApprovalReleasesCardAndRacingCallbackCanRender(t *testing.T) {
+	rt := &stubRuntime{}
+	c := pairedConnector(t, rt)
+	sink := resultSink(c, &fakeSender{})
+	request := func(id string) {
+		t.Helper()
+		view := controlruntime.ApprovalView{ID: id, ToolName: "read"}
+		if err := sink.Post(t.Context(), connect.Intent{Kind: connect.IntentApproval, ID: id, Approval: &view}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	resolve := func(id string) {
+		t.Helper()
+		if err := sink.Post(t.Context(), connect.Intent{Kind: connect.IntentApprovalResolved, ID: id}); err != nil {
+			t.Fatal(err)
+		}
+		if _, ok := c.approvals.Load(id); ok {
+			t.Error("resolved approval still cached", id)
+		}
+	}
+	request("desktop")
+	resolve("desktop")
+	request("button")
+	rt.duringDecision = func() { resolve("button") }
+	resp, err := c.handleCardAction(t.Context(), cardEvent(cardActionValue("button", connect.ActionOnce), "ou_owner"))
+	if err != nil || resp.Card == nil {
+		t.Fatalf("successful button decision lost replacement card: %v, %v", resp, err)
+	}
 }
 
 func (s *stubRuntime) Publish(ev controlruntime.Event) { s.published = append(s.published, ev) }

@@ -83,6 +83,8 @@ Trial 保存：
 
 产品完成度、执行是否正常收尾、观测完整性分别保存。success 要求运行 settled 且全部必需验收通过。harness 错误、超时和预算耗尽仍是交付失败；验收器自身失败/依赖缺失单独标记，不能当作模型错误得分或通过。
 
+从评测契约第 8 版起，执行器使用已绑定会话的 `context.snapshot` 确认运行收尾。快照缺少上下文或属于其他会话时，记录为 `harness_error`。快照中仍有 `user_message_uuid` 的轮次会继续等待，即使它尚未获得 `run_id`。
+
 最终答案只采用 stream-json 的公开 result：包括原始任务，以及由公开 init 标记为 task_completion 的自动协调轮次；本地 journal 不补写或覆盖答案。后台任务与投递结算、全树调用计量仍由本 trial 会话的 session/runs 事件和 llm-calls.jsonl 轮转日志辅助观察，缺失日志不按 0 使用，也不会请求昂贵的 observe.overview。public_initial_answer_present 表示初始轮次是否返回文本，public_final_answer_present 表示最后公开结果是否有文本。
 
 计量是“观察到的调用”，轮转/关闭日志可能漏计。执行器不自动评价有效推进或重复工具输入。人工分析可另存 annotation 文件，带 call/event ID，不改原始记录。

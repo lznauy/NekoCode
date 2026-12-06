@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 
 	"charm.land/bubbles/v2/spinner"
@@ -47,6 +48,8 @@ func (*tickFakeBot) AnswerQuestion(context.Context, string, controlruntime.Quest
 func (*tickFakeBot) Events(context.Context, controlruntime.EventFilter) (<-chan controlruntime.Event, error) {
 	return make(chan controlruntime.Event), nil
 }
+func (*tickFakeBot) IsSlashCommand(input string) bool { return protocol.IsSlashCommandInput(input) }
+
 func (*tickFakeBot) CommandMenu(context.Context, string) (controlruntime.CommandMenu, bool) {
 	return controlruntime.CommandMenu{}, false
 }

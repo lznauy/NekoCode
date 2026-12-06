@@ -70,7 +70,7 @@ func FormatArgs(args map[string]any) string {
 	var pairs []string
 	for _, k := range keys {
 		val := fmt.Sprint(args[k])
-		if strings.ContainsAny(val, ",="+"\"") {
+		if strings.TrimSpace(val) != val || strings.ContainsAny(val, ",="+"\"") {
 			val = "\"" + strings.ReplaceAll(strings.ReplaceAll(val, "\\", "\\\\"), "\"", "\\\"") + "\""
 		}
 		pairs = append(pairs, k+"="+val)

@@ -3,7 +3,6 @@ package command
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/protocol"
@@ -26,7 +25,7 @@ type SkillRegistration struct {
 
 // New creates a command handler and registers built-in and dynamic commands.
 func New(deps Deps) *Handler {
-	h := &Handler{parser: NewParser(), skill: &skillState{MsgStart: -1}, ctxMgr: deps.CtxMgr}
+	h := &Handler{parser: NewParser(), skill: &skillState{}, ctxMgr: deps.CtxMgr}
 	h.RegisterAll(deps)
 	return h
 }
@@ -55,17 +54,16 @@ func (h *Handler) RegisterSkills(skills []SkillRegistration) {
 			if !ok {
 				return fmt.Sprintf("Skill %q not found.", sk.Name), true
 			}
-			h.skill.MsgStart = h.ctxMgr.Len()
-			h.ctxMgr.AddSkillWorkflow(sk.Name, content, "command")
+			h.ctxMgr.RemoveSkillWorkflow(h.skill.commandSequence)
+			sequence := h.ctxMgr.AddSkillWorkflow(sk.Name, content, "command")
 			if sk.MarkLoaded != nil {
 				sk.MarkLoaded()
 			}
 			if len(cmd.Args) == 0 {
-				h.skill.MsgStart = -1
+				h.skill.commandSequence = 0
 				return fmt.Sprintf("Loaded skill %q.", sk.Name), true
 			}
-			h.ctxMgr.Add("user", strings.Join(cmd.Args, " "))
-			h.skill.MsgEnd = h.ctxMgr.Len()
+			h.skill.commandSequence = sequence
 			h.skill.WantsAgent = true
 			return "", false
 		})
@@ -94,13 +92,13 @@ func (h *Handler) CommandAvailability(input string) (isCommand, duringTask bool)
 }
 
 // Execute parses input and runs it as a command. handled is false when
-// input is not a command — in that case any previous skill context is
-// cleared from ctxMgr.
+// input is ordinary text. Only a previous one-turn command workflow expires.
 func (h *Handler) Execute(ctx context.Context, input string, ctxMgr *ctxmgr.Manager) (string, bool) {
 	h.skill.WantsAgent = false
 	cmd := h.parser.Parse(input)
 	if cmd.Name == "" {
-		clearSkillContext(ctxMgr, h.skill)
+		ctxMgr.RemoveSkillWorkflow(h.skill.commandSequence)
+		h.skill.commandSequence = 0
 		return "", false
 	}
 	return h.parser.Execute(ctx, cmd)
@@ -114,29 +112,24 @@ func (h *Handler) TakeContinuation() (continueAgent bool) {
 	return continueAgent
 }
 
-// SelectSkill loads a skill context into the conversation and records its
-// message range so it can be removed later.
+// SelectSkill keeps the selected workflow active until it is cleared or replaced.
 func (h *Handler) SelectSkill(ctxMgr *ctxmgr.Manager, context string, names ...string) {
-	clearSkillContext(ctxMgr, h.skill)
-	h.skill.MsgStart = ctxMgr.Len()
+	ctxMgr.RemoveSkillWorkflow(h.skill.selectedSequence)
 	name := ""
 	if len(names) > 0 {
 		name = names[0]
 	}
-	ctxMgr.AddSkillWorkflow(name, context, "selected")
-	h.skill.MsgEnd = ctxMgr.Len()
+	h.skill.selectedSequence = ctxMgr.AddSkillWorkflow(name, context, "selected")
 }
 
 // ClearSkill removes the selected skill's messages and resets its state.
 func (h *Handler) ClearSkill(ctxMgr *ctxmgr.Manager) {
-	clearSkillContext(ctxMgr, h.skill)
-	h.skill.WantsAgent = false
+	ctxMgr.RemoveSkillWorkflow(h.skill.selectedSequence)
+	h.skill.selectedSequence = 0
 }
 
 // ResetSkill forgets selected-skill bookkeeping after a session context has
 // been replaced.
 func (h *Handler) ResetSkill() {
-	h.skill.MsgStart = -1
-	h.skill.MsgEnd = 0
-	h.skill.WantsAgent = false
+	*h.skill = skillState{}
 }

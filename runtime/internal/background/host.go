@@ -109,7 +109,7 @@ func (h backgroundHost) Confirm(req protocol.ConfirmRequest) protocol.ConfirmRep
 		return protocol.ConfirmReply{Cancelled: true}
 	}
 	req.SubAgentID = h.id
-	wait := h.tasks.host.Approvals.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), req)
+	wait := h.tasks.host.Approvals.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
 	if wait == nil {
 		return protocol.ConfirmReply{Cancelled: true}
 	}
@@ -131,7 +131,7 @@ func (h backgroundHost) Ask(req protocol.QuestionRequest) protocol.QuestionReply
 		return protocol.QuestionReply{Rejected: true}
 	}
 	req.SubAgentID = h.id
-	wait := h.tasks.host.Questions.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), req)
+	wait := h.tasks.host.Questions.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
 	if wait == nil {
 		return protocol.QuestionReply{Rejected: true}
 	}

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 
 	"nekocode/bot/provider/types"
+	"nekocode/util/fs"
 )
 
 // Includes the JSONL delimiter. Keep append, recovery and indexed reads in sync.
@@ -47,8 +48,11 @@ func loadTranscript(sessionDir string, confirmed int) ([]types.Message, error) {
 
 func readTranscript(ctx context.Context, sessionDir string, confirmed int) ([]types.Message, error) {
 	path := filepath.Join(sessionDir, transcriptFileName)
-	file, err := os.Open(path)
+	file, err := fs.OpenRegularFile(path)
 	if os.IsNotExist(err) {
+		if confirmed > 0 {
+			return nil, fmt.Errorf("transcript.jsonl is missing while the session records %d messages; restore the transcript from a backup", confirmed)
+		}
 		return nil, nil
 	}
 	if err != nil {
@@ -95,6 +99,9 @@ func readTranscript(ctx context.Context, sessionDir string, confirmed int) ([]ty
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if confirmed > len(messages) {
+		return nil, fmt.Errorf("transcript watermark %d exceeds %d records", confirmed, len(messages))
+	}
 	if info, err := file.Stat(); err != nil {
 		return nil, err
 	} else if size := info.Size(); size != good {
@@ -121,7 +128,7 @@ func readTranscript(ctx context.Context, sessionDir string, confirmed int) ([]ty
 }
 
 func appendNewline(path string) error {
-	file, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+	file, err := fs.OpenRegularFileWithFlags(path, os.O_WRONLY|os.O_APPEND, 0o600)
 	if err != nil {
 		return err
 	}
@@ -156,7 +163,7 @@ func appendTranscriptFrom(sessionDir string, persisted, base int, messages []typ
 	if persisted == base+len(messages) {
 		return persisted, nil
 	}
-	file, err := os.OpenFile(transcriptPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	file, err := fs.OpenRegularFileWithFlags(transcriptPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
 	if err != nil {
 		return persisted, err
 	}

@@ -336,3 +336,45 @@ func TestRewindPassesRequestContextAndCancelsWhileWaiting(t *testing.T) {
 		t.Fatalf("rewind: %q, %v", result, err)
 	}
 }
+
+func TestReplaceMCPServersCancelsWhileAnotherMutationIsActive(t *testing.T) {
+	started, release := make(chan struct{}), make(chan struct{})
+	lateCall := make(chan string, 1)
+	rt := New(&sessionCommandRunner{}, api.ServiceGroups{MCP: api.MCPServices{ReplaceMCPServers: func(_ context.Context, source string, _ []api.MCPServerSpec) error {
+		if source == "first" {
+			close(started)
+			<-release
+		} else {
+			lateCall <- source
+		}
+		return nil
+	}}})
+	defer rt.Close()
+	first := make(chan error, 1)
+	go func() { first <- rt.ReplaceMCPServers(t.Context(), "first", nil) }()
+	<-started
+	defer func() {
+		close(release)
+		if err := <-first; err != nil {
+			t.Errorf("first mutation: %v", err)
+		}
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	second := make(chan error, 1)
+	go func() { second <- rt.ReplaceMCPServers(ctx, "second", nil) }()
+	cancel()
+	select {
+	case err := <-second:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled replacement: %v", err)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled replacement still waits for the first mutation")
+	}
+	select {
+	case source := <-lateCall:
+		t.Fatalf("backend invoked for cancelled %q replacement", source)
+	default:
+	}
+}

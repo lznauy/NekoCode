@@ -28,11 +28,10 @@ type outMsg struct {
 	ID      *int64 `json:"id,omitempty"`
 	Method  string `json:"method,omitempty"`
 	Params  any    `json:"params,omitempty"`
-	Result  any    `json:"result,omitempty"`
 }
 
 type inMsg struct {
-	ID     *int64          `json:"id"`
+	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Result json.RawMessage `json:"result"`
 	Error  *rpcError       `json:"error"`
@@ -53,25 +52,23 @@ type conn struct {
 	pending map[int64]chan inMsg
 
 	onNotify  func(method string, params json.RawMessage)
-	onRequest func(id int64, method string, params json.RawMessage)
+	onRequest func(id json.RawMessage, method string, params json.RawMessage)
 
 	closeOnce sync.Once
 	closed    chan struct{}
 	err       error
 }
 
-func newConn(w io.Writer, r io.Reader,
+func newConn(w io.Writer,
 	onNotify func(string, json.RawMessage),
-	onRequest func(int64, string, json.RawMessage)) *conn {
-	c := &conn{
+	onRequest func(json.RawMessage, string, json.RawMessage)) *conn {
+	return &conn{
 		w:         w,
 		pending:   map[int64]chan inMsg{},
 		onNotify:  onNotify,
 		onRequest: onRequest,
 		closed:    make(chan struct{}),
 	}
-	go c.readLoop(r)
-	return c
 }
 
 func (c *conn) call(ctx context.Context, method string, params any) (json.RawMessage, error) {
@@ -90,25 +87,35 @@ func (c *conn) call(ctx context.Context, method string, params any) (json.RawMes
 	if err := c.writeMsg(outMsg{JSONRPC: "2.0", ID: &id, Method: method, Params: params}); err != nil {
 		return nil, err
 	}
+	var reply inMsg
 	select {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-c.closed:
-		return nil, c.err
-	case m := <-ch:
-		if m.Error != nil {
-			return nil, m.Error
+		// The read loop delivers complete frames before signaling EOF.
+		select {
+		case reply = <-ch:
+		default:
+			return nil, c.err
 		}
-		return m.Result, nil
+	case reply = <-ch:
 	}
+	if reply.Error != nil {
+		return nil, reply.Error
+	}
+	return reply.Result, nil
 }
 
 func (c *conn) notify(method string, params any) error {
 	return c.writeMsg(outMsg{JSONRPC: "2.0", Method: method, Params: params})
 }
 
-func (c *conn) reply(id int64, result any) error {
-	return c.writeMsg(outMsg{JSONRPC: "2.0", ID: &id, Result: result})
+func (c *conn) reply(id json.RawMessage, result any) error {
+	return c.writeMsg(struct {
+		JSONRPC string          `json:"jsonrpc"`
+		ID      json.RawMessage `json:"id"`
+		Result  any             `json:"result"`
+	}{JSONRPC: "2.0", ID: id, Result: result})
 }
 
 func (c *conn) writeMsg(v any) error {
@@ -140,15 +147,20 @@ func (c *conn) readLoop(r io.Reader) {
 		switch {
 		case m.Method != "" && m.ID != nil:
 			if c.onRequest != nil {
-				c.onRequest(*m.ID, m.Method, m.Params)
+				c.onRequest(m.ID, m.Method, m.Params)
 			}
 		case m.Method != "":
 			if c.onNotify != nil {
 				c.onNotify(m.Method, m.Params)
 			}
 		case m.ID != nil:
+			// All locally generated request IDs are positive integers.
+			var id int64
+			if err := json.Unmarshal(m.ID, &id); err != nil || id <= 0 {
+				continue
+			}
 			c.mu.Lock()
-			ch := c.pending[*m.ID]
+			ch := c.pending[id]
 			c.mu.Unlock()
 			if ch != nil {
 				ch <- m
@@ -183,7 +195,7 @@ func readFrame(r *bufio.Reader) ([]byte, error) {
 		if line == "" {
 			break
 		}
-		if v, ok := strings.CutPrefix(line, "Content-Length:"); ok {
+		if name, v, ok := strings.Cut(line, ":"); ok && strings.EqualFold(name, "Content-Length") {
 			parsed, err := strconv.Atoi(strings.TrimSpace(v))
 			if err != nil {
 				return nil, fmt.Errorf("bad Content-Length %q: %w", v, err)

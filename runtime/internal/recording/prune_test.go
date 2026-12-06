@@ -268,3 +268,51 @@ func TestPruneOversizedRunPreservesOtherHistory(t *testing.T) {
 		})
 	}
 }
+
+func TestJournalDirectoryExcludedFromRecoveryAndRetention(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	writeBatch(t, root, "real", 20, now.Add(-2*time.Hour))
+	dir := filepath.Join(root, "invalid", runsSubdir, "run_2", "events.jsonl")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(dir, "keep")
+	if err := os.WriteFile(marker, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	older := now.Add(-time.Hour)
+	if err := os.Chtimes(dir, older, older); err != nil {
+		t.Fatal(err)
+	}
+	realJournal := filepath.Join(root, "real", runsSubdir, "run_1", "events.jsonl")
+	runs, err := ScanRecordedRuns(root, 1)
+	if err != nil || len(runs) != 1 || runs[0].Path != realJournal {
+		t.Errorf("recent runs = %v, %v", runs, err)
+	}
+	if err := PruneRecordedRuns(root, 30*time.Minute, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(realJournal); !os.IsNotExist(err) {
+		t.Fatalf("expired journal still present: %v", err)
+	}
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("retention removed unrelated contents: %v", err)
+	}
+}
+
+func TestRecentRunLimitCountsDistinctRunIDs(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	writeBatch(t, root, "oldest", 20, now.Add(-2*time.Hour))
+	oldDir := filepath.Join(root, "oldest", runsSubdir)
+	if err := os.Rename(filepath.Join(oldDir, "run_1"), filepath.Join(oldDir, "run_2")); err != nil {
+		t.Fatal(err)
+	}
+	writeBatch(t, root, "older", 20, now.Add(-time.Hour))
+	writeBatch(t, root, "latest", 20, now)
+	runs, err := ScanRecordedRuns(root, 2)
+	if err != nil || len(runs) != 2 || runs[0].Path != filepath.Join(oldDir, "run_2", "events.jsonl") || runs[1].Path != filepath.Join(root, "latest", runsSubdir, "run_1", "events.jsonl") {
+		t.Fatalf("recent runs = %v, %v", runs, err)
+	}
+}

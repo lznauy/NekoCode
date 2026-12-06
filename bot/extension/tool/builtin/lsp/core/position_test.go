@@ -1,6 +1,8 @@
 package lspcore
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -125,5 +127,40 @@ func TestLocateOverlappingQualifiedOccurrences(t *testing.T) {
 	pos, err = locate("中.中.中", 1, "中.中", encodingUTF16, 2)
 	if err != nil || pos.Character != 4 {
 		t.Fatalf("Unicode overlap unavailable: pos=%+v err=%v", pos, err)
+	}
+}
+
+func TestLocateAndReadMixedLineEndings(t *testing.T) {
+	content := "zero\r\n\r😀 one\rtwo\n"
+	pos, err := locate(content, 3, "one", encodingUTF16)
+	if err != nil || pos != (Position{Line: 2, Character: 3}) {
+		t.Fatalf("locate: %+v, %v", pos, err)
+	}
+	path := filepath.Join(t.TempDir(), "mixed.js")
+	if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if got := readSourceLines(path).snippet(3); got != "two" {
+		t.Fatalf("readLine: %q", got)
+	}
+}
+
+func TestLocalFileURIs(t *testing.T) {
+	for _, uri := range []string{"untitled:editor-buffer", "editor://workspace/source.go", "file:relative.go"} {
+		if got := uriToPath(uri); got != "" {
+			t.Errorf("%q was treated as a local file %q", uri, got)
+		}
+	}
+	if runtime.GOOS == "windows" {
+		const path = `\\fileserver\share\a b.go`
+		const uri = "file://fileserver/share/a%20b.go"
+		if got := uriToPath(uri); got != path {
+			t.Errorf("UNC path = %q", got)
+		}
+		if got := pathToURI(path); got != uri {
+			t.Errorf("UNC URI = %q", got)
+		}
+	} else if got := uriToPath("file://fileserver/share/a.go"); got != "" {
+		t.Errorf("remote file was treated as local: %q", got)
 	}
 }

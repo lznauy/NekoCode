@@ -5,6 +5,7 @@ import (
 	"nekocode/interaction/tui/components"
 	"strings"
 	"testing"
+	"time"
 
 	controlruntime "nekocode/runtime"
 
@@ -65,6 +66,17 @@ func TestTaskListNewQuerySelectsFirstItem(t *testing.T) {
 	m.handleTaskMessage(taskListMsg{generation: s.generation, request: s.listRequest, page: page})
 	if s.selected != "first" {
 		t.Fatalf("new query selected=%s, want first", s.selected)
+	}
+}
+
+func TestTaskListRecoversAfterOtherWindowRemovesPages(t *testing.T) {
+	m := openedTaskModel(t)
+	s := m.tasks
+	s.listOffset, s.appliedOffset = 3000, 3000
+	page := controlruntime.SubagentPage{SessionID: "parent", Total: 1001, NextOffset: 1001}
+	_, cmd := m.handleTaskMessage(taskListMsg{generation: s.generation, request: s.listRequest, page: page})
+	if cmd == nil || !s.listLoading || s.listOffset != 1000 {
+		t.Fatalf("expired page did not reload last available page: offset=%d loading=%v", s.listOffset, s.listLoading)
 	}
 }
 
@@ -314,5 +326,175 @@ func TestTaskPausedResizeClampsViewportAtContentEnd(t *testing.T) {
 				t.Fatal("resize unexpectedly enabled follow")
 			}
 		})
+	}
+}
+
+func TestTaskLegacyHistoryCanPageBothDirections(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.showProcess = true
+	d.fullPromptLoaded = true
+	d.page.Before, d.page.HasMore = 3, true
+	d.page.Records = d.page.Records[2:]
+	m.rebuildTaskDetail()
+	d.list.ScrollToTop()
+	load := processKey(m, "up")
+	if load == nil {
+		t.Fatal("missing older request")
+	}
+	reply := load().(taskHistoryMsg)
+	reply.page = controlruntime.SubagentHistoryPage{Before: 1, End: 2, Total: 4, Records: taskTestHistory().Records[:2]}
+	m.handleTaskMessage(reply)
+	if d.atLatestTail() || d.currentCursor() != 3 {
+		t.Fatalf("older page reported as latest: cursors=%v", d.cursors)
+	}
+	d.list.ScrollToBottom()
+	load = processKey(m, "down")
+	if load == nil {
+		t.Fatal("missing return to latest")
+	}
+	reply = load().(taskHistoryMsg)
+	if reply.before != 0 {
+		t.Fatalf("latest cursor=%d", reply.before)
+	}
+	m.handleTaskMessage(reply)
+	if !d.atLatestTail() || !d.follow {
+		t.Fatal("did not resume following latest history")
+	}
+}
+
+func TestTaskAttemptPickerKeepsOldestVisible(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	for seq := 1; seq <= 30; seq++ {
+		d.attempts.Attempts = append(d.attempts.Attempts, controlruntime.SubagentAttemptSummary{ID: fmt.Sprint(seq), Seq: seq})
+	}
+	processKey(m, "/")
+	processKey(m, "end")
+	d.attemptsErr = "temporary page failure"
+	for _, height := range []int{12, 20} {
+		view := m.taskPanelView(85, height)
+		if !strings.Contains(view, "第 1 轮") || !strings.Contains(view, "temporary page failure") {
+			t.Fatalf("height %d hid selected attempt or retry message", height)
+		}
+	}
+}
+
+func TestTaskAttemptPickerKeepsSelectionAcrossRefresh(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.attempts.Attempts = []controlruntime.SubagentAttemptSummary{{ID: "one", Seq: 1}, {ID: "two", Seq: 2}}
+	processKey(m, "/")
+	processKey(m, "down")
+	page := d.attempts
+	page.Attempts = append(page.Attempts, controlruntime.SubagentAttemptSummary{ID: "three", Seq: 3})
+	m.handleTaskMessage(taskAttemptsMsg{generation: m.tasks.generation, request: d.attemptRequest, id: d.id, page: page})
+	processKey(m, "enter")
+	if d.attempt.ID != "one" {
+		t.Fatalf("refresh changed selected attempt to %q", d.attempt.ID)
+	}
+}
+
+func TestTaskAttemptPickerRefreshRetainsLoadedPages(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	apply := func(before, first, last int) {
+		page := controlruntime.SubagentAttemptPage{Before: first, End: last, Total: max(last, 205), HasMore: first > 1}
+		for seq := first; seq <= last; seq++ {
+			page.Attempts = append(page.Attempts, controlruntime.SubagentAttemptSummary{ID: fmt.Sprint(seq), Seq: seq})
+		}
+		m.handleTaskMessage(taskAttemptsMsg{generation: m.tasks.generation, request: d.attemptRequest, id: d.id, before: before, page: page})
+	}
+	apply(0, 106, 205)
+	apply(106, 6, 105)
+	processKey(m, "/")
+	processKey(m, "end")
+	apply(0, 107, 206)
+	if d.selectedAttemptID != "6" || d.attempts.Before != 6 || !d.attempts.HasMore || len(d.attempts.Attempts) != 201 {
+		t.Fatalf("after refresh: selected=%s cursor=%d more=%t count=%d", d.selectedAttemptID, d.attempts.Before, d.attempts.HasMore, len(d.attempts.Attempts))
+	}
+	apply(6, 1, 5)
+	processKey(m, "enter")
+	if d.attempt == nil || d.attempt.ID != "6" || d.attempts.HasMore {
+		t.Fatalf("opening selection after pagination: attempt=%v more=%t", d.attempt, d.attempts.HasMore)
+	}
+}
+
+func TestTaskAttemptPickerUsesFinishedAttemptWhenPagesDisagree(t *testing.T) {
+	for _, finishedInList := range []bool{true, false} {
+		m := openedTaskModel(t)
+		openTestDetail(m)
+		d := m.tasks.detail
+		running := controlruntime.SubagentAttemptSummary{ID: "worker-1", Seq: 1, Status: "running", TranscriptEnd: 2}
+		done := running
+		done.Status, done.Result, done.TranscriptEnd = "completed", "result", 4
+		done.EndedAt = done.StartedAt.Add(time.Minute)
+		list, archive := running, done
+		if finishedInList {
+			list, archive = done, running
+		}
+		d.info.LatestAttempt, d.attempt = &list, &list
+		d.attempts.Attempts = []controlruntime.SubagentAttemptSummary{archive}
+		processKey(m, "/")
+		processKey(m, "enter")
+		if d.attempt.Status != "completed" || d.attempt.Result != "result" || d.currentCursor() != 5 {
+			t.Fatalf("finished in task list=%t: reopened attempt %+v", finishedInList, d.attempt)
+		}
+	}
+}
+
+func TestTaskSearchMultiRuneInputRespectsLimit(t *testing.T) {
+	m := openedTaskModel(t)
+	processKey(m, "/")
+	prefix := strings.Repeat("界", 255)
+	m.Update(tea.PasteMsg{Content: prefix})
+	m.Update(tea.KeyPressMsg{Code: '好', Text: "好🙂"})
+	if m.tasks.query != prefix+"好" {
+		t.Fatalf("query has %d characters after multi-rune input", len([]rune(m.tasks.query)))
+	}
+}
+
+func TestPendingTaskSearchCannotOpenPreviousResult(t *testing.T) {
+	m := openedTaskModel(t)
+	s := m.tasks
+	processKey(m, "/")
+	processKey(m, "z")
+	queryRequest := s.listRequest
+	if !strings.Contains(m.taskPanelView(80, 24), "正在加载子任务") {
+		t.Fatal("unresolved search presented as empty")
+	}
+	processKey(m, "enter")
+	processKey(m, "enter")
+	if s.detail != nil || len(s.items) != 0 {
+		t.Fatalf("old search result was still actionable while loading %q", s.query)
+	}
+	m.handleTaskMessage(taskListMsg{generation: s.generation, request: queryRequest, page: controlruntime.SubagentPage{SessionID: s.sessionID, Items: []controlruntime.SubagentSummary{{ID: "z", SessionID: s.sessionID}}, Total: 1}})
+	processKey(m, "enter")
+	if s.detail == nil || s.detail.id != "z" {
+		t.Fatal("new search result could not be opened")
+	}
+}
+
+func TestTaskTailCatchesUpWhenArchiveAdvancesBeforeList(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	s, d := m.tasks, m.tasks.detail
+	attempt := controlruntime.SubagentAttemptSummary{ID: "first", Seq: 1, Status: "running", TranscriptStart: 1, TranscriptEnd: 4}
+	d.attempt, d.info.LatestAttempt = cloneTaskAttempt(&attempt), cloneTaskAttempt(&attempt)
+	d.cursors = []int{5}
+	page := taskTestHistory()
+	page.Total = 6 // The history reader already sees two records beyond its exclusive cursor.
+	m.handleTaskMessage(taskHistoryMsg{generation: s.generation, request: d.request, id: d.id, before: 5, page: page})
+	attempt.TranscriptEnd = 6
+	info := d.info
+	info.LatestAttempt, info.TranscriptSeq = &attempt, 6
+	m.handleTaskMessage(taskListMsg{generation: s.generation, request: s.listRequest, page: controlruntime.SubagentPage{SessionID: s.sessionID, Items: []controlruntime.SubagentSummary{info}, Total: 1}})
+	m.handleTaskMessage(taskTickMsg{generation: s.generation})
+	if !d.loading || d.seenTranscriptSeq > d.page.End {
+		t.Fatalf("reader did not catch up: loading=%v seen=%d last visible=%d", d.loading, d.seenTranscriptSeq, d.page.End)
 	}
 }

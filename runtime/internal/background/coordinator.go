@@ -120,7 +120,7 @@ func (b *Service) coordinate() (err error) {
 		ids, _ := view.reviewIDsLocked(sessionID, scope)
 		waiting := false
 		for _, e := range view.entries {
-			if scope.Allows(e.Owner) && (backgroundstate.Pending(e.Status) || e.Delivery == "claimed") {
+			if scope.AllowsReport(e.Owner) && (backgroundstate.Pending(e.Status) || e.Delivery == "claimed") {
 				waiting = true
 				break
 			}
@@ -416,14 +416,14 @@ func (b *Service) QueueInput(ctx context.Context, input core.Input) (core.RunID,
 	if len(input.Images) > 0 {
 		return "", api.NewError(api.ErrorBusy, "queue_input", "wait for the short coordinator turn before sending images; the image draft must be retained")
 	}
-	if protocol.IsSlashCommandInput(input.Text) {
+	if b.host.IsSlashCommand(input.Text) {
 		return "", api.NewError(api.ErrorBusy, "queue_input", "control commands must wait for the coordinator turn")
 	}
 	sessionID := b.host.Session()
 	if sessionID == "" {
 		return "", api.NewError(api.ErrorBusy, "queue_input", "wait for session initialization before queuing demands")
 	}
-	if len(input.Text) > backgroundstate.DemandTextLimit {
+	if len(input.ModelPromptSuffix) > backgroundstate.DemandTextLimit-len(input.Text) {
 		return "", api.NewError(api.ErrorInvalidInput, "queue_input", "demand exceeds 64 KiB")
 	}
 	owner := b.host.Role().Role

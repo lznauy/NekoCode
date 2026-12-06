@@ -5,7 +5,6 @@ package edit
 import (
 	"context"
 	_ "embed"
-	"fmt"
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/toolutil"
@@ -48,25 +47,4 @@ func (t *EditTool) Parameters() []core.Parameter {
 // Preview reads the file, applies the content-anchored edit to a copy, and returns a diff.
 func (t *EditTool) Preview(args map[string]any) string {
 	return t.PreviewContext(context.Background(), args)
-}
-
-func (t *EditTool) PreviewContext(ctx context.Context, args map[string]any) string {
-	path, _ := args["path"].(string)
-	if path == "" {
-		return ""
-	}
-	return t.previewEdit(ctx, args)
-}
-
-// ---------------------------------------------------------------------------
-// execute
-// ---------------------------------------------------------------------------
-
-func (t *EditTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
-	path, ok := args["path"].(string)
-	if !ok || path == "" {
-		return core.ToolOutput{}, fmt.Errorf("path parameter is required")
-	}
-
-	return t.executeEdit(ctx, args)
 }

@@ -127,6 +127,9 @@ func ClampIntArg(args map[string]any, key string, def, min, max int) (int, error
 	return n, nil
 }
 
+// GetFileMode returns the file mode, defaulting to 0644 on a stat error.
+//
+// Deprecated: Use os.Stat when the caller needs the file's actual permissions.
 func GetFileMode(path string) os.FileMode {
 	if info, err := os.Stat(path); err == nil {
 		return info.Mode()

@@ -1,0 +1,185 @@
+package standard
+
+import (
+	"context"
+	"os"
+	"strings"
+	"testing"
+
+	"nekocode/bot/provider/types"
+	"nekocode/bot/session"
+	"nekocode/runtime/api"
+	"nekocode/runtime/internal/backgroundresult"
+	"nekocode/util/i18n"
+)
+
+func TestSessionTurnsInspectResumedCalls(t *testing.T) {
+	call := func(id string) types.ToolCall {
+		return types.ToolCall{ID: id, Function: types.FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`}}
+	}
+	prompt := "First turn\n" + strings.Repeat("长提问", 120)
+	messages := []types.Message{
+		{Role: "user", Content: prompt},
+		{Role: "assistant", ToolCalls: []types.ToolCall{call("same"), call("missing")}, ReasoningContent: "private", Content: "tool commentary"},
+		{Role: "user", Source: types.MessageSourceRuntimeEvent, Content: "internal event"},
+		{Role: "tool", ToolCallID: "same", Content: "first result"},
+		{Role: "assistant", Content: "done"},
+		{Role: "user", Content: "Second turn"},
+		{Role: "assistant", ToolCalls: []types.ToolCall{call("same")}},
+		{Role: "user", Source: "user", Content: "steer current run"},
+		{Role: "tool", ToolCallID: "same", Content: "error result", IsError: true},
+		{Role: "user", Source: types.MessageSourceRuntimeEvent, Content: "internal wake"},
+		{Role: "assistant", Content: "background reply"},
+	}
+	for i := range messages {
+		// First turn illustrates legacy records without run attribution.
+		actor := types.MessageActor{}
+		if i >= 5 {
+			actor.RunID = "second"
+		}
+		if i >= 9 {
+			actor.RunID = "wake"
+		}
+		messages[i].Actor = actor
+	}
+	reader, id := activityFixture(t, messages)
+	turns, err := reader.SessionTurns(context.Background(), id)
+	if err != nil || len(turns) != 3 || !strings.HasPrefix(turns[0].Prompt, "First turn") || turns[1].Prompt != "Second turn" || turns[2].Prompt != "" {
+		t.Fatalf("turns = %#v, err = %v", turns, err)
+	}
+	if len(turns[0].Calls) != 2 || len(turns[1].Calls) != 1 || turns[0].Calls[1].ResultSequence != 0 {
+		t.Fatalf("calls = %#v", turns)
+	}
+	for i, want := range []struct{ prompt, answer string }{{prompt, "done"}, {"Second turn\n\nsteer current run", ""}, {"", "background reply"}} {
+		exchange, err := reader.SessionTurnText(id, turns[i])
+		if err != nil || exchange.Prompt != want.prompt || exchange.Answer != want.answer {
+			t.Fatalf("turn %d: %+v, %v", i, exchange, err)
+		}
+	}
+	if _, err := reader.SessionTurnText("other", turns[0]); err == nil {
+		t.Fatal("accepted turn from stale session")
+	}
+	for i, want := range []string{"first result", "error result"} {
+		block, err := reader.SessionCallDetail(id, turns[i].Calls[0])
+		if err != nil || block.Args != `{"path":"a.go"}` || block.Content != want || block.IsError != (i == 1) {
+			t.Fatalf("detail = %#v, err = %v", block, err)
+		}
+	}
+	if _, err := reader.SessionCallDetail("another-session", turns[0].Calls[0]); err == nil {
+		t.Fatal("accepted stale session")
+	}
+}
+
+func TestSessionToolPreviewSummarizesBeforeClipping(t *testing.T) {
+	args := `{"prompt":"` + strings.Repeat("长说明", 200) + `","title":"检查工作区"}`
+	reader, id := activityFixture(t, []types.Message{
+		{Role: "user", Content: "检查改动"},
+		{Role: "assistant", ToolCalls: []types.ToolCall{
+			{ID: "submit", Function: types.FunctionCall{Name: "task_submit", Arguments: args}},
+			{ID: "page", Function: types.FunctionCall{Name: "task_result", Arguments: `{"cursor":"page.123456"}`}},
+		}},
+	})
+	turns, err := reader.SessionTurns(i18n.WithLanguage(t.Context(), i18n.Chinese), id)
+	if err != nil || len(turns) != 1 || len(turns[0].Calls) != 2 {
+		t.Fatalf("turns = %+v, err = %v", turns, err)
+	}
+	calls := turns[0].Calls
+	if calls[0].ArgsPreview != "检查工作区" || calls[1].ArgsPreview != "读取下一页" {
+		t.Fatalf("previews = %+v", calls)
+	}
+	detail, err := reader.SessionCallDetail(id, calls[0])
+	if err != nil || detail.Args != args {
+		t.Fatalf("original parameters lost: %+v %v", detail, err)
+	}
+}
+
+func activityFixture(t *testing.T, messages []types.Message) (api.SessionActivityReader, string) {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager := session.New(cwd)
+	saved := manager.Current()
+	saved.ContextRole = types.RoleIdentity{ID: "builtin/default", Revision: "test"}
+	saved.Transcript = messages
+	for i := range saved.Transcript {
+		saved.Transcript[i].Actor.RoleIdentity = saved.ContextRole
+	}
+	saved.Messages = types.CloneMessages(saved.Transcript)
+	if err := manager.Save(saved); err != nil {
+		t.Fatal(err)
+	}
+	rt, err := New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { rt.Close() })
+	if err := rt.ResumeSession(saved.ID); err != nil {
+		t.Fatal(err)
+	}
+	reader := rt.SessionActivityReader()
+	return reader, saved.ID
+}
+
+func TestCompletionTurnsFollowOriginalDemandAcrossQuestions(t *testing.T) {
+	notice := func(id string) string { return backgroundresult.NewNotice(id).Prompt() }
+	msg := func(id, role, source, content string) types.Message {
+		return types.Message{Actor: types.MessageActor{RunID: id}, Role: role, Source: source, Content: content}
+	}
+	review := func(id, owner string) types.Message {
+		return msg(id, "user", types.MessageSourceRuntimeEvent, notice(owner))
+	}
+	call := msg("review1", "assistant", "", "")
+	call.ToolCalls = []types.ToolCall{{ID: "lookup", Function: types.FunctionCall{Name: "read", Arguments: "{}"}}}
+	result := msg("review1", "tool", "", "worker output")
+	result.ToolCallID = "lookup"
+	events := []types.Message{
+		msg("A", "user", "user", "first question"), msg("A", "assistant", "", "delegated"),
+		msg("B", "user", "user", notice("A")), msg("B", "assistant", "", "second answer"),
+		review("review1", "A"), call, result, msg("review1", "assistant", "", "first review"),
+		review("review2", "A"), msg("review2", "assistant", "", "final review"),
+		review("review3", "missing"), msg("review3", "assistant", "", "independent result"),
+	}
+	reader, id := activityFixture(t, events)
+	turns, err := reader.SessionTurns(t.Context(), id)
+	if err != nil || len(turns) != 3 {
+		t.Fatalf("turns = %v, err = %v", turns, err)
+	}
+	for i, want := range []api.TurnText{
+		{Prompt: "first question", Answer: "final review"}, {Prompt: notice("A"), Answer: "second answer"}, {Answer: "independent result"},
+	} {
+		got, err := reader.SessionTurnText(id, turns[i])
+		if err != nil || got != want || turns[i].BackgroundReview != (i == 2) {
+			t.Fatalf("turn %d = %+v, err = %v", i, got, err)
+		}
+	}
+	if len(turns[0].Calls) != 1 || len(turns[1].Calls) != 0 {
+		t.Fatal("call assigned to wrong question")
+	}
+	b, err := reader.SessionCallDetail(id, turns[0].Calls[0])
+	if err != nil || b.Content != "worker output" {
+		t.Fatalf("call detail = %v, err = %v", b, err)
+	}
+}
+
+func TestCompletionAfterLegacyTurnKeepsUnrelatedAnswer(t *testing.T) {
+	wake := types.MessageActor{RunID: "new-review"}
+	reader, id := activityFixture(t, []types.Message{
+		{Role: "user", Content: "Old question"},
+		{Role: "assistant", Content: "Old answer"},
+		{Role: "user", Source: types.MessageSourceRuntimeEvent, Actor: wake, Content: backgroundresult.NewNotice("other-plan").Prompt()},
+		{Role: "assistant", Actor: wake, Content: "Background result"},
+	})
+	turns, err := reader.SessionTurns(t.Context(), id)
+	if err != nil || len(turns) != 2 || !turns[1].BackgroundReview {
+		t.Fatalf("turns = %+v, err = %v", turns, err)
+	}
+	for i, want := range []api.TurnText{{Prompt: "Old question", Answer: "Old answer"}, {Answer: "Background result"}} {
+		if got, err := reader.SessionTurnText(id, turns[i]); err != nil || got != want {
+			t.Fatalf("turn %d: got %+v, err %v; want %+v", i, got, err, want)
+		}
+	}
+}

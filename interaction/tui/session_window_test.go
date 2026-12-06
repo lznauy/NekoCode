@@ -55,6 +55,7 @@ func TestHistoryPageSchedulesSpinnerFromReady(t *testing.T) {
 type windowSessionRuntime struct {
 	tickFakeBot
 	requests []int
+	total    int
 }
 
 func (b *windowSessionRuntime) SessionMessages() []controlruntime.DisplayMessage {
@@ -62,9 +63,13 @@ func (b *windowSessionRuntime) SessionMessages() []controlruntime.DisplayMessage
 }
 func (b *windowSessionRuntime) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
 	b.requests = append(b.requests, before)
+	total := b.total
+	if total == 0 {
+		total = 10000
+	}
 	end := before - 1
 	if before == 0 {
-		end = 10000
+		end = total
 	}
 	first := end - limit + 1
 	if first < 1 {
@@ -74,7 +79,7 @@ func (b *windowSessionRuntime) SessionHistoryWindow(before, limit int) (controlr
 	for i := first; i <= end; i++ {
 		messages = append(messages, controlruntime.DisplayMessage{Sequence: i, Role: "user", Content: fmt.Sprint(i)})
 	}
-	return controlruntime.SessionHistoryWindow{Messages: messages, Before: first, End: end, Total: 10000, HasMore: first > 1}, nil
+	return controlruntime.SessionHistoryWindow{Messages: messages, Before: first, End: end, Total: total, HasMore: first > 1}, nil
 }
 func TestSessionWindowPagesWithoutRetainingHistory(t *testing.T) {
 	b := &windowSessionRuntime{}
@@ -107,6 +112,48 @@ func TestSessionWindowPagesWithoutRetainingHistory(t *testing.T) {
 	cmd = m.handleDone(doneMsg{})
 	if cmd == nil || !m.sessionLoading {
 		t.Fatal("completed run must refresh bounded latest window")
+	}
+}
+
+func TestHistoryScrollTopIncludesFollowingMessages(t *testing.T) {
+	for _, total := range []int{101, 201} {
+		t.Run(fmt.Sprint(total), func(t *testing.T) {
+			m, err := NewModel(&windowSessionRuntime{total: total})
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+			page := sessionLoadResult(t, m.loadSessionMessages())
+			m.applySessionLoaded(page)
+			for page.window.HasMore {
+				m.Messages.ScrollToTop()
+				_, cmd := m.Messages.Update(tea.KeyPressMsg{Code: tea.KeyPgUp})
+				older := sessionLoadResult(t, cmd)
+				if older.window.End+1 != page.window.Before {
+					t.Fatalf("discontinuous older page: end %d, expected %d", older.window.End, page.window.Before-1)
+				}
+				m.applySessionLoaded(older)
+				page = older
+			}
+			m.Messages.ScrollToTop()
+			top := ansi.Strip(m.Messages.Render())
+			if !strings.Contains(top, "› 1 ") || !strings.Contains(top, "› 2 ") {
+				t.Fatalf("top of history should show the first message and its successor: %q", top)
+			}
+			for m.sessionHistoryPage > 0 {
+				m.Messages.ScrollToBottom()
+				_, cmd := m.Messages.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+				newer := sessionLoadResult(t, cmd)
+				if newer.window.Before != page.window.End+1 {
+					t.Fatalf("discontinuous newer page: start %d, expected %d", newer.window.Before, page.window.End+1)
+				}
+				m.applySessionLoaded(newer)
+				page = newer
+			}
+			if page.window.End != total {
+				t.Fatalf("ended at %d of %d records", page.window.End, total)
+			}
+		})
 	}
 }
 

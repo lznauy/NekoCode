@@ -49,6 +49,64 @@ func (isolationTestWorker) Ask(protocol.QuestionRequest) protocol.QuestionReply 
 	return protocol.QuestionReply{}
 }
 
+type approvalRecordingWorker struct {
+	isolationTestWorker
+	asked []string
+}
+
+func (w *approvalRecordingWorker) Confirm(req protocol.ConfirmRequest) protocol.ConfirmReply {
+	w.asked = append(w.asked, req.CallID)
+	return protocol.ConfirmReply{}
+}
+
+func TestRunningBackgroundWorkerFollowsSessionApprovalChanges(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	b.ensureSessionIdentity()
+	host := &isolationCaptureHost{}
+	definition, _ := mode.Resolve(mode.SuperAgent)
+	ctx := protocol.WithBackgroundSubmitter(mode.WithSnapshot(t.Context(), definition.Snapshot), host)
+	step := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		step++
+		name := "shell"
+		args := `{"command":"printf %s \"$(pwd)\""}`
+		switch step {
+		case 1:
+			b.SetFullAccess(true)
+		case 2:
+			b.SetFullAccess(false)
+		default:
+			name = "nekocode_submit_result"
+			args = `{"outcome":"complete","summary":"Checked modes","evidence":["tested shell"],"verification":"checked","files":[],"unfinished":[],"risks":[]}`
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-%d\",\"type\":\"function\",\"function\":{\"name\":%q,\"arguments\":%q}}]}}]}\n\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n", step, name, args)
+	}))
+	defer server.Close()
+	model := config.ModelConfig{Model: "fixture", Protocol: "openai", BaseURL: server.URL, APIKey: "fixture"}
+	result, err := b.submitBackgroundTask(ctx, taskbridge.TaskSpec{Prompt: "check approval changes", Isolation: "shared", RequiredTools: []string{"shell"}}, model, b.Configuration(), nil, b.getAgent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	worker := &approvalRecordingWorker{}
+	runCtx := protocol.WithExecutionIdentity(t.Context(), protocol.ExecutionIdentity{AttemptID: "mode-change"})
+	if _, err := host.work.Run(runCtx, worker); err != nil {
+		t.Fatal(err)
+	}
+	if len(worker.asked) != 1 || worker.asked[0] != "call-2" {
+		t.Fatalf("approval requests = %v, want only call-2 after switching back to manual", worker.asked)
+	}
+	resume := taskbridge.TaskSpec{ResumeID: result.ID, Prompt: "continue"}
+	if _, err := b.submitBackgroundTask(ctx, resume, model, b.Configuration(), nil, b.getAgent()); err == nil || !strings.Contains(err.Error(), "scope changed") {
+		t.Fatalf("manual session could reopen history collected with full access: %v", err)
+	}
+	b.SetFullAccess(true)
+	if _, err := b.submitBackgroundTask(ctx, resume, model, b.Configuration(), nil, b.getAgent()); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // These fixtures have a deliberately narrow saved worker. Their scope is part
 // of the canonical record just as it would be after a real first submission.
 func bindShellExecutorFixture(t *testing.T, b *Bot, child *session.SubagentSession, model config.ModelConfig) {
@@ -440,5 +498,77 @@ func TestBackgroundWorktreeResumesWithCheckoutAuthority(t *testing.T) {
 	}
 	if _, err := b.submitBackgroundTask(ctx, resume, model, b.Configuration(), nil, b.getAgent()); err == nil || !strings.Contains(err.Error(), "scope changed") {
 		t.Fatalf("admission missed checkout authority change: %v", err)
+	}
+}
+
+func TestBackgroundSnapshotResumesSameAttemptHistoryAfterApprovalUpgrade(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	b.ensureSessionIdentity()
+	for _, args := range [][]string{{"init"}, {"-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "--allow-empty", "-m", "base"}} {
+		if out, err := exec.Command("git", args...).CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
+	}
+	if err := os.WriteFile("local.txt", []byte("original snapshot"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	model := backgroundTextModel(t)
+	host := &isolationCaptureHost{}
+	def, _ := mode.Resolve(mode.SuperAgent)
+	ctx := protocol.WithBackgroundSubmitter(mode.WithSnapshot(t.Context(), def.Snapshot), host)
+	startTurn := func(id string) context.Context {
+		t.Helper()
+		if err := b.prepareRoleHistory(ctx, id); err != nil {
+			t.Fatal(err)
+		}
+		return protocol.WithTaskRole(ctx, b.TaskRoleScope())
+	}
+	manual := startTurn("first")
+	result, err := b.submitBackgroundTask(manual, taskbridge.TaskSpec{Isolation: "snapshot", Prompt: "inspect local edits"}, model, b.Configuration(), nil, b.getAgent())
+	if err != nil {
+		t.Fatal(err)
+	}
+	tree := host.work.Workspace
+	run := func(ctx context.Context, id string) {
+		t.Helper()
+		if _, err := host.work.Run(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: id}), isolationTestWorker{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run(manual, "first-attempt")
+	if err := os.WriteFile("local.txt", []byte("later edit"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	b.SetFullAccess(true)
+	full := startTurn("second")
+	resume := taskbridge.TaskSpec{ResumeID: result.ID, Prompt: "continue the same review"}
+	other := protocol.TaskRoleFromContext(full)
+	other.Role.ID = "other"
+	if _, err := b.submitBackgroundTask(protocol.WithTaskRole(full, other), resume, model, b.Configuration(), nil, b.getAgent()); err == nil {
+		t.Fatal("different role reopened the task after upgrading")
+	}
+	changed := model
+	changed.APIKey = "different-provider-account"
+	if _, err := b.submitBackgroundTask(full, resume, changed, b.Configuration(), nil, b.getAgent()); err == nil || !strings.Contains(err.Error(), "scope changed") {
+		t.Fatalf("upgrading approval concealed a provider account change: %v", err)
+	}
+	if _, err := b.submitBackgroundTask(full, resume, model, b.Configuration(), nil, b.getAgent()); err != nil {
+		t.Fatal(err)
+	}
+	if host.work.ID != result.ID || host.work.Workspace != tree {
+		t.Fatalf("resume replaced task or workspace: %s %s", host.work.ID, host.work.Workspace)
+	}
+	run(full, "second-attempt")
+	info, err := session.ReadSubagentMetadata(b.CurrentSessionID(), result.ID)
+	if err != nil || info.RunCount != 2 || info.CurrentAttemptID != "second-attempt" || info.LatestAttempt.Seq != 2 {
+		t.Fatalf("resumed metadata: %+v %v", info, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(tree, "local.txt")); err != nil || string(got) != "original snapshot" {
+		t.Fatalf("snapshot changed: %q %v", got, err)
+	}
+	b.SetFullAccess(false)
+	if _, err := b.submitBackgroundTask(startTurn("third"), resume, model, b.Configuration(), nil, b.getAgent()); err == nil {
+		t.Fatal("downgrade reopened upgraded history")
 	}
 }

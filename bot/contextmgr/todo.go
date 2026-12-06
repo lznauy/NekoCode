@@ -2,6 +2,7 @@ package contextmgr
 
 import (
 	"fmt"
+	"maps"
 	"sort"
 	"strings"
 
@@ -31,11 +32,19 @@ func (m *Manager) ApplyTodos(update protocol.TodoUpdate, persist func() error) (
 	if update.PlanID != "" && !exists && group != current {
 		m.state.mu.Unlock()
 		if current != "" {
-			return protocol.TodoPlan{}, fmt.Errorf("unknown plan_id %q in this session; no changes were applied. Use the exact plan_id returned by task_submit/todo_write, or omit plan_id to update the active plan %q. Never invent plan IDs", group, current)
+			return protocol.TodoPlan{}, fmt.Errorf("unknown plan_id %q in this session; no changes were applied. Use the exact plan_id returned by task_submit/todo_create, or omit plan_id to update the active plan %q. Never invent plan IDs", group, current)
 		}
-		return protocol.TodoPlan{}, fmt.Errorf("unknown plan_id %q in this session; no changes were applied. Omit plan_id to start a plan for the current demand, or use an exact saved plan_id returned by todo_write. Never invent plan IDs", group)
+		return protocol.TodoPlan{}, fmt.Errorf("unknown plan_id %q in this session; no changes were applied. Omit plan_id to start a plan for the current demand, or use an exact saved plan_id returned by todo_create. Never invent plan IDs", group)
 	}
 	next := append([]protocol.TodoItem(nil), previous...)
+	sequential := m.state.ctx.SequentialPlans[group]
+	if update.Sequential != nil {
+		if len(previous) > 0 && sequential != *update.Sequential {
+			m.state.mu.Unlock()
+			return protocol.TodoPlan{}, fmt.Errorf("cannot change the ordering of an existing plan (sequential=%t)", sequential)
+		}
+		sequential = *update.Sequential
+	}
 	var err error
 	if update.SelectOnly {
 		for _, item := range previous {
@@ -51,9 +60,21 @@ func (m *Manager) ApplyTodos(update protocol.TodoUpdate, persist func() error) (
 			next, err = protocol.ReconcileTodos(previous, update.Items)
 		}
 	}
+	if err == nil && sequential && !update.SelectOnly {
+		err = checkSequentialProgress(previous, next)
+	}
 	if err != nil {
 		m.state.mu.Unlock()
 		return protocol.TodoPlan{}, err
+	}
+	oldSequential := m.state.ctx.SequentialPlans
+	if sequential && !oldSequential[group] {
+		modes := maps.Clone(oldSequential)
+		if modes == nil {
+			modes = make(map[string]bool)
+		}
+		modes[group] = true
+		m.state.ctx.SequentialPlans = modes
 	}
 	if m.state.ctx.TodoPlans == nil {
 		m.state.ctx.TodoPlans = TodoPlans{}
@@ -68,11 +89,43 @@ func (m *Manager) ApplyTodos(update protocol.TodoUpdate, persist func() error) (
 			m.state.ctx.TodoGroup = current
 			m.state.ctx.TodoItems = oldItems
 			m.state.ctx.TodoPlans = oldPlans
+			m.state.ctx.SequentialPlans = oldSequential
 			m.state.mu.Unlock()
 			return protocol.TodoPlan{}, fmt.Errorf("save todo plan: %w", err)
 		}
 	}
-	return protocol.TodoPlan{ID: group, Items: append([]protocol.TodoItem(nil), next...)}, nil
+	return protocol.TodoPlan{ID: group, Sequential: sequential, Items: append([]protocol.TodoItem(nil), next...)}, nil
+}
+
+// Check against the committed plan so one atomic batch cannot advance through multiple steps.
+func checkSequentialProgress(previous, next []protocol.TodoItem) error {
+	oldStatus := make(map[string]string, len(previous))
+	current := 0
+	for i, it := range previous {
+		oldStatus[it.ID] = it.Status
+		if current == 0 && it.Status != "completed" && it.Status != "cancelled" {
+			current = it.StepNumber(i)
+		}
+	}
+	firstOpen := 0
+	for i, item := range next {
+		step := item.StepNumber(i)
+		if firstOpen == 0 && item.Status != "completed" && item.Status != "cancelled" {
+			firstOpen = step
+		}
+		if item.Status == "in_progress" && step != firstOpen {
+			return fmt.Errorf("sequential plan: step %d is ahead of current step %d; no changes applied", step, firstOpen)
+		}
+		// A replay of an already committed completion is safe. Fresh completions
+		// must target the head as it stood before this transaction.
+		if item.Status == "completed" && oldStatus[item.ID] != "completed" && step != current {
+			if current == 0 {
+				return fmt.Errorf("reopen a settled step with a reason before completing it")
+			}
+			return fmt.Errorf("sequential plan: update current step %d first, then submit the next step separately; no changes applied", current)
+		}
+	}
+	return nil
 }
 
 // Saved-plan references let a new turn resume a prior demand explicitly;
@@ -81,6 +134,9 @@ func (c *contextContent) todoContext() string {
 	var b strings.Builder
 	if c.TodoGroup != "" && len(c.TodoItems) > 0 {
 		fmt.Fprintf(&b, "Active plan_id: %s\n", c.TodoGroup)
+	}
+	if c.SequentialPlans[c.TodoGroup] {
+		b.WriteString("Sequential: complete the current step in its own update before advancing.\n")
 	}
 	b.WriteString(c.TodoText())
 	count := 0
@@ -104,7 +160,7 @@ func (c *contextContent) todoContext() string {
 			continue
 		}
 		if count == 0 {
-			b.WriteString("\nSaved unfinished plans (activate only to continue the relevant demand using todo_write with plan_id and no todos):")
+			b.WriteString("\nSaved unfinished plans (activate only to continue the relevant demand using todo_update with plan_id alone):")
 		}
 		fmt.Fprintf(&b, "\n- plan_id=%s: %d unfinished", group, pending)
 		for _, item := range items {

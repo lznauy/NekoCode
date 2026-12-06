@@ -18,6 +18,7 @@ import (
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 	"nekocode/util/secrets"
 	"nekocode/util/text"
 )
@@ -26,16 +27,17 @@ const menuRevisionFlag = "--if-match="
 
 // Menu reads only local state. Remote operations run when a leaf is submitted.
 func (m *Manager) Menu(ctx context.Context, args []string) (protocol.CommandMenu, bool) {
+	lang := i18n.FromContext(ctx, i18n.Chinese)
 	if len(args) == 1 && args[0] == "tasks" {
-		menu := protocol.CommandMenu{Title: "本会话最近的 A2A 任务", Empty: "当前会话还没有已保存的 A2A 任务。", Items: []protocol.CommandMenuItem{}}
+		menu := protocol.CommandMenu{Title: lang.Text("本会话最近的 A2A 任务", "Recent A2A tasks in this session"), Empty: lang.Text("当前会话还没有已保存的 A2A 任务。", "No A2A tasks saved in this session."), Items: []protocol.CommandMenuItem{}}
 		tasks, skipped, err := m.recentTasks(ctx)
 		if err != nil {
 			menu.Empty = displayOutput(err.Error())
 			return menu, true
 		}
 		if skipped != 0 {
-			menu.Title += fmt.Sprintf(" · 已跳过 %d 条不可读记录", skipped)
-			menu.Empty = "没有可读取的任务记录。"
+			menu.Title += fmt.Sprintf(lang.Text(" · 已跳过 %d 条不可读记录", " · skipped %d unreadable records"), skipped)
+			menu.Empty = lang.Text("没有可读取的任务记录。", "No readable task records.")
 		}
 		for _, task := range tasks {
 			menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: task.Agent + " · " + task.Created, Description: task.Ref, Value: "/a2a status " + task.Ref, Submit: true})
@@ -47,10 +49,10 @@ func (m *Manager) Menu(ctx context.Context, args []string) (protocol.CommandMenu
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	menu := protocol.CommandMenu{Title: "检查 A2A Agent", Empty: "没有已启用的 Agent，请查看 /a2a setup。", Items: []protocol.CommandMenuItem{}}
+	menu := protocol.CommandMenu{Title: lang.Text("检查 A2A Agent", "Check A2A agents"), Empty: lang.Text("没有已启用的 Agent，请查看 /a2a setup。", "No enabled agents. See /a2a setup."), Items: []protocol.CommandMenuItem{}}
 	agents := m.agents
 	if m.loadErr != nil {
-		menu.Empty = "配置读取失败，请修正文件后运行 /a2a reload。\n" + displayOutput(m.loadErr.Error())
+		menu.Empty = lang.Text("配置读取失败，请修正文件后运行 /a2a reload。\n", "Could not read the configuration. Fix the file and run /a2a reload.\n") + displayOutput(m.loadErr.Error())
 		agents = nil
 	}
 	for _, name := range slices.Sorted(maps.Keys(agents)) {
@@ -74,10 +76,10 @@ func (m *Manager) Menu(ctx context.Context, args []string) (protocol.CommandMenu
 		menu.Items = append(menu.Items, row)
 	}
 	if len(args) == 0 {
-		menu.Title = "外部 Agent · A2A"
+		menu.Title = lang.Text("外部 Agent · A2A", "External agents · A2A")
 		reload := protocol.CommandMenuItem{Label: "重新加载配置", Value: "/a2a reload", Submit: true}
 		if m.loadErr != nil {
-			menu.Title += " · 配置读取失败"
+			menu.Title += lang.Text(" · 配置读取失败", " · configuration error")
 			reload.Description = menu.Empty
 		}
 		menu.Items = append(menu.Items,

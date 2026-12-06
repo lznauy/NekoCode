@@ -1,6 +1,8 @@
 package session
 
 import (
+	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -66,6 +68,37 @@ func TestSubagentToolOutputInvalidUTF8StillAdvances(t *testing.T) {
 	page, err := SubagentToolOutput("parent", "child", 2, 0)
 	if err != nil || page.NextOffset <= 0 || !page.HasMore {
 		t.Fatalf("output cursor stuck: %+v %v", page, err)
+	}
+}
+
+func TestSubagentToolOutputKeepsValidRuneBeforeInvalidBytes(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root, _ := RoleOutputDir("parent", types.RoleIdentity{})
+	path := filepath.Join(root, "subagents", "child", "result.txt")
+	content := strings.Repeat("x", SubagentOutputBytes-4) + "🐈" + string([]byte{0x80, 0x81, 0x82}) + "tail"
+	seedToolArtifact(t, path, content)
+	first, err := SubagentToolOutput("parent", "child", 2, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := SubagentToolOutput("parent", "child", 2, first.NextOffset)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Content+second.Content != strings.ToValidUTF8(content, "�") {
+		t.Fatalf("valid rune corrupted across byte offset %d", first.NextOffset)
+	}
+}
+
+func TestSubagentOutputPageUsesObservedFileSize(t *testing.T) {
+	// The file size is observed before ReadAt, so either end may have changed.
+	page, err := readSubagentOutputPage(strings.NewReader("first appended"), 0, 5, true)
+	if err != nil || page.Content != "first" || page.NextOffset != page.Total || page.HasMore || !page.Incomplete {
+		t.Errorf("growth returned bytes beyond the observed end: %+v, %v", page, err)
+	}
+	_, err = readSubagentOutputPage(strings.NewReader("short"), 5, 9, false)
+	if !errors.Is(err, io.ErrUnexpectedEOF) {
+		t.Errorf("truncation returned %v, want unexpected EOF", err)
 	}
 }
 
@@ -147,5 +180,68 @@ func TestRoleOwnedTaskOutputCanBeReadAndDeleted(t *testing.T) {
 	}
 	if _, err = os.Stat(path); !os.IsNotExist(err) {
 		t.Fatalf("deleted task left role-owned output: %v", err)
+	}
+}
+
+func TestWalkSubagentOutputsKeepsInitialSize(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root, err := RoleOutputDir("parent", types.RoleIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "subagents", "child", "result.txt")
+	content := strings.Repeat("a", SubagentOutputBytes) + "original end"
+	seedToolArtifact(t, path, content)
+	var got strings.Builder
+	_, err = walkSubagentOutputs(t.Context(), "parent", "child", 0, func(_ int, chunk string, _ bool) (bool, error) {
+		got.WriteString(chunk)
+		if got.Len() == SubagentOutputBytes {
+			f, err := os.OpenFile(path, os.O_APPEND|os.O_WRONLY, 0600)
+			if err != nil {
+				return false, err
+			}
+			defer f.Close()
+			_, err = f.WriteString("new data")
+			return false, err
+		}
+		return false, nil
+	})
+	if err != nil || got.String() != content {
+		t.Fatalf("read %d bytes, expected %d, err=%v", got.Len(), len(content), err)
+	}
+}
+
+func TestToolOutputSeekInsideUTF8Character(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root, err := RoleOutputDir("parent", types.RoleIdentity{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "subagents", "child", "output")
+	content := "A猫🐈B" + string([]byte{0x80}) + "末"
+	seedToolArtifact(t, path, content)
+	for _, tc := range []struct{ requested, start int }{
+		{0, 0}, {1, 1}, {2, 4}, {3, 4}, {4, 4}, {5, 8}, {7, 8},
+		{8, 8}, {9, 9}, {10, 10}, {11, 13}, {13, 13},
+	} {
+		page, err := SubagentToolOutput("parent", "child", 2, int64(tc.requested))
+		want := strings.ToValidUTF8(content[tc.start:], "�")
+		if err != nil || page.Offset != int64(tc.start) || page.Content != want || page.NextOffset != int64(len(content)) || page.HasMore {
+			t.Errorf("seek %d = %+v, %v; want offset %d and %q", tc.requested, page, err, tc.start, want)
+		}
+	}
+}
+
+func TestSeekedOutputPagesJoinAtRuneBoundary(t *testing.T) {
+	// The initial seek lands in the first rune and the page limit in the last.
+	content := "🐈" + strings.Repeat("a", SubagentOutputBytes-1) + "猫end"
+	reader := strings.NewReader(content)
+	first, err := readSubagentOutputPage(reader, 1, int64(len(content)), false)
+	if err != nil || first.Offset != 4 || first.NextOffset != 4+SubagentOutputBytes-1 || !first.HasMore {
+		t.Fatalf("first output page offsets = [%d,%d), hasMore=%t, err=%v", first.Offset, first.NextOffset, first.HasMore, err)
+	}
+	second, err := readSubagentOutputPage(reader, first.NextOffset, int64(len(content)), false)
+	if err != nil || second.Offset != first.NextOffset || second.HasMore || first.Content+second.Content != content[4:] {
+		t.Fatalf("output pages do not join: second offset=%d, hasMore=%t, err=%v", second.Offset, second.HasMore, err)
 	}
 }

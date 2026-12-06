@@ -19,7 +19,8 @@ export const CodeBlock = memo(function CodeBlock({ lang, code }: CodeBlockProps)
   }, [code])
 
   const handleCopy = async () => {
-    const request = generation.current
+    const request = ++generation.current
+    clearTimeout(timer.current)
     setCopyError('')
     setCopied(false)
     try {
@@ -27,7 +28,6 @@ export const CodeBlock = memo(function CodeBlock({ lang, code }: CodeBlockProps)
       await navigator.clipboard.writeText(code)
       if (request !== generation.current) return
       setCopied(true)
-      clearTimeout(timer.current)
       timer.current = setTimeout(() => setCopied(false), 1500)
     } catch {
       if (request === generation.current) setCopyError('复制失败，请手动选择文本复制。')

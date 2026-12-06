@@ -191,6 +191,11 @@ func TestSubagentListMergesLifecycleWithoutCrossingSessions(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitForRun(t, rt, id)
+	for _, ev := range rt.EventHistory(core.EventFilter{RunID: id, SubAgentID: "saved"}) {
+		if ev.SessionID != "parent" {
+			t.Fatalf("%s lost its task's parent session: %q", ev.Type, ev.SessionID)
+		}
+	}
 	page, err := rt.Subagents(api.SubagentFilter{Limit: 100})
 	if err != nil {
 		t.Fatal(err)
@@ -320,6 +325,7 @@ func TestSubagentReferenceOrderPrioritizesUnsettledThenRecent(t *testing.T) {
 			items[i] = api.SubagentSummary{ID: fmt.Sprintf("task-%04d", i), SessionID: parent, Status: "completed", CreatedAt: time.Unix(int64(i), 0), UpdatedAt: time.Unix(int64(i), 0)}
 		}
 		items[0].Status = "failed"
+		items[0].UpdatedAt = time.Unix(2000, 0)
 		items[1].Status = "running"
 		return items, nil
 	}}})

@@ -10,8 +10,8 @@ import (
 	"strings"
 
 	"github.com/santhosh-tekuri/jsonschema/v6"
-	"nekocode/protocol"
 	rt "nekocode/runtime"
+	"nekocode/util/fs"
 )
 
 // ExitError carries the process status for the one-shot command.
@@ -39,40 +39,24 @@ func ExitCode(err error) int {
 }
 
 type onceSchema struct {
-	text     string
-	resolved *jsonschema.Schema
+	instruction string
+	resolved    *jsonschema.Schema
 }
 
 func prepareOnce(ctx context.Context, options Options) (*onceSchema, error) {
 	if options.OutputSchema == "" {
 		return nil, nil
 	}
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	file, err := openSchemaFile(options.OutputSchema)
-	if err != nil {
-		return nil, fmt.Errorf("output schema: %w", err)
-	}
-	defer file.Close()
-	info, err := file.Stat()
-	if err != nil {
-		return nil, fmt.Errorf("output schema: %w", err)
-	}
-	if !info.Mode().IsRegular() {
+	data, err := fs.ReadRegularFile(ctx, options.OutputSchema, 1<<20)
+	switch {
+	case errors.Is(err, fs.ErrNotRegular):
 		return nil, errors.New("output schema must be a regular file")
-	}
-	stop := context.AfterFunc(ctx, func() { _ = file.Close() })
-	defer stop()
-	data, err := io.ReadAll(io.LimitReader(file, (1<<20)+1))
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil {
-		return nil, fmt.Errorf("output schema: %w", err)
-	}
-	if len(data) > 1<<20 {
+	case errors.Is(err, fs.ErrFileTooLarge):
 		return nil, errors.New("output schema exceeds 1 MiB")
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		return nil, err
+	case err != nil:
+		return nil, fmt.Errorf("output schema: %w", err)
 	}
 
 	document, err := jsonschema.UnmarshalJSON(bytes.NewReader(data))
@@ -92,7 +76,8 @@ func prepareOnce(ctx context.Context, options Options) (*onceSchema, error) {
 		return nil, fmt.Errorf("output schema: %w", err)
 	}
 
-	return &onceSchema{text: string(data), resolved: resolved}, nil
+	instruction := "\n\nReturn your final answer as exactly one JSON value matching the following JSON Schema. Do not use Markdown fences or include commentary outside the JSON.\n" + string(data)
+	return &onceSchema{instruction: instruction, resolved: resolved}, nil
 }
 
 // Only the supplied document and built-in meta-schemas may be resolved.
@@ -158,13 +143,11 @@ func serveOnce(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backen
 	if len(prompt) > maxFrameSize {
 		return &ExitError{Code: 2, Err: errors.New("text input exceeds 8 MiB")}
 	}
-	if schema != nil {
-		prompt += "\n\nReturn your final answer as exactly one JSON value matching the following JSON Schema. Do not use Markdown fences or include commentary outside the JSON.\n" + schema.text
-	}
-	if len(prompt) > maxFrameSize {
+	if schema != nil && len(prompt)+len(schema.instruction) > maxFrameSize {
 		return &ExitError{Code: 2, Err: errors.New("prompt and output schema together exceed 8 MiB")}
 	}
 	options.Prompt = prompt
+	options.schema = schema
 	options.once = true
 	capture := &onceCapture{}
 	err := Serve(ctx, io.NopCloser(strings.NewReader("")), capture, backend, cwd, options)
@@ -172,19 +155,23 @@ func serveOnce(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backen
 	if result == nil {
 		result = map[string]any{"type": "result", "result": "", "session_id": backend.CurrentSessionID()}
 	}
-	if err == nil && result["is_error"] == true {
+	runtimeFailed := err == nil && result["is_error"] == true
+	if runtimeFailed {
 		if result["subtype"] == "error_cancelled" {
 			err = context.Canceled
 		} else {
-			err = fmt.Errorf("run failed (%v): %v", result["subtype"], result["errors"])
+			err = fmt.Errorf("run failed (%v)", result["subtype"])
+			if details, ok := result["errors"].([]any); ok && len(details) > 0 {
+				err = fmt.Errorf("%w: %v", err, details[0])
+			}
 		}
 	}
 	if err == nil && capture.result == nil {
 		err = errors.New("run ended without a final result")
 	}
-	// A handled slash command publishes its reply as a system message. The
+	// A handled local command publishes its reply as a system message. The
 	// run snapshot retains that reply even when the terminal frame is empty.
-	if err == nil && result["result"] == "" && protocol.IsSlashCommandInput(prompt) {
+	if err == nil && result["result"] == "" {
 		if reader, ok := backend.(interface {
 			LookupRun(rt.RunID) (rt.RunSnapshot, bool)
 		}); ok {
@@ -218,7 +205,9 @@ func serveOnce(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backen
 	}
 	if err != nil {
 		result["is_error"] = true
-		result["errors"] = []string{err.Error()}
+		if !runtimeFailed || result["errors"] == nil || ctx.Err() != nil {
+			result["errors"] = []string{err.Error()}
+		}
 		switch {
 		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), result["subtype"] == "error_cancelled":
 			result["subtype"] = "error_cancelled"
@@ -235,7 +224,8 @@ func serveOnce(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backen
 	stop := context.AfterFunc(ctx, func() { _ = out.Close() })
 	defer stop()
 	if options.OutputFormat == "json" {
-		if writeErr := json.NewEncoder(out).Encode(result); writeErr != nil {
+		// MultiWriter reports short writes, which Encoder otherwise treats as success.
+		if writeErr := json.NewEncoder(io.MultiWriter(out)).Encode(result); writeErr != nil {
 			err = errors.Join(err, writeErr)
 		}
 	} else if err == nil {

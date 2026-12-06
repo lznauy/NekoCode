@@ -11,6 +11,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	_ "golang.org/x/image/webp"
+
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/provider/types"
 	controlruntime "nekocode/runtime"
@@ -24,7 +26,7 @@ func DisplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
 }
 
 // ReplayMessages keeps public assistant statements and tool results in transcript
-// order for append-only clients. DisplayMessages groups the same items by turn.
+// order for append-only clients. Grouped history omits tool-call commentary.
 func ReplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
 	out, _ := displayMessagePageAt(messages, 0, -1, nil, true)
 	return out
@@ -72,6 +74,14 @@ func displayMessagePageAt(messages []types.Message, offset, limit int, base *int
 			visible = !isInternalMessage(m)
 			if materialize && visible {
 				msg = controlruntime.DisplayMessage{Role: "user", Content: controlruntime.VisibleInputText(m.Content)}
+				if replay {
+					for _, image := range m.Images {
+						msg.Images = append(msg.Images, controlruntime.ImageRef{Path: image.Path, Width: image.Width, Height: image.Height})
+					}
+					for _, path := range m.ToolImagePaths {
+						msg.Images = append(msg.Images, controlruntime.ImageRef{Path: path})
+					}
+				}
 			}
 			i++
 		case "assistant":
@@ -111,6 +121,7 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit 
 	var contentParts []string
 	var blocks []controlruntime.DisplayBlock
 	var images []controlruntime.ImageRef
+	seenImages := make(map[string]bool)
 	type taskIdentity struct {
 		childID     string
 		resultIndex int // distinct attempts that never acquired a child ID
@@ -122,12 +133,14 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit 
 		m := msgs[next]
 		next++
 
-		if content := m.PublicAssistantText(); strings.TrimSpace(content) != "" {
-			visible = true
-			if emit != nil {
-				emit(controlruntime.DisplayMessage{Content: content})
-			} else if materialize {
-				contentParts = append(contentParts, strings.TrimSpace(content))
+		if emit != nil || len(m.ToolCalls) == 0 {
+			if content := m.PublicAssistantText(); strings.TrimSpace(content) != "" {
+				visible = true
+				if emit != nil {
+					emit(controlruntime.DisplayMessage{Content: content})
+				} else if materialize {
+					contentParts = append(contentParts, content)
+				}
 			}
 		}
 		if len(m.ToolCalls) == 0 {
@@ -141,7 +154,15 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit 
 				calls[call.ID] = call.Function
 			}
 		}
-		for next < len(msgs) && msgs[next].Role == "tool" {
+		for next < len(msgs) {
+			result := next
+			for result < len(msgs) && msgs[result].ContinuesToolBatch() && msgs[result].Role != "tool" {
+				result++
+			}
+			if result == len(msgs) || msgs[result].Role != "tool" {
+				break
+			}
+			next = result
 			call := calls[msgs[next].ToolCallID]
 			name := call.Name
 			if name == "task" {
@@ -172,14 +193,15 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit 
 				}
 			}
 			if materialize {
-				blocks, images = appendDisplayToolResult(blocks, images, name, call.Arguments, msgs[next])
+				blocks, images = appendDisplayToolResult(blocks, images, seenImages, name, call.Arguments, msgs[next])
 				if emit != nil && (len(blocks) > 0 || len(images) > 0) {
 					emit(controlruntime.DisplayMessage{Blocks: blocks, Images: images})
 					blocks, images = nil, nil
+					clear(seenImages)
 				}
-			} else if controlruntime.RetainsToolOutput(name) {
+			} else if displayToolOutput(name, msgs[next].IsError) {
 				visible = true
-			} else if isImageTool(name) && len(imageRefs(msgs[next].Content, false)) > 0 {
+			} else if isImageTool(name) && len(appendImageRefs(nil, seenImages, msgs[next].Content, false)) > 0 {
 				visible = true
 			}
 			next++
@@ -220,9 +242,21 @@ func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit 
 	}, next, visible || len(blocks) > 0 || len(images) > 0
 }
 
-func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []controlruntime.ImageRef, name, args string, msg types.Message) ([]controlruntime.DisplayBlock, []controlruntime.ImageRef) {
-	if controlruntime.RetainsToolOutput(name) {
+func displayToolOutput(name string, failed bool) bool {
+	// Tasks have their own summary. Interactive tools are displayed by their dialogs.
+	switch name {
+	case "", "task", "todo_create", "todo_update", "todo_write", "question":
+		return false
+	}
+	return failed || controlruntime.RetainsToolOutput(name)
+}
+
+func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []controlruntime.ImageRef, seenImages map[string]bool, name, args string, msg types.Message) ([]controlruntime.DisplayBlock, []controlruntime.ImageRef) {
+	if displayToolOutput(name, msg.IsError) {
 		text := msg.Content
+		if name == "shell" {
+			text = ToolResultBody(msg)
+		}
 		if name == "task_batch" && msg.ToolOutput.Path != "" {
 			header := core.ArtifactHeader(msg.ToolOutput)
 			if !strings.HasPrefix(text, header) {
@@ -231,27 +265,31 @@ func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []cont
 		}
 		blocks = append(blocks, controlruntime.DisplayBlock{
 			ToolName: name, CallID: msg.ToolCallID,
-			Args:    args,
-			Content: textutil.NormalizeTerminalOutput(text),
-			IsError: msg.IsError,
+			Args:        args,
+			Content:     textutil.NormalizeTerminalOutput(text),
+			IsError:     msg.IsError,
+			FileChanged: msg.ToolEvidence.FileChanged,
 		})
 	}
 	if isImageTool(name) {
-		images = append(images, extractImageRefs(msg.Content)...)
+		images = appendImageRefs(images, seenImages, msg.Content, true)
 	}
 	return blocks, images
+}
+
+// ToolResultBody removes only the header for the artifact recorded with this result.
+func ToolResultBody(msg types.Message) string {
+	if msg.ToolOutput.Path == "" {
+		return msg.Content
+	}
+	return strings.TrimPrefix(msg.Content, core.ArtifactHeader(msg.ToolOutput))
 }
 
 func isImageTool(name string) bool {
 	return name == "image_gen"
 }
 
-func extractImageRefs(output string) []controlruntime.ImageRef {
-	return imageRefs(output, true)
-}
-
-func imageRefs(output string, dimensions bool) []controlruntime.ImageRef {
-	var refs []controlruntime.ImageRef
+func appendImageRefs(refs []controlruntime.ImageRef, seen map[string]bool, output string, dimensions bool) []controlruntime.ImageRef {
 	for line := range strings.SplitSeq(output, "\n") {
 		path := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "=>"))
 		if strings.Contains(path, "://") {
@@ -263,7 +301,7 @@ func imageRefs(output string, dimensions bool) []controlruntime.ImageRef {
 			continue
 		}
 		abs, err := filepath.Abs(path)
-		if err != nil {
+		if err != nil || seen[abs] {
 			continue
 		}
 		info, err := os.Stat(abs)
@@ -276,6 +314,7 @@ func imageRefs(output string, dimensions bool) []controlruntime.ImageRef {
 				ref.Width, ref.Height = dims[0], dims[1]
 			}
 		}
+		seen[abs] = true
 		refs = append(refs, ref)
 	}
 	return refs
@@ -294,10 +333,6 @@ func isInternalMessage(msg types.Message) bool {
 }
 
 func readImageDims(path string) []int {
-	ext := strings.ToLower(path[strings.LastIndexByte(path, '.'):])
-	if ext != ".png" && ext != ".jpg" && ext != ".jpeg" && ext != ".gif" {
-		return nil
-	}
 	f, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return nil

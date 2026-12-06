@@ -24,7 +24,7 @@ func (s *Server) handleObserveOverview(w http.ResponseWriter, _ *http.Request) {
 // arguments, tool output, and model output stay out of this view.
 func (s *Server) handleObserveRuns(w http.ResponseWriter, r *http.Request) {
 	filter := controlruntime.ObservedRunFilter{
-		Limit:  parseLimit(r.URL.Query().Get("limit"), 100),
+		Limit:  parseLimit(r.URL.Query().Get("limit"), 100, controlruntime.ObserveRunLimit),
 		State:  controlruntime.ObservedRunState(strings.TrimSpace(r.URL.Query().Get("state"))),
 		Source: strings.TrimSpace(r.URL.Query().Get("source")),
 	}

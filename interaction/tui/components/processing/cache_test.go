@@ -76,3 +76,18 @@ func TestTextCacheTracksUpdatesResetsAndWidth(t *testing.T) {
 		t.Fatal("clear retained cached text")
 	}
 }
+
+func TestProcessingWrapUsesTerminalColumns(t *testing.T) {
+	for _, tc := range []struct{ input, want, tail string }{
+		{"中文中文abc", "中文\n中文\nabc", "中文\nabc"},
+		{"123👩‍💻ab", "123\n👩‍💻ab", "123\n👩‍💻ab"},
+		{"abcéx", "abcé\nx", "abcé\nx"},
+	} {
+		if got := WrapPlain(tc.input, 4); got != tc.want {
+			t.Errorf("wrap %q = %q", tc.input, got)
+		}
+		if got := wrapTail(tc.input, 4, 2); got != tc.tail {
+			t.Errorf("tail %q = %q", tc.input, got)
+		}
+	}
+}

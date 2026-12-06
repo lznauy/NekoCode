@@ -147,8 +147,72 @@ func TestStreamSSEBoundsMultilineEvent(t *testing.T) {
 
 func TestResponseErrorBoundsDiagnostic(t *testing.T) {
 	body := strings.NewReader(strings.Repeat("x", 128<<10))
-	err := responseError(&http.Response{StatusCode: 502, Body: io.NopCloser(body)})
+	err := responseError(t.Context(), &http.Response{StatusCode: 502, Body: io.NopCloser(body)})
 	if body.Len() == 0 || !strings.HasSuffix(err.Error(), "[truncated]") || !strings.Contains(err.Error(), "502") {
 		t.Fatal("missing bounded HTTP diagnostic")
+	}
+}
+
+func TestReadSSEDispatchesFinalCRWithoutAnotherNetworkRead(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), streamReturnTimeout)
+	defer cancel()
+	reader, writer := io.Pipe()
+	defer writer.Close()
+	go func() {
+		for _, fragment := range []string{"data: hello\r", "\n\r", "\ndata: [DONE]\r\r"} {
+			if _, err := io.WriteString(writer, fragment); err != nil {
+				return
+			}
+		}
+	}()
+	var events []string
+	err := ReadSSE(ctx, &http.Response{StatusCode: 200, Body: reader}, nil, func(data string, _ chan<- StreamToken) error {
+		events = append(events, data)
+		return nil
+	})
+	if err != nil || ctx.Err() != nil || !reflect.DeepEqual(events, []string{"hello"}) {
+		t.Fatalf("events=%v error=%v context=%v", events, err, ctx.Err())
+	}
+}
+
+func TestReadSSEAllowsOneMiBPayloadOnOneLine(t *testing.T) {
+	payload := strings.Repeat("x", 1<<20)
+	stream := "\ufeffdata: " + payload + "\r\n\r\ndata: [DONE]\n\n"
+	received := false
+	err := ReadSSE(t.Context(), &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(stream))}, nil, func(data string, _ chan<- StreamToken) error {
+		received = data == payload
+		return nil
+	})
+	if err != nil || !received {
+		t.Fatalf("received=%t error=%v", received, err)
+	}
+}
+
+func TestReadSSEHonorsCancellationBeforeBufferedDone(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	body := io.NopCloser(strings.NewReader("data: token\n\ndata: [DONE]\n\n"))
+	err := ReadSSE(ctx, &http.Response{StatusCode: 200, Body: body}, nil, func(string, chan<- StreamToken) error {
+		cancel()
+		return nil
+	})
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled stream returned %v", err)
+	}
+}
+
+type cancelledDiagnostic struct{ cancel context.CancelFunc }
+
+func (body cancelledDiagnostic) Read([]byte) (int, error) {
+	body.cancel()
+	return 0, context.Canceled
+}
+
+func TestCancelledHTTPErrorBodyRetainsCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	resp := &http.Response{StatusCode: http.StatusServiceUnavailable, Body: io.NopCloser(cancelledDiagnostic{cancel})}
+	if err := ReadSSE(ctx, resp, nil, nil); !errors.Is(err, context.Canceled) {
+		t.Fatalf("cancelled while reading an HTTP 503: %v", err)
 	}
 }

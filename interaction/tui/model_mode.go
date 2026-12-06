@@ -54,12 +54,13 @@ func (m *Model) openModePicker() tea.Cmd {
 	}
 	items := make([]controlruntime.CommandMenuItem, 0, len(state.Options))
 	for _, d := range state.Options {
-		items = append(items, controlruntime.CommandMenuItem{Key: string(d.ID), Label: d.Label, Description: d.Description, Current: d.ID == state.Selected})
+		items = append(items, controlruntime.CommandMenuItem{Key: string(d.ID), Value: "/mode " + string(d.ID), Label: d.Label, Description: d.Description, Current: d.ID == state.Selected})
 	}
 	m.modePicker = true
 	m.commandMenuSession = nil
 	m.commandMenuBack = nil
-	m.Suggestions.OpenMenu("Work mode · Ctrl+O", "No modes available", items)
+	menu := m.localizeMenu("/mode", controlruntime.CommandMenu{Items: items})
+	m.Suggestions.OpenMenu(m.language.Text("工作模式 · Ctrl+O", "Work mode · Ctrl+O"), m.language.Text("暂无可用模式", "No modes available"), menu.Items)
 	m.resizeMessages()
 	return nil
 }

@@ -1,11 +1,15 @@
 package recording
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
@@ -156,5 +160,93 @@ func TestWalkRecordedEventFileDoesNotChaseActiveWriter(t *testing.T) {
 	})
 	if !errors.Is(err, context.Canceled) || n != 1 {
 		t.Fatalf("cancelled replay visited %d events, err=%v", n, err)
+	}
+}
+
+func TestOrderedWalkKeepsEqualCursorsStableAndPinsReadSize(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	f, err := os.Create(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	write := func(seq int, id string) {
+		t.Helper()
+		if _, err := fmt.Fprintf(f, "{\"version\":\"2.0\",\"sequence\":%d,\"id\":%q,\"run_id\":\"run\",\"type\":\"run_started\"}\n", seq, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(3, "third")
+	if _, err := f.WriteString("\ninvalid JSON\n"); err != nil {
+		t.Fatal(err)
+	}
+	write(1, "first")
+	write(1, "also first")
+	run := RecordedRun{Path: path}
+	var ids []string
+	if err := run.WalkOrdered(t.Context(), func(ev core.Event) {
+		if len(ids) == 0 {
+			write(4, "appended")
+		}
+		ids = append(ids, ev.ID)
+	}); err != nil || !slices.Equal(ids, []string{"first", "also first", "third"}) {
+		t.Fatalf("ordered events = %v, %v", ids, err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	count := 0
+	if err := run.WalkOrdered(ctx, func(core.Event) { count++; cancel() }); !errors.Is(err, context.Canceled) || count != 1 {
+		t.Fatalf("cancelled walk visited %d events, err=%v", count, err)
+	}
+}
+
+func TestListingTracksJournalRevisionAcrossRestores(t *testing.T) {
+	root := t.TempDir()
+	recorder, err := newTestRecorder(t, root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := core.RunID("run_1")
+	start := time.Date(2025, 1, 1, 1, 0, 0, 0, time.UTC)
+	if err := recorder.RecordError(core.Event{RunID: id, Type: core.EventRunDone, Time: start, Sequence: 1}); err != nil {
+		t.Fatal(err)
+	}
+	dir := recorder.RunDir(id)
+	recorder.EndRun(id)
+	path := filepath.Join(dir, "events.jsonl")
+	if _, err := os.Stat(filepath.Join(dir, "list.json")); err != nil {
+		t.Fatalf("missing writer index: %v", err)
+	}
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := InspectRun(path)
+	for step := range 3 {
+		when := start.Add(time.Duration(step) * time.Hour)
+		if step > 0 {
+			// Simulate restoring a different journal with identical size and mtime.
+			data := bytes.Replace(original, []byte(start.Format(time.RFC3339)), []byte(when.Format(time.RFC3339)), 1)
+			replacement := filepath.Join(dir, "restore.tmp")
+			if err := os.WriteFile(replacement, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(replacement, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(replacement, path); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if step == 2 {
+			run = InspectRun(path) // cold process, previously persisted summary
+		}
+		if row, ok := run.ListEntry(id); !ok || !row.UpdatedAt.Equal(when) {
+			t.Fatalf("step %d: ranking time %v, want %v", step, row.UpdatedAt, when)
+		}
 	}
 }

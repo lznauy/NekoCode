@@ -8,12 +8,14 @@ import (
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
 type AssistantMessageItem struct {
+	language        i18n.Language
 	roleLabel       string
 	content         string
 	renderedContent string
@@ -24,6 +26,16 @@ type AssistantMessageItem struct {
 	sty             *styles.Styles
 	cache           cachedRender
 	mu              sync.Mutex
+}
+
+func (m *AssistantMessageItem) SetLanguage(language i18n.Language) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.language == language {
+		return
+	}
+	m.language = language
+	m.cache = cachedRender{}
 }
 
 func (m *AssistantMessageItem) SetRoleLabel(label string) {
@@ -94,10 +106,10 @@ func (m *AssistantMessageItem) Render(width int) string {
 			heading += " "
 		}
 	}
-	msgParts := []string{heading + m.sty.Border.Render(strings.Repeat("─", cw-lipgloss.Width(heading)))}
+	msgParts := []string{heading + m.sty.Border.Render(strings.Repeat(styles.Horizontal, cw-lipgloss.Width(heading)))}
 
 	if len(m.blocks) > 0 {
-		cards := block.RenderTools(m.blocks, contentW, m.sty)
+		cards := block.RenderLocalizedTools(m.blocks, contentW, m.sty, m.language)
 		if cards != "" {
 			msgParts = append(msgParts, cards)
 		}
@@ -106,7 +118,7 @@ func (m *AssistantMessageItem) Render(width int) string {
 		thinking := strings.TrimSpace(RenderMarkdown(reasoning, max(contentW-4, 10)))
 		if thinking != "" {
 			msgParts = append(msgParts,
-				"  "+m.sty.Muted.Render("thinking"),
+				"  "+m.sty.Muted.Render(m.language.Text("思考", "Thinking")),
 				m.sty.Muted.Render(indentLines(thinking, "    ")),
 			)
 		}

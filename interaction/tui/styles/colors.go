@@ -1,5 +1,5 @@
 // 色彩体系：深夜书房主题 — teal 点缀（#4ec9b0）、User 暗金（#c9a96e）、
-// 文字灰阶（#a0/#80/#66）、边框隐入背景（#333333）、猫眼冷蓝（#7ec8e3）。
+// 正文、操作提示与装饰线使用独立的灰阶。
 // Styles struct + DefaultStyles() + 包级便捷变量。
 package styles
 
@@ -36,10 +36,10 @@ func MessageWidth(available int) int {
 }
 
 const (
-	fgText   = "#a0a0a0"
-	fgMuted  = "#808080"
-	fgSubtle = "#666666"
-	fgBorder = "#333333"
+	fgText   = "#b5b5b5"
+	fgMuted  = "#929292"
+	fgSubtle = "#767676"
+	fgBorder = "#434343"
 	teal     = Primary
 	blueInt  = Blue
 	redInt   = Red
@@ -93,6 +93,7 @@ func DefaultStyles() Styles {
 var defaultStyles = DefaultStyles()
 
 var (
+	BaseStyle    = defaultStyles.Base
 	MutedStyle   = defaultStyles.Muted
 	SubtleStyle  = defaultStyles.Subtle
 	PrimaryStyle = defaultStyles.Primary
@@ -106,10 +107,10 @@ var (
 )
 
 // BulletForBlock returns the bullet character and style for a content block.
-// Main agent (SubID empty) uses teal; sub-agents use their assigned palette color.
+// The main tool rail and colored sub-agent markers share one column.
 func BulletForBlock(subID string, subColor int, tealStyle lipgloss.Style) (string, lipgloss.Style) {
 	if subID == "" || subColor < 0 {
-		return MainBullet, tealStyle
+		return ToolStart, tealStyle
 	}
 	c := lipgloss.Color(SubColors[subColor%len(SubColors)])
 	return SubBullet, lipgloss.NewStyle().Foreground(c)

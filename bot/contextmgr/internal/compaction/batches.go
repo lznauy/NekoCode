@@ -43,7 +43,7 @@ func (s *Compactor) summarizeBatches(messages []types.Message, archive string, s
 		if err != nil {
 			return "", fmt.Errorf("summary batch %d/%d: %w", i+1, len(batches), err)
 		}
-		previous = extractXMLBlock(raw, "summary")
+		previous = extractSummaryBlock(raw)
 		if previous == "" {
 			return "", fmt.Errorf("summary batch %d/%d: missing complete non-empty <summary> block; history preserved", i+1, len(batches))
 		}
@@ -65,7 +65,7 @@ func (s *Compactor) planSummaryBatches(messages []types.Message, archive string)
 		request := buildSummaryMessages(batch, "")
 		budget, _ := token.EstimateRequestBudget(request, nil, s.summaryWindow(), s.summaryOutput(), llm.ReasoningSettingsFor(s.Model), false, 0)
 		// Previous archive heading and JSON/framing slack are separate from body.
-		return budget.Total()+s.summaryOutput()+32 <= budget.Window
+		return budget.Remaining()-32 >= s.summaryOutput()
 	}
 	var sources []types.Message
 	if archive != "" {

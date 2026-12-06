@@ -204,3 +204,22 @@ func TestUnadmittedPromptPreservesActiveSession(t *testing.T) {
 		})
 	}
 }
+
+func TestPromptPreservesCodeWhitespace(t *testing.T) {
+	b := &fakeBackend{current: "s", events: make(chan controlruntime.Event, 2)}
+	s := &server{backend: b, active: make(map[string]*activeTurn), conn: newConnection(&bytes.Buffer{})}
+	input := "    key: value\n    second: true\n"
+	params, err := json.Marshal(promptRequest{SessionID: "s", Prompt: []contentBlock{{Type: "text", Text: input}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, failure := s.prompt(t.Context(), params); failure != nil {
+		t.Fatal(failure)
+	}
+	if b.input.Text != input {
+		t.Fatalf("input = %q, want %q", b.input.Text, input)
+	}
+	if _, _, failure := promptContent([]contentBlock{{Type: "text", Text: "  \n"}}, "s"); failure == nil {
+		t.Fatal("blank prompt accepted")
+	}
+}

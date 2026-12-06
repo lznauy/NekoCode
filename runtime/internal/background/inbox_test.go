@@ -15,6 +15,7 @@ import (
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/backgroundstate"
 	"nekocode/runtime/internal/core"
+	"nekocode/runtime/internal/sessionlease"
 	"nekocode/runtime/internal/testsupport"
 	"nekocode/util/filelock"
 )
@@ -114,6 +115,7 @@ func TestInboxWriteFailureReleasesConsistentStateToOtherWindow(t *testing.T) {
 }
 
 func TestBackgroundInboxPersistsAcceptanceAndRequiresExplicitRecovery(t *testing.T) {
+	const demand = "/tmp inspect this directory"
 	root := t.TempDir()
 	owner := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "editor", Revision: "manual"}}
 	services := testsupport.Services(root)
@@ -130,7 +132,7 @@ func TestBackgroundInboxPersistsAcceptanceAndRequiresExplicitRecovery(t *testing
 		t.Fatal(err)
 	}
 	testsupport.Await(t, started)
-	id, err := rt.StartRun(ctx, core.Input{Text: "durable next demand", Source: core.SourceRef{Kind: "gui_queue"}})
+	id, err := rt.StartRun(ctx, core.Input{Text: demand, Source: core.SourceRef{Kind: "gui_queue"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -158,7 +160,7 @@ func TestBackgroundInboxPersistsAcceptanceAndRequiresExplicitRecovery(t *testing
 		return owner
 	}
 	recovered := newTestRuntime(api.RunnerFunc(func(_ context.Context, input string, _ api.RunHost) (string, error) {
-		if input != "durable next demand" {
+		if input != demand {
 			t.Errorf("wrong demand: %q", input)
 		}
 		ran <- struct{}{}
@@ -283,5 +285,68 @@ func TestDefaultRoleCannotAdoptUnownedDemand(t *testing.T) {
 	err := rt.background.ResumeDemand(t.Context(), "session", "queued_unowned", protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "builtin/default"}})
 	if !errors.Is(err, protocol.ErrTaskRoleChanged) {
 		t.Fatalf("resumed unowned receipt: %v", err)
+	}
+}
+
+func TestCancelledRequestWaitingForBackgroundMutation(t *testing.T) {
+	const session = "session"
+	const demandID core.RunID = "queued_note"
+	for _, operation := range []string{"resume", "discard", "retry", "append"} {
+		t.Run(operation, func(t *testing.T) {
+			owner := &sessionlease.Lease{}
+			demand := &backgroundstate.Demand{ID: demandID, SessionID: session, Status: "pending", Input: core.Input{Text: "request"}}
+			entry := &backgroundEntry{Task: backgroundstate.Task{ID: "task", SessionID: session, Status: "queued", ResultVersion: 1}}
+			if operation == "retry" {
+				entry.Status, entry.Delivery = "completed", "failed"
+			}
+			b := &Service{
+				ctx:     t.Context(),
+				owners:  map[string]*sessionlease.Lease{session: owner},
+				demands: map[core.RunID]*backgroundstate.Demand{demandID: demand},
+				pending: map[core.RunID]*backgroundInput{},
+				entries: map[string]*backgroundEntry{entry.ID: entry},
+			}
+			b.host.EnsureOpen = func() error { return nil }
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			b.mutationMu.Lock()
+			done := make(chan error, 1)
+			go func() {
+				switch operation {
+				case "resume":
+					done <- b.ResumeDemand(ctx, session, demandID, protocol.TaskRoleScope{})
+				case "discard":
+					done <- b.DiscardBackgroundDemand(ctx, session, demandID)
+				case "retry":
+					done <- b.RetryBackgroundNotification(ctx, session, entry.ID)
+				case "append":
+					done <- b.AppendBackgroundTask(ctx, session, entry.ID, "update")
+				}
+			}()
+			deadline := time.Now().Add(5 * time.Second)
+			for {
+				b.mu.Lock()
+				pinned := owner.InUse()
+				b.mu.Unlock()
+				if pinned {
+					break
+				}
+				if time.Now().After(deadline) {
+					cancel()
+					b.mutationMu.Unlock()
+					<-done
+					t.Fatal("request did not acquire session")
+				}
+				time.Sleep(time.Millisecond)
+			}
+			cancel()
+			b.mutationMu.Unlock()
+			if err := <-done; !errors.Is(err, context.Canceled) {
+				t.Errorf("request returned %v", err)
+			}
+			if demand.Status != "pending" || len(b.pending) != 0 || len(entry.PendingUpdates) != 0 || (operation == "retry" && entry.Delivery != "failed") {
+				t.Errorf("cancelled request modified state: demand=%s pending=%d updates=%v delivery=%s", demand.Status, len(b.pending), entry.PendingUpdates, entry.Delivery)
+			}
+		})
 	}
 }

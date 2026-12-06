@@ -63,6 +63,30 @@ describe('useChat', () => {
     expect(remove).not.toHaveBeenCalled()
   })
 
+  it.each([true, false])('shows a new goal continuation after cancelled run reaches idle (abort acknowledged first: %s)', async acknowledgedFirst => {
+    let acknowledge!: () => void
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SendMessageIfCurrent: vi.fn().mockResolvedValue(undefined),
+      Abort: () => new Promise<void>(resolve => { acknowledge = resolve }),
+    } } }
+    const { result } = renderHook(() => useChat())
+    await act(async () => result.current.send('old'))
+    await act(async () => result.current.stop())
+    if (acknowledgedFirst) await act(async () => acknowledge())
+    act(() => {
+      emit('agent:status', { status: 'idle' })
+      emit('agent:status', { status: 'running', source: 'goal_continuation' })
+    })
+    if (!acknowledgedFirst) await act(async () => acknowledge())
+    expect(result.current.busy).toBe(true)
+    act(() => {
+      emit('agent:done', { output: 'goal result' })
+      emit('agent:status', { status: 'idle' })
+    })
+    expect(result.current.msgs.map(message => message.text)).toEqual(['goal result'])
+    expect(result.current.busy).toBe(false)
+  })
+
   it('keeps accepted input in the transcript after a later run error', async () => {
     const {result} = renderHook(() => useChat())
     await act(async () => result.current.send('sent'))
@@ -72,6 +96,7 @@ describe('useChat', () => {
     })
     expect(result.current.text).toBe('')
     expect(result.current.msgs.filter(m => m.role === 'user').map(m => m.text)).toEqual(['sent'])
+    expect(result.current.msgs.find(m => m.phase === 'ready')?.runFailed).toBe(true)
   })
 
   it('shows an incomplete recording alongside the final answer', () => {
@@ -407,6 +432,19 @@ describe('useChat', () => {
     expect(result.current.error).toBeNull()
   })
 
+  it('uses final tool arguments when supplied and retains earlier arguments otherwise', () => {
+    const { result } = renderHook(() => useChat())
+    act(() => result.current.send('inspect'))
+    const args = '{"command":"pwd"}'
+    act(() => {
+      for (const id of ['early', 'late']) {
+        emit('agent:tool_start', { id, toolName: 'shell', args: id === 'early' ? args : '', preview: '' })
+        emit('agent:tool_done', { id, toolName: 'shell', args: id === 'late' ? args : '', output: '/workspace', isError: false })
+      }
+    })
+    expect(result.current.msgs[1].steps?.map(step => step.args)).toEqual([args, args])
+  })
+
   it('keeps tool activity with its caller when parallel workers reuse the same ID', () => {
     const { result } = renderHook(() => useChat())
     act(() => result.current.send('inspect'))
@@ -671,6 +709,25 @@ describe('useChat', () => {
     expect(remove).toHaveBeenCalledTimes(1)
   })
 
+  it('keeps the original attachment when another reference survives an image paste', async () => {
+    const remove = vi.fn().mockResolvedValue(undefined)
+    const save = vi.fn().mockResolvedValueOnce('/tmp/first.png').mockResolvedValueOnce('/tmp/second.png')
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SaveClipboardImage: save, DeleteClipboardImage: remove,
+    } } }
+    const { result } = renderHook(() => useChat())
+    const file = new File(['png'], 'image.png', { type: 'image/png' })
+    const label = '[Image #1]'
+    await act(async () => result.current.pasteImages([file], 0, 0))
+    act(() => result.current.setText(label + ' and ' + label))
+    await act(async () => result.current.pasteImages([file], 0, label.length))
+    expect(result.current.text).toBe('[Image #2] and [Image #1]')
+    expect(result.current.imageAttachments).toEqual([
+      { label, path: '/tmp/first.png' }, { label: '[Image #2]', path: '/tmp/second.png' },
+    ])
+    expect(remove).not.toHaveBeenCalled()
+  })
+
   it('can replace a selected image when all eight attachment slots are in use', async () => {
     const remove = vi.fn().mockResolvedValue(undefined)
     let id = 0
@@ -727,6 +784,33 @@ describe('useChat', () => {
 	  expect(result.current.text).toBe('')
 	  expect(result.current.imageAttachments).toHaveLength(0)
 	})
+
+  it.each(['resolve', 'reject'])('stops an obsolete multi-image paste after the save %s', async outcome => {
+    let resolve!: (path: string) => void
+    let reject!: (error: Error) => void
+    const pending = new Promise<string>((ok, fail) => { resolve = ok; reject = fail })
+    const save = vi.fn().mockReturnValueOnce(pending).mockResolvedValue('/tmp/second.png')
+    const remove = vi.fn().mockResolvedValue(undefined)
+    ;(window as unknown as { go: unknown }).go = { main: { App: {
+      SaveClipboardImage: save, DeleteClipboardImage: remove,
+    } } }
+    const { result } = renderHook(() => useChat())
+    const file = new File(['png'], 'shot.png', { type: 'image/png' })
+    let paste!: Promise<void>
+    act(() => { paste = result.current.pasteImages([file, file], 0, 0) })
+    await waitFor(() => expect(save).toHaveBeenCalledTimes(1))
+    act(() => { result.current.clearMessages(); result.current.setText('new draft') })
+    await act(async () => {
+      if (outcome === 'resolve') resolve('/tmp/old.png')
+      else reject(new Error('old session save failed'))
+      await paste
+    })
+    expect(save).toHaveBeenCalledTimes(1)
+    expect(result.current.error).toBeNull()
+    expect(result.current.text).toBe('new draft')
+    expect(result.current.imageAttachments).toEqual([])
+    if (outcome === 'resolve') expect(remove).toHaveBeenCalledWith('/tmp/old.png')
+  })
 
 	it('rejects oversized images before reading or saving them', async () => {
 	  const save = vi.fn()
@@ -949,11 +1033,12 @@ describe('useChat', () => {
       emit('agent:tool_start', { id: 'ls1', toolName: 'ls', args: '', preview: '', blocked: false })
       emit('agent:tool_done', { id: 'ls1', toolName: 'ls', args: '', output: 'files', isError: false })
       emit('agent:tool_start', { id: 'edit1', toolName: 'edit', args: '{"path":"a.go"}', preview: '+1:change', blocked: false })
-      emit('agent:tool_done', { id: 'edit1', toolName: 'edit', args: '{"path":"a.go"}', output: '[a.go#TAG]\n+1:change', isError: false })
+      emit('agent:tool_done', { id: 'edit1', toolName: 'edit', args: '{"path":"a.go"}', output: '[a.go#TAG]\n+1:change', isError: false, fileChanged: true })
       emit('agent:done', { output: 'Done', error: '' })
     })
 
     await waitFor(() => expect(result.current.msgs[1].text).toBe('Done'))
+    expect(result.current.msgs[1].steps?.find(s => s.id === 'edit1')?.fileChanged).toBe(true)
     expect(result.current.msgs[1].phase).toBe('ready')
     expect(result.current.msgs[1].steps?.map((s) => s.toolName)).toEqual(['edit'])
   })
@@ -1042,9 +1127,11 @@ describe('useChat', () => {
 
     await waitFor(() => expect(result.current.msgs[1].steps).toHaveLength(1))
     expect(result.current.msgs[1].steps![0].isError).toBe(true)
+    act(() => emit('agent:done', {output: 'finished'}))
+    expect(result.current.msgs[1].steps).toMatchObject([{toolName: 'read', isError: true, output: 'not found'}])
   })
 
-  it('hides successful todo_write tool rows while keeping todos visible', async () => {
+  it.each(['todo_create', 'todo_update', 'todo_write'])('hides successful %s tool rows while keeping todos visible', async (toolName) => {
     const { result } = renderHook(() => useChat())
 
     act(() => {
@@ -1056,8 +1143,8 @@ describe('useChat', () => {
     await waitFor(() => expect(result.current.msgs).toHaveLength(2))
 
     act(() => {
-      emit('agent:tool_start', { id: 'todo1', toolName: 'todo_write', args: '{}', preview: '', blocked: false })
-      emit('agent:tool_done', { id: 'todo1', toolName: 'todo_write', args: '{}', output: 'ok', isError: false })
+      emit('agent:tool_start', { id: 'todo1', toolName, args: '{}', preview: '', blocked: false })
+      emit('agent:tool_done', { id: 'todo1', toolName, args: '{}', output: 'ok', isError: false })
       emit('agent:todos', { items: [{ content: 'review', status: 'in_progress' }] })
     })
 

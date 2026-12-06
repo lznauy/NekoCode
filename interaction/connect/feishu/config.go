@@ -94,7 +94,7 @@ func setupInstructions() string {
 2. Subscribe to the im.message.receive_v1 event and enable long-connection mode.
 3. Paste the credentials here:
 
-/connect feishu add <app-id> <app-secret>
+/im connect feishu add <app-id> <app-secret>
 
 Config path: %s`, connect.DefaultFileStore().Path())
 }

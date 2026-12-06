@@ -2,7 +2,6 @@ package telegram
 
 import (
 	"context"
-	"strings"
 	"time"
 
 	"nekocode/interaction/connect/telegram/internal/taskview"
@@ -37,7 +36,6 @@ type previewTracker struct {
 	runID         controlruntime.RunID
 	buf           []rune
 	msgIDs        map[int64]int
-	hasPreview    bool
 	lastFlush     time.Time
 	sentLen       int
 	retryEdit     bool
@@ -62,11 +60,13 @@ func (p *previewTracker) retract(ctx context.Context, runID controlruntime.RunID
 		return
 	}
 	p.buf = p.buf[:min(p.responseStart, len(p.buf))]
-	if !p.hasPreview {
+	if !p.hasPreview() {
 		return
 	}
 	p.editPreview(ctx)
 }
+
+func (p *previewTracker) hasPreview() bool { return len(p.msgIDs) > 0 }
 
 func (p *previewTracker) previewLen() int { return min(len(p.buf), previewMaxChunk) }
 
@@ -80,7 +80,11 @@ func (p *previewTracker) previewText() string {
 func (p *previewTracker) editPreview(ctx context.Context) {
 	text := p.previewText()
 	p.retryEdit = false
-	for chatID, id := range p.msgIDs {
+	for _, chatID := range p.chatIDs() {
+		id, ok := p.msgIDs[chatID]
+		if !ok {
+			continue
+		}
 		if err := p.sender.editMessageText(ctx, chatID, id, text); err != nil {
 			p.retryEdit = true
 		}
@@ -97,7 +101,7 @@ func (p *previewTracker) flush(ctx context.Context) {
 	if len(p.buf) == 0 && !p.retryEdit {
 		return
 	}
-	if !p.hasPreview {
+	if !p.hasPreview() {
 		if len(p.buf) < previewMinStart || (!p.lastFlush.IsZero() && p.now().Sub(p.lastFlush) < previewEditInterval) {
 			return
 		}
@@ -108,8 +112,7 @@ func (p *previewTracker) flush(ctx context.Context) {
 				p.msgIDs[chatID] = id
 			}
 		}
-		p.hasPreview = len(p.msgIDs) > 0
-		if p.hasPreview {
+		if p.hasPreview() {
 			p.sentLen = p.previewLen()
 		}
 		p.lastFlush = p.now()
@@ -131,17 +134,18 @@ func (p *previewTracker) finalize(ctx context.Context, runID controlruntime.RunI
 	if p.runID != runID {
 		return false, nil
 	}
-	if !p.hasPreview {
+	if !p.hasPreview() {
 		p.reset(runID)
 		return false, nil
 	}
-	chunks := chunkText(string(p.buf), previewMaxChunk)
-	if len(chunks) == 0 {
-		chunks = []string{""}
-	}
+	return p.settle(ctx, taskview.MarkdownToHTML(string(p.buf)))
+}
+
+func (p *previewTracker) settle(ctx context.Context, html string) (bool, error) {
+	chunks := taskview.SplitMessageHTML(html, previewMaxChunk)
 	// Only the currently paired chat receives the final result. A failed
 	// edit (for example a deleted preview) falls back to a normal message.
-	defer p.reset(runID)
+	defer p.reset(p.runID)
 	delivered := false
 	for _, chatID := range p.chatIDs() {
 		id, ok := p.msgIDs[chatID]
@@ -149,12 +153,12 @@ func (p *previewTracker) finalize(ctx context.Context, runID controlruntime.RunI
 			continue
 		}
 		rest := chunks
-		if err := p.sender.editMessageText(ctx, chatID, id, taskview.MarkdownToHTML(chunks[0])); err == nil {
+		if err := p.sender.editMessageText(ctx, chatID, id, chunks[0]); err == nil {
 			rest = chunks[1:]
 		}
 		delivered = true
 		for _, chunk := range rest {
-			if err := p.sender.sendMessage(ctx, chatID, taskview.MarkdownToHTML(chunk)); err != nil {
+			if err := p.sender.sendMessage(ctx, chatID, chunk); err != nil {
 				return true, err
 			}
 		}
@@ -167,39 +171,8 @@ func (p *previewTracker) reset(runID controlruntime.RunID) {
 	p.runID = runID
 	p.buf = nil
 	p.msgIDs = nil
-	p.hasPreview = false
 	p.sentLen = 0
 	p.retryEdit = false
 	p.responseStart = 0
 	p.lastFlush = time.Time{}
-}
-
-// chunkText splits s into chunks of at most max runes, preferring paragraph
-// then line boundaries in the back half of the window.
-func chunkText(s string, max int) []string {
-	var chunks []string
-	rest := s
-	for {
-		runes := []rune(rest)
-		if len(runes) <= max {
-			if len(runes) > 0 {
-				chunks = append(chunks, rest)
-			}
-			return chunks
-		}
-		window := string(runes[:max])
-		cut := strings.LastIndex(window, "\n\n")
-		if cut < max/2 {
-			cut = strings.LastIndex(window, "\n")
-		}
-		if cut < max/2 {
-			cut = len(window)
-		}
-		chunk := strings.TrimRight(window[:cut], "\n")
-		if chunk == "" {
-			chunk = window
-		}
-		chunks = append(chunks, chunk)
-		rest = strings.TrimLeft(string([]rune(rest)[len([]rune(chunk)):]), "\n")
-	}
 }

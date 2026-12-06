@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "grafana-anonymous-review",
-  "version": 2,
+  "version": 3,
   "title": "Grafana 匿名设备限制多 agent 审查",
   "tags": [
     "review",

@@ -75,6 +75,34 @@ test('fetchAllStargazers does not retry permission failures', async () => {
   assert.equal(requests, 1);
 });
 
+test('fetchAllStargazers continues when only the next page is known', async () => {
+  const dates = ['2026-07-19', '2026-07-20', '2026-07-21'];
+  const timestamps = await fetchAllStargazers({
+    repository: 'example/repo',
+    token: 'fake-token',
+    fetchImpl: async (url) => {
+      const page = Number(url.searchParams.get('page'));
+      const next = new URL(url);
+      next.searchParams.set('page', String(page + 1));
+      return Response.json([{ starred_at: dates[page - 1] }], {
+        headers: page < dates.length ? { link: `<${next}>; rel="next"` } : {},
+      });
+    },
+  });
+  assert.deepEqual(timestamps, dates);
+});
+
+test('fetchAllStargazers rejects a next link pointing back to the current page', async () => {
+  let calls = 0;
+  await assert.rejects(fetchAllStargazers({
+    token: 'fake-token',
+    fetchImpl: async (url) => {
+      assert.equal(++calls, 1);
+      return Response.json([], { headers: { link: `<${url}>; rel="next"` } });
+    },
+  }), /invalid next page/);
+});
+
 test('buildDailySeries aggregates days and extends to the current date', () => {
   assert.deepEqual(
     buildDailySeries(
@@ -108,6 +136,27 @@ test('renderStarHistorySvg produces accessible light and dark charts', () => {
   assert.doesNotMatch(light, /NaN|undefined/);
 });
 
+
+test('a repository with no stars gets a current zero-count chart', () => {
+  const series = buildDailySeries([], new Date('2026-07-20T12:00:00Z'));
+  assert.deepEqual(series, [{ date: '2026-07-20', count: 0 }]);
+  const svg = renderStarHistorySvg(series);
+  assert.match(svg, /0 stars/);
+  assert.doesNotMatch(svg, /NaN|undefined|Infinity/);
+});
+
+test('short star histories label only observed dates and distinct integer counts', () => {
+  for (const series of [
+    [{ date: '2026-07-20', count: 1 }],
+    [{ date: '2026-07-19', count: 1 }, { date: '2026-07-20', count: 2 }],
+  ]) {
+    const svg = renderStarHistorySvg(series);
+    const dates = [...svg.matchAll(/text-anchor="middle"[^>]*>([^<]+)</g)].map(match => match[1]);
+    assert.deepEqual(dates, series.map(point => 'Jul ' + point.date.slice(-2)));
+    const counts = [...svg.matchAll(/x="64"[^>]*text-anchor="end"[^>]*>([^<]+)</g)].map(match => match[1]);
+    assert.deepEqual(counts, series.length === 1 ? ['0', '1'] : ['0', '1', '2']);
+  }
+});
 
 test('publishing charts disables Vercel on the assets branch and remains idempotent', (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'star-history-publish-'));

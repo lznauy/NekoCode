@@ -18,13 +18,13 @@ func NewSubmitTool() *SubmitTool                                    { return &Su
 func (*SubmitTool) Name() string                                    { return "task_submit" }
 func (*SubmitTool) ExecutionMode(map[string]any) core.ExecutionMode { return core.ModeSequential }
 func (*SubmitTool) Description() string {
-	return "Submit independent work to background subagents. When multiple tasks are independent, submit them together in one tool-call batch; do not wait for one to finish before submitting its independent peers. Use after only for real dependencies. If all tasks need the same source discovery, submit one mapper first, then submit the independent reviews together with its exact task_result result_ref in inputs. For new tasks, declare required_tools; on resume, omit it to inherit the saved capability ceiling. Include shell for git/tests. Split work by distinct deliverables. A pending-delivery rejection applies only to that task; use task_result/task_list and resume it after its delivery settles. Other settled tasks can resume independently. The dedicated executor is fixed by the host; provide prompt and title, never a profile. Use resume_id to continue the same unfinished task; do not create a replacement or poll/wait. Available only in Super Agent mode."
+	return "Submit independent work to background subagents. When multiple tasks are independent, submit them together in one tool-call batch; do not wait for one to finish before submitting its independent peers. Use after only for real dependencies. If all tasks need the same source discovery, submit one mapper first, then submit the independent reviews together with its exact task_result result_ref in inputs. For new tasks, declare required_tools; on resume, omit it to inherit the saved capability ceiling. Include shell for git/tests. Split work by distinct deliverables. A pending-delivery rejection applies only to that task; finish independent work and end this turn to receive its completion notice. Resume the same ID from that notice if more work is needed. Other settled tasks can resume independently. The dedicated executor is fixed by the host; provide prompt and title, never a profile. Use resume_id to continue the same unfinished task; do not create a replacement or poll/wait. Available only in Super Agent mode."
 }
 func (t *SubmitTool) Parameters() []core.Parameter {
 	parameters := t.TaskTool.Parameters()
 	result := make([]core.Parameter, 0, len(parameters)-1)
 	for _, p := range parameters {
-		if p.Name == "profile" {
+		if p.Name == "profile" || p.Name == "required_tools" {
 			continue
 		}
 		if p.Name == "resume_id" {

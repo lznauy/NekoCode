@@ -11,15 +11,17 @@ vi.mock('../lib/wails.ts',()=>({
  safeSendMessage:async()=>{},safeAbort:vi.fn(),safeDeleteClipboardImage:async()=>{},safeSaveClipboardImage:vi.fn(),safeClearSelectedSkill:vi.fn(),safeContextSnapshot:vi.fn(),safeQuit:vi.fn(),safeSelectSkill:state.select,safeSwitchModel:vi.fn()
 }));
 vi.mock('../hooks/useTheme.ts',()=>({useTheme:()=>({theme:'dark',toggle:vi.fn()})}));
-vi.mock('../hooks/useAutoScroll.ts',()=>({useAutoScroll:()=>({containerRef:{current:null},endRef:{current:null},follow:state.follow})}));
-vi.mock('../components/session/index.ts',()=>({SessionSidebar:({onCreate}:any)=>createElement('button',{onClick:onCreate},'Create')}));
+vi.mock('../hooks/useAutoScroll.ts',()=>({useAutoScroll:()=>({containerRef:{current:null},follow:state.follow})}));
+vi.mock('../components/session/index.ts',()=>({SessionSidebar:({onCreate,onDelete}:any)=>createElement('div',null,
+  createElement('button',{onClick:onCreate},'Create'),
+  createElement('button',{onClick:()=>onDelete('archived')},'Delete archived session'))}));
 vi.mock('../components/layout/TopBar.tsx',()=>({TopBar:()=>null}));
 vi.mock('../components/chat/MessageList.tsx',()=>({MessageList:forwardRef(()=>null)}));
 vi.mock('../components/chat/EmptyState.tsx',()=>({EmptyState:()=>null}));
 vi.mock('../components/settings/ConfigPanel.tsx',()=>({ConfigPanel:()=>null}));
 vi.mock('../components/chat/ContextPanel.tsx',()=>({ContextPanel:()=>null}));
 vi.mock('../components/settings/SkillPanel.tsx',()=>({SkillPanel:()=>null}));
-vi.mock('../components/chat/InputBar.tsx',()=>({InputBar:({onSelectSkill,selectedSkill}:any)=>createElement('button',{onClick:()=>onSelectSkill('hunt')},'Selected:'+selectedSkill)}));
+vi.mock('../components/chat/InputBar.tsx',()=>({InputBar:({onSelectSkill,selectedSkill,controlsLocked}:any)=>createElement('button',{disabled:controlsLocked,onClick:()=>onSelectSkill('hunt')},'Selected:'+selectedSkill)}));
 it('clears selected skill after new session resets backend skill',async()=>{
 render(createElement(App));await act(async()=>{});
 fireEvent.click(screen.getByRole('button',{name:'Selected:'}));
@@ -52,3 +54,27 @@ it('keeps the selected skill and scroll position when session metadata is rename
   expect(screen.getByRole('button', {name:'Selected:hunt'})).toBeTruthy();
   expect(state.follow.mock.calls.length).toBe(before);
 });
+
+it('applies a pending skill selection after deleting another session', async () => {
+  let finish!: () => void;
+  state.select.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }));
+  render(createElement(App)); await act(async () => {});
+  act(() => emit('session:changed', {id:'current', reason:'resume', currentChanged:true, messages:[]}));
+  fireEvent.click(screen.getByRole('button', {name:'Selected:'}));
+  expect(state.select).toHaveBeenCalledWith('hunt', 'current');
+  fireEvent.click(screen.getByRole('button', {name:'Delete archived session'}));
+  await act(async () => finish());
+  expect(screen.getByRole('button', {name:'Selected:hunt'})).toBeTruthy();
+});
+
+it('locks the composer until the skill choice is acknowledged', async () => {
+  let finish!: () => void
+  state.select.mockReturnValueOnce(new Promise<void>(resolve => { finish = resolve }))
+  render(createElement(App))
+  const button = screen.getByRole('button', {name:'Selected:'})
+  await waitFor(() => expect(button).toBeEnabled())
+  fireEvent.click(button)
+  expect(button).toBeDisabled()
+  await act(async () => finish())
+  expect(screen.getByRole('button', {name:'Selected:hunt'})).toBeEnabled()
+})

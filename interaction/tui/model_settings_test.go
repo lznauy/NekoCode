@@ -58,7 +58,7 @@ func TestSettingChangesUpdateFooterWithoutMessages(t *testing.T) {
 }
 func TestSettingFailureAndBusyStateRemainVisible(t *testing.T) {
 	runtime := &settingsFakeRuntime{failure: errors.New("invalid setting"), statusFakeBot: statusFakeBot{selection: controlruntime.ModelSelection{Model: "old"}}}
-	m, _ := NewModel(runtime)
+	m, _ := newChineseTestModel(runtime)
 	before := len(m.Messages.Items())
 	m.tryLocalCommand("/model next")
 	if m.Messages.Len() != before || m.panel == nil || !strings.Contains(m.panel.content, "invalid setting") || runtime.selection.Model != "old" {
@@ -67,7 +67,7 @@ func TestSettingFailureAndBusyStateRemainVisible(t *testing.T) {
 	m.transitionTo(stateProcessing)
 	beforeBusy := len(m.Messages.Items())
 	m.tryLocalCommand("/effort high")
-	if runtime.efforts != 0 || m.Messages.Len() != beforeBusy || m.panel == nil || !strings.Contains(m.panel.content, "结束") {
+	if runtime.efforts != 0 || m.Messages.Len() != beforeBusy || m.panel == nil || m.panel.title != "/effort" || !strings.Contains(m.panel.content, "结束") {
 		t.Fatal("busy mutation executed or error hidden")
 	}
 }

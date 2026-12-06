@@ -28,6 +28,8 @@ func TestRedactInputText(t *testing.T) {
 		input string
 		want  string
 	}{
+		{"/im connect telegram token 123:secret-token", "/im connect telegram token [redacted]"},
+		{"/im connect wecom add bot-id bot-secret", "/im connect wecom add bot-id [redacted]"},
 		{"/connect telegram token 123:secret-token", "/connect telegram token [redacted]"},
 		{"/connect telegram add personal 123:secret-token", "/connect telegram add personal [redacted]"},
 		{"/connect telegram add 123:secret-token", "/connect telegram add [redacted]"},
@@ -736,11 +738,22 @@ func TestToolCancellationReleasesOnlyItsInteraction(t *testing.T) {
 	defer cancelActive()
 	pending := confirm("active", active.Done())
 	waitForStatus(t, rt, core.RunWaitingApproval)
+	queueFilter := core.EventFilter{RunID: runID, Types: []core.EventType{core.EventInteractionQueue}}
+	transitions, err := rt.events.Subscribe(t.Context(), queueFilter)
+	if err != nil {
+		t.Fatal(err)
+	}
 	queued, cancelQueued := context.WithCancel(t.Context())
+	defer cancelQueued()
 	waiter := confirm("queued", queued.Done())
+	select {
+	case <-transitions:
+	case <-time.After(time.Second):
+		t.Fatal("tool did not enter the interaction queue")
+	}
 	cancelQueued()
 	requireCancelled(waiter)
-	queue := rt.events.History(core.EventFilter{RunID: runID, Types: []core.EventType{core.EventInteractionQueue}})
+	queue := rt.events.History(queueFilter)
 	if len(queue) != 2 {
 		t.Fatalf("queue boundaries: %+v", queue)
 	}

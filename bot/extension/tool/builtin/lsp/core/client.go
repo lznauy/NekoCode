@@ -2,6 +2,7 @@ package lspcore
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,16 +10,17 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"time"
+
+	"nekocode/util/fs"
 )
 
-// docState tracks what we last sent the server for a document, so ensureSynced
-// can detect an out-of-band disk edit (any tool, including bash) by stat alone.
+// docState describes the exact contents sent to the server for this version.
 type docState struct {
 	version int
-	size    int64
-	mod     time.Time
+	hash    [sha256.Size]byte
 }
 
 type client struct {
@@ -28,6 +30,7 @@ type client struct {
 	langID string
 	posEnc string
 
+	syncMu  sync.Mutex // serialize document snapshots and their notifications
 	mu      sync.Mutex
 	docs    map[string]*docState
 	diags   map[string][]Diagnostic
@@ -45,6 +48,32 @@ type Diagnostic struct {
 	Code     string `json:"code"`
 	Message  string `json:"message"`
 	Source   string `json:"source"`
+}
+
+// LSP permits either a string or an integer code.
+func (d *Diagnostic) UnmarshalJSON(b []byte) error {
+	type fields Diagnostic
+	var value struct {
+		*fields
+		Code json.RawMessage `json:"code"`
+	}
+	value.fields = (*fields)(d)
+	if err := json.Unmarshal(b, &value); err != nil {
+		return err
+	}
+	d.Code = ""
+	if len(value.Code) == 0 || string(value.Code) == "null" {
+		return nil
+	}
+	if value.Code[0] == '"' {
+		return json.Unmarshal(value.Code, &d.Code)
+	}
+	var number int32
+	if err := json.Unmarshal(value.Code, &number); err != nil {
+		return err
+	}
+	d.Code = string(value.Code)
+	return nil
 }
 
 func startClient(ctx context.Context, bin string, args []string, env map[string]string, langID, root string) (*client, error) {
@@ -73,7 +102,8 @@ func startClient(ctx context.Context, bin string, args []string, env map[string]
 		diags:   map[string][]Diagnostic{},
 		diagVer: map[string]int{},
 	}
-	c.conn = newConn(stdin, stdout, c.handleNotify, c.handleRequest)
+	c.conn = newConn(stdin, c.handleNotify, c.handleRequest)
+	go c.conn.readLoop(stdout)
 	initCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := c.initialize(initCtx); err != nil {
@@ -131,10 +161,14 @@ func (c *client) handleNotify(method string, params json.RawMessage) {
 		Version     *int         `json:"version"`
 		Diagnostics []Diagnostic `json:"diagnostics"`
 	}
-	if json.Unmarshal(params, &p) != nil {
+	if json.Unmarshal(params, &p) != nil || p.URI == "" || p.Diagnostics == nil {
 		return
 	}
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if previous, ok := c.diagVer[p.URI]; ok && p.Version != nil && *p.Version < previous {
+		return
+	}
 	c.diags[p.URI] = p.Diagnostics
 	if c.diagUnversioned == nil {
 		c.diagUnversioned = map[string]bool{}
@@ -145,12 +179,11 @@ func (c *client) handleNotify(method string, params json.RawMessage) {
 	} else if d := c.docs[p.URI]; d != nil {
 		c.diagVer[p.URI] = d.version
 	}
-	c.mu.Unlock()
 }
 
 // handleRequest answers the server→client requests that block initialization on
 // some servers (rust-analyzer stalls without a workspace/configuration reply).
-func (c *client) handleRequest(id int64, method string, params json.RawMessage) {
+func (c *client) handleRequest(id json.RawMessage, method string, params json.RawMessage) {
 	switch method {
 	case "workspace/configuration":
 		var p struct {
@@ -163,50 +196,81 @@ func (c *client) handleRequest(id int64, method string, params json.RawMessage) 
 	}
 }
 
-func (c *client) ensureSynced(uri, path string) error {
-	fi, err := os.Stat(path)
-	if err != nil {
-		return err
+func documentLanguage(language, path string) string {
+	ext := strings.ToLower(filepath.Ext(path))
+	switch language {
+	case "typescript":
+		switch ext {
+		case ".js", ".mjs", ".cjs":
+			return "javascript"
+		case ".jsx":
+			return "javascriptreact"
+		case ".tsx":
+			return "typescriptreact"
+		}
+	case "cpp":
+		if ext == ".c" && filepath.Ext(path) != ".C" {
+			return "c"
+		}
 	}
-	c.mu.Lock()
-	d, open := c.docs[uri]
-	c.mu.Unlock()
-	if open && fi.Size() == d.size && fi.ModTime().Equal(d.mod) {
-		return nil
-	}
-	content, err := os.ReadFile(path)
-	if err != nil {
-		return err
-	}
-	if !open {
-		err = c.conn.notify("textDocument/didOpen", map[string]any{
-			"textDocument": map[string]any{
-				"uri": uri, "languageId": c.langID, "version": 1, "text": string(content),
-			},
-		})
-		c.mu.Lock()
-		c.docs[uri] = &docState{version: 1, size: fi.Size(), mod: fi.ModTime()}
-		c.mu.Unlock()
-		return err
-	}
-	ver := d.version + 1
-	err = c.conn.notify("textDocument/didChange", map[string]any{
-		"textDocument":   map[string]any{"uri": uri, "version": ver},
-		"contentChanges": []any{map[string]any{"text": string(content)}},
-	})
-	c.mu.Lock()
-	c.docs[uri] = &docState{version: ver, size: fi.Size(), mod: fi.ModTime()}
-	c.mu.Unlock()
-	return err
+	return language
 }
 
-func (c *client) docVersion(uri string) int {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if d := c.docs[uri]; d != nil {
-		return d.version
+func readDocument(path string) ([]byte, error) {
+	file, err := fs.OpenRegularFile(path)
+	if err != nil {
+		return nil, err
 	}
-	return 0
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
+func (c *client) ensureSynced(uri, path string) ([]byte, int, error) {
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
+	content, err := readDocument(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	hash := sha256.Sum256(content)
+	c.mu.Lock()
+	prior := c.docs[uri]
+	if prior != nil && prior.hash == hash {
+		c.mu.Unlock()
+		return content, prior.version, nil
+	}
+	version := 1
+	if prior != nil {
+		version = prior.version + 1
+	}
+	// A server may publish diagnostics immediately after receiving the frame.
+	c.docs[uri] = &docState{version: version, hash: hash}
+	c.mu.Unlock()
+
+	if prior == nil {
+		err = c.conn.notify("textDocument/didOpen", map[string]any{
+			"textDocument": map[string]any{
+				"uri": uri, "languageId": documentLanguage(c.langID, path), "version": version, "text": string(content),
+			},
+		})
+	} else {
+		err = c.conn.notify("textDocument/didChange", map[string]any{
+			"textDocument":   map[string]any{"uri": uri, "version": version},
+			"contentChanges": []any{map[string]any{"text": string(content)}},
+		})
+	}
+	if err != nil {
+		c.mu.Lock()
+		if prior == nil {
+			delete(c.docs, uri)
+		} else {
+			c.docs[uri] = prior
+		}
+		c.mu.Unlock()
+		return nil, 0, err
+	}
+	return content, version, nil
 }
 
 type diagnosticResult struct {
@@ -216,7 +280,7 @@ type diagnosticResult struct {
 
 // waitDiagnostics waits for a matching publication. An unversioned server's
 // result remains usable, but its freshness must not be presented as verified.
-func (c *client) waitDiagnostics(ctx context.Context, uri string, minVer int, deadline time.Duration) (diagnosticResult, error) {
+func (c *client) waitDiagnostics(ctx context.Context, uri string, version int, deadline time.Duration) (diagnosticResult, error) {
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
 	tick := time.NewTicker(40 * time.Millisecond)
@@ -227,9 +291,13 @@ func (c *client) waitDiagnostics(ctx context.Context, uri string, minVer int, de
 		}
 		c.mu.Lock()
 		ver, published := c.diagVer[uri]
-		result := diagnosticResult{items: append([]Diagnostic(nil), c.diags[uri]...), versioned: !c.diagUnversioned[uri]}
+		// Publications replace the whole slice. The formatter copies before sorting.
+		result := diagnosticResult{items: c.diags[uri], versioned: !c.diagUnversioned[uri]}
 		c.mu.Unlock()
-		if published && ver >= minVer {
+		if published && ver > version {
+			return diagnosticResult{}, fmt.Errorf("document changed while waiting for diagnostics; retry with the current version")
+		}
+		if published && ver == version {
 			return result, nil
 		}
 		select {
@@ -329,6 +397,10 @@ func (c *client) close() {
 	defer cancel()
 	_, _ = c.conn.call(ctx, "shutdown", nil)
 	_ = c.conn.notify("exit", nil)
+	c.terminate()
+}
+
+func (c *client) terminate() {
 	if c.cmd.Process != nil {
 		_ = c.cmd.Process.Kill()
 	}

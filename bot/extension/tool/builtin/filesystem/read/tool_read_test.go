@@ -58,6 +58,26 @@ func TestMissingFileSuggestionsRequireDirectoryAccess(t *testing.T) {
 	}
 }
 
+func TestReadSuggestsCaseAndUnicodeFilenameCorrections(t *testing.T) {
+	for _, tc := range []struct{ actual, requested string }{{"Notes.md", "notes.md"}, {"操作记录.txt", "操作日志.txt"}} {
+		t.Run(tc.actual, func(t *testing.T) {
+			dir := t.TempDir()
+			actual := filepath.Join(dir, tc.actual)
+			if err := os.WriteFile(actual, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			requested := filepath.Join(dir, tc.requested)
+			if _, err := os.Stat(requested); err == nil {
+				t.Skip("filesystem resolves this spelling directly")
+			}
+			_, err := (&ReadTool{}).Execute(testutil.Context(dir), map[string]any{"path": requested})
+			if err == nil || !strings.Contains(err.Error(), actual) {
+				t.Fatalf("missing suggestion for %s: %v", actual, err)
+			}
+		})
+	}
+}
+
 func TestReadUTF8AcrossBinarySampleBoundary(t *testing.T) {
 	root := t.TempDir()
 	path := filepath.Join(root, "utf8.txt")

@@ -13,6 +13,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"nekocode/bot/extension/tool/builtin/filesystem/edit"
+	"nekocode/bot/extension/tool/builtin/filesystem/search"
 	"nekocode/bot/extension/tool/builtin/filesystem/testutil"
 	"nekocode/bot/extension/tool/builtin/filesystem/write"
 	"nekocode/bot/extension/tool/runtime/core"
@@ -66,5 +67,51 @@ func TestMutationAndPreviewRejectNamedPipe(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestGlobSkipsPipesInDirectoryPositions(t *testing.T) {
+	root := t.TempDir()
+	pipe := filepath.Join(root, "pipe")
+	if err := unix.Mkfifo(pipe, 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, base := range []string{root, pipe} {
+		ctx := testutil.Context(root)
+		done := make(chan error, 1)
+		go func() {
+			out, err := (&search.GlobTool{}).Execute(ctx, map[string]any{"path": base, "pattern": "*/*.go"})
+			if base == root && err == nil && out.Text != "No matching files found" {
+				err = errors.New("unexpected glob result")
+			}
+			done <- err
+		}()
+		select {
+		case err := <-done:
+			if (base == root) != (err == nil) {
+				t.Errorf("base %s: %v", base, err)
+			}
+		case <-time.After(time.Second):
+			fd, err := unix.Open(pipe, unix.O_WRONLY|unix.O_NONBLOCK, 0)
+			if err == nil {
+				unix.Close(fd)
+				<-done
+			}
+			t.Errorf("glob waited on a pipe under %s", base)
+		}
+	}
+}
+
+func TestGrepRejectsExplicitPipe(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "events")
+	if err := unix.Mkfifo(path, 0600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(testutil.Context(root), time.Second)
+	defer cancel()
+	_, err := (&search.GrepTool{}).Execute(ctx, map[string]any{"path": path, "pattern": "needle"})
+	if !errors.Is(err, fs.ErrNotRegular) {
+		t.Fatalf("expected prompt rejection of pipe input, got %v", err)
 	}
 }

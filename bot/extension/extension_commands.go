@@ -9,6 +9,7 @@ import (
 	"nekocode/bot/command"
 	"nekocode/bot/extension/mcp"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 func (m *Manager) RegisterCommands(handler *command.Handler) {
@@ -33,27 +34,28 @@ func (m *Manager) RegisterCommands(handler *command.Handler) {
 		}
 		return m.a2a.Menu(ctx, cmd.Args)
 	})
-	p.RegisterLocalInfo("skills", "Show skills and load errors", func(_ context.Context, _ *command.Command) (string, bool) {
-		return m.skillReport(), true
+	p.RegisterLocalInfo("skills", "Show skills and load errors", func(ctx context.Context, _ *command.Command) (string, bool) {
+		return m.skillReport(i18n.FromContext(ctx, i18n.English)), true
 	})
-	p.RegisterMenu("skills", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("skills", func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
-		menu := protocol.CommandMenu{Title: "技能", Empty: "没有可用技能"}
+		lang := i18n.FromContext(ctx, i18n.Chinese)
+		menu := protocol.CommandMenu{Title: lang.Text("技能", "Skills"), Empty: lang.Text("没有可用技能", "No skills available")}
 		loaded := m.skills.LoadedSet()
 		for _, sk := range m.skills.List() {
 			item := protocol.CommandMenuItem{Label: sk.Name, Key: sk.Name, Description: sk.Description, Value: "$" + sk.Name, Submit: true}
 			if loaded[sk.Name] {
-				item.Tag = "已加载"
+				item.Tag = lang.Text("已加载", "Loaded")
 				item.Current = true
 			}
 			menu.Items = append(menu.Items, item)
 		}
 		if n := len(m.skills.LoadErrors()); n > 0 {
-			menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: fmt.Sprintf("加载错误 · %d", n), Value: "/skills", Submit: true})
+			menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: fmt.Sprintf(lang.Text("加载错误 · %d", "Load errors · %d"), n), Value: "/skills", Submit: true})
 		}
 		return menu, true
 	})
@@ -133,39 +135,40 @@ func (m *Manager) mcpOAuthCommand(ctx context.Context, name, action, revision st
 	return "MCP " + action + " done. Use /mcp to check status."
 }
 
-func (m *Manager) mcpMenu(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+func (m *Manager) mcpMenu(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 	if len(cmd.Args) > 0 {
 		return protocol.CommandMenu{}, false
 	}
+	lang := i18n.FromContext(ctx, i18n.Chinese)
 	health, definitions, names := m.mcpInventory()
 	if len(names) == 0 {
-		return protocol.CommandMenu{Title: "MCP 服务器", Empty: "未连接任何 MCP 服务器"}, true
+		return protocol.CommandMenu{Title: lang.Text("MCP 服务器", "MCP servers"), Empty: lang.Text("未连接任何 MCP 服务器", "No connected MCP servers")}, true
 	}
 	pending := false
 	items := make([]protocol.CommandMenuItem, 0, len(names))
 	for _, name := range names {
 		h, running := health[name]
 		definition, configured := definitions[name]
-		source, sourceDetail := mcpDisplaySource(definition, configured, h)
+		source, sourceDetail := mcpDisplaySource(definition, configured, h, lang)
 		if configured && m.setMCPEnabled != nil && definition.Revision != "" {
-			label, operation := "启用", "enable"
-			tag := "已停用"
+			label, operation := lang.Text("启用", "Enable"), "enable"
+			tag := lang.Text("已停用", "Disabled")
 			detail := sourceDetail
 			if definition.Enabled {
-				label, operation, tag = "停用", "disable", "已启用"
-				state := "未加载"
+				label, operation, tag = lang.Text("停用", "Disable"), "disable", lang.Text("已启用", "Enabled")
+				state := lang.Text("未加载", "Not loaded")
 				switch h.Status {
 				case mcp.StatusReady:
-					state = fmt.Sprintf("已就绪 · %d 个工具", h.ToolCount)
+					state = fmt.Sprintf(lang.Text("已就绪 · %d 个工具", "Ready · %d tools"), h.ToolCount)
 				case mcp.StatusStarting:
 					pending = true
-					state = "连接中"
+					state = lang.Text("连接中", "Connecting")
 				case mcp.StatusError:
-					state = "连接失败 · " + h.Error
+					state = lang.Text("连接失败 · ", "Connection failed · ") + h.Error
 				case mcp.StatusAuthRequired:
-					state = "需要授权"
+					state = lang.Text("需要授权", "Authorization required")
 				case mcp.StatusAuthorizing:
-					state = "等待浏览器授权"
+					state = lang.Text("等待浏览器授权", "Waiting for browser authorization")
 				}
 				detail = state + " · " + detail
 			}
@@ -173,13 +176,13 @@ func (m *Manager) mcpMenu(_ context.Context, cmd *command.Command) (protocol.Com
 			toggle := protocol.CommandMenuAction{Label: label, Value: prefix + operation + " " + name, RefreshMenu: "/mcp"}
 			row := protocol.CommandMenuItem{Key: name, Label: name, Description: detail, Tag: tag, Value: toggle.Value, Submit: true, Actions: []protocol.CommandMenuAction{toggle}}
 			if definition.Enabled && (h.Status == mcp.StatusAuthRequired || h.Status == mcp.StatusAuthorizing || (h.Status == mcp.StatusError && definition.URL != "")) {
-				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: "授权", Value: prefix + "login " + name})
+				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: lang.Text("授权", "Authorize"), Value: prefix + "login " + name})
 			}
 			if definition.Enabled && h.Status == mcp.StatusAuthorizing {
-				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: "取消授权", Value: prefix + "cancel " + name})
+				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: lang.Text("取消授权", "Cancel authorization"), Value: prefix + "cancel " + name})
 			}
 			if definition.Enabled && m.mcp.HasStoredCredential(name) {
-				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: "退出登录", Value: prefix + "logout " + name})
+				row.Actions = append(row.Actions, protocol.CommandMenuAction{Label: lang.Text("退出登录", "Sign out"), Value: prefix + "logout " + name})
 			}
 			items = append(items, row)
 			continue
@@ -193,14 +196,14 @@ func (m *Manager) mcpMenu(_ context.Context, cmd *command.Command) (protocol.Com
 		logout := m.mcp.HasStoredCredential(name)
 		if configured && !definition.Enabled {
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 已禁用 · " + source, Description: description,
+				Label: name + lang.Text(" · 已禁用 · ", " · Disabled · ") + source, Description: description,
 				Value: "/mcp", Current: true,
 			})
 			continue
 		}
 		if !running {
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 未加载 · " + source, Description: description,
+				Label: name + lang.Text(" · 未加载 · ", " · Not loaded · ") + source, Description: description,
 				Value: "/mcp", Current: true,
 			})
 			continue
@@ -209,32 +212,32 @@ func (m *Manager) mcpMenu(_ context.Context, cmd *command.Command) (protocol.Com
 		case mcp.StatusReady:
 			// Green and inert: nothing to do for an authorized server.
 			items = append(items, protocol.CommandMenuItem{
-				Label:       fmt.Sprintf("%s · 已就绪（%d 个工具） · %s", name, h.ToolCount, source),
+				Label:       fmt.Sprintf(lang.Text("%s · 已就绪（%d 个工具） · %s", "%s · Ready (%d tools) · %s"), name, h.ToolCount, source),
 				Description: description, Value: "/mcp", Current: true,
 			})
 			if logout {
-				items = append(items, logoutItem(name))
+				items = append(items, logoutItem(name, lang))
 			}
 		case mcp.StatusAuthRequired:
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 需要授权 · " + source, Description: "回车获取授权链接 · " + description,
+				Label: name + lang.Text(" · 需要授权 · ", " · Authorization required · ") + source, Description: lang.Text("回车获取授权链接 · ", "Press Enter for the authorization link · ") + description,
 				Value: "/mcp-login " + name, Submit: true,
 			})
 			if logout {
-				items = append(items, logoutItem(name))
+				items = append(items, logoutItem(name, lang))
 			}
 		case mcp.StatusAuthorizing:
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 等待浏览器授权 · " + source, Description: "回车重新显示授权链接 · " + description,
+				Label: name + lang.Text(" · 等待浏览器授权 · ", " · Waiting for browser authorization · ") + source, Description: lang.Text("回车重新显示授权链接 · ", "Press Enter to show the authorization link again · ") + description,
 				Value: "/mcp-login " + name, Submit: true,
 			})
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 取消授权", Description: "放弃等待中的浏览器授权",
+				Label: name + lang.Text(" · 取消授权", " · Cancel authorization"), Description: lang.Text("放弃等待中的浏览器授权", "Cancel pending browser authorization"),
 				Value: "/mcp-cancel " + name, Submit: true,
 			})
 		case mcp.StatusError:
 			item := protocol.CommandMenuItem{
-				Label: name + " · 连接失败 · " + source, Description: strings.TrimSpace(h.Error + " · " + description),
+				Label: name + lang.Text(" · 连接失败 · ", " · Connection failed · ") + source, Description: strings.TrimSpace(h.Error + " · " + description),
 				Value: "/mcp", Current: true,
 			}
 			if mcpIsRemote(definition, configured, h) {
@@ -244,21 +247,21 @@ func (m *Manager) mcpMenu(_ context.Context, cmd *command.Command) (protocol.Com
 			}
 			items = append(items, item)
 			if logout {
-				items = append(items, logoutItem(name))
+				items = append(items, logoutItem(name, lang))
 			}
 		default:
 			items = append(items, protocol.CommandMenuItem{
-				Label: name + " · 连接中 · " + source, Description: description, Value: "/mcp", Current: true,
+				Label: name + lang.Text(" · 连接中 · ", " · Connecting · ") + source, Description: description, Value: "/mcp", Current: true,
 			})
 		}
 	}
-	return protocol.CommandMenu{Title: "MCP 服务器", Empty: "未连接任何 MCP 服务器", Items: items, Pending: pending}, true
+	return protocol.CommandMenu{Title: lang.Text("MCP 服务器", "MCP servers"), Empty: lang.Text("未连接任何 MCP 服务器", "No connected MCP servers"), Items: items, Pending: pending}, true
 }
 
 // logoutItem offers credential deletion for a connected server.
-func logoutItem(name string) protocol.CommandMenuItem {
+func logoutItem(name string, lang i18n.Language) protocol.CommandMenuItem {
 	return protocol.CommandMenuItem{
-		Label: name + " · 退出登录", Description: "删除本机保存的授权凭据",
+		Label: name + lang.Text(" · 退出登录", " · Sign out"), Description: lang.Text("删除本机保存的授权凭据", "Delete the saved credentials on this device"),
 		Value: "/mcp-logout " + name, Submit: true,
 	}
 }
@@ -350,7 +353,7 @@ func mcpStatusParts(name string, h mcp.Health, definition ConfiguredMCP, configu
 	if remote && storedCredential {
 		parts = append(parts, fmt.Sprintf("运行 /mcp-logout %s 删除已保存凭据", name))
 	}
-	source, detail := mcpDisplaySource(definition, configured, h)
+	source, detail := mcpDisplaySource(definition, configured, h, i18n.Chinese)
 	parts = append(parts, source)
 	if detail != "" && detail != source {
 		parts = append(parts, detail)
@@ -370,46 +373,47 @@ func mcpIsRemote(definition ConfiguredMCP, configured bool, h mcp.Health) bool {
 	return h.AuthURL != "" || h.Status == mcp.StatusAuthRequired || h.Status == mcp.StatusAuthorizing
 }
 
-func mcpDisplaySource(definition ConfiguredMCP, configured bool, h mcp.Health) (string, string) {
+func mcpDisplaySource(definition ConfiguredMCP, configured bool, h mcp.Health, lang i18n.Language) (string, string) {
 	if !configured || definition.Source == "" {
-		source := mcpOwnerLabel(h.Owner)
+		source := mcpOwnerLabel(h.Owner, lang)
 		return source, source
 	}
 	if definition.Source == "配置" {
-		return "配置", "配置"
+		source := lang.Text("配置", "Configuration")
+		return source, source
 	}
-	return "工作区", definition.Source
+	return lang.Text("工作区", "Workspace"), definition.Source
 }
 
 // mcpOwnerLabel turns a lifecycle owner ID into a short source label.
-func mcpOwnerLabel(owner string) string {
+func mcpOwnerLabel(owner string, lang i18n.Language) string {
 	prefix, rest, found := strings.Cut(owner, ":")
 	if !found {
 		return owner
 	}
 	switch prefix {
 	case "config":
-		return "配置"
+		return lang.Text("配置", "Configuration")
 	case "session":
 		name, _, _ := strings.Cut(rest, ":")
 		if name == "" {
 			return prefix
 		}
-		return "会话 " + name
+		return lang.Text("会话 ", "Session ") + name
 	default:
 		return owner
 	}
 }
 
-func (m *Manager) skillReport() string {
+func (m *Manager) skillReport(lang i18n.Language) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out strings.Builder
-	out.WriteString("Skills:\n")
+	out.WriteString(lang.Text("技能：\n", "Skills:\n"))
 	for _, sk := range m.skills.List() {
 		fmt.Fprintf(&out, "- $%s", sk.Name)
 		if sk.DisableModelInvocation {
-			out.WriteString(" (manual-only)")
+			out.WriteString(lang.Text("（仅手动调用）", " (manual-only)"))
 		}
 		out.WriteString("\n")
 	}
@@ -420,7 +424,7 @@ func (m *Manager) skillReport() string {
 	}
 	sort.Strings(paths)
 	if len(paths) > 0 {
-		out.WriteString("\nSkill load errors:\n")
+		out.WriteString(lang.Text("\n技能加载错误：\n", "\nSkill load errors:\n"))
 	}
 	for _, path := range paths {
 		fmt.Fprintf(&out, "- %s: %s\n", path, errors[path])

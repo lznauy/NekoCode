@@ -7,6 +7,7 @@ import (
 
 	"nekocode/interaction/tui/styles"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -14,6 +15,7 @@ import (
 const maxVisibleSuggestions = 6
 
 type Suggestions struct {
+	Language     i18n.Language
 	browseRoot   string
 	browseDetail bool
 	title        string
@@ -23,6 +25,7 @@ type Suggestions struct {
 	actionIdx    int
 	scrollOff    int
 	visible      bool
+	partialSlash bool
 	menu         bool
 	actionHint   string
 	statusHint   string
@@ -59,8 +62,12 @@ func (s *Suggestions) Refresh(prefix string, commands []controlruntime.CommandMe
 		}
 	}
 	if len(s.items) > 0 {
-		s.title = "Commands"
+		s.title = s.Language.Text("命令", "Commands")
+		if commandPrefix == "$" {
+			s.title = s.Language.Text("技能", "Skills")
+		}
 		s.visible = true
+		s.partialSlash = commandPrefix == "/" && prefix != "/" && !s.MatchesInput(prefix)
 	}
 }
 
@@ -68,6 +75,9 @@ func (s *Suggestions) Refresh(prefix string, commands []controlruntime.CommandMe
 func (s *Suggestions) MatchesInput(input string) bool {
 	return s.visible && !s.menu && len(s.items) > 0 && s.items[s.selectedIdx].Value == input
 }
+
+// PartialSlash reports whether the picker is completing an unfinished command name.
+func (s *Suggestions) PartialSlash() bool { return s.visible && s.partialSlash }
 
 func (s *Suggestions) OpenMenu(title, empty string, items []controlruntime.CommandMenuItem) {
 	s.reset()
@@ -136,7 +146,7 @@ func (s *Suggestions) Accept() (controlruntime.CommandMenuItem, bool) {
 	if item.Current {
 		// Already active: keep the picker open and tell the user why nothing
 		// happened instead of submitting a redundant switch.
-		s.statusHint = "already current"
+		s.statusHint = s.Language.Text("已是当前选项", "already current")
 		return item, false
 	}
 	if item.RefreshMenu == "" {
@@ -152,6 +162,12 @@ func (s *Suggestions) Choice() (controlruntime.CommandMenuItem, bool) {
 		return controlruntime.CommandMenuItem{}, false
 	}
 	item := s.items[s.selectedIdx]
+	if s.PartialSlash() {
+		// Complete through the normal submenu path, even for a root shortcut
+		// that would submit immediately when picked from the full directory.
+		item.Value = strings.TrimSpace(item.Value)
+		item.Submit = false
+	}
 	if !item.Current && len(item.Actions) > 0 {
 		return item.Actions[s.actionIdx].Item(), true
 	}
@@ -192,7 +208,7 @@ func (s *Suggestions) SetSelectedDetail(label, detail string) bool {
 	}
 	first, _, _ := strings.Cut(detail, "\n")
 	s.items[s.selectedIdx].Description = first
-	s.statusHint = "v 查看完整结果"
+	s.statusHint = s.Language.Text("v 查看完整结果", "v View full result")
 	return true
 }
 
@@ -235,6 +251,7 @@ func (s *Suggestions) IsMenu() bool  { return s.visible && s.menu }
 func (s *Suggestions) Hide()         { s.reset() }
 
 func (s *Suggestions) reset() {
+	s.partialSlash = false
 	s.browseRoot, s.browseDetail = "", false
 	s.title = ""
 	s.empty = ""
@@ -274,24 +291,28 @@ func (s *Suggestions) ViewWithFooter(width int, footer string) string {
 	width = max(width, 1)
 	title := s.title
 	if title == "" {
-		title = "Choices"
+		title = s.Language.Text("选项", "Choices")
 	}
-	header := fmt.Sprintf("── %s", title)
-	if len(s.items) > 0 && s.browseRoot == "" {
-		header += fmt.Sprintf(" · %d", len(s.items))
+	count := ""
+	if len(s.items) > maxVisibleSuggestions {
+		count = fmt.Sprintf(" · %d/%d", s.selectedIdx+1, len(s.items))
+	} else if len(s.items) > 0 && s.browseRoot == "" {
+		count = fmt.Sprintf(" · %d", len(s.items))
 	}
-	header += " " + strings.Repeat(styles.Horizontal, max(0, width-ansi.StringWidth(header)-1))
+	header := truncateSuggestion("── "+title, width-ansi.StringWidth(count)) + count
+	rule := strings.Repeat(styles.Horizontal, max(0, width-ansi.StringWidth(header)-1))
 
 	var b strings.Builder
-	headerStyle := s.sty.Subtle
-	if s.browseRoot != "" {
-		headerStyle = s.sty.Base.Bold(true)
+	var detail string
+	b.WriteString(s.sty.Base.Bold(true).Render(truncateSuggestion(header, width)))
+	if rule != "" {
+		b.WriteByte(' ')
+		b.WriteString(s.sty.Border.Render(rule))
 	}
-	b.WriteString(headerStyle.Render(truncateSuggestion(header, width)))
 	if len(s.items) == 0 {
 		empty := s.empty
 		if empty == "" {
-			empty = "No choices available"
+			empty = s.Language.Text("暂无可选项", "No choices available")
 		}
 		row := s.sty.Border.Render(styles.Vertical) + " " + s.sty.Muted.Render(truncateSuggestion(empty, width-2))
 		b.WriteString("\n" + ansi.Truncate(row, width, "…"))
@@ -300,7 +321,27 @@ func (s *Suggestions) ViewWithFooter(width int, footer string) string {
 		labelWidth := s.visibleLabelWidth(end, width)
 		for i := s.scrollOff; i < end; i++ {
 			b.WriteByte('\n')
-			b.WriteString(ansi.Truncate(s.renderRow(s.items[i], i == s.selectedIdx, labelWidth, width), width, "…"))
+			item := s.items[i]
+			selected := i == s.selectedIdx
+			row := s.renderRow(item, selected, labelWidth, width)
+			description := strings.Join(strings.Fields(item.Description), " ")
+			gap := " "
+			if len(item.Actions) > 0 {
+				gap = "  "
+			}
+			room := width - ansi.StringWidth(row) - len(gap)
+			// Action buttons can crowd out the description. Plain list rows
+			// keep it in the same column when the selection moves.
+			if selected && len(item.Actions) > 0 && footer == "" && s.statusHint == "" && ansi.StringWidth(description) > room {
+				detail = s.sty.Muted.Render(truncateSuggestion(description, width))
+			} else if description != "" && room > 0 {
+				style := s.sty.Muted
+				if s.browseRoot != "" {
+					style = s.sty.Base
+				}
+				row += gap + style.Render(truncateSuggestion(description, room))
+			}
+			b.WriteString(ansi.Truncate(row, width, "…"))
 		}
 	}
 
@@ -308,45 +349,63 @@ func (s *Suggestions) ViewWithFooter(width int, footer string) string {
 		fmt.Fprintf(&b, "\n\n%s", footer)
 		return b.String()
 	}
-	b.WriteString("\n\n")
-	b.WriteString(s.renderHints(width))
+	if s.statusHint != "" {
+		status := strings.Join(strings.Fields(s.statusHint), " ")
+		detail = s.sty.Yellow.Render(truncateSuggestion(status, width))
+	}
+	fmt.Fprintf(&b, "\n%s\n%s", detail, s.renderHints(width))
 	return b.String()
 }
 
 func (s *Suggestions) renderHints(width int) string {
-	hints := "↑↓ move  enter select  esc close"
-	if s.browseRoot != "" {
-		hints = "↑↓ 选择  Enter 查看  Esc 关闭"
-		if s.browseDetail {
-			hints = "Esc 返回"
-			if len(s.items) > 1 {
-				hints = "↑↓ 浏览  " + hints
+	item, selected := s.Selected()
+	hints := s.Language.Text("↑↓ 移动  Enter 选择  Esc 关闭", "↑↓ move  Enter select  Esc close")
+	keys := "↑↓  Enter  Esc"
+	switch {
+	case s.PartialSlash():
+		hints = s.Language.Text("↑↓ 选择  Enter 补全  Esc 后 Enter 发送原文", "↑↓ select  Enter complete  Esc then Enter sends text")
+		keys = s.Language.Text("Enter 补全  Esc→Enter 原文", "Enter complete  Esc→Enter text")
+	case s.browseDetail:
+		hints, keys = s.Language.Text("Esc 返回", "Esc back"), "Esc"
+		if len(s.items) > 1 {
+			hints = s.Language.Text("↑↓ 浏览  ", "↑↓ browse  ") + hints
+			keys = "↑↓  Esc"
+		}
+	case len(s.items) == 0:
+		hints, keys = s.Language.Text("Esc 关闭", "Esc close"), "Esc"
+	case s.browseRoot != "":
+		hints = s.Language.Text("↑↓ 选择  Enter 查看  Esc 关闭", "↑↓ select  Enter view  Esc close")
+	case selected && len(item.Actions) > 1:
+		hints = s.Language.Text("↑↓ 选择  ←→ 操作  Enter 确认  Esc 关闭", "↑↓ select  ←→ action  Enter confirm  Esc close")
+		keys = "↑↓  ←→  Enter  Esc"
+	}
+
+	context := ""
+	if selected && item.Key != "" {
+		context = s.actionHint
+	}
+	if ansi.StringWidth(strings.TrimSpace(context+"  "+hints)) > width {
+		hints = keys
+	}
+	if ansi.StringWidth(hints) > width {
+		hints = strings.ReplaceAll(keys, "  ", " ")
+	}
+	if ansi.StringWidth(hints) > width {
+		hints = "Esc"
+	}
+	if context != "" {
+		if ansi.StringWidth(context+"  "+hints) > width {
+			actions := strings.Split(context, "  ")
+			for i, action := range actions {
+				actions[i], _, _ = strings.Cut(action, " ")
 			}
+			context = strings.Join(actions, " ")
+		}
+		if ansi.StringWidth(context+"  "+hints) <= width {
+			return s.sty.Primary.Render(context) + "  " + s.sty.Muted.Render(hints)
 		}
 	}
-	if item, ok := s.Selected(); ok && len(item.Actions) > 1 {
-		hints = "↑↓ 选择  ←→ 操作  Enter 确认  Esc 关闭"
-		if ansi.StringWidth(hints) > width {
-			hints = "↑↓  ←→  Enter  Esc"
-		}
-	}
-	if s.statusHint != "" {
-		hints = s.sty.Yellow.Render(s.statusHint) + "  " + hints
-	}
-	if item, ok := s.Selected(); ok && item.Key != "" && s.actionHint != "" {
-		context := s.sty.Primary.Render(s.actionHint) + "  "
-		if ansi.StringWidth(context+hints) > width && s.statusHint == "" {
-			hints = "↑↓  enter  esc"
-		}
-		hints = context + hints
-	}
-	if s.scrollOff > 0 || s.scrollOff+maxVisibleSuggestions < len(s.items) {
-		position := fmt.Sprintf("  %d/%d", s.selectedIdx+1, len(s.items))
-		if ansi.StringWidth(hints+position) <= width {
-			hints += position
-		}
-	}
-	return ansi.Truncate(s.sty.Subtle.Render(hints), width, "…")
+	return s.sty.Muted.Render(truncateSuggestion(hints, width))
 }
 
 func (s *Suggestions) visibleLabelWidth(end, width int) int {
@@ -418,7 +477,7 @@ func (s *Suggestions) renderRow(item controlruntime.CommandMenuItem, selected bo
 	row := prefix + labelStyle.Render(marker+label)
 	if showTag {
 		tagStyle := s.sty.Muted
-		if item.Tag == "已启用" || item.Tag == "已就绪" {
+		if item.Tag == s.Language.Text("已启用", "Enabled") || item.Tag == s.Language.Text("已就绪", "Ready") {
 			tagStyle = s.sty.Green
 		}
 		row += " " + tagStyle.Render("["+item.Tag+"]")
@@ -428,9 +487,6 @@ func (s *Suggestions) renderRow(item controlruntime.CommandMenuItem, selected bo
 		separator = ""
 	}
 	row += separator + visibleActions
-	if item.Description != "" && ansi.StringWidth(row)+2 < width {
-		row += "  " + s.sty.Subtle.Render(truncateSuggestion(item.Description, width-ansi.StringWidth(row)-2))
-	}
 	return ansi.Truncate(row, width, "…")
 }
 
@@ -459,17 +515,8 @@ func (s *Suggestions) renderRowText(item controlruntime.CommandMenuItem, selecte
 	if item.Tag != "" && width-used >= 4 {
 		tag := "[" + truncateSuggestion(item.Tag, width-used-3) + "]"
 		prefix += " " + s.sty.Muted.Render(tag)
-		used += 1 + ansi.StringWidth(tag)
 	}
-	if item.Description == "" || width-used < 8 {
-		return prefix
-	}
-	description := truncateSuggestion(item.Description, width-used-1)
-	descriptionStyle := s.sty.Subtle
-	if s.browseRoot != "" {
-		descriptionStyle = s.sty.Base
-	}
-	return prefix + " " + descriptionStyle.Render(description)
+	return ansi.Truncate(prefix, width, "…")
 }
 
 func truncateSuggestion(value string, width int) string {

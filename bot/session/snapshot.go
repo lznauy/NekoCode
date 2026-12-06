@@ -9,7 +9,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	iofs "io/fs"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -44,6 +45,8 @@ type Goal struct {
 }
 
 type Snapshot struct {
+	// Keep the display name immediately after the disk revision for bounded list reads.
+	Name        string             `json:"name"`
 	ContextRole types.RoleIdentity `json:"context_role,omitzero"`
 	MixedRoles  bool               `json:"mixed_roles,omitempty"`
 	RoleTodos   ctxmgr.RoleTodos   `json:"role_todos,omitempty"`
@@ -51,8 +54,8 @@ type Snapshot struct {
 	revision string
 
 	Goal               *Goal               `json:"goal,omitempty"`
-	Name               string              `json:"name,omitempty"`
 	TodoGroup          string              `json:"todo_group,omitempty"`
+	SequentialPlans    map[string]bool     `json:"sequential_plans,omitempty"`
 	TodoPlans          ctxmgr.TodoPlans    `json:"todo_plans,omitempty"`
 	Todos              []protocol.TodoItem `json:"todos,omitempty"`
 	TaskUpdateSequence uint64              `json:"task_update_sequence,omitempty"`
@@ -195,9 +198,26 @@ func messagesPath(dir string, slot int) string {
 	return filepath.Join(dir, fmt.Sprintf("messages.%d.json", slot))
 }
 
+// Session JSON has no fixed size limit, but every snapshot component must
+// be a regular file. Rooted callers retain their directory boundary.
+func readSessionFile(root *os.Root, path string) ([]byte, error) {
+	var file *os.File
+	var err error
+	if root == nil {
+		file, err = fs.OpenRegularFile(path)
+	} else {
+		file, err = fs.OpenRegularFileAt(root, path)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	return io.ReadAll(file)
+}
+
 // Load, rename and backup verify the exact slot bytes named by the manifest.
-func readMessageSlot(files iofs.FS, ref messageRef) ([]types.Message, []byte, error) {
-	data, err := iofs.ReadFile(files, messagesPath("", ref.Slot))
+func readMessageSlot(root *os.Root, dir string, ref messageRef) ([]types.Message, []byte, error) {
+	data, err := readSessionFile(root, messagesPath(dir, ref.Slot))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read session messages: %w", err)
 	}
@@ -229,12 +249,18 @@ func sameJSON(a, b []byte) (bool, error) {
 	if bytes.Equal(a, b) {
 		return true, nil
 	}
-	var av, bv any
+	var av, bv map[string]any
 	if err := decodeSessionJSON(a, &av); err != nil {
 		return false, err
 	}
 	if err := decodeSessionJSON(b, &bv); err != nil {
 		return false, err
+	}
+	// Older v4 writers omitted empty names. A no-op save must keep the revision.
+	for _, fields := range []map[string]any{av, bv} {
+		if fields["name"] == "" {
+			delete(fields, "name")
+		}
 	}
 	return reflect.DeepEqual(av, bv), nil
 }
@@ -294,11 +320,11 @@ func decodeManifest(data []byte, id string) (diskSnapshot, error) {
 }
 
 func readSnapshotAt(ctx context.Context, root, id string, lazy bool) (*Snapshot, error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionComponent(id); err != nil {
 		return nil, err
 	}
 	path := filepath.Join(root, id, "session.json")
-	data, err := os.ReadFile(path)
+	data, err := readSessionFile(nil, path)
 	if err != nil {
 		return nil, err
 	}
@@ -307,15 +333,15 @@ func readSnapshotAt(ctx context.Context, root, id string, lazy bool) (*Snapshot,
 		return nil, err
 	}
 	snapshot := stored.Snapshot
-	snapshot.Messages, _, err = readMessageSlot(os.DirFS(filepath.Dir(path)), stored.Messages)
+	snapshot.Messages, _, err = readMessageSlot(nil, filepath.Dir(path), stored.Messages)
 	if err != nil {
 		return nil, err
 	}
 	_ = os.Chmod(path, 0o600)
 	persistedSeq := snapshot.TranscriptSeq
 	snapshot.CommittedTranscriptSeq = persistedSeq
+	snapshot.history = newHistoryStore(filepath.Dir(path))
 	if lazy {
-		snapshot.history = newHistoryStore(filepath.Dir(path))
 		count, err := snapshot.history.countContext(ctx, persistedSeq, true)
 		if err != nil {
 			return nil, fmt.Errorf("load history: %w", err)
@@ -335,12 +361,6 @@ func readSnapshotAt(ctx context.Context, root, id string, lazy bool) (*Snapshot,
 		if err != nil {
 			return nil, fmt.Errorf("load transcript: %w", err)
 		}
-		if transcript == nil && persistedSeq > 0 {
-			return nil, fmt.Errorf("transcript.jsonl is missing while the session records %d messages; restore the transcript from a backup", persistedSeq)
-		}
-		if persistedSeq > len(transcript) {
-			return nil, fmt.Errorf("transcript watermark %d exceeds %d records", persistedSeq, len(transcript))
-		}
 		if persistedSeq < len(transcript) {
 			snapshot.Messages = append(snapshot.Messages, transcript[persistedSeq:]...)
 		}
@@ -358,7 +378,7 @@ type Deletion struct {
 }
 
 func BeginDeletion(id string) (*Deletion, error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
 	lease, err := filelock.SessionActivity(filepath.Join(dir(), id), true)
@@ -427,14 +447,6 @@ func deleteSnapshot(id string) error {
 	return d.Remove()
 }
 
-func validateID(id string) error {
-	if strings.TrimSpace(id) == "" || id == "." || id == ".." ||
-		filepath.Base(id) != id || strings.ContainsAny(id, `/\`) {
-		return fmt.Errorf("invalid session id: %q", id)
-	}
-	return nil
-}
-
 // Keep the lock outside the disposable session directory. Fixed buckets bound
 // lock-file growth as sessions are created, probed and deleted.
 func lockSession(id string) (func(), error) {
@@ -442,7 +454,7 @@ func lockSession(id string) (func(), error) {
 }
 
 func lockSessionContext(ctx context.Context, id string) (func(), error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
 	key := sha256.Sum256([]byte(strings.ToLower(id)))
@@ -457,7 +469,7 @@ var ErrSessionConflict = protocol.ErrSessionWriteConflict
 // The caller holds the session lock (the task execution lock for subagents).
 func (s *Snapshot) readBase(path string) ([]byte, snapshotHeader, error) {
 	var header snapshotHeader
-	data, err := os.ReadFile(path)
+	data, err := readSessionFile(nil, path)
 	if err != nil {
 		// The journal can still be appended while the manifest is temporarily
 		// missing or blocked. Only its last writer can use the durable header.
@@ -466,7 +478,7 @@ func (s *Snapshot) readBase(path string) ([]byte, snapshotHeader, error) {
 				return nil, header, err
 			}
 		}
-		fence, fenceErr := os.ReadFile(filepath.Join(filepath.Dir(path), commitHeaderName))
+		fence, fenceErr := readSessionFile(nil, filepath.Join(filepath.Dir(path), commitHeaderName))
 		switch {
 		case fenceErr == nil:
 			header.Messages = messageRef{Slot: -1, Count: -1}
@@ -517,7 +529,7 @@ func (owner *Snapshot) saveAt(root string) error {
 	// Failed writes must revalidate any records already appended on retry.
 	candidate := *owner
 	s := &candidate
-	if err := validateID(s.ID); err != nil {
+	if err := fs.ValidateSessionComponent(s.ID); err != nil {
 		return err
 	}
 	d := filepath.Join(root, s.ID)
@@ -545,7 +557,7 @@ func (owner *Snapshot) saveAt(root string) error {
 			// Only the recovery fence survived. Rebuild the slot from the live snapshot.
 		case oldRef.Digest == ref.Digest:
 			// The encoder already supplied both the expected bytes and their count.
-			slot, err := os.ReadFile(messagesPath(d, oldRef.Slot))
+			slot, err := readSessionFile(nil, messagesPath(d, oldRef.Slot))
 			if err != nil {
 				return fmt.Errorf("read session messages: %w", err)
 			}
@@ -555,7 +567,7 @@ func (owner *Snapshot) saveAt(root string) error {
 			ref = oldRef
 			writeMessages = false
 		default:
-			if _, _, err := readMessageSlot(os.DirFS(d), oldRef); err != nil {
+			if _, _, err := readMessageSlot(nil, d, oldRef); err != nil {
 				return err
 			}
 		}
@@ -633,29 +645,34 @@ func list() []Meta {
 	if err != nil {
 		return nil
 	}
-	directories := make(map[string]struct{}, len(entries))
-	for _, e := range entries {
-		if e.IsDir() && !strings.HasPrefix(e.Name(), ".") {
-			directories[e.Name()] = struct{}{}
-		}
-	}
+	// Run journals can outlive a discarded manifest. A corrupt but present
+	// manifest still identifies its session as an existing fork source.
+	sources := make(map[string]bool, len(entries))
 	var out []Meta
 	for _, e := range entries {
-		if !e.IsDir() || strings.HasPrefix(e.Name(), ".") {
+		if !e.IsDir() || fs.ValidateSessionID(e.Name()) != nil {
 			continue
 		}
 		m, err := loadMeta(e.Name())
+		if errors.Is(err, os.ErrNotExist) {
+			// A missing manifest is recoverable while its commit header survives.
+			exists, statErr := hasSessionCommitHeader(e.Name())
+			sources[e.Name()] = exists || statErr != nil
+		} else {
+			sources[e.Name()] = true
+		}
 		if err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
 				logger.Log("skip session %q: %v", e.Name(), err)
 			}
 			continue
 		}
-		if m.ForkedFrom != "" {
-			_, sourceExists := directories[m.ForkedFrom]
-			m.ForkSourceDeleted = !sourceExists
-		}
 		out = append(out, m)
+	}
+	for i, meta := range out {
+		if meta.ForkedFrom != "" {
+			out[i].ForkSourceDeleted = !sources[meta.ForkedFrom]
+		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].UpdatedAt > out[j].UpdatedAt })
 	return out
@@ -664,6 +681,9 @@ func list() []Meta {
 // Age reports how long ago the session was created, so listings always
 // answer "when did this session start" regardless of recent activity.
 func (m Meta) Age() string {
+	if m.CreatedAt <= 0 {
+		return "unknown"
+	}
 	d := time.Since(time.Unix(m.CreatedAt, 0))
 	switch {
 	case d < time.Minute:
@@ -686,6 +706,7 @@ func (s *Snapshot) CaptureContext(snap ctxmgr.ManagerSnapshot, promptTokens, com
 	s.ContextRole, s.MixedRoles = snap.ContextRole, snap.MixedRoles
 	s.RoleTodos = snap.RoleTodos.Clone()
 	s.TodoGroup = snap.TodoGroup
+	s.SequentialPlans = maps.Clone(snap.SequentialPlans)
 	s.TodoPlans = snap.TodoPlans.Clone()
 	s.TaskUpdateSequence = snap.TaskUpdateSequence
 	s.SystemPrompt = snap.SystemPrompt
@@ -725,6 +746,7 @@ func (s *Snapshot) ContextSnapshot() ctxmgr.ManagerSnapshot {
 		Todos:              append([]protocol.TodoItem(nil), s.Todos...),
 		RoleTodos:          s.RoleTodos.Clone(),
 		TodoGroup:          s.TodoGroup,
+		SequentialPlans:    maps.Clone(s.SequentialPlans),
 		TodoPlans:          s.TodoPlans.Clone(),
 		TaskUpdateSequence: s.TaskUpdateSequence,
 		SystemPrompt:       s.SystemPrompt,
@@ -768,7 +790,7 @@ func loadedSkillNames(loaded map[string]bool) []string {
 
 // RoleOutputDir reproduces the owning namespace from persisted role metadata.
 func RoleOutputDir(id string, role types.RoleIdentity) (string, error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return "", err
 	}
 	digest := sha256.Sum256([]byte(role.ID + "\x00" + role.Revision))

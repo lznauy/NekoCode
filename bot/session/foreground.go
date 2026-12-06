@@ -56,7 +56,7 @@ func (m *Manager) BeginForeground(ctx context.Context) (func(), error) {
 // active snapshot, admission also rejects stale contents before any work.
 // ID-addressed operations on an inactive session use its latest disk state.
 func (m *Manager) BeginWrite(ctx context.Context, id string) (context.Context, func(), error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return ctx, nil, err
 	}
 	if err := ctx.Err(); err != nil {

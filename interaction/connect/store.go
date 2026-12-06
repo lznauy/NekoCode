@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 
 	"nekocode/util/filelock"
 	"nekocode/util/fs"
@@ -37,15 +38,11 @@ func DefaultFileStore() *FileStore {
 func (s *FileStore) Path() string { return s.path }
 
 func (s *FileStore) readSections() (map[string]json.RawMessage, error) {
-	data, err := os.ReadFile(s.path)
+	sections, err := fs.ReadJSONFile[map[string]json.RawMessage](s.path)
 	if os.IsNotExist(err) {
 		return nil, nil
 	}
 	if err != nil {
-		return nil, err
-	}
-	var sections map[string]json.RawMessage
-	if err := json.Unmarshal(data, &sections); err != nil {
 		return nil, err
 	}
 	if sections == nil {
@@ -74,6 +71,12 @@ func (s *FileStore) LoadVersioned(section string, out any) (*SectionVersion, err
 	if err != nil {
 		return nil, err
 	}
+	dst := reflect.ValueOf(out)
+	if dst.Kind() != reflect.Pointer || dst.IsNil() {
+		return nil, fmt.Errorf("connector %s config destination must be a non-nil pointer", section)
+	}
+	// Each section is a complete snapshot, including when it is absent.
+	next := reflect.New(dst.Elem().Type())
 	raw := sections[section]
 	if raw != nil {
 		var fields map[string]json.RawMessage
@@ -82,7 +85,7 @@ func (s *FileStore) LoadVersioned(section string, out any) (*SectionVersion, err
 		}
 		var revision string
 		if err := json.Unmarshal(fields["_revision"], &revision); err != nil || revision == "" {
-			return nil, fmt.Errorf("connector %s config requires a nonempty _revision; reset this channel with /connect %s reset before configuring it again", section, section)
+			return nil, fmt.Errorf("connector %s config requires a nonempty _revision; reset this channel with /im connect %s reset before configuring it again", section, section)
 		}
 		delete(fields, "_revision")
 		data, err := json.Marshal(fields)
@@ -91,12 +94,16 @@ func (s *FileStore) LoadVersioned(section string, out any) (*SectionVersion, err
 		}
 		decoder := json.NewDecoder(bytes.NewReader(data))
 		decoder.DisallowUnknownFields()
-		if err := decoder.Decode(out); err != nil {
+		if err := decoder.Decode(next.Interface()); err != nil {
 			return nil, fmt.Errorf("connector %s config: %w", section, err)
 		}
 	}
 	version, err := sectionVersion(raw)
-	return &version, err
+	if err != nil {
+		return nil, err
+	}
+	dst.Elem().Set(next.Elem())
+	return &version, nil
 }
 
 // SaveVersioned replaces an object config if expected still matches. A nil expected

@@ -30,23 +30,26 @@ func (e *Executor) LimitPermissionMode() protocol.AccessObservation {
 	return e.accessObservation(ceiling)
 }
 
+func permissionModeName(current permission.Mode) string {
+	switch current {
+	case permission.ModeManual:
+		return "manual"
+	case permission.ModeAuto:
+		return "auto"
+	case permission.ModeFull:
+		return "full"
+	}
+	return "unknown"
+}
+
 func (e *Executor) accessObservation(current permission.Mode) protocol.AccessObservation {
 	e.fnMu.RLock()
 	engine, store, workspace, home := e.permEngine, e.permStore, e.permWorkspace, e.permHome
 	plan, shellJudge, webJudge := e.interactionMode.ToolPolicy == workmode.ReadOnlyTools, e.bashAutoJudge != nil, e.webAutoJudge != nil
 	e.fnMu.RUnlock()
-	mode := "unknown"
-	switch current {
-	case permission.ModeManual:
-		mode = "manual"
-	case permission.ModeAuto:
-		mode = "auto"
-	case permission.ModeFull:
-		mode = "full"
-	}
 	grants, err := store.GrantsHash()
 	return protocol.AccessObservation{
-		Schema: 1, Mode: mode, PlanMode: plan,
+		Schema: 1, Mode: permissionModeName(current), PlanMode: plan,
 		RulesHash: engine.RulesHash(workspace, home), GrantsHash: grants,
 		WorkspaceHash: e.workspace.ConfigurationHash(), StoreUnavailable: err != nil,
 		ShellJudgeConfigured: shellJudge, WebJudgeConfigured: webJudge,

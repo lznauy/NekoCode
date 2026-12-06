@@ -1,6 +1,7 @@
 package runner
 
 import (
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -35,5 +36,12 @@ func TestBashRememberRulesBroadensOnlyStaticCommands(t *testing.T) {
 func TestPathRememberSpecKeepsWorkspaceRootFileExact(t *testing.T) {
 	if got := pathRememberSpec("/repo/go.mod", "/repo", "/home/user"); got != "/go.mod" {
 		t.Fatalf("root workspace file should be remembered exactly, got %q", got)
+	}
+}
+
+func TestPathRememberSpecAcceptsWorkspaceDotNames(t *testing.T) {
+	root := t.TempDir()
+	if got := pathRememberSpec(filepath.Join(root, "..generated", "data.txt"), root, ""); got != "/..generated/**" {
+		t.Fatal(got)
 	}
 }

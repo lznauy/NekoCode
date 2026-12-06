@@ -7,7 +7,28 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/styles"
+	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
+
+func TestSectionHeadingsFollowLanguageSwitch(t *testing.T) {
+	sty := styles.DefaultStyles()
+	p := NewProcessingItem(&sty)
+	p.SetBlocks([]block.ContentBlock{{Type: block.BlockTool, ToolName: "read", Done: true}, {Type: block.BlockTool, ToolName: "edit", Done: true}})
+	p.SetStreamText("hello", "hmm")
+	p.SetTodos("Tasks 0/1\n▸ test")
+	p.UpdateCompaction(protocol.CompactionEvent{ID: "1", Status: protocol.CompactionCompleted})
+	for _, lang := range []i18n.Language{i18n.Chinese, i18n.English, i18n.Chinese} {
+		p.SetLanguage(lang)
+		for _, view := range []string{p.Render(80), p.RenderWithin(80, 16)} {
+			for _, title := range []string{lang.Text("工具调用", "Tool calls"), lang.Text("文件变更", "File changes"), lang.Text("输出", "Output"), lang.Text("思考", "Thinking"), lang.Text("待办", "Tasks"), lang.Text("上下文压缩", "Compaction")} {
+				if !strings.Contains(ansi.Strip(view), "── "+title+" ") {
+					t.Fatalf("%s view missing %q heading:\n%s", lang, title, ansi.Strip(view))
+				}
+			}
+		}
+	}
+}
 
 func TestConstrainedCardKeepsMainSections(t *testing.T) {
 	sty := styles.DefaultStyles()
@@ -34,7 +55,7 @@ func TestConstrainedCardKeepsMainSections(t *testing.T) {
 			t.Fatal("constrained card lost execution status")
 		}
 		if height >= 11 {
-			for _, section := range []string{"activity", "changes", "tasks", "output", "thinking"} {
+			for _, section := range []string{"Tool calls", "File changes", "Tasks", "Output", "Thinking"} {
 				if !strings.Contains(plain, section) {
 					t.Fatalf("lost %s at height %d: %s", section, height, plain)
 				}
@@ -56,6 +77,48 @@ func TestDisplayTextFiltersOnlyPresentationNoise(t *testing.T) {
 	for _, text := range []string{"v1.2", "fmt.Println(\".\")", ".NET", "正常进度", "```go\nfmt.Println(\".\")\n```", "first paragraph\n\nsecond paragraph"} {
 		if DisplayText(text) != text {
 			t.Fatalf("meaningful text removed: %q", text)
+		}
+	}
+}
+
+func TestBlockedTodoKeepsWarningStyleInBothLayouts(t *testing.T) {
+	sty := styles.DefaultStyles()
+	p := NewProcessingItem(&sty)
+	const detail = "切换系统（需要 sudo 密码）"
+	p.SetTodos("Tasks 1/2\n✓ 验证配置\n! " + detail)
+	want := sty.Red.Bold(true).Render("!") + " " + sty.Red.Render(detail)
+	for _, view := range []string{p.Render(80), p.RenderWithin(80, 5)} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("blocked todo lost its warning style: %q", view)
+		}
+		if !strings.Contains(ansi.Strip(view), "! "+detail) {
+			t.Fatalf("blocked todo lost its plain-text marker: %s", view)
+		}
+	}
+}
+
+func TestLongBlockedTodoWrapsUnderTaskText(t *testing.T) {
+	sty := styles.DefaultStyles()
+	p := NewProcessingItem(&sty)
+	p.SetTodos("Tasks 0/1\n! 验证配置 missing credentials for deployment\n请检查配置")
+	for _, width := range []int{28, 40} {
+		rows := strings.Split(strings.TrimRight(p.renderTodos(width-4, false), "\n"), "\n")
+		if len(rows) < 4 || !strings.HasPrefix(ansi.Strip(rows[2]), "  ! ") {
+			t.Fatalf("missing wrapped task: %q", rows)
+		}
+		for _, row := range rows[3:] {
+			plain := ansi.Strip(row)
+			if !strings.HasPrefix(plain, "    ") || ansi.StringWidth(row) > width-4 || !strings.Contains(row, sty.Red.Render(strings.TrimSpace(plain))) {
+				t.Fatalf("bad continuation at width %d: %q", width, row)
+			}
+		}
+		for _, row := range strings.Split(p.RenderWithin(width, 5), "\n") {
+			if ansi.StringWidth(row) > width {
+				t.Fatalf("compact row overflow: %q", row)
+			}
+		}
+		if view := ansi.Strip(p.RenderWithin(width, 5)); !strings.Contains(view, "! 验证") {
+			t.Fatalf("compact view lost the blocked task: %s", view)
 		}
 	}
 }

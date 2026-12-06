@@ -51,7 +51,7 @@ func (m *Model) changeModelSetting(value string) bool {
 		return false
 	}
 	if m.state == stateProcessing {
-		m.showCommandResult(value, "命令 "+value+" 需在任务结束后执行")
+		m.showCommandResult(value, m.language.Text("请在当前任务结束后执行此命令", "Wait for the current task to finish before running this command."))
 		return true
 	}
 	if err := change(); err != nil {

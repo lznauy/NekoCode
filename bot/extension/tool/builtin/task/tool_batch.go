@@ -52,7 +52,7 @@ func (*BatchTool) Execute(ctx context.Context, args map[string]any) (core.ToolOu
 	shared := make(map[string]any)
 	for key, v := range args {
 		switch key {
-		case "prompt", "profile", "skills", "max_steps", "isolation":
+		case "prompt", "profile", "skills", "max_steps", "isolation", "required_tools":
 			shared[key] = v
 		case "items", "_sub_callback", "_preview":
 		default:
@@ -65,6 +65,9 @@ func (*BatchTool) Execute(ctx context.Context, args map[string]any) (core.ToolOu
 		}
 	}
 	if _, err := stringSliceArg(shared, "skills"); err != nil {
+		return core.ToolOutput{}, err
+	}
+	if _, err := stringSliceArg(shared, "required_tools"); err != nil {
 		return core.ToolOutput{}, err
 	}
 	if steps, err := taskStepArg(shared, "max_steps"); err != nil {

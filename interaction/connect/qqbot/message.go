@@ -36,7 +36,8 @@ func messageFromEvent(eventType string, d json.RawMessage) (inboundMessage, bool
 			UserOpenID   string `json:"user_openid"`
 		} `json:"author"`
 		Attachments []struct {
-			URL string `json:"url"`
+			URL         string `json:"url"`
+			ContentType string `json:"content_type"`
 		} `json:"attachments"`
 	}
 	if err := json.Unmarshal(d, &ev); err != nil {
@@ -44,7 +45,10 @@ func messageFromEvent(eventType string, d json.RawMessage) (inboundMessage, bool
 	}
 	var imageURLs []string
 	for _, att := range ev.Attachments {
-		if att.URL != "" {
+		// Older image events may omit content_type. Honor an explicit
+		// attachment type so documents retain the generic marker.
+		kind := strings.ToLower(strings.TrimSpace(att.ContentType))
+		if att.URL != "" && (kind == "" || kind == "image" || strings.HasPrefix(kind, "image/")) {
 			imageURLs = append(imageURLs, att.URL)
 		}
 	}

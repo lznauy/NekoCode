@@ -94,7 +94,7 @@ func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
 	}
 	if !view.Configured {
 		view.Status = "unconfigured"
-		view.Message = "Run /connect wecom add <bot-id> <secret> first."
+		view.Message = "Run /im connect wecom add <bot-id> <secret> first."
 	}
 	return view
 }
@@ -164,7 +164,7 @@ func (c *Connector) handleMessage(ctx context.Context, sender messageSender, fra
 		return
 	}
 	if !cfg.isAllowed(msg.From.UserID) {
-		_ = sender.replyText(ctx, frame.Headers.RequestID, "此企业微信账号尚未连接 NekoCode。请先在 NekoCode 中运行 /connect wecom pair。")
+		_ = sender.replyText(ctx, frame.Headers.RequestID, "此企业微信账号尚未连接 NekoCode。请先在 NekoCode 中运行 /im connect wecom pair。")
 		return
 	}
 
@@ -199,8 +199,7 @@ func (c *Connector) handleMessage(ctx context.Context, sender messageSender, fra
 			return
 		}
 		marker := fmt.Sprintf("[Image #%s]", msg.MessageID)
-		text = connect.AppendMarker(text, marker)
-		images = append(images, connect.DownloadedImage(marker, path))
+		text, images = connect.AppendDownloadedImage(text, images, marker, path)
 	}
 	input := controlruntime.Input{
 		Source: controlruntime.SourceRef{Kind: "wecom", ID: msg.chatTarget()},
@@ -357,13 +356,21 @@ type eventSink struct {
 }
 
 type outboundMessage struct {
-	chatID string
+	chatID  string
+	binding deliveryBinding
 	// Only prepared parts enter the retry queue; format errors are permanent.
 	parts []string
 }
 
 func (out *outboundMessage) send(ctx context.Context, sender messageSender) error {
 	for len(out.parts) > 0 {
+		current, err := out.binding.current()
+		if err != nil {
+			return err
+		}
+		if !current {
+			return nil
+		}
 		if err := sender.sendMarkdownPart(ctx, out.chatID, out.parts[0]); err != nil {
 			return err
 		}
@@ -412,10 +419,12 @@ func (s eventSink) Post(ctx context.Context, intent connect.Intent) error {
 		s.c.base.PublishStatus("error", "WeCom message could not be prepared: "+err.Error())
 		return fmt.Errorf("prepare WeCom message: %w", err)
 	}
-	out := outboundMessage{chatID: chatID, parts: parts}
+	out := outboundMessage{chatID: chatID, parts: parts, binding: cfg.deliveryBinding()}
 	err = out.send(ctx, s.sender)
 	if err != nil {
-		s.c.enqueue(out)
+		if !s.c.queueDelivery(out, false) {
+			return nil
+		}
 		s.c.base.PublishStatus("error", "WeCom send deferred until reconnect: "+err.Error())
 	}
 	return nil
@@ -423,15 +432,27 @@ func (s eventSink) Post(ctx context.Context, intent connect.Intent) error {
 
 const maxPendingMessages = 64
 
-func (c *Connector) enqueue(out outboundMessage) {
+// A send may finish after unpair cleared the queue. Check under the queue
+// lock so it cannot restore revoked work. A temporary config read error
+// leaves the item pending; send verifies the binding again before each part.
+func (c *Connector) queueDelivery(out outboundMessage, retry bool) bool {
 	c.pendingMu.Lock()
-	if len(c.pending) >= maxPendingMessages {
+	defer c.pendingMu.Unlock()
+	if current, err := out.binding.current(); err == nil && !current {
+		return false
+	}
+	if retry {
+		if len(c.pending) >= maxPendingMessages {
+			c.pending = c.pending[:maxPendingMessages-1]
+		}
+		c.pending = append([]outboundMessage{out}, c.pending...)
+	} else if len(c.pending) >= maxPendingMessages {
 		copy(c.pending, c.pending[1:])
 		c.pending[len(c.pending)-1] = out
 	} else {
 		c.pending = append(c.pending, out)
 	}
-	c.pendingMu.Unlock()
+	return true
 }
 
 func (c *Connector) flushPending(ctx context.Context, sender messageSender) {
@@ -447,12 +468,9 @@ func (c *Connector) flushPending(ctx context.Context, sender messageSender) {
 		c.pending = c.pending[1:]
 		c.pendingMu.Unlock()
 		if err := out.send(ctx, sender); err != nil {
-			c.pendingMu.Lock()
-			if len(c.pending) >= maxPendingMessages {
-				c.pending = c.pending[:maxPendingMessages-1]
+			if !c.queueDelivery(out, true) {
+				continue
 			}
-			c.pending = append([]outboundMessage{out}, c.pending...)
-			c.pendingMu.Unlock()
 			return
 		}
 	}

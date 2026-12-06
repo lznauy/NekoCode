@@ -333,12 +333,32 @@ func TestTaskStreamWaitsForInitialHistory(t *testing.T) {
 func TestTaskReopenKeepsCachedDetailStable(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
-	w, h := m.taskSize()
+	w, h := m.commandPanelSize()
 	before := m.taskPanelView(w, h)
 	m.handleTaskKey(tea.KeyPressMsg{Code: tea.KeyEscape})
 	m.openSelectedTask()
 	m.tasks.detail.attemptsLoading = true // Background metadata refresh also keeps the cached view stable.
 	if after := m.taskPanelView(w, h); after != before {
 		t.Fatal("reopening cached detail flashed a loading state or cleared its content")
+	}
+}
+
+func TestTaskDetailIgnoresUpdatesFromAnotherSessionWithSameTaskID(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	event := controlruntime.Event{Sequence: 10, SessionID: "other", Type: controlruntime.EventToolStarted, Payload: controlruntime.ToolPayload{SubAgentID: d.id, CallID: "reading", ToolName: "read"}}
+	deliver := func() {
+		m.handleTaskMessage(taskEventMsg{generation: m.tasks.generation, request: m.tasks.streamRequest, id: d.id, ok: true, event: event})
+	}
+	deliver()
+	if _, ok := d.tools["reading"]; ok {
+		t.Error("foreign session's tool appeared in the selected task")
+	}
+	event.SessionID = d.info.SessionID
+	event.Sequence++
+	deliver()
+	if _, ok := d.tools["reading"]; !ok {
+		t.Error("selected task's tool missing")
 	}
 }

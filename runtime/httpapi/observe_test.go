@@ -23,6 +23,8 @@ func observeHandler(t *testing.T) http.Handler {
 		}
 		host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, ToolName: "read", CallID: "c1"})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionExecuteTool, ToolName: "read", CallID: "c1"})
+		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "child", SubAgentProfile: "explore", SubAgentPrompt: "Count the lines in the example."})
+		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentID: "child", SubAgentStatus: "completed"})
 		return "ok", nil
 	}), controlruntime.ServiceGroups{
 		Models: controlruntime.ModelsServices{
@@ -183,6 +185,13 @@ func TestObserveRunDetailOmitsToolIO(t *testing.T) {
 			t.Fatalf("tool detail leaks %q: %v", leak, tool)
 		}
 	}
+	child := body["subagents"].([]any)[0].(map[string]any)
+	if child["id"] != "child" || child["status"] != "completed" || child["profile"] != "explore" {
+		t.Fatalf("missing child identity or lifecycle: %v", child)
+	}
+	if _, hasPrompt := child["prompt"]; hasPrompt {
+		t.Fatal("observation includes a child task prompt")
+	}
 
 	if rec := doGet(t, h, "/observe/runs/missing"); rec.Code != http.StatusNotFound {
 		t.Fatalf("missing run status = %d", rec.Code)
@@ -233,6 +242,22 @@ func TestObserveModelsAndTools(t *testing.T) {
 	tools := getJSON(t, h, "/observe/tools")
 	if got := tools["tools"].([]any); len(got) != 2 || got[0] != "read" {
 		t.Fatalf("tools = %v", got)
+	}
+}
+
+func TestObserveToolsPreservesServiceCatalogOrder(t *testing.T) {
+	names := []string{"write", "read"}
+	runner := controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) { return "", nil })
+	rt := controlruntime.New(runner, controlruntime.ServiceGroups{
+		Tools: controlruntime.ToolsServices{ToolNames: func() []string { return names }},
+	})
+	t.Cleanup(func() { _ = rt.Close() })
+	body := getJSON(t, New(rt).Handler(), "/observe/tools")
+	if got := body["tools"].([]any); len(got) != 2 || got[0] != "read" || got[1] != "write" {
+		t.Fatalf("observer catalog = %v", got)
+	}
+	if names[0] != "write" || names[1] != "read" {
+		t.Fatalf("read-only query reordered the service catalog: %v", names)
 	}
 }
 
@@ -290,5 +315,41 @@ func TestCORSPreflightAndHeaders(t *testing.T) {
 	}
 	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
 		t.Fatalf("mutating response carried CORS headers: %v", rec.Header())
+	}
+}
+
+type runLimitProbe struct {
+	*fakeRuntime
+	limit int
+}
+
+func (p *runLimitProbe) Runs(limit int) []controlruntime.RunSnapshot {
+	p.limit = limit
+	return nil
+}
+
+func (p *runLimitProbe) ObservedRuns(f controlruntime.ObservedRunFilter) []controlruntime.ObservedRunSummary {
+	p.limit = f.Limit
+	return nil
+}
+
+func TestRunListRequestLimits(t *testing.T) {
+	for _, tc := range []struct {
+		path string
+		want int
+	}{
+		{"/observe/runs?limit=350", 350},
+		{"/observe/runs?limit=1500", 1000},
+		{"/runs?limit=350", 200},
+		{"/observe/runs?limit=3rows", 100},
+		{"/runs?limit=1.5", 50},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			probe := &runLimitProbe{fakeRuntime: &fakeRuntime{}}
+			rec := doGet(t, New(probe).Handler(), tc.path)
+			if rec.Code != http.StatusOK || probe.limit != tc.want {
+				t.Fatalf("status %d, limit %d, want 200 and %d", rec.Code, probe.limit, tc.want)
+			}
+		})
 	}
 }

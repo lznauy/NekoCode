@@ -8,7 +8,7 @@ func (s *Snapshot) RetireUsage(task Task) {
 	s.RetiredByTask[task.ID] = s.RetiredByTask[task.ID].Add(task.Usage)
 }
 
-func withoutRetired(a, b Usage) Usage {
+func usageDelta(a, b Usage) Usage {
 	return Usage{
 		TotalTokens:     max(0, a.TotalTokens-b.TotalTokens),
 		CacheHitTokens:  max(0, a.CacheHitTokens-b.CacheHitTokens),
@@ -18,12 +18,20 @@ func withoutRetired(a, b Usage) Usage {
 	}
 }
 
+// Both sources report cumulative counters and can lag independently.
+func maxUsage(a, b Usage) Usage {
+	return Usage{
+		TotalTokens:     max(a.TotalTokens, b.TotalTokens),
+		CacheHitTokens:  max(a.CacheHitTokens, b.CacheHitTokens),
+		CacheMissTokens: max(a.CacheMissTokens, b.CacheMissTokens),
+		ToolUseCount:    max(a.ToolUseCount, b.ToolUseCount),
+		DurationMs:      max(a.DurationMs, b.DurationMs),
+	}
+}
+
 // RecordUsage applies a cumulative checkpoint from the current attempt.
 func (task *Task) RecordUsage(usage Usage) {
-	task.Usage.TotalTokens += usage.TotalTokens - task.AttemptUsage.TotalTokens
-	task.Usage.CacheHitTokens += usage.CacheHitTokens - task.AttemptUsage.CacheHitTokens
-	task.Usage.CacheMissTokens += usage.CacheMissTokens - task.AttemptUsage.CacheMissTokens
-	task.Usage.ToolUseCount += usage.ToolUseCount - task.AttemptUsage.ToolUseCount
-	task.Usage.DurationMs += usage.DurationMs - task.AttemptUsage.DurationMs
+	usage = maxUsage(task.AttemptUsage, usage)
+	task.Usage = task.Usage.Add(usageDelta(usage, task.AttemptUsage))
 	task.AttemptUsage = usage
 }

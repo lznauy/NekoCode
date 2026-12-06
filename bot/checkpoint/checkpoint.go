@@ -2,6 +2,7 @@
 package checkpoint
 
 import (
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"math"
@@ -97,8 +98,8 @@ func New(root string) *Manager {
 
 // Activate installs the persisted turn index for a session. It does not begin
 // a new turn; Begin is called only when the agent handles user input.
-func (m *Manager) Activate(session string, turns []string, next int) {
-	_ = m.ActivateForWrite(session, turns, next)
+func (m *Manager) Activate(session string, turns []string, next int) error {
+	return m.ActivateForWrite(session, turns, next)
 }
 
 // ActivateForWrite reports recovery errors before callers persist session
@@ -106,49 +107,70 @@ func (m *Manager) Activate(session string, turns []string, next int) {
 func (m *Manager) ActivateForWrite(session string, turns []string, next int) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.activeSession = ""
-	m.active = manifest{}
-	m.inFlight = nil
-	m.intervening = nil
-	if !validID(session) {
-		return nil
+	if !validSessionID(session) {
+		return fmt.Errorf("checkpoint: invalid session %q", session)
 	}
 	cleaned := cleanTurns(turns)
 	if highest := highestTurn(cleaned); next < highest {
 		next = highest
 	}
 	if err := m.ensureRecovered(session); err != nil {
-		m.turns[session] = cleaned
-		m.next[session] = next
 		return err
 	}
-	m.turns[session] = m.existingTurns(session, cleaned)
-	m.next[session] = next
+	if err := m.recoverNewTurnsLocked(session, m.existingTurns(session, cleaned), next); err != nil {
+		return err
+	}
+	m.activeSession = ""
+	m.active = manifest{}
+	m.inFlight = nil
+	m.intervening = nil
+	return nil
+}
+
+// RecoverNewTurns merges anchors committed by a previous writer before it
+// saved the conversation. The caller holds the session writer lease.
+func (m *Manager) RecoverNewTurns(session string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if !validSessionID(session) {
+		return fmt.Errorf("checkpoint: invalid session %q", session)
+	}
+	return m.recoverNewTurnsLocked(session, m.turns[session], m.next[session])
+}
+
+func (m *Manager) recoverNewTurnsLocked(session string, turns []string, next int) error {
 	// The turn manifest and workspace edits may have reached disk before the
 	// session saved its next-turn counter. Recover only authenticated anchors.
-	entries, err := os.ReadDir(filepath.Join(m.root, session))
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
-	}
-	if err != nil {
+	entries, err := os.ReadDir(m.sessionDir(session))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
+	highest := next
 	var recovered []int
 	for _, e := range entries {
 		n, err := strconv.Atoi(e.Name())
 		if err != nil || !e.IsDir() || n <= next || strconv.Itoa(n) != e.Name() {
 			continue
 		}
-		m.next[session] = max(m.next[session], n)
+		highest = max(highest, n)
 		mf, err := m.readManifest(m.turnDir(session, e.Name()))
-		if err == nil && validateManifest(mf, session, e.Name()) == nil {
-			recovered = append(recovered, n)
+		if errors.Is(err, os.ErrNotExist) {
+			continue // An interrupted creation can leave only the reserved directory.
 		}
+		if err != nil {
+			return err
+		}
+		if err := validateManifest(mf, session, e.Name()); err != nil {
+			return err
+		}
+		recovered = append(recovered, n)
 	}
+	m.next[session] = highest
 	sort.Ints(recovered)
 	for _, n := range recovered {
-		m.turns[session] = append(m.turns[session], strconv.Itoa(n))
+		turns = append(turns, strconv.Itoa(n))
 	}
+	m.turns[session] = turns
 	return nil
 }
 
@@ -161,6 +183,9 @@ func (m *Manager) ActivateView(session string, turns []string, next int) {
 	m.active = manifest{}
 	m.inFlight = nil
 	m.intervening = nil
+	if !validSessionID(session) {
+		return
+	}
 	m.turns[session] = cleanTurns(turns)
 	m.next[session] = max(next, highestTurn(m.turns[session]))
 }
@@ -175,7 +200,7 @@ func (m *Manager) BeginMessage(session, userMessage string) (string, error) {
 }
 
 func (m *Manager) beginMessage(session, userMessage string) (string, error) {
-	if !validID(session) {
+	if !validSessionID(session) {
 		return "", fmt.Errorf("checkpoint: invalid session %q", session)
 	}
 	if err := m.ensureRecovered(session); err != nil {
@@ -187,7 +212,7 @@ func (m *Manager) beginMessage(session, userMessage string) (string, error) {
 	if err := secureDir(m.root); err != nil {
 		return "", fmt.Errorf("checkpoint: secure root: %w", err)
 	}
-	sessionDir := filepath.Join(m.root, session)
+	sessionDir := m.sessionDir(session)
 	if err := secureDir(sessionDir); err != nil {
 		return "", fmt.Errorf("checkpoint: secure session: %w", err)
 	}
@@ -598,8 +623,11 @@ func messagePreview(message string) string {
 func (m *Manager) Delete(session string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if !validID(session) {
+	if !validSessionID(session) {
 		return fmt.Errorf("checkpoint: invalid session %q", session)
+	}
+	if err := os.RemoveAll(m.sessionDir(session)); err != nil {
+		return err
 	}
 	delete(m.turns, session)
 	delete(m.next, session)
@@ -610,19 +638,19 @@ func (m *Manager) Delete(session string) error {
 		m.inFlight = nil
 		m.intervening = nil
 	}
-	return os.RemoveAll(filepath.Join(m.root, session))
+	return nil
 }
 
 func (m *Manager) activeDir() string { return m.turnDir(m.activeSession, m.active.Turn) }
 
 func (m *Manager) turnDir(session, turn string) string {
-	return filepath.Join(m.root, session, turn)
+	return filepath.Join(m.sessionDir(session), turn)
 }
 
 func (m *Manager) existingTurns(session string, turns []string) []string {
 	existing := make([]string, 0, len(turns))
 	for _, turn := range turns {
-		_, err := m.readManifest(m.turnDir(session, turn))
+		_, err := os.Stat(filepath.Join(m.turnDir(session, turn), manifestName))
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
@@ -630,6 +658,31 @@ func (m *Manager) existingTurns(session string, turns []string) []string {
 		existing = append(existing, turn)
 	}
 	return existing
+}
+
+func validSessionID(session string) bool {
+	return fs.ValidateSessionID(session) == nil
+}
+
+// Keep the directories used by earlier releases. The tilde in an encoded
+// name cannot appear in a legacy ID, so both namespaces remain disjoint.
+func (m *Manager) sessionDir(session string) string {
+	if validID(session) && filepath.IsLocal(session) {
+		legacy := filepath.Join(m.root, session)
+		if !strings.EqualFold(strings.TrimRight(session, " ."), macKeyName) {
+			return legacy
+		}
+		// A case-sensitive filesystem may already contain a distinct directory.
+		if session != macKeyName {
+			if info, err := os.Lstat(legacy); err == nil && info.IsDir() {
+				key, err := os.Lstat(filepath.Join(m.root, macKeyName))
+				if errors.Is(err, os.ErrNotExist) || (err == nil && !os.SameFile(info, key)) {
+					return legacy
+				}
+			}
+		}
+	}
+	return filepath.Join(m.root, fmt.Sprintf("session~%x", sha256.Sum256([]byte(session))))
 }
 
 func validID(value string) bool {

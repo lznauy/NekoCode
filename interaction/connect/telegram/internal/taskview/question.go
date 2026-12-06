@@ -8,12 +8,10 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
-// questionSummary renders the question body. Option questions that fit the
-// inline keyboard get a compact rendering (buttons carry the answer path);
-// free-form and multi-part questions carry the /answer //dismiss commands.
+// questionSummary includes a typed reply path when buttons cannot express every answer.
 func questionSummary(p controlruntime.QuestionView) string {
 	if len(p.Questions) == 0 {
-		return compactMessage(HTMLEscape("NekoCode 请求输入。"), labelCode("回复", "/answer "+p.ID+" <answer>"))
+		return HTMLEscape("NekoCode 请求输入。") + "\n" + labelCode("回复", "/answer "+p.ID+" <answer>")
 	}
 	if connect.QuestionSelectable(p) {
 		q := p.Questions[0]
@@ -21,7 +19,10 @@ func questionSummary(p controlruntime.QuestionView) string {
 		if header == "" {
 			header = "提问"
 		}
-		return compactMessage(htmlTitle(header), HTMLEscape(q.Question))
+		if q.Custom {
+			return htmlTitle(header) + "\n" + HTMLEscape(q.Question) + "\n" + labelCode("自定义回答", "/answer "+p.ID+" <answer>")
+		}
+		return htmlTitle(header) + "\n" + HTMLEscape(q.Question)
 	}
 	var b strings.Builder
 	for i, q := range p.Questions {
@@ -45,6 +46,9 @@ func questionSummary(p controlruntime.QuestionView) string {
 		}
 	}
 	b.WriteString("\n\n")
+	if len(p.Questions) > 1 {
+		b.WriteString("请用 | 分隔各题答案。\n")
+	}
 	b.WriteString(labelCode("回复", "/answer "+p.ID+" <answer>"))
 	b.WriteString("\n")
 	b.WriteString(labelCode("忽略", "/dismiss "+p.ID))

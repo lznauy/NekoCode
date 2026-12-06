@@ -2,14 +2,16 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"nekocode/protocol"
-	"nekocode/util/secrets"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"unicode/utf8"
+
+	"nekocode/protocol"
+	"nekocode/util/secrets"
 )
 
 // MaxOutputBytes bounds every tool's returned text, including errors. Bytes
@@ -93,14 +95,8 @@ func (s *OutputStore) PreserveOutput(content string) (string, error) {
 	_, writeErr := file.WriteString(secrets.Redact(content))
 	syncErr := file.Sync()
 	closeErr := file.Close()
-	if writeErr != nil {
-		return "", writeErr
-	}
-	if syncErr != nil {
-		return "", syncErr
-	}
-	if closeErr != nil {
-		return "", closeErr
+	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+		return "", errors.Join(err, os.Remove(file.Name()))
 	}
 	return file.Name(), nil
 }
@@ -108,6 +104,8 @@ func (s *OutputStore) PreserveOutput(content string) (string, error) {
 // ToolOutput carries returned text and an independent artifact reference.
 // Text never contains a framework-generated artifact header.
 type ToolOutput struct {
+	// DisplayDiff carries the committed diff for completion events when Text is a compact receipt.
+	DisplayDiff string `json:"-"`
 	// ChangedPath is the resolved path of a file created or changed by this invocation.
 	ChangedPath string `json:"-"`
 	// ReadID is a local delivery receipt, never a provider or persisted field.
@@ -136,7 +134,8 @@ func (s *OutputStore) BoundOutput(output ToolOutput, limit int) (ToolOutput, err
 	if len(output.Render()) <= limit {
 		return output, nil
 	}
-	if output.Artifact.Path == "" {
+	created := output.Artifact.Path == ""
+	if created {
 		path, err := s.PreserveOutput(output.Text)
 		if err != nil {
 			return ToolOutput{}, err
@@ -145,7 +144,11 @@ func (s *OutputStore) BoundOutput(output ToolOutput, limit int) (ToolOutput, err
 	}
 	header := ArtifactHeader(output.Artifact)
 	if len(header) > limit {
-		return ToolOutput{}, fmt.Errorf("output budget %d cannot hold a complete result reference", limit)
+		err := fmt.Errorf("output budget %d cannot hold a complete result reference", limit)
+		if created {
+			err = errors.Join(err, os.Remove(output.Artifact.Path))
+		}
+		return ToolOutput{}, err
 	}
 	output.Text = LimitOutput(output.Text, limit-len(header))
 	output.Process.OutputComplete = false

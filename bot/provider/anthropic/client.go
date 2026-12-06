@@ -1,14 +1,17 @@
 package anthropic
 
 import (
-	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
+	"fmt"
+	replay "nekocode/bot/reasoning"
+	"strings"
 
 	"nekocode/bot/provider/types"
 	"nekocode/logger"
+	"nekocode/protocol"
+	textutil "nekocode/util/text"
 	"nekocode/util/url"
 )
 
@@ -33,6 +36,7 @@ func New(apiKey, baseURL, model string) *Client {
 // --- request/response types ---
 
 type contentBlock struct {
+	Data      string          `json:"data,omitempty"`
 	IsError   bool            `json:"is_error,omitempty"`
 	Type      string          `json:"type"`
 	Text      string          `json:"text,omitempty"`
@@ -99,8 +103,9 @@ type wireUsage struct {
 }
 
 type sseEvent struct {
+	types.ErrorEnvelope
 	Type         string          `json:"type"`
-	Index        int             `json:"index"`
+	Index        *int            `json:"index"`
 	Delta        json.RawMessage `json:"delta"`
 	ContentBlock json.RawMessage `json:"content_block"`
 	Usage        *wireUsage      `json:"usage"`
@@ -109,16 +114,12 @@ type sseEvent struct {
 	} `json:"message"`
 }
 
-type textDelta struct {
-	Type      string `json:"type"`
-	Text      string `json:"text"`
-	Thinking  string `json:"thinking"`
-	Signature string `json:"signature"`
-}
-
-type inputJSONDelta struct {
-	Type        string `json:"type"`
-	PartialJSON string `json:"partial_json"`
+type contentDelta struct {
+	Type        string  `json:"type"`
+	Text        *string `json:"text"`
+	Thinking    string  `json:"thinking"`
+	Signature   string  `json:"signature"`
+	PartialJSON *string `json:"partial_json"`
 }
 
 // --- conversion ---
@@ -133,6 +134,52 @@ func toTools(tools []types.ToolDef) []tool {
 			Name:        t.Function.Name,
 			Description: t.Function.Description,
 			InputSchema: t.Function.Parameters,
+		}
+	}
+	return out
+}
+
+// orderedAssistantBlocks reuses the live message fields so compaction or a
+// policy edit cannot resurrect text or tool calls from an older projection.
+func orderedAssistantBlocks(msg types.Message) []contentBlock {
+	var out []contentBlock
+	text := msg.Content
+	signed := msg.SignedThinking
+	calls := make(map[string]types.ToolCall, len(msg.ToolCalls))
+	for _, call := range msg.ToolCalls {
+		calls[call.ID] = call
+	}
+	appendCall := func(call types.ToolCall) {
+		out = append(out, contentBlock{Type: "tool_use", ID: call.ID, Name: call.Function.Name, Input: json.RawMessage(call.Function.Arguments)})
+		delete(calls, call.ID)
+	}
+	for _, slot := range msg.ReplayBlocks {
+		switch slot.Type {
+		case "text":
+			part, rest := slot.SplitText(text)
+			if part != "" {
+				out = append(out, contentBlock{Type: "text", Text: part})
+			}
+			text = rest
+		case "thinking":
+			if len(signed) > 0 {
+				out = append(out, contentBlock{Type: "thinking", Thinking: &signed[0].Text, Signature: signed[0].Signature})
+				signed = signed[1:]
+			}
+		case "redacted_thinking":
+			out = append(out, contentBlock{Type: "redacted_thinking", Data: slot.Data})
+		case "tool_use":
+			if call, ok := calls[slot.ToolCallID]; ok {
+				appendCall(call)
+			}
+		}
+	}
+	if text != "" {
+		out = append(out, contentBlock{Type: "text", Text: text})
+	}
+	for _, call := range msg.ToolCalls {
+		if _, ok := calls[call.ID]; ok {
+			appendCall(call)
 		}
 	}
 	return out
@@ -166,10 +213,20 @@ func (c *Client) toMessages(messages []types.Message, reasoning types.ReasoningS
 			})
 			continue
 		}
-		if msg.Role == "assistant" && (len(msg.ToolCalls) > 0 || msg.ReasoningSignature != "") {
+		if msg.Role == "assistant" && reasoning.Replay == replay.ReplaySigned && len(msg.ReplayBlocks) > 0 {
+			out = append(out, message{Role: msg.Role, Content: orderedAssistantBlocks(msg)})
+			continue
+		}
+		if msg.Role == "assistant" && (len(msg.ToolCalls) > 0 || msg.ReasoningSignature != "" || len(msg.SignedThinking) != 0) {
 			blocks := make([]contentBlock, 0, len(msg.ToolCalls)+2)
 			if content, replay := types.ReasoningForRequest(msg, reasoning); replay {
-				blocks = append(blocks, contentBlock{Type: "thinking", Thinking: &content, Signature: msg.ReasoningSignature})
+				if len(msg.SignedThinking) > 0 {
+					for _, b := range msg.SignedThinking {
+						blocks = append(blocks, contentBlock{Type: "thinking", Thinking: &b.Text, Signature: b.Signature})
+					}
+				} else {
+					blocks = append(blocks, contentBlock{Type: "thinking", Thinking: &content, Signature: msg.ReasoningSignature})
+				}
 			}
 			if msg.Content != "" {
 				blocks = append(blocks, contentBlock{Type: "text", Text: msg.Content})
@@ -232,18 +289,30 @@ func toResponse(ar *response) *types.Response {
 	resp := &types.Response{ID: ar.ID}
 	var text string
 	var reasoning string
-	var signature string
+	var signed []types.SignedThinkingBlock
+	var layout []types.ReplayBlock
 	var toolCalls []types.ToolCall
 	for _, block := range ar.Content {
 		switch block.Type {
+		case "redacted_thinking":
+			layout = append(layout, types.ReplayBlock{Type: block.Type, Data: block.Data})
 		case "text":
+			layout = append(layout, types.ReplayBlock{Type: block.Type, TextBytes: len(block.Text)})
 			text += block.Text
 		case "thinking":
 			if block.Thinking != nil {
 				reasoning += *block.Thinking
 			}
-			signature = block.Signature
+			if block.Signature != "" {
+				layout = append(layout, types.ReplayBlock{Type: block.Type})
+				b := types.SignedThinkingBlock{Signature: block.Signature}
+				if block.Thinking != nil {
+					b.Text = *block.Thinking
+				}
+				signed = append(signed, b)
+			}
 		case "tool_use":
+			layout = append(layout, types.ReplayBlock{Type: block.Type, ToolCallID: block.ID})
 			toolCalls = append(toolCalls, types.ToolCall{
 				ID:   block.ID,
 				Type: "function",
@@ -257,7 +326,7 @@ func toResponse(ar *response) *types.Response {
 	resp.Choices = []types.Choice{{
 		FinishReason: ar.StopReason,
 		Message: types.Message{Role: "assistant", Content: text, ReasoningContent: reasoning,
-			ReasoningSignature: signature, ToolCalls: toolCalls},
+			ReasoningSignature: types.SingleThinkingSignature(signed, reasoning), SignedThinking: signed, ReplayBlocks: layout, ToolCalls: toolCalls},
 	}}
 	resp.Usage = normalizeUsage(ar.Usage)
 	return resp
@@ -332,19 +401,6 @@ func (c *Client) endpoint(path string) string {
 	return url.JoinURLPathWithVersion(c.BaseURL, "v1", path)
 }
 
-// newStreamRequest creates an *http.Request for streaming, reusing pre-marshaled body.
-func (c *Client) newStreamRequest(ctx context.Context, jsonBody []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("messages"), bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range c.headers() {
-		req.Header.Set(k, v)
-	}
-	return req, nil
-}
-
 func (c *Client) Chat(ctx context.Context, messages []types.Message, tools []types.ToolDef) (*types.Response, error) {
 	return c.ChatWithOptions(ctx, messages, tools, types.RequestOptions{})
 }
@@ -385,45 +441,71 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 		defer close(errCh)
 
 		body := c.buildRequest(messages, tools, true)
-		jsonBody, _ := json.Marshal(body)
 		meta := c.RequestMeta()
 		if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{Request: &meta}); err != nil {
 			errCh <- err
 			return
 		}
-		req, err := c.newStreamRequest(ctx, jsonBody)
+		resp, err := types.PostJSON(ctx, types.SharedHTTPStreamClient, c.endpoint("messages"), c.headers(), body)
 		if err != nil {
 			errCh <- err
 			return
 		}
 
-		resp, err := types.SharedHTTPStreamClient.Do(req)
-		if err != nil {
-			errCh <- err
-			return
-		}
-
-		type toolAccum struct {
+		type activeBlock struct {
+			data         string
+			textBytes    int
+			kind         string
 			id           string
 			name         string
 			initial      json.RawMessage
 			hasArguments bool
+			thinking     strings.Builder
+			signature    string
 		}
-		toolAccums := make(map[int]*toolAccum)
+		blocks := make(map[int]*activeBlock)
+		var ordered []*activeBlock
+		var decoder textutil.AssistantTextDecoder
+		var lastText *activeBlock
+		explicitBlocks := false
+		stopReason := ""
 
-		types.StreamSSE(ctx, resp, tokenCh, errCh, func(data string, tokenCh chan<- types.StreamToken) error {
-			if err := types.StreamError(data); err != nil {
-				return err
-			}
+		err = types.ReadSSE(ctx, resp, tokenCh, func(data string, tokenCh chan<- types.StreamToken) error {
 			var event sseEvent
-			if err := json.Unmarshal([]byte(data), &event); err != nil {
+			raw := []byte(data)
+			if err := json.Unmarshal(raw, &event); err != nil {
+				if providerErr := types.StreamError(data); providerErr != nil {
+					return providerErr
+				}
+				if strings.HasPrefix(strings.TrimSpace(data), "{") {
+					return fmt.Errorf("%w: malformed Anthropic stream event", protocol.ErrIncompleteResponse)
+				}
 				// Keep-alives and non-event payloads are ignored, but leave a
 				// diagnosis trail: a stream of only such payloads yields an
 				// empty response with no other error.
 				logger.Log("anthropic stream: ignored unparseable SSE payload (%d bytes)", len(data))
 				return nil
 			}
+			if err := event.ResponseError(raw); err != nil {
+				return err
+			}
 
+			// Legacy text-only streams can omit block events and their index.
+			index := 0
+			if event.Index != nil {
+				index = *event.Index
+				if index < 0 {
+					return fmt.Errorf("%w: negative content block index", protocol.ErrIncompleteResponse)
+				}
+			} else if event.Type == "content_block_start" || event.Type == "content_block_stop" || (explicitBlocks && event.Type == "content_block_delta") {
+				return fmt.Errorf("%w: %s requires a content block index", protocol.ErrIncompleteResponse, event.Type)
+			}
+			if stopReason != "" {
+				switch event.Type {
+				case "message_start", "content_block_start", "content_block_delta", "content_block_stop":
+					return fmt.Errorf("%w: provider sent %s after stop_reason", protocol.ErrIncompleteResponse, event.Type)
+				}
+			}
 			switch event.Type {
 			case "message_stop":
 				return types.ErrStreamDone
@@ -436,14 +518,27 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 					}
 				}
 			case "content_block_start":
+				explicitBlocks = true
 				var cb contentBlock
-				if err := json.Unmarshal(event.ContentBlock, &cb); err != nil {
-					return nil
+				if err := json.Unmarshal(event.ContentBlock, &cb); err != nil || cb.Type == "" {
+					return fmt.Errorf("%w: malformed content block at index %d", protocol.ErrIncompleteResponse, index)
 				}
-				if cb.Type == "tool_use" {
-					toolAccums[event.Index] = &toolAccum{id: cb.ID, name: cb.Name, initial: cb.Input}
-				} else if cb.Type == "thinking" {
+				if blocks[index] != nil {
+					return fmt.Errorf("%w: content block %d restarted before it ended", protocol.ErrIncompleteResponse, index)
+				}
+				blocks[index] = &activeBlock{kind: cb.Type, id: cb.ID, name: cb.Name, initial: cb.Input, data: cb.Data}
+				ordered = append(ordered, blocks[index])
+				if cb.Type == "text" && cb.Text != "" {
+					lastText = blocks[index]
+					lastText.textBytes = len(decoder.Decode(cb.Text))
+					return types.SendStreamToken(ctx, tokenCh, types.StreamToken{Content: cb.Text})
+				}
+				if cb.Type == "thinking" {
+					block := blocks[index]
+
+					block.signature = cb.Signature
 					if cb.Thinking != nil && *cb.Thinking != "" {
+						block.thinking.WriteString(*cb.Thinking)
 						if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{ReasoningContent: *cb.Thinking}); err != nil {
 							return err
 						}
@@ -455,57 +550,93 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 					}
 				}
 			case "content_block_delta":
-				var td textDelta
-				if json.Unmarshal(event.Delta, &td) == nil {
-					switch td.Type {
-					case "text_delta":
-						if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{Content: td.Text}); err != nil {
-							return err
-						}
-						return nil
-					case "thinking_delta":
-						if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{ReasoningContent: td.Thinking}); err != nil {
-							return err
-						}
-						return nil
-					case "signature_delta":
-						if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{ReasoningSignature: td.Signature}); err != nil {
-							return err
-						}
+				var delta contentDelta
+				if err := json.Unmarshal(event.Delta, &delta); err != nil || delta.Type == "" {
+					return fmt.Errorf("%w: malformed content delta at index %d", protocol.ErrIncompleteResponse, index)
+				}
+				block := blocks[index]
+				var token types.StreamToken
+				var expectedKind string
+				switch delta.Type {
+				case "text_delta":
+					expectedKind = "text"
+					if delta.Text == nil {
+						return fmt.Errorf("%w: text_delta requires a string", protocol.ErrIncompleteResponse)
+					}
+					token.Content = *delta.Text
+				case "thinking_delta":
+					expectedKind = "thinking"
+					token.ReasoningContent = delta.Thinking
+				case "signature_delta":
+					expectedKind = "thinking"
+					token.ReasoningSignature = delta.Signature
+				case "input_json_delta":
+					if delta.PartialJSON == nil {
+						return fmt.Errorf("%w: tool argument fragment must be a string at index %d", protocol.ErrIncompleteResponse, index)
+					}
+					if block != nil && block.kind == "server_tool_use" {
 						return nil
 					}
-				}
-				var ijd inputJSONDelta
-				if json.Unmarshal(event.Delta, &ijd) == nil && ijd.Type == "input_json_delta" {
-					if acc := toolAccums[event.Index]; acc != nil && ijd.PartialJSON != "" {
-						acc.hasArguments = true
-						if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{
-							ToolCallDelta: &types.ToolCallDelta{
-								Index: event.Index, ID: acc.id, Name: acc.name,
-								Arguments: ijd.PartialJSON,
-							},
-						}); err != nil {
-							return err
+					if block == nil || block.kind != "tool_use" {
+						return fmt.Errorf("%w: tool arguments have no open tool block at index %d", protocol.ErrIncompleteResponse, index)
+					}
+					if !block.hasArguments && *delta.PartialJSON != "" && len(block.initial) != 0 {
+						var initial map[string]json.RawMessage
+						if err := json.Unmarshal(block.initial, &initial); err != nil || initial == nil || len(initial) != 0 {
+							return fmt.Errorf("%w: tool block %d has both initial input and streamed arguments", protocol.ErrIncompleteResponse, index)
 						}
 					}
+					if *delta.PartialJSON == "" {
+						return nil
+					}
+					block.hasArguments = true
+					token.ToolCallDelta = &types.ToolCallDelta{Index: index, ID: block.id, Name: block.name, Arguments: *delta.PartialJSON}
+					return types.SendStreamToken(ctx, tokenCh, token)
+				default:
+					return nil
 				}
+				// Some compatible providers send bare text deltas without block events.
+				if explicitBlocks && (block == nil || block.kind != expectedKind) {
+					return fmt.Errorf("%w: %s has no open %s block at index %d", protocol.ErrIncompleteResponse, delta.Type, expectedKind, index)
+				}
+				if block != nil && token.Content != "" {
+					lastText = block
+					block.textBytes += len(decoder.Decode(token.Content))
+				}
+				if block != nil && block.kind == "thinking" {
+					block.thinking.WriteString(token.ReasoningContent)
+					if token.ReasoningSignature != "" {
+						block.signature = token.ReasoningSignature
+					}
+				}
+				return types.SendStreamToken(ctx, tokenCh, token)
 			case "content_block_stop":
-				acc := toolAccums[event.Index]
-				delete(toolAccums, event.Index)
-				if acc != nil && !acc.hasArguments {
+				acc := blocks[index]
+				delete(blocks, index)
+				if acc != nil && acc.kind == "tool_use" && !acc.hasArguments {
 					input := string(acc.initial)
 					if input == "" {
 						input = "{}"
 					}
 					return types.SendStreamToken(ctx, tokenCh, types.StreamToken{ToolCallDelta: &types.ToolCallDelta{
-						Index: event.Index, ID: acc.id, Name: acc.name, Arguments: input,
+						Index: index, ID: acc.id, Name: acc.name, Arguments: input,
 					}})
 				}
 			case "message_delta":
 				var delta struct {
 					StopReason string `json:"stop_reason"`
 				}
-				_ = json.Unmarshal(event.Delta, &delta)
+				if len(event.Delta) != 0 {
+					if err := json.Unmarshal(event.Delta, &delta); err != nil {
+						return fmt.Errorf("%w: malformed message delta", protocol.ErrIncompleteResponse)
+					}
+				}
+				if delta.StopReason != "" {
+					if stopReason != "" && stopReason != delta.StopReason {
+						return fmt.Errorf("%w: provider changed stop_reason", protocol.ErrIncompleteResponse)
+					}
+					stopReason = delta.StopReason
+				}
 				token := types.StreamToken{FinishReason: delta.StopReason}
 				if event.Usage != nil && event.Usage.OutputTokens > 0 {
 					token.Usage = &types.StreamUsage{CompletionTokens: event.Usage.OutputTokens}
@@ -516,6 +647,41 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 			}
 			return nil
 		})
+		if err == nil && len(blocks) != 0 {
+			err = fmt.Errorf("%w: response ended with an open content block", protocol.ErrIncompleteResponse)
+		}
+		if err == nil && len(ordered) != 0 {
+			if lastText != nil {
+				lastText.textBytes += len(decoder.Finish())
+			}
+			var signed []types.SignedThinkingBlock
+			var layout []types.ReplayBlock
+			for _, block := range ordered {
+				slot := types.ReplayBlock{Type: block.kind}
+				switch block.kind {
+				case "text":
+					slot.TextBytes = block.textBytes
+				case "tool_use":
+					slot.ToolCallID = block.id
+				case "redacted_thinking":
+					slot.Data = block.data
+				case "thinking":
+					if block.signature == "" {
+						continue
+					}
+					signed = append(signed, types.SignedThinkingBlock{Text: block.thinking.String(), Signature: block.signature})
+				default:
+					continue
+				}
+				layout = append(layout, slot)
+			}
+			if len(layout) > 0 {
+				err = types.SendStreamToken(ctx, tokenCh, types.StreamToken{SignedThinking: signed, ReplayBlocks: layout})
+			}
+		}
+		if err != nil {
+			errCh <- err
+		}
 	}()
 
 	return tokenCh, errCh

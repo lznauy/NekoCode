@@ -546,6 +546,14 @@ func TestTaskRoleScopeTracksIdlePermissionChange(t *testing.T) {
 	if selected.Role == original.Role || !selected.Mixed {
 		t.Fatal("idle role scope still has its previous permissions")
 	}
+	if !selected.AllowsReport(original.Role) || selected.Allows(original.Role) || original.AllowsReport(selected.Role) {
+		t.Fatal("raising approval mode should grant only the earlier published report")
+	}
+	for _, other := range []protocol.RoleIdentity{{ID: "other", Revision: original.Role.Revision}, {ID: original.Role.ID, Revision: "changed-tools"}} {
+		if selected.AllowsReport(other) {
+			t.Fatalf("unrelated role revision can deliver a report: %+v", other)
+		}
+	}
 	if err := b.prepareRoleHistory(t.Context(), "next"); err != nil {
 		t.Fatal(err)
 	}

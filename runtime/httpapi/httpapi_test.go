@@ -778,3 +778,34 @@ func TestSSEUsesReliableSubscriptionAndClientCursor(t *testing.T) {
 		}
 	}
 }
+
+func TestReconnectChoosesNewestValidCursor(t *testing.T) {
+	for _, tc := range []struct {
+		after, header string
+		want          uint64
+	}{
+		{"3", "evt_15", 15}, {"15", "evt_3", 15}, {"bad", "evt_7", 7}, {"18446744073709551616", "evt_7", 7}, {"9", "evt_invalid", 9}, {"", "evt_18446744073709551616", 0},
+	} {
+		p := &sseSubscriptionProbe{fakeRuntime: newFakeRuntime()}
+		req := httptest.NewRequest(http.MethodGet, "/events?after="+tc.after, nil)
+		req.Header.Set("Last-Event-ID", tc.header)
+		New(p).Handler().ServeHTTP(httptest.NewRecorder(), req)
+		if p.filter.After != tc.want || p.replayed != (tc.want > 0) {
+			t.Errorf("after=%q header=%q: subscribed after %d, replay=%t", tc.after, tc.header, p.filter.After, p.replayed)
+		}
+	}
+}
+
+func TestHeadEventsReturnsStreamHeadersWithoutSubscribing(t *testing.T) {
+	for _, target := range []string{"/events", "/events?replay=1"} {
+		p := &sseSubscriptionProbe{fakeRuntime: newFakeRuntime()}
+		rec := httptest.NewRecorder()
+		New(p).Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodHead, target, nil))
+		if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != "text/event-stream" || rec.Body.Len() != 0 {
+			t.Fatalf("HEAD %s: %d, headers %v, body %s", target, rec.Code, rec.Header(), rec.Body)
+		}
+		if p.filter.Reliable || p.replayed {
+			t.Errorf("HEAD %s opened an event subscription", target)
+		}
+	}
+}

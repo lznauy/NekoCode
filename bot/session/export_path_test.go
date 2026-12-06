@@ -1,6 +1,7 @@
 package session
 
 import (
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -49,5 +50,31 @@ func TestDefaultExportPathWithoutHome(t *testing.T) {
 	}
 	if entries, err := os.ReadDir(cmd.Dir); err != nil || len(entries) != 0 {
 		t.Fatalf("working directory changed: %v, %v", entries, err)
+	}
+}
+
+func TestMessageExportReplacesPrivateFileWithoutExposingHistory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("checks Unix file permissions")
+	}
+	path := filepath.Join(t.TempDir(), "session.json")
+	if err := os.WriteFile(path, []byte("previous export"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	old, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.Close()
+	if _, err := ExportMessages(nil, path); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := io.ReadAll(old)
+	if err != nil || string(data) != "previous export" || info.Mode().Perm() != 0600 {
+		t.Fatalf("previous export=%q permissions=%o error=%v", data, info.Mode().Perm(), err)
 	}
 }

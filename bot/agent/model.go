@@ -59,6 +59,8 @@ func (r *modelRunner) reason(input string) *reasoningResult {
 	}
 	reasoning.ReasoningContent = result.Reasoning
 	reasoning.ReasoningSignature = result.ReasoningSignature
+	reasoning.ReplayBlocks = result.ReplayBlocks
+	reasoning.SignedThinking = result.SignedThinking
 	return reasoning
 }
 
@@ -144,7 +146,7 @@ func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstr
 			a.stream.discardText()
 		}
 		a.deps.ctxMgr.AddAssistant(types.Message{Role: "assistant", Content: result.Text,
-			ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature,
+			ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature, ReplayBlocks: result.ReplayBlocks, SignedThinking: result.SignedThinking,
 			ToolCalls: llmstream.ToLLMToolCalls(result.ToolCalls)})
 		if save := a.deps.beforeToolDispatch; save != nil {
 			if err := save(); err != nil {
@@ -168,7 +170,8 @@ func (r *modelRunner) synthesize() string {
 		return ""
 	}
 	ctx := a.getCtx()
-	text, err := r.streamSynthesize(ctx)
+	summary, err := r.streamSynthesize(ctx)
+	text := summary.Content
 	if a.run.err != nil {
 		a.stream.discardText()
 		return ""
@@ -221,7 +224,8 @@ func (r *modelRunner) synthesize() string {
 	a.turnRunner.reviewPreservedFiles(&text, false)
 	text += a.turnRunner.todoDispositionSummary(true)
 	if usable {
-		a.deps.ctxMgr.AddAssistant(types.Message{Role: "assistant", Content: text})
+		summary.Content = text
+		a.deps.ctxMgr.AddAssistant(summary)
 		a.run.finalText = text
 		a.run.finalPersisted = true
 	}
@@ -233,18 +237,18 @@ func usableFinalText(text string) bool {
 	return strings.TrimSpace(text) != "" && !isGarbledToolCall(text)
 }
 
-func (r *modelRunner) streamSynthesize(ctx context.Context) (string, error) {
+func (r *modelRunner) streamSynthesize(ctx context.Context) (types.Message, error) {
 	a := r.agent
 	policyHints, err := r.preModelHints(ctx)
 	if err != nil {
-		return "", err
+		return types.Message{}, err
 	}
 	ctx = protocol.WithPolicyConfiguration(ctx, a.deps.gov.Configuration())
 	ctx = protocol.WithProfileConfiguration(ctx, "")
 	ctx = protocol.WithAccessObservation(ctx, a.deps.toolExecutor.AccessObservation())
 	messages, err := a.deps.ctxMgr.PrepareRequest(ctx, contextmgr.ModelRequest{TaskReferences: r.taskReferences(ctx), PolicyHints: policyHints, OutputTokens: llm.MaxOutputTokensFor(a.deps.llmClient), ExtraMessages: []types.Message{{Role: "user", Content: synthesizePrompt}}})
 	if err != nil {
-		return "", err
+		return types.Message{}, err
 	}
 
 	result, err := llmstream.CallLLM(a.deps.llmClient, llmstream.LLMCallOptions{
@@ -256,9 +260,12 @@ func (r *modelRunner) streamSynthesize(ctx context.Context) (string, error) {
 		Diagnostics: a.deps.ctxMgr.PrefixDiagnostics,
 	})
 	if err != nil {
-		return "", err
+		return types.Message{}, err
 	}
-	return result.Text, nil
+	if len(result.ToolCalls) != 0 {
+		return types.Message{}, fmt.Errorf("%w: final synthesis requested a tool", protocol.ErrIncompleteResponse)
+	}
+	return types.Message{Role: "assistant", Content: result.Text, ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature, SignedThinking: result.SignedThinking, ReplayBlocks: result.ReplayBlocks}, nil
 }
 
 func (r *modelRunner) preModelHints(ctx context.Context) (string, error) {
@@ -325,6 +332,8 @@ type reasoningResult struct {
 	TextContent        string
 	ReasoningContent   string
 	ReasoningSignature string
+	ReplayBlocks       []types.ReplayBlock
+	SignedThinking     []types.SignedThinkingBlock
 	Interrupted        bool
 	GarbledToolCall    bool
 }

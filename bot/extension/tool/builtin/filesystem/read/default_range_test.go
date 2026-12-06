@@ -62,3 +62,28 @@ func TestReadNamedWorkspaceFileDirectly(t *testing.T) {
 		t.Fatalf("relative read: %s %v", out.Text, err)
 	}
 }
+
+func TestReadEndsAtLastTerminatedLine(t *testing.T) {
+	dir := t.TempDir()
+	ctx := testutil.Context(dir)
+	for _, tc := range []struct {
+		name, ending string
+	}{{"LF", "\n"}, {"CRLF", "\r\n"}, {"CR", "\r"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(dir, tc.name+".txt")
+			// The final line is genuinely blank, and terminates the page.
+			content := strings.Repeat("row"+tc.ending, maxReadLines-1) + tc.ending
+			if err := os.WriteFile(path, []byte(content), 0600); err != nil {
+				t.Fatal(err)
+			}
+			read := &ReadTool{}
+			out, err := read.Execute(ctx, map[string]any{"path": path})
+			if err != nil || !strings.HasSuffix(out.Text, "\n500:") {
+				t.Errorf("last blank line should finish the page: %q, %v", out.Text[strings.LastIndex(out.Text, "\n")+1:], err)
+			}
+			if _, err := read.Execute(ctx, map[string]any{"path": path, "startLine": 501}); err == nil {
+				t.Error("accepted a line past the end of the file")
+			}
+		})
+	}
+}

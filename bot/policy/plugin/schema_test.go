@@ -70,3 +70,22 @@ func TestValidateAgainstSchemaInvalidSchema(t *testing.T) {
 		t.Error("invalid schema should return error")
 	}
 }
+
+func TestPluginSchemaRequiresExactKeywordNames(t *testing.T) {
+	for _, schema := range []string{`{"Type":"object"}`, `{"required":["name"],"Required":[]}`} {
+		if _, err := parseOutputSchema([]byte(schema)); err == nil {
+			t.Errorf("accepted unsupported schema keyword in %s", schema)
+		}
+	}
+}
+
+func TestPluginOutputSchemaAcceptsJSONNumbersOutsideFloatRange(t *testing.T) {
+	for _, tc := range []struct{ schema, output string }{
+		{`{"type":"number"}`, "1e400"},
+		{`{"type":"object","required":["value"]}`, `{"value":-1e400}`},
+	} {
+		if err := validatePluginOutput([]byte(tc.schema), tc.output); err != nil {
+			t.Errorf("valid JSON rejected: %v", err)
+		}
+	}
+}

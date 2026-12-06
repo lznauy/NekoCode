@@ -1,6 +1,8 @@
 package graph
 
 import (
+	"encoding/xml"
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -274,8 +276,11 @@ func TestQueryFile(t *testing.T) {
 	g := NewGraph()
 	g.AddNode(&Node{Name: "a", Kind: KindFunc, File: "/proj/cmd/main.go", Line: 1})
 	g.AddNode(&Node{Name: "b", Kind: KindFunc, File: "/proj/pkg/handler.go", Line: 1})
+	g.AddNode(&Node{Name: "c", Kind: KindFunc, File: "/proj/pkg/handler.go", Line: 2})
+	g.RemoveNode(g.AddNode(&Node{File: "/proj/removed/handler.go"}))
+	g.SetFileInfo("/proj/pending/handler.go", "", "go")
 
-	files := g.QueryFile("handler.go")
+	files := g.QueryFile("HANDLER.go")
 	if len(files) != 1 || files[0].Path != "/proj/pkg/handler.go" {
 		t.Errorf("QueryFile('handler.go') = %v", files)
 	}
@@ -325,5 +330,47 @@ func TestFormatSkeletonDirTree(t *testing.T) {
 	}
 	if !strings.Contains(s, "internal") {
 		t.Errorf("skeleton should contain 'internal' dir, got: %s", s)
+	}
+}
+
+func TestSkeletonShowsStableDependencySubset(t *testing.T) {
+	g := NewGraph()
+	b := g.AddNode(&Node{PkgPath: "b", File: "b/a.py", Kind: KindFile})
+	a := g.AddNode(&Node{PkgPath: "a", File: "a/a.go", Kind: KindFile})
+	if got := g.FormatSkeleton(""); !strings.Contains(got, "<language>go</language>") {
+		t.Errorf("expected a stable choice between equally represented languages: %s", got)
+	}
+	var want strings.Builder
+	want.WriteString("<deps>\n")
+	for n := 20; n >= 0; n-- {
+		name := fmt.Sprintf("pkg%02d", n)
+		id := g.AddNode(&Node{PkgPath: name, File: name + "/main.go", Kind: KindFile})
+		for _, target := range []int64{b, a} {
+			g.AddEdge(&Edge{FromID: id, ToID: target, Kind: EdgeImports})
+		}
+	}
+	for n := range 20 {
+		fmt.Fprintf(&want, "  pkg%02d → a, b\n", n)
+	}
+	want.WriteString("</deps>")
+	if got := g.FormatSkeleton(""); !strings.Contains(got, want.String()) {
+		t.Errorf("unstable or incorrect dependency selection: %s", got)
+	}
+}
+
+func TestSkeletonEscapesPathText(t *testing.T) {
+	g := NewGraph()
+	a := g.AddNode(&Node{Kind: KindFile, File: "build&test/main.ts", PkgPath: "build&test"})
+	b := g.AddNode(&Node{Kind: KindFile, File: "io&net/read.ts", PkgPath: "io&net"})
+	g.AddEdge(&Edge{FromID: a, ToID: b, Kind: EdgeImports})
+	var fields struct {
+		Dirs string `xml:"top_dirs"`
+		Deps string `xml:"deps"`
+	}
+	if err := xml.Unmarshal([]byte(g.FormatSkeleton("")), &fields); err != nil {
+		t.Fatal(err)
+	}
+	if fields.Dirs != "build&test, io&net" || strings.TrimSpace(fields.Deps) != "build&test → io&net" {
+		t.Fatalf("skeleton lost literal path names: %+v", fields)
 	}
 }

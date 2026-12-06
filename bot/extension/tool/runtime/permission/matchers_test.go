@@ -1,6 +1,9 @@
 package permission
 
-import "testing"
+import (
+	"path/filepath"
+	"testing"
+)
 
 func TestEnvSeparatorStillConsumesAssignments(t *testing.T) {
 	for _, command := range []string{`env -- FOO=bar rm target`, `env -i -- FOO=bar rm target`, `env FOO=bar rm target`} {
@@ -316,5 +319,23 @@ func TestShellCommandsMemoized(t *testing.T) {
 	got, _ := cached.([]string)
 	if len(got) != 2 || got[0] != first[0] || got[1] != first[1] {
 		t.Fatalf("cached subcommands differ: %v vs %v", got, first)
+	}
+}
+
+func TestWorkspacePatternAcceptsDotNames(t *testing.T) {
+	root := t.TempDir()
+	if !matchPathPattern("..generated/*.txt", filepath.Join(root, "..generated", "data.txt"), root, "") {
+		t.Fatal("workspace file did not match")
+	}
+}
+
+func TestAbsoluteRuleUsesNativeVolumeAndSingleSegmentGlob(t *testing.T) {
+	root := t.TempDir()
+	spec := "//" + filepath.ToSlash(filepath.Join(root, "*.txt"))
+	if !matchPathPattern(spec, filepath.Join(root, "data.txt"), "", "") {
+		t.Fatal("absolute file did not match")
+	}
+	if matchPathPattern(spec, filepath.Join(root, "sub", "data.txt"), "", "") {
+		t.Fatal("single segment matched a subdirectory")
 	}
 }

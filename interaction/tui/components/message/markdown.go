@@ -4,8 +4,15 @@ import (
 	"strings"
 	"sync"
 
-	"charm.land/glamour/v2"
+	"nekocode/interaction/tui/styles"
+
 	"charm.land/glamour/v2/ansi"
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/extension"
+	"github.com/yuin/goldmark/parser"
+	"github.com/yuin/goldmark/renderer"
+	"github.com/yuin/goldmark/text"
+	"github.com/yuin/goldmark/util"
 )
 
 // nekocodeStyle is a custom glamour StyleConfig tuned for the "深夜书房" TUI
@@ -85,8 +92,8 @@ var nekocodeStyle = ansi.StyleConfig{
 		Bold: boolPtr(true),
 	},
 	HorizontalRule: ansi.StylePrimitive{
-		Color:  stringPtr("#333333"),
-		Format: "\n────────────────────────────────\n",
+		Color:  stringPtr("#434343"),
+		Format: "\n" + strings.Repeat(styles.Horizontal, 32) + "\n",
 	},
 	Item: ansi.StylePrimitive{
 		BlockPrefix: "• ",
@@ -234,59 +241,57 @@ func stringPtr(s string) *string { return &s }
 func uintPtr(u uint) *uint       { return &u }
 
 var (
-	mu        sync.Mutex
-	renderMu  sync.Mutex
-	renderers = map[int]*glamour.TermRenderer{}
+	renderMu       sync.Mutex
+	markdownParser = goldmark.New(
+		goldmark.WithExtensions(extension.GFM, extension.DefinitionList),
+		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+	).Parser()
+	renderers = map[int]renderer.Renderer{}
 )
 
 func Warmup() {
-	mu.Lock()
-	defer mu.Unlock()
-	renderers = map[int]*glamour.TermRenderer{}
+	renderMu.Lock()
+	defer renderMu.Unlock()
 	for w := 40; w <= 160; w++ {
-		r, err := glamour.NewTermRenderer(
-			glamour.WithStyles(nekocodeStyle),
-			glamour.WithWordWrap(w),
-		)
-		if err != nil {
-			panic("failed to warm up markdown renderer: " + err.Error())
-		}
-		renderers[w] = r
+		getRenderer(w)
 	}
 }
 
-func getRenderer(width int) *glamour.TermRenderer {
-	mu.Lock()
-	defer mu.Unlock()
-	if r, ok := renderers[width]; ok {
+func getRenderer(width int) renderer.Renderer {
+	if r := renderers[width]; r != nil {
 		return r
 	}
-	r, err := glamour.NewTermRenderer(
-		glamour.WithStyles(nekocodeStyle),
-		glamour.WithWordWrap(width),
-	)
-	if err != nil {
-		panic("failed to create markdown renderer: " + err.Error())
-	}
+	ansiRenderer := ansi.NewRenderer(ansi.Options{Styles: nekocodeStyle, WordWrap: width})
+	r := renderer.NewRenderer(renderer.WithNodeRenderers(util.Prioritized(ansiRenderer, 1000)))
 	renderers[width] = r
 	return r
 }
 
 func RenderMarkdown(content string, width int) string {
+	return strings.TrimSpace(renderMarkdownDocument(strings.TrimSpace(content), width))
+}
+
+// Keep the document margins available to callers that supply their own gutter.
+func renderMarkdownDocument(content string, width int) string {
 	if width <= 0 {
 		width = 80
 	}
-	content = strings.TrimSpace(content)
-	if content == "" {
+	if strings.TrimSpace(content) == "" {
 		return ""
 	}
-	// Cached glamour renderers hold mutable parser state. History preparation
-	// can now overlap the foreground UI, so serialize access to them.
+	// History preparation and the foreground UI share stateful Markdown renderers.
 	renderMu.Lock()
 	defer renderMu.Unlock()
-	out, err := getRenderer(width).Render(content)
-	if err != nil {
+	source := []byte(content)
+	root := markdownParser.Parse(text.NewReader(source))
+	source = withChineseBreaks(root, source)
+	var rendered strings.Builder
+	if err := getRenderer(width).Render(&rendered, source, root); err != nil {
 		return content
 	}
-	return strings.TrimSpace(compactDescriptionTables(out))
+	out := rendered.String()
+	if len(source) > len(content) {
+		out = strings.ReplaceAll(out, cjkWrapHint, "")
+	}
+	return compactDescriptionTables(out)
 }

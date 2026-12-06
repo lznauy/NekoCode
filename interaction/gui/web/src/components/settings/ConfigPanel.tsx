@@ -898,10 +898,8 @@ function McpServerCard({
 }) {
   const [draftName, setDraftName] = useState(name)
   const configuredTransport = server.url ? 'http' : server.command ? 'stdio' : undefined
-  const [remote, setRemote] = useState(configuredTransport === 'http')
-  useEffect(() => {
-    if (configuredTransport) setRemote(configuredTransport === 'http')
-  }, [configuredTransport])
+  const [emptyTransport, setEmptyTransport] = useState<'http' | 'stdio'>('stdio')
+  const remote = (configuredTransport ?? emptyTransport) === 'http'
   const [authError, setAuthError] = useState('')
   const [authBusy, setAuthBusy] = useState(false)
   const authorize = async (action: string) => {
@@ -913,7 +911,8 @@ function McpServerCard({
 
   useEffect(() => setDraftName(name), [name])
   const argsText = (server.args ?? []).join('\n')
-  const envText = Object.entries(server.env ?? {})
+  const [envDraft, setEnvDraft] = useState<{ text: string; values: Record<string, string> } | null>(null)
+  const envText = envDraft && sameConfigValue(envDraft.values, server.env) ? envDraft.text : Object.entries(server.env ?? {})
     .map(([key, value]) => `${key}=${value}`)
     .join('\n')
   const commitName = () => {
@@ -953,7 +952,7 @@ function McpServerCard({
         <Field label="连接方式">
           <select className="field" value={remote ? 'http' : 'stdio'} onChange={(e) => {
             const isRemote = e.target.value === 'http'
-            setRemote(isRemote)
+            setEmptyTransport(isRemote ? 'http' : 'stdio')
             onChange(isRemote ? { command: '', args: [], env: {}, url: '' } : { url: '', allow_insecure_http: false, oauth_client_id: '', oauth_client_secret: '', oauth_client_metadata_url: '', oauth_callback_port: 0 })
           }}>
             <option value="stdio">本地命令（stdio）</option>
@@ -962,7 +961,10 @@ function McpServerCard({
         </Field>
         {remote ? <>
           <Field label="MCP URL">
-            <input className="field font-mono" placeholder="https://example.com/mcp" value={server.url ?? ''} onChange={(e) => onChange({ url: e.target.value })} />
+            <input className="field font-mono" placeholder="https://example.com/mcp" value={server.url ?? ''} onChange={(e) => {
+              setEmptyTransport('http')
+              onChange({ url: e.target.value })
+            }} />
           </Field>
           <label className="flex items-center gap-2 text-xs text-text-2">
             <input type="checkbox" checked={server.allow_insecure_http ?? false} onChange={(e) => onChange({ allow_insecure_http: e.target.checked })} />
@@ -990,13 +992,16 @@ function McpServerCard({
           </div>
         </> : <>
         <Field label="Command">
-          <input className="field font-mono" value={server.command} onChange={(e) => onChange({ command: e.target.value })} />
+          <input className="field font-mono" value={server.command} onChange={(e) => {
+            setEmptyTransport('stdio')
+            onChange({ command: e.target.value })
+          }} />
         </Field>
         <Field label="Args（每行一个）">
           <textarea
             className="field min-h-[84px] resize-y py-2 font-mono"
             value={argsText}
-            onChange={(e) => onChange({ args: splitLines(e.target.value) })}
+            onChange={(e) => onChange({ args: e.target.value ? e.target.value.split('\n') : [] })}
           />
         </Field>
         <div className="md:col-span-2">
@@ -1004,7 +1009,13 @@ function McpServerCard({
             <textarea
               className="field min-h-[84px] resize-y py-2 font-mono"
               value={envText}
-              onChange={(e) => onChange({ env: parseEnvLines(e.target.value) })}
+              onChange={(e) => {
+                const text = e.target.value
+                const values = parseEnvLines(text)
+                setEnvDraft({ text, values })
+                onChange({ env: values })
+              }}
+              onBlur={() => setEnvDraft(null)}
             />
           </Field>
         </div>
@@ -1161,26 +1172,15 @@ function trimImageUnderstandModel(model: ImageUnderstandConfig): ImageUnderstand
   }
 }
 
-function splitLines(value: string): string[] {
-  return value
-    .split('\n')
-    .map((line) => line.trim())
-    .filter(Boolean)
-}
-
 function parseEnvLines(value: string): Record<string, string> {
-  const env: Record<string, string> = {}
+  const entries: [string, string][] = []
   for (const line of value.split('\n')) {
-    const trimmed = line.trim()
-    if (!trimmed) continue
-    const idx = trimmed.indexOf('=')
-    if (idx < 0) {
-      env[trimmed] = ''
-    } else {
-      env[trimmed.slice(0, idx).trim()] = trimmed.slice(idx + 1).trim()
-    }
+    if (!line.trim()) continue
+    const idx = line.indexOf('=')
+    const key = (idx < 0 ? line : line.slice(0, idx)).trim()
+    entries.push([key, idx < 0 ? '' : line.slice(idx + 1)])
   }
-  return env
+  return Object.fromEntries(entries)
 }
 
 function GearIcon() {

@@ -113,13 +113,9 @@ func (m *Manager) writeManifest(dir string, value manifest) error {
 }
 
 func (m *Manager) readManifest(dir string) (manifest, error) {
-	data, err := os.ReadFile(filepath.Join(dir, manifestName))
+	value, err := fs.ReadJSONFile[manifest](filepath.Join(dir, manifestName))
 	if err != nil {
 		return manifest{}, fmt.Errorf("checkpoint: read manifest %s: %w", dir, err)
-	}
-	var value manifest
-	if err := json.Unmarshal(data, &value); err != nil {
-		return manifest{}, fmt.Errorf("checkpoint: decode manifest %s: %w", dir, err)
 	}
 	if value.Version != 2 {
 		return manifest{}, fmt.Errorf("checkpoint: unsupported manifest version %d in %s; version 2 is required", value.Version, dir)
@@ -173,13 +169,9 @@ func (m *Manager) writeRewindJournal(dir string, value rewindJournal) error {
 }
 
 func (m *Manager) readRewindJournal(dir string) (rewindJournal, error) {
-	data, err := os.ReadFile(filepath.Join(dir, rewindJournalName))
+	value, err := fs.ReadJSONFile[rewindJournal](filepath.Join(dir, rewindJournalName))
 	if err != nil {
 		return rewindJournal{}, fmt.Errorf("checkpoint: read rewind journal %s: %w", dir, err)
-	}
-	var value rewindJournal
-	if err := json.Unmarshal(data, &value); err != nil {
-		return rewindJournal{}, fmt.Errorf("checkpoint: decode rewind journal %s: %w", dir, err)
 	}
 	key, err := m.authKey()
 	if err != nil {
@@ -217,7 +209,7 @@ func signJSON(key []byte, value any) (string, error) {
 }
 
 func validateRewindJournal(value rewindJournal, session string) error {
-	if value.Session != session || !validID(value.Session) {
+	if value.Session != session || !validSessionID(value.Session) {
 		return fmt.Errorf("checkpoint: invalid rewind journal session %q", value.Session)
 	}
 	if !validID(value.ID) {
@@ -302,7 +294,7 @@ func validateRewindJournal(value rewindJournal, session string) error {
 }
 
 func validateManifest(value manifest, expectedSession, expectedTurn string) error {
-	if value.Session != expectedSession || !validID(value.Session) {
+	if value.Session != expectedSession || !validSessionID(value.Session) {
 		return fmt.Errorf("checkpoint: manifest session %q does not match %q", value.Session, expectedSession)
 	}
 	if value.Turn != expectedTurn || !validID(value.Turn) {

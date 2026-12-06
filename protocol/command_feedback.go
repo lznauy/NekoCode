@@ -18,8 +18,8 @@ func HasCommandStatusDisplay(ctx context.Context) bool {
 	return displayed
 }
 
-// IsSlashCommandInput distinguishes a command token from a multi-component
-// absolute path. Keep single-component names for commands and typo feedback.
+// IsSlashCommandInput reports whether the first token could be a slash command.
+// A single-component path such as /tmp still requires a registry lookup.
 func IsSlashCommandInput(input string) bool {
 	input = strings.TrimSpace(input)
 	if !strings.HasPrefix(input, "/") {

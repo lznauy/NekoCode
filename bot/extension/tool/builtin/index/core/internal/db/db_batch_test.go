@@ -93,3 +93,29 @@ func TestIncompatibleIndexIsRejectedWithoutModification(t *testing.T) {
 		t.Fatalf("incompatible database changed: %v", err)
 	}
 }
+
+func TestReplaceGraphRollsBackFailedWrite(t *testing.T) {
+	d := openTestDB(t)
+	old := graphpkg.NewGraph()
+	old.AddNode(&graphpkg.Node{Name: "Original", Kind: graphpkg.KindFunc, File: "a.go"})
+	old.SetFileInfo("a.go", "old-hash", "go")
+	if err := d.ReplaceGraph(old, "old-version"); err != nil {
+		t.Fatal(err)
+	}
+	next := graphpkg.NewGraph()
+	next.AddNode(&graphpkg.Node{Name: "Replacement", Kind: graphpkg.KindFunc, File: "b.go"})
+	next.AddEdge(&graphpkg.Edge{FromID: 1, ToID: 999, Kind: graphpkg.EdgeCalls})
+	if err := d.ReplaceGraph(next, "new-version"); err == nil {
+		t.Fatal("invalid reference was accepted")
+	}
+	version, err := d.IndexVersion()
+	if err != nil || version != "old-version" || d.GetFileHash("a.go") != "old-hash" {
+		t.Fatalf("lost committed version or file hash: version = %q, error = %v", version, err)
+	}
+	for query, want := range map[string]int{"Original": 1, "Replacement": 0} {
+		rows, err := d.SearchFTS(query, 5)
+		if err != nil || len(rows) != want {
+			t.Fatalf("search %q after rollback: %v, %v", query, rows, err)
+		}
+	}
+}

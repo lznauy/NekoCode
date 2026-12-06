@@ -1,6 +1,7 @@
 // UnifiedDiff: 统一 diff 渲染器，支持 edit 和 diff 工具的输出格式。
 // 格式: [path#TAG]\n+NNN:text\n-NNN:text\n NNN:text
 import { useMemo, useState } from 'react'
+import { diffBody, diffHeaderPath, diffRowPrefix } from '../../lib/diffFormat'
 
 interface UnifiedDiffProps {
   content: string
@@ -26,8 +27,9 @@ interface Summary {
 
 export function UnifiedDiff({ content, defaultCollapsed = true, filePath, skipHeader }: UnifiedDiffProps) {
   const [collapsed, setCollapsed] = useState(defaultCollapsed)
-  const summary = useMemo(() => parseSummary(content, filePath), [content, filePath])
-  const lines = useMemo(() => parseDiff(content), [content])
+  const structured = useMemo(() => parseStructuredDiff(content), [content])
+  const lines = useMemo(() => parseDiff(content, structured), [content, structured])
+  const summary = useMemo(() => parseSummary(content, filePath, structured, lines), [content, filePath, structured, lines])
 
   if (summary.bad) {
     return (
@@ -111,49 +113,19 @@ function rowClass(l: DiffLine): string {
   }
 }
 
-function parseSummary(content: string, filePath?: string): Summary {
-  // Try structured diff first (base64 JSON)
-  const structured = parseStructuredDiff(content)
-  if (structured) {
-    let add = 0, del = 0
-    for (const line of structured.lines) {
-      if (line.kind === 'add') add++
-      else if (line.kind === 'del') del++
-    }
-    return { path: filePath || structured.path || '(unknown)', add, del, ok: add + del > 0, bad: false }
-  }
-
-  if (!content || (!content.startsWith('[') && !filePath)) {
-    return { path: filePath ?? '(unknown)', add: 0, del: 0, ok: false, bad: true }
-  }
-
-  let path = filePath ?? ''
-  const firstNl = content.indexOf('\n')
-  const header = firstNl === -1 ? content : content.slice(0, firstNl)
-  if (header.startsWith('[') && header.endsWith(']') && header.includes('#')) {
-    const tag = header.slice(1, -1)
-    const h = tag.lastIndexOf('#')
-    path = h > 0 ? tag.slice(0, h) : tag
-  } else if (header.startsWith('[write ') && header.endsWith(']')) {
-    path = header.slice('[write '.length, -1)
-  } else if (!path) {
-    path = header
-  }
-
+function parseSummary(content: string, filePath: string | undefined, structured: StructuredDiff | null, lines: DiffLine[]): Summary {
   let add = 0, del = 0
-  for (const line of content.split('\n')) {
-    const colon = line.indexOf(':')
-    if (colon <= 0) continue
-    const p = line.slice(0, colon).trimStart()
-    if (p.startsWith('+')) add++
-    else if (p.startsWith('-')) del++
+  for (const line of lines) {
+    if (line.kind === 'add') add++
+    else if (line.kind === 'del') del++
   }
-  return { path, add, del, ok: add + del > 0, bad: false }
+  const header = content.split(/\r?\n/, 1)[0] ?? ''
+  const path = structured ? filePath || structured.path : diffHeaderPath(header) || filePath || (header.startsWith('[') && header)
+  const bad = !structured && (!content || (!filePath && !header.startsWith('[') && add + del === 0))
+  return { path: path || '(unknown)', add, del, ok: add + del > 0, bad }
 }
 
-function parseDiff(content: string): DiffLine[] {
-  // Try structured diff first
-  const structured = parseStructuredDiff(content)
+function parseDiff(content: string, structured: StructuredDiff | null): DiffLine[] {
   if (structured) {
     return structured.lines.map((l) => ({
       kind: l.kind,
@@ -163,18 +135,9 @@ function parseDiff(content: string): DiffLine[] {
   }
 
   const out: DiffLine[] = []
-  let sawSep = false
-  for (const raw of content.split('\n')) {
-    if (sawSep) break
-    // Skip [path#TAG] / [write path] header
-    if (isDiffHeaderLine(raw)) continue
-    // Separator
-    if (raw.trim() === '---') {
-      sawSep = true
-      break
-    }
+  for (const raw of diffBody(content)) {
     // Fold marker
-    if (raw.startsWith('…') || raw.startsWith('...')) {
+    if (raw === '\\ No newline at end of file' || raw.startsWith('…') || raw.startsWith('...')) {
       out.push({ kind: 'fold', text: raw })
       continue
     }
@@ -183,29 +146,16 @@ function parseDiff(content: string): DiffLine[] {
       continue
     }
     // Parse prefixed line: +NNN:text, -NNN:text, NNN:text
-    const colon = raw.indexOf(':')
-    if (colon <= 0) continue
-    const prefix = raw.slice(0, colon).trimStart()
-    const text = raw.slice(colon + 1)
-    let lineNo = 0
-    let kind: DiffLine['kind'] = 'ctx'
-    if (prefix.startsWith('+')) {
-      kind = 'add'
-      lineNo = +prefix.slice(1) || 0
-    } else if (prefix.startsWith('-')) {
-      kind = 'del'
-      lineNo = +prefix.slice(1) || 0
-    } else {
-      lineNo = +prefix || 0
-    }
-    out.push({ kind, text, lineNo })
+    const prefix = diffRowPrefix.exec(raw)
+    if (!prefix) continue
+    const sign = prefix[1]
+    out.push({
+      kind: sign === '+' ? 'add' : sign === '-' ? 'del' : 'ctx',
+      text: raw.slice(prefix[0].length),
+      lineNo: Number(prefix[2]),
+    })
   }
   return out
-}
-
-function isDiffHeaderLine(line: string): boolean {
-  if (!line.startsWith('[') || !line.endsWith(']')) return false
-  return line.includes('#') || line.startsWith('[write ')
 }
 
 interface StructuredDiff {
@@ -226,7 +176,10 @@ function parseStructuredDiff(content: string): StructuredDiff | null {
     const encoded = line.slice(STRUCTURED_MARKER.length).trim()
     const bytes = Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0))
     const parsed = JSON.parse(new TextDecoder().decode(bytes)) as StructuredDiff
-    if (!parsed || !Array.isArray(parsed.lines)) return null
+    if (!parsed || typeof parsed.path !== 'string' || !Array.isArray(parsed.lines)) return null
+    if (!parsed.lines.every(line => line && ['add', 'del', 'ctx', 'fold'].includes(line.kind)
+      && typeof line.text === 'string'
+      && (line.line_no === undefined || Number.isSafeInteger(line.line_no)))) return null
     return parsed
   } catch {
     return null

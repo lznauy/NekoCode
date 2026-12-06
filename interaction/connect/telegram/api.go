@@ -4,17 +4,19 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/url"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"nekocode/interaction/connect"
+	"nekocode/interaction/connect/telegram/internal/taskview"
 	"nekocode/util/fs"
 	sharedhttp "nekocode/util/http"
 )
@@ -137,32 +139,26 @@ func (c *apiClient) getFile(ctx context.Context, fileID string) (File, error) {
 // downloadFile fetches a previously resolved file_path to dst.
 func (c *apiClient) downloadFile(ctx context.Context, filePath, dst string) error {
 	u := fmt.Sprintf("%s/file/bot%s/%s", c.base, c.token, filePath)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	if err != nil {
-		return err
-	}
-	resp, err := c.client.Do(req)
+	resp, err := c.doRequest(ctx, http.MethodGet, u, nil, "")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return sharedhttp.NewHTTPError(resp.StatusCode, string(data))
 	}
-	out, err := os.Create(dst)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = out.Close() }()
-	_, err = io.Copy(out, resp.Body)
-	return err
+	return connect.WriteDownloadedImage(dst, resp.Body)
 }
 
 // sendMessage sends a plain HTML message.
 func (c *apiClient) sendMessage(ctx context.Context, chatID int64, text string) error {
-	_, err := c.sendHTML(ctx, "sendMessage", messageBody(chatID, text, false))
-	return err
+	for _, part := range taskview.SplitMessageHTML(text, previewMaxChunk) {
+		if _, err := c.sendHTML(ctx, "sendMessage", messageBody(chatID, part, false)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // sendPhoto delivers a local image file as a native photo message.
@@ -203,12 +199,7 @@ func (c *apiClient) uploadAttachment(ctx context.Context, endpoint, field string
 	if err := writer.Close(); err != nil {
 		return err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", writer.FormDataContentType())
-	resp, err := c.client.Do(req)
+	resp, err := c.doRequest(ctx, http.MethodPost, u, body, writer.FormDataContentType())
 	if err != nil {
 		return err
 	}
@@ -247,20 +238,25 @@ func isParseFailure(err error) bool {
 	if err == nil {
 		return false
 	}
-	if httpErr, ok := err.(*sharedhttp.HTTPError); ok {
-		return httpErr.StatusCode == 400
+	var httpErr *sharedhttp.HTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode != http.StatusBadRequest {
+		return false
 	}
-	return strings.Contains(strings.ToLower(err.Error()), "can't parse")
+	return strings.Contains(strings.ToLower(err.Error()), "can't parse entities")
 }
 
 // sendHTML posts text with HTML parse mode, falling back to plain text when
-// Telegram rejects the markup — a message with literal tags beats a lost one.
+// Telegram rejects the markup. The retry preserves link targets and any keyboard.
 func (c *apiClient) sendHTML(ctx context.Context, endpoint string, body map[string]any) (json.RawMessage, error) {
 	result, err := requestJSON[json.RawMessage](ctx, c, http.MethodPost, endpoint, nil, body)
 	if err == nil || !isParseFailure(err) {
 		return result, err
 	}
-	body["parse_mode"] = nil
+	plain, links := taskview.PlainRetry(body["text"].(string))
+	body["text"] = plain
+	if len(links) > 0 {
+		body["entities"] = links
+	}
 	delete(body, "parse_mode")
 	return requestJSON[json.RawMessage](ctx, c, http.MethodPost, endpoint, nil, body)
 }
@@ -336,6 +332,27 @@ func (c *apiClient) answerCallbackQuery(ctx context.Context, callbackID, text st
 	return err
 }
 
+// Telegram puts the bot token in the URL. Preserve the transport cause
+// without carrying the credential-bearing request URL into connector status.
+func (c *apiClient) doRequest(ctx context.Context, method, address string, body io.Reader, contentType string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, method, address, body)
+	if err == nil {
+		if contentType != "" {
+			req.Header.Set("Content-Type", contentType)
+		}
+		var resp *http.Response
+		resp, err = c.client.Do(req)
+		if err == nil {
+			return resp, nil
+		}
+	}
+	var requestErr *url.Error
+	if errors.As(err, &requestErr) {
+		err = requestErr.Err
+	}
+	return nil, fmt.Errorf("telegram %s request: %w", method, err)
+}
+
 func requestJSON[T any](ctx context.Context, c *apiClient, method, endpoint string, query url.Values, body any) (T, error) {
 	var zero T
 	u := fmt.Sprintf("%s/bot%s/%s", c.base, c.token, endpoint)
@@ -350,14 +367,11 @@ func requestJSON[T any](ctx context.Context, c *apiClient, method, endpoint stri
 		}
 		reader = bytes.NewReader(data)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, u, reader)
-	if err != nil {
-		return zero, err
-	}
+	contentType := ""
 	if body != nil {
-		req.Header.Set("Content-Type", "application/json")
+		contentType = "application/json"
 	}
-	resp, err := c.client.Do(req)
+	resp, err := c.doRequest(ctx, method, u, reader, contentType)
 	if err != nil {
 		return zero, err
 	}

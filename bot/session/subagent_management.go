@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"nekocode/util/filelock"
+	utilfs "nekocode/util/fs"
 )
 
 // The parent lock serializes opening and deleting task directories. Active
@@ -24,7 +25,7 @@ import (
 // aliases into other task namespaces inside the session.
 func openTaskManagementRoot(root string) (*os.Root, error) {
 	rel, err := filepath.Rel(dir(), root)
-	if err != nil || filepath.Dir(rel) == "." || filepath.Base(rel) != "subagents" || validateID(filepath.Dir(rel)) != nil {
+	if err != nil || filepath.Dir(rel) == "." || filepath.Base(rel) != "subagents" || utilfs.ValidateSessionID(filepath.Dir(rel)) != nil {
 		return nil, fmt.Errorf("invalid task management root")
 	}
 	if err := os.MkdirAll(dir(), 0700); err != nil {
@@ -112,7 +113,7 @@ func DeleteSubagent(parentID, id string) error {
 	if err != nil {
 		return err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return err
 	}
 	guard, err := lockSubagentManagement(root)
@@ -204,7 +205,7 @@ type SubagentSearchPage struct {
 
 // WalkSubagentOutputs streams only the committed prefix. The callback receives
 // original output pages, so large artifacts never accumulate in process memory.
-func walkSubagentOutputs(ctx context.Context, parentID, id string, after int, visit func(int, string) (bool, error)) (int, error) {
+func walkSubagentOutputs(ctx context.Context, parentID, id string, after int, visit func(int, string, bool) (bool, error)) (int, error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -212,67 +213,77 @@ func walkSubagentOutputs(ctx context.Context, parentID, id string, after int, vi
 	if err != nil {
 		return 0, err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return 0, err
 	}
-	info, err := readSubagentInfo(root, parentID, id)
+	header, err := readSubagentHeader(filepath.Join(root, id, "session.json"), parentID, id)
 	if err != nil {
 		return 0, err
 	}
-	if info.TranscriptSeq == 0 {
+	if header.TranscriptSeq == 0 {
 		return 0, nil
 	}
-	f, err := os.Open(filepath.Join(root, id, transcriptFileName))
+	f, err := utilfs.OpenRegularFile(filepath.Join(root, id, transcriptFileName))
 	if err != nil {
 		return 0, err
 	}
 	defer f.Close()
 	scanner := transcriptScanner(f)
 	seq := 0
-	for seq < info.TranscriptSeq && scanner.Scan() {
+	for seq < header.TranscriptSeq && scanner.Scan() {
 		if err := ctx.Err(); err != nil {
-			return info.TranscriptSeq, err
+			return header.TranscriptSeq, err
 		}
 		var record transcriptRecord
 		if err := json.Unmarshal(scanner.Bytes(), &record); err != nil || record.Seq != seq+1 {
-			return info.TranscriptSeq, fmt.Errorf("invalid committed task record")
+			return header.TranscriptSeq, fmt.Errorf("invalid committed task record")
 		}
 		seq++
 		if seq <= after || record.Message.Role != "tool" {
 			continue
 		}
 		if record.Message.ToolOutput.Path == "" {
-			stop, err := visit(seq, record.Message.Content)
+			stop, err := visit(seq, record.Message.Content, record.Message.ToolOutput.Incomplete)
 			if err != nil || stop {
-				return info.TranscriptSeq, err
+				return header.TranscriptSeq, err
 			}
 			continue
 		}
-		for offset := int64(0); ; {
-			if err := ctx.Err(); err != nil {
-				return info.TranscriptSeq, err
-			}
-			page, err := SubagentToolOutput(parentID, id, seq, offset)
-			if err != nil {
-				return info.TranscriptSeq, fmt.Errorf("output %d unavailable: %w", seq, err)
-			}
-			stop, err := visit(seq, page.Content)
-			if err != nil || stop {
-				return info.TranscriptSeq, err
-			}
-			if !page.HasMore {
-				break
-			}
-			offset = page.NextOffset
+		stop, err := walkSubagentOutputFile(ctx, parentID, id, record, visit)
+		if err != nil || stop {
+			return header.TranscriptSeq, err
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return info.TranscriptSeq, err
+		return header.TranscriptSeq, err
 	}
-	if seq < info.TranscriptSeq {
-		return info.TranscriptSeq, fmt.Errorf("committed task output is incomplete")
+	if seq < header.TranscriptSeq {
+		return header.TranscriptSeq, fmt.Errorf("committed task output is incomplete")
 	}
-	return info.TranscriptSeq, nil
+	return header.TranscriptSeq, nil
+}
+
+func walkSubagentOutputFile(ctx context.Context, parentID, id string, record transcriptRecord, visit func(int, string, bool) (bool, error)) (bool, error) {
+	output := record.Message.ToolOutput
+	f, size, err := openSubagentOutput(parentID, id, record.Seq, output.Path)
+	if err != nil {
+		return false, fmt.Errorf("output %d unavailable: %w", record.Seq, err)
+	}
+	defer f.Close()
+	for offset := int64(0); ; {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		page, err := readSubagentOutputPage(f, offset, size, output.Incomplete)
+		if err != nil {
+			return false, fmt.Errorf("output %d unavailable: %w", record.Seq, err)
+		}
+		stop, err := visit(record.Seq, page.Content, page.Incomplete)
+		if err != nil || stop || !page.HasMore {
+			return stop, err
+		}
+		offset = page.NextOffset
+	}
 }
 
 func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, after, limit int) (SubagentSearchPage, error) {
@@ -283,7 +294,7 @@ func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, afte
 	lastHit := 0
 	tail := ""
 	current := 0
-	total, err := walkSubagentOutputs(ctx, parentID, id, after, func(seq int, text string) (bool, error) {
+	total, err := walkSubagentOutputs(ctx, parentID, id, after, func(seq int, text string, _ bool) (bool, error) {
 		if current != seq {
 			tail = ""
 			current = seq
@@ -291,6 +302,10 @@ func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, afte
 		combined := tail + text
 		index := strings.Index(combined, query)
 		if index >= 0 && lastHit != seq {
+			if len(out.Hits) == limit {
+				out.HasMore = true
+				return true, nil
+			}
 			start, end := max(0, index-80), min(len(combined), index+len(query)+200)
 			for start < index && !utf8.RuneStart(combined[start]) {
 				start++
@@ -300,35 +315,33 @@ func SearchSubagentOutputs(ctx context.Context, parentID, id, query string, afte
 			}
 			out.Hits = append(out.Hits, SubagentSearchHit{Sequence: seq, Preview: strings.Clone(combined[start:end])})
 			lastHit = seq
-			if len(out.Hits) >= limit {
-				out.Next = seq
-				out.HasMore = true
-				return true, nil
-			}
+			out.Next = seq
 		}
 		// Keep enough context for a matching term that straddles two pages.
 		tail = combined[max(0, len(combined)-len(query)+1-80):]
-		out.Next = seq
 		return false, nil
 	})
 	if err != nil {
 		return SubagentSearchPage{}, err
 	}
 	out.Total = total
-	if out.Next >= total {
-		out.HasMore = false
-	}
-	if err == nil && !out.HasMore {
+	if !out.HasMore {
 		out.Next = total
 	}
-	return out, err
+	return out, nil
 }
 
 func ExportSubagentOutputs(ctx context.Context, parentID, id string, w io.Writer) error {
+	// Report incomplete writes for both the section headers and the output pages.
+	w = io.MultiWriter(w)
 	previous := 0
-	_, err := walkSubagentOutputs(ctx, parentID, id, 0, func(seq int, text string) (bool, error) {
+	_, err := walkSubagentOutputs(ctx, parentID, id, 0, func(seq int, text string, incomplete bool) (bool, error) {
 		if seq != previous {
-			if _, err := fmt.Fprintf(w, "\n[Tool output %d]\n", seq); err != nil {
+			label := ""
+			if incomplete {
+				label = ": incomplete"
+			}
+			if _, err := fmt.Fprintf(w, "\n[Tool output %d%s]\n", seq, label); err != nil {
 				return true, err
 			}
 			previous = seq
@@ -339,11 +352,23 @@ func ExportSubagentOutputs(ctx context.Context, parentID, id string, w io.Writer
 	return err
 }
 
+// A task's deletion marker commits before its files are removed.
+func checkSubagentVisible(root, id string) error {
+	_, err := os.Lstat(filepath.Join(root, ".deleted", id))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("task %q was deleted: %w", id, os.ErrNotExist)
+}
+
 func SubagentDeleted(parentID, id string) bool {
 	root, err := subagentRoot(parentID)
-	if err != nil || validateID(id) != nil {
+	if err != nil || validateSubagentID(id) != nil {
 		return false
 	}
-	_, err = os.Stat(filepath.Join(root, ".deleted", id))
+	_, err = os.Lstat(filepath.Join(root, ".deleted", id))
 	return err == nil
 }

@@ -124,7 +124,7 @@ func (s *server) handle(ctx context.Context, method string, params json.RawMessa
 	case "session/prompt":
 		return s.prompt(ctx, params)
 	case "session/set_config_option":
-		return s.setConfigOption(params)
+		return s.setConfigOption(ctx, params)
 	case "session/cancel":
 		return struct{}{}, s.cancel(ctx, params)
 	default:

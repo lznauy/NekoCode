@@ -1,5 +1,7 @@
 package graph
 
+import "slices"
+
 // AddNode adds a node to the graph and returns its ID.
 func (g *Graph) AddNode(n *Node) int64 {
 	if n.ID == 0 {
@@ -92,16 +94,24 @@ func (g *Graph) SetFileInfo(path, hash, lang string) {
 	g.files[path] = &FileInfo{Path: path, ContentHash: hash, Language: lang}
 }
 
-// ReindexEdgeTo updates the incoming-edge index after an edge target changes.
-func (g *Graph) ReindexEdgeTo(e *Edge, oldToID int64) {
-	oldSlice := g.edgesByTo[oldToID]
-	for idx, edge := range oldSlice {
-		if edge.ID == e.ID {
-			g.edgesByTo[oldToID] = append(oldSlice[:idx], oldSlice[idx+1:]...)
-			break
-		}
+// ResolveEdgeTargets moves changed references between incoming-edge lists.
+func (g *Graph) ResolveEdgeTargets(target func(*Edge) int64) {
+	var moved []*Edge
+	for id, incoming := range g.edgesByTo {
+		g.edgesByTo[id] = slices.DeleteFunc(incoming, func(e *Edge) bool {
+			to := target(e)
+			if to == id {
+				return false
+			}
+			e.ToID = to
+			moved = append(moved, e)
+			return true
+		})
 	}
-	g.edgesByTo[e.ToID] = append(g.edgesByTo[e.ToID], e)
+	// Append only after all original lists have been visited.
+	for _, e := range moved {
+		g.edgesByTo[e.ToID] = append(g.edgesByTo[e.ToID], e)
+	}
 }
 
 // NextIDs returns unused identifiers for staging a file without mutating the
@@ -114,15 +124,14 @@ func (g *Graph) NextIDs() (node, edge int64) {
 // rebinding when a target file is replaced or removed.
 func (g *Graph) DetachFileReferences(file string) {
 	for _, n := range g.nodesByFile[file] {
-		incoming := append([]*Edge(nil), g.edgesByTo[n.ID]...)
-		for _, e := range incoming {
+		g.edgesByTo[n.ID] = slices.DeleteFunc(g.edgesByTo[n.ID], func(e *Edge) bool {
 			source := g.Nodes[e.FromID]
 			if source == nil || source.File == file || (e.CalleeName == "" && e.ImportPath == "") {
-				continue
+				return false
 			}
-			old := e.ToID
 			e.ToID = 0
-			g.ReindexEdgeTo(e, old)
-		}
+			g.edgesByTo[0] = append(g.edgesByTo[0], e)
+			return true
+		})
 	}
 }

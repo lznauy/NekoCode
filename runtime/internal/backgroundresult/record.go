@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"nekocode/protocol"
 )
@@ -88,21 +89,32 @@ func decode(data []byte, session string, key attemptKey, expectedDigest string) 
 	if err := json.Unmarshal(data, &record); err != nil {
 		return record, "", err
 	}
-	if record.TaskID == "" || record.AttemptID == "" || record.SessionID != session || keyFor(record.TaskID, record.AttemptID) != key {
+	if err := record.validate(); err != nil {
+		return record, "", err
+	}
+	if record.SessionID != session || keyFor(record.TaskID, record.AttemptID) != key {
 		return record, "", fmt.Errorf("result record does not match this parent/task/attempt")
+	}
+	return record, digest, nil
+}
+
+func (record Record) validate() error {
+	// JSON replaces invalid UTF-8, which would change the identity used by the reference.
+	if record.TaskID == "" || record.AttemptID == "" || !utf8.ValidString(record.TaskID) || !utf8.ValidString(record.AttemptID) || !utf8.ValidString(record.SessionID) {
+		return fmt.Errorf("invalid background result identity")
 	}
 	switch record.Status {
 	case "completed", "partial", "failed", "interrupted":
 	default:
-		return record, "", fmt.Errorf("result record is not terminal")
+		return fmt.Errorf("result record is not terminal")
 	}
 	if review := record.Result.Review; review != nil {
 		if err := protocol.ValidateHandoff(review.Outcome, review.NextAction, review.Unfinished); err != nil {
-			return record, "", err
+			return err
 		}
 		if record.Status == "completed" && len(review.Unfinished) > 0 {
-			return record, "", fmt.Errorf("completed result contains unfinished work")
+			return fmt.Errorf("completed result contains unfinished work")
 		}
 	}
-	return record, digest, nil
+	return nil
 }

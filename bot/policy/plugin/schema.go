@@ -3,6 +3,8 @@ package plugin
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
+
 	"nekocode/util/jsonutil"
 )
 
@@ -19,8 +21,19 @@ func parseOutputSchema(raw []byte) (outputSchema, error) {
 	if err := jsonutil.Decode(raw, &fields, nil); err != nil || fields == nil {
 		return schema, fmt.Errorf("schema must be an object")
 	}
-	if err := jsonutil.Decode(raw, &schema, nil); err != nil {
-		return schema, fmt.Errorf("only top-level type and required are supported: %w", err)
+	for key, value := range fields {
+		var err error
+		switch key {
+		case "type":
+			err = json.Unmarshal(value, &schema.Type)
+		case "required":
+			err = json.Unmarshal(value, &schema.Required)
+		default:
+			return schema, fmt.Errorf("only top-level type and required are supported: unknown field %q", key)
+		}
+		if err != nil {
+			return schema, fmt.Errorf("invalid %s: %w", key, err)
+		}
 	}
 	if value, ok := fields["type"]; ok && (schema.Type == "" || string(value) == "null") {
 		return schema, fmt.Errorf("type must name a supported JSON type")
@@ -51,9 +64,14 @@ func validatePluginOutput(raw []byte, output string) error {
 	if raw == nil {
 		return nil
 	}
-	var value any
-	if err := jsonutil.Decode([]byte(output), &value, nil); err != nil {
+	if err := jsonutil.Validate([]byte(output), nil); err != nil {
 		return fmt.Errorf("output is not valid JSON (output_schema specified); output rejected")
+	}
+	var value any
+	decoder := json.NewDecoder(strings.NewReader(output))
+	decoder.UseNumber()
+	if err := decoder.Decode(&value); err != nil {
+		return fmt.Errorf("decode plugin output: %w", err)
 	}
 	schema, err := parseOutputSchema(raw)
 	if err == nil {
@@ -95,7 +113,7 @@ func matchJSONType(expected string, value any) bool {
 		_, ok := value.(string)
 		return ok
 	case "number":
-		_, ok := value.(float64)
+		_, ok := value.(json.Number)
 		return ok
 	case "boolean":
 		_, ok := value.(bool)

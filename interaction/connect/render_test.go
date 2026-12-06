@@ -42,3 +42,16 @@ func TestWorkspaceApprovalDetailsShowTargetExtent(t *testing.T) {
 		}
 	}
 }
+
+func TestTruncateRunesIncludesEllipsisInLimit(t *testing.T) {
+	for _, tc := range []struct {
+		limit int
+		want  string
+	}{
+		{4, "甲😊乙丙"}, {3, "甲😊…"}, {1, "…"}, {0, ""}, {-1, ""},
+	} {
+		if got := TruncateRunes("甲😊乙丙", tc.limit); got != tc.want {
+			t.Errorf("limit %d: got %q, want %q", tc.limit, got, tc.want)
+		}
+	}
+}

@@ -96,3 +96,15 @@ func TestImagePathCountsAgainstQueueBudget(t *testing.T) {
 		t.Fatal("accepted too many images")
 	}
 }
+
+func TestUserImageLabelsSkipLiteralPromptMarkers(t *testing.T) {
+	f := mustFrame(t, `[{"type":"image","path":"a.png"},{"type":"text","text":"literal [Image #1] and [Image #3]"},{"type":"image","path":"b.png"}]`)
+	input, err := f.user()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(input.images) != 2 || input.images[0].Label != "[Image #2]" || input.images[1].Label != "[Image #4]" ||
+		input.text != "[Image #2]\n\nliteral [Image #1] and [Image #3]\n\n[Image #4]" {
+		t.Fatalf("ambiguous image labels: %+v", input)
+	}
+}

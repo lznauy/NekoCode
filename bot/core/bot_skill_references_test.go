@@ -6,10 +6,13 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/command"
+	"nekocode/bot/config"
 	ctxmgr "nekocode/bot/contextmgr"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/provider/types"
+	"nekocode/protocol"
 )
 
 func TestSkillReferencesNormalizeToolDeliveryAndSurviveRecovery(t *testing.T) {
@@ -159,5 +162,41 @@ func TestSkillReferenceRequiresVersionedOwnerProvenance(t *testing.T) {
 		if _, ok := refbridge.SkillReference("parent", 1, m); ok {
 			t.Fatal("untrusted or legacy text became a skill reference")
 		}
+	}
+}
+
+func TestSkillCommandHandsUserInputToAgentOnce(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	model := backgroundTextModel(t)
+	cfg := config.Config{Active: "local/model", Providers: []config.ProviderConfig{{
+		Name: "local", Protocol: model.Protocol, APIKey: model.APIKey, BaseURL: model.BaseURL,
+		Models: []config.ModelDefinition{{Name: "model", Model: model.Model, ContextWindow: 128000}},
+	}}}
+	if err := config.Save(cfg); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewAt(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	b.cmd.RegisterSkills([]command.SkillRegistration{{Name: "inspect", Load: func() (string, bool) { return "inspect workflow", true }}})
+	const input = "$inspect check  indentation\n  here"
+	host := &subagentDemoHost{}
+	result, err := b.ExecuteCommand(t.Context(), input, host)
+	if err != nil || result.Action != protocol.CommandContinue {
+		t.Fatalf("skill continuation = %+v, %v", result, err)
+	}
+	if _, err := b.Run(t.Context(), input, nil, host); err != nil {
+		t.Fatal(err)
+	}
+	var userMessages []string
+	for _, message := range b.ctxMgr.Snapshot().Messages {
+		if message.IsConversationUser() {
+			userMessages = append(userMessages, message.Content)
+		}
+	}
+	if len(userMessages) != 1 || userMessages[0] != input {
+		t.Fatalf("user messages = %q, want one exact copy of the submission", userMessages)
 	}
 }

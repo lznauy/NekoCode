@@ -16,7 +16,7 @@ func TestTelemetryRendersReadableTurnVocabulary(t *testing.T) {
 		Duration: "16.3s", TurnTotal: 22_597, TurnInput: 21_865, TurnCached: 21_200, TurnNew: 665, TurnOutput: 732, TurnReasoning: 283, TurnCacheReported: true,
 	})
 	clean := ansi.Strip(item.Render(180))
-	want := "↳ 16.3s · 总计 22.6k tok · 输入 21.9k · 缓存 21.2k · 未缓存 665 · 输出 732 · 推理 283 · 本次命中 96.96%"
+	want := "↳ 16.3s · 总计 22.6k tok · 输入 21.9k · 缓存 21.2k · 未缓存 665 · 输出 732 · 其中推理 283 · 本次命中 96.96%"
 	if !strings.Contains(clean, want) {
 		t.Fatalf("full telemetry = %q, want %q", clean, want)
 	}

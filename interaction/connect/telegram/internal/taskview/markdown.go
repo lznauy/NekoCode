@@ -21,12 +21,13 @@ func MarkdownToHTML(src string) string {
 	var para []string
 	flushPara := func() {
 		if len(para) > 0 {
-			out = append(out, inlineMarkdown(strings.Join(para, "\n")))
+			out = append(out, inlineMarkdown(strings.Join(para, "\n"), true))
 			para = nil
 		}
 	}
 
-	inFence := false
+	fenceLength := 0
+	var fenceMarker byte
 	fenceLang := ""
 	var fenceBody []string
 	emitFence := func() {
@@ -36,7 +37,7 @@ func MarkdownToHTML(src string) string {
 		} else {
 			out = append(out, "<pre>"+body+"</pre>")
 		}
-		inFence = false
+		fenceLength = 0
 		fenceLang = ""
 		fenceBody = nil
 	}
@@ -52,28 +53,38 @@ func MarkdownToHTML(src string) string {
 	var quote []string
 	flushQuote := func() {
 		if len(quote) > 0 {
-			out = append(out, "<blockquote>"+inlineMarkdown(strings.Join(quote, "\n"))+"</blockquote>")
+			out = append(out, "<blockquote>"+inlineMarkdown(strings.Join(quote, "\n"), false)+"</blockquote>")
 			quote = nil
 		}
 	}
 
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "```") {
-			if inFence {
+		var marker byte
+		width := 0
+		if len(trimmed) > 0 && (trimmed[0] == '`' || trimmed[0] == '~') {
+			marker = trimmed[0]
+			for width < len(trimmed) && trimmed[width] == marker {
+				width++
+			}
+		}
+		info := trimmed[width:]
+		if fenceLength > 0 {
+			if marker == fenceMarker && width >= fenceLength && info == "" {
 				emitFence()
 			} else {
-				flushPara()
-				flushTable()
-				flushQuote()
-				inFence = true
-				fenceLang = sanitizeLang(strings.TrimSpace(trimmed[3:]))
-				fenceBody = nil
+				fenceBody = append(fenceBody, line)
 			}
 			continue
 		}
-		if inFence {
-			fenceBody = append(fenceBody, line)
+		if width >= 3 && (marker == '~' || !strings.Contains(info, "`")) {
+			flushPara()
+			flushTable()
+			flushQuote()
+			fenceLength, fenceMarker = width, marker
+			if fields := strings.Fields(info); len(fields) > 0 {
+				fenceLang = sanitizeLang(fields[0])
+			}
 			continue
 		}
 		if strings.HasPrefix(trimmed, "|") {
@@ -91,7 +102,7 @@ func MarkdownToHTML(src string) string {
 		flushQuote()
 		if heading, ok := headingText(trimmed); ok {
 			flushPara()
-			out = append(out, "<b>"+inlineMarkdown(heading)+"</b>")
+			out = append(out, "<b>"+inlineMarkdown(heading, false)+"</b>")
 			continue
 		}
 		if isHorizontalRule(trimmed) {
@@ -101,7 +112,7 @@ func MarkdownToHTML(src string) string {
 		}
 		para = append(para, renderListLine(line))
 	}
-	if inFence {
+	if fenceLength > 0 {
 		emitFence() // unclosed fence (mid-stream): render what we have
 	}
 	flushPara()
@@ -117,9 +128,10 @@ func isHorizontalRule(trimmed string) bool {
 		return false
 	}
 	var marker byte
+	count := 0
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
-		if c == ' ' {
+		if c == ' ' || c == '\t' {
 			continue
 		}
 		if c != '-' && c != '*' && c != '_' {
@@ -130,8 +142,9 @@ func isHorizontalRule(trimmed string) bool {
 		} else if c != marker {
 			return false
 		}
+		count++
 	}
-	return marker != 0
+	return count >= 3
 }
 
 // renderListLine rewrites markdown list markers into plain-text bullets
@@ -188,83 +201,127 @@ func sanitizeLang(s string) string {
 	return b.String()
 }
 
+// Pair each backtick run with the next run of the same length. Shorter
+// delimiters inside a code span are literal text.
+type tickRun struct {
+	width int
+	close int
+}
+
+func inlineTicks(s string) map[int]tickRun {
+	var runs map[int]tickRun
+	var last map[int]int
+	for i := strings.IndexByte(s, '`'); i >= 0; {
+		end := i + 1
+		for end < len(s) && s[end] == '`' {
+			end++
+		}
+		width := end - i
+		if runs == nil {
+			runs = make(map[int]tickRun)
+			last = make(map[int]int)
+		}
+		if previous, ok := last[width]; ok {
+			runs[previous] = tickRun{width, i}
+		}
+		runs[i] = tickRun{width, -1}
+		last[width] = i
+		next := strings.IndexByte(s[end:], '`')
+		if next < 0 {
+			break
+		}
+		i = end + next
+	}
+	return runs
+}
+
+// Emphasis delimiters inside inline code do not close surrounding markup.
+func emphasisEnd(s string, start int, marker string, ticks map[int]tickRun) int {
+	for i := start; i < len(s); {
+		if run, ok := ticks[i]; ok {
+			if run.close >= 0 {
+				i = run.close
+			}
+			i += run.width
+		} else if strings.HasPrefix(s[i:], marker) {
+			return i
+		} else {
+			i++
+		}
+	}
+	return -1
+}
+
 // inlineMarkdown handles inline constructs: `code`, **bold**, ***bold
 // italic***, ~~strike~~, [text](url), and ![alt](url) images (linkified —
 // a text message cannot embed external images). Everything else is
 // HTML-escaped literally. Deliberately no single-star or underscore
 // italics — they misfire on code identifiers and arithmetic far more
 // often than they render real emphasis.
-func inlineMarkdown(s string) string {
+func inlineMarkdown(s string, allowCodeTag bool) string {
 	var b strings.Builder
+	ticks := inlineTicks(s)
 	i := 0
 	for i < len(s) {
-		if s[i] == '`' {
-			if end := strings.IndexByte(s[i+1:], '`'); end > 0 {
-				b.WriteString("<code>")
-				b.WriteString(HTMLEscape(s[i+1 : i+1+end]))
-				b.WriteString("</code>")
-				i += end + 2
+		if run, ok := ticks[i]; ok {
+			if run.close < 0 {
+				b.WriteString(s[i : i+run.width])
+				i += run.width
+			} else {
+				code := strings.ReplaceAll(s[i+run.width:run.close], "\n", " ")
+				if strings.HasPrefix(code, " ") && strings.HasSuffix(code, " ") && strings.Trim(code, " ") != "" {
+					code = code[1 : len(code)-1]
+				}
+				// Telegram forbids nesting code entities inside emphasis or links.
+				if allowCodeTag {
+					b.WriteString(htmlCode(code))
+				} else {
+					b.WriteString(HTMLEscape(code))
+				}
+				i = run.close + run.width
+			}
+			continue
+		}
+		var marker, openTag, closeTag string
+		switch {
+		case strings.HasPrefix(s[i:], "***"):
+			marker, openTag, closeTag = "***", "<b><i>", "</i></b>"
+		case strings.HasPrefix(s[i:], "**"):
+			marker, openTag, closeTag = "**", "<b>", "</b>"
+		case strings.HasPrefix(s[i:], "~~"):
+			marker, openTag, closeTag = "~~", "<s>", "</s>"
+		}
+		if marker != "" {
+			start := i + len(marker)
+			end := emphasisEnd(s, start, marker, ticks)
+			if end > start {
+				b.WriteString(openTag)
+				b.WriteString(inlineMarkdown(s[start:end], false))
+				b.WriteString(closeTag)
+				i = end + len(marker)
 				continue
 			}
 		}
-		if strings.HasPrefix(s[i:], "***") {
-			if end := strings.Index(s[i+3:], "***"); end > 0 {
-				b.WriteString("<b><i>")
-				b.WriteString(inlineMarkdown(s[i+3 : i+3+end]))
-				b.WriteString("</i></b>")
-				i += end + 6
-				continue
+		image := strings.HasPrefix(s[i:], "![")
+		if s[i] == '[' || image {
+			open := i
+			if image {
+				open++
 			}
-		}
-		if strings.HasPrefix(s[i:], "**") {
-			if end := strings.Index(s[i+2:], "**"); end > 0 {
-				b.WriteString("<b>")
-				b.WriteString(inlineMarkdown(s[i+2 : i+2+end]))
-				b.WriteString("</b>")
-				i += end + 4
-				continue
-			}
-		}
-		if strings.HasPrefix(s[i:], "~~") {
-			if end := strings.Index(s[i+2:], "~~"); end > 0 {
-				b.WriteString("<s>")
-				b.WriteString(inlineMarkdown(s[i+2 : i+2+end]))
-				b.WriteString("</s>")
-				i += end + 4
-				continue
-			}
-		}
-		if strings.HasPrefix(s[i:], "![") {
-			if mid := strings.Index(s[i:], "]("); mid > 0 {
-				if close := strings.IndexByte(s[i+mid+2:], ')'); close >= 0 {
-					alt := s[i+2 : i+mid]
-					url := s[i+mid+2 : i+mid+2+close]
-					if alt == "" {
-						alt = "图片"
+			if label, url, end, ok := markdownLink(s, open, ticks); ok {
+				b.WriteString(`<a href="`)
+				b.WriteString(HTMLEscape(url))
+				b.WriteString(`">`)
+				if image {
+					b.WriteString("🖼 ")
+					if label == "" {
+						label = "图片"
 					}
-					b.WriteString(`<a href="`)
-					b.WriteString(HTMLEscape(url))
-					b.WriteString(`">🖼 `)
-					b.WriteString(inlineMarkdown(alt))
-					b.WriteString(`</a>`)
-					i += mid + 2 + close + 1
-					continue
 				}
-			}
-		}
-		if s[i] == '[' {
-			if mid := strings.Index(s[i:], "]("); mid > 0 {
-				if close := strings.IndexByte(s[i+mid+2:], ')'); close >= 0 {
-					text := s[i+1 : i+mid]
-					url := s[i+mid+2 : i+mid+2+close]
-					b.WriteString(`<a href="`)
-					b.WriteString(HTMLEscape(url))
-					b.WriteString(`">`)
-					b.WriteString(inlineMarkdown(text))
-					b.WriteString(`</a>`)
-					i += mid + 2 + close + 1
-					continue
-				}
+				b.WriteString(inlineMarkdown(label, false))
+				b.WriteString("</a>")
+				i = end
+				continue
 			}
 		}
 		switch s[i] {
@@ -283,4 +340,40 @@ func inlineMarkdown(s string) string {
 		i++
 	}
 	return b.String()
+}
+
+// markdownLink parses a single label followed immediately by a destination.
+// Brackets in the label and parentheses in the destination must balance.
+func markdownLink(s string, open int, ticks map[int]tickRun) (label, url string, end int, ok bool) {
+	closeLabel := matchingDelimiter(s, open, '[', ']', ticks)
+	if closeLabel < 0 || closeLabel+1 >= len(s) || s[closeLabel+1] != '(' {
+		return "", "", 0, false
+	}
+	closeURL := matchingDelimiter(s, closeLabel+1, '(', ')', nil)
+	if closeURL < 0 {
+		return "", "", 0, false
+	}
+	return s[open+1 : closeLabel], s[closeLabel+2 : closeURL], closeURL + 1, true
+}
+
+func matchingDelimiter(s string, start int, open, close byte, ticks map[int]tickRun) int {
+	depth := 1
+	for i := start + 1; i < len(s); i++ {
+		if run, ok := ticks[i]; ok && run.close >= 0 {
+			i = run.close + run.width - 1
+			continue
+		}
+		switch s[i] {
+		case '\\':
+			i++
+		case open:
+			depth++
+		case close:
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
 }

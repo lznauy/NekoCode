@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/taskbridge"
@@ -25,7 +26,7 @@ func (t *TaskListTool) Wire(list taskbridge.TaskLister) { t.list = list }
 func (t *TaskListTool) Name() string { return "task_list" }
 
 func (t *TaskListTool) Description() string {
-	return "List delegated tasks in the current parent session. Use items[].id as task.resume_id (task_submit.resume_id in Super Agent mode); never use latest_attempt.id, which identifies one execution attempt; recorded=true means saved context exists, including for interrupted tasks. When the user asks to continue the same work, resume that recorded task rather than starting a duplicate; interrupted does not mean unresumable. Returns bounded summaries with profile, status, delivery state, and latest attempt. If delivery is pending, read task_result and use that report; do not retry resume until the notification is settled. Does not scan other parent sessions. When has_more is true, repeat the same query/status with offset set to next_offset; the byte budget may return fewer items than limit. Results here are previews only; use task_result for complete paginated results, pinned to an exact attempt."
+	return "List delegated tasks in the current parent session. Use items[].id as task.resume_id (task_submit.resume_id in Super Agent mode); never use latest_attempt.id, which identifies one execution attempt; recorded=true means saved context exists, including for interrupted tasks. When the user asks to continue the same work, resume that recorded task rather than starting a duplicate; interrupted does not mean unresumable. Returns bounded summaries with profile, status, delivery state, and latest attempt. delivery=pending means the terminal attempt is waiting for its completion notice. Finish independent work and end this turn to receive it. Reading or polling cannot deliver it. You can resume the same ID while handling its notice (delivery=claimed). Does not scan other parent sessions. When has_more is true, repeat the same query/status with offset set to next_offset; the byte budget may return fewer items than limit. Results here are previews only; use task_result for complete paginated results, pinned to an exact attempt."
 }
 
 func (t *TaskListTool) Parameters() []core.Parameter {
@@ -66,6 +67,7 @@ func (t *TaskListTool) Execute(ctx context.Context, args map[string]any) (core.T
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
+	page.Items = slices.Clone(page.Items)
 	for i := range page.Items {
 		item := &page.Items[i]
 		item.Title = taskListPreview(item.Title, 128)

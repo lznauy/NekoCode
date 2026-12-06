@@ -3,6 +3,7 @@ package headless
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"strings"
 	"sync"
 	"testing"
@@ -86,5 +87,18 @@ func TestStartRejectsEscapingImagePath(t *testing.T) {
 	backend.mu.Unlock()
 	if n != 0 {
 		t.Fatal("escaping image path must not start a run")
+	}
+	if err := conn.flush(ctx); err != nil {
+		t.Fatal(err)
+	}
+	frames := json.NewDecoder(&output)
+	for _, want := range []struct{ kind, subtype string }{{"system", "init"}, {"result", "error_during_execution"}} {
+		var frame map[string]any
+		if err := frames.Decode(&frame); err != nil {
+			t.Fatal(err)
+		}
+		if frame["type"] != want.kind || frame["subtype"] != want.subtype || frame["user_message_uuid"] != input.id || frame["run_id"] != nil {
+			t.Fatalf("expected %s/%s for rejected input, got %+v", want.kind, want.subtype, frame)
+		}
 	}
 }

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"errors"
 	"time"
 
 	"nekocode/protocol"
@@ -8,29 +9,37 @@ import (
 
 // SubagentSummary is a bounded task projection shared by all UI adapters.
 type SubagentSummary struct {
-	Owner          protocol.RoleIdentity   `json:"-"`
-	QueueReason    string                  `json:"queue_reason,omitempty"`
-	SchedulingNote string                  `json:"scheduling_note,omitempty"`
-	Delivery       string                  `json:"delivery,omitempty"`
-	Notified       bool                    `json:"notified"`
-	WorkspaceKind  string                  `json:"workspace_kind,omitempty"`
-	Isolation      string                  `json:"isolation,omitempty"`
-	Recorded       bool                    `json:"recorded"`
-	Title          string                  `json:"title,omitempty"`
-	ID             string                  `json:"id"`
-	SessionID      string                  `json:"session_id"`
-	Profile        string                  `json:"profile"`
-	Skills         []string                `json:"skills,omitempty"`
-	Prompt         string                  `json:"prompt"`
-	Status         string                  `json:"status"`
-	Phase          string                  `json:"phase,omitempty"`
-	Result         string                  `json:"result,omitempty"`
-	Error          string                  `json:"error,omitempty"`
-	RunCount       int                     `json:"run_count"`
-	TranscriptSeq  int                     `json:"transcript_seq"`
-	CreatedAt      time.Time               `json:"created_at"`
-	UpdatedAt      time.Time               `json:"updated_at"`
-	LatestAttempt  *SubagentAttemptSummary `json:"latest_attempt,omitempty"`
+	Background bool `json:"background,omitempty"`
+	// BeforeAttempt marks a submission that has not started an execution.
+	// LatestAttempt can still identify an earlier execution in its history.
+	BeforeAttempt       bool                    `json:"before_attempt,omitempty"`
+	Owner               protocol.RoleIdentity   `json:"-"`
+	QueueReason         string                  `json:"queue_reason,omitempty"`
+	SchedulingNote      string                  `json:"scheduling_note,omitempty"`
+	Delivery            string                  `json:"delivery,omitempty"`
+	DeliveryAttempts    int                     `json:"delivery_attempts,omitempty"`
+	DeliveryError       string                  `json:"delivery_error,omitempty"`
+	PendingInstructions int                     `json:"pending_instructions,omitempty"`
+	BackgroundTokens    int                     `json:"background_tokens,omitempty"`
+	Notified            bool                    `json:"notified"`
+	WorkspaceKind       string                  `json:"workspace_kind,omitempty"`
+	Isolation           string                  `json:"isolation,omitempty"`
+	Recorded            bool                    `json:"recorded"`
+	Title               string                  `json:"title,omitempty"`
+	ID                  string                  `json:"id"`
+	SessionID           string                  `json:"session_id"`
+	Profile             string                  `json:"profile"`
+	Skills              []string                `json:"skills,omitempty"`
+	Prompt              string                  `json:"prompt"`
+	Status              string                  `json:"status"`
+	Phase               string                  `json:"phase,omitempty"`
+	Result              string                  `json:"result,omitempty"`
+	Error               string                  `json:"error,omitempty"`
+	RunCount            int                     `json:"run_count"`
+	TranscriptSeq       int                     `json:"transcript_seq"`
+	CreatedAt           time.Time               `json:"created_at"`
+	UpdatedAt           time.Time               `json:"updated_at"`
+	LatestAttempt       *SubagentAttemptSummary `json:"latest_attempt,omitempty"`
 }
 
 type SubagentAttemptSummary struct {
@@ -71,6 +80,9 @@ type SubagentPage struct {
 	NextOffset int               `json:"next_offset"`
 	HasMore    bool              `json:"has_more"`
 }
+
+// ErrTaskPagePastEnd accompanies an empty page with the current result count.
+var ErrTaskPagePastEnd = errors.New("subagent offset exceeds result count")
 
 type SubagentAttemptPage struct {
 	SessionID  string                   `json:"session_id"`

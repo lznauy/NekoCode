@@ -1,4 +1,4 @@
-import { forwardRef, memo, useLayoutEffect, useMemo, useRef } from 'react'
+import { forwardRef, memo, useImperativeHandle, useMemo, useRef } from 'react'
 import { useVirtualizer } from '@tanstack/react-virtual'
 import { ScrollContext } from '../../hooks/useScrollContainer'
 import type { Msg, ToggleToolStep } from '../../types/events'
@@ -7,7 +7,6 @@ import { MessageItem } from './MessageItem'
 
 interface MessageListProps {
   msgs: Msg[]
-  endRef: React.RefObject<HTMLDivElement>
   onPromptSelect?: (prompt: string) => void
   toggleStep: ToggleToolStep
 }
@@ -18,15 +17,12 @@ const ITEM_GAP = 16
 // 静态长历史才虚拟化。流式 RunCard 高度会持续变化, 如果同时动态 measure
 // virtual item, scrollHeight 与 scrollTop 会被连续校正, 滚动条会产生肉眼可见的抖动。
 export const MessageList = memo(forwardRef<HTMLDivElement, MessageListProps>(
-  function MessageList({ msgs, endRef, onPromptSelect, toggleStep }, ref) {
+  function MessageList({ msgs, onPromptSelect, toggleStep }, ref) {
     const scrollRef = useRef<HTMLDivElement>(null)
     const hasStreaming = useMemo(() => msgs.some((m) => m.streaming), [msgs])
     const shouldVirtualize = msgs.length > VIRTUALIZE_AFTER && !hasStreaming
 
-    useLayoutEffect(() => {
-      if (typeof ref === 'function') ref(scrollRef.current)
-      else if (ref) (ref as React.MutableRefObject<HTMLDivElement | null>).current = scrollRef.current
-    })
+    useImperativeHandle(ref, () => scrollRef.current!, [])
 
     const virtualizer = useVirtualizer({
       count: msgs.length,
@@ -83,7 +79,6 @@ export const MessageList = memo(forwardRef<HTMLDivElement, MessageListProps>(
             )}
           </ScrollContext.Provider>
         )}
-        <div ref={endRef} />
       </div>
     )
   },

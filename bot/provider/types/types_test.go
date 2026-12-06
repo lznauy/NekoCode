@@ -29,3 +29,30 @@ func TestReasoningForRequestReplaysSignatureOnlyBlock(t *testing.T) {
 		t.Fatalf("signature-only thinking = %q, %v; want empty content replayed", content, replay)
 	}
 }
+
+func TestPublicAssistantTextSkipsHistoricalToolPlaceholder(t *testing.T) {
+	message := Message{Role: "assistant", Content: " .\n", ToolCalls: []ToolCall{{ID: "call"}}}
+	if got := message.PublicAssistantText(); got != "" {
+		t.Fatalf("visible tool placeholder = %q", got)
+	}
+	message.Content = "\x1b[31m.\x1b[0m"
+	if got := message.PublicAssistantText(); got != "" {
+		t.Fatalf("visible colored tool placeholder = %q", got)
+	}
+	message.Content = "Checking."
+	if got := message.PublicAssistantText(); got != message.Content {
+		t.Fatalf("visible tool commentary = %q", got)
+	}
+}
+
+func TestProjectReasoningKeepsOnlySignedTextForSignedReplay(t *testing.T) {
+	message := Message{
+		Role: "assistant", ReasoningContent: "firstunsignedlast",
+		SignedThinking: []SignedThinkingBlock{{Text: "first", Signature: "a"}, {Text: "last", Signature: "b"}},
+		ReplayBlocks:   []ReplayBlock{{Type: "thinking"}, {Type: "thinking"}},
+	}
+	got := ProjectReasoning([]Message{message}, ReasoningSettings{Replay: reasoning.ReplaySigned})[0]
+	if got.ReasoningContent != "firstlast" || len(got.ReplayBlocks) != 2 || len(got.SignedThinking) != 2 {
+		t.Fatalf("signed projection = %+v", got)
+	}
+}

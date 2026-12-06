@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -16,6 +17,7 @@ import (
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
 	"nekocode/util/attachment"
+	"nekocode/util/i18n"
 )
 
 const queuedSourceID = "message-queue"
@@ -78,7 +80,7 @@ func (m *Model) handleQueueKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 	key := msg.String()
 	if !q.managing {
 		waiting := m.state == stateReady && len(q.items) > 0
-		enqueue := key == "tab" && m.queueShortcutAvailable() || key == "enter" && waiting
+		enqueue := key == "tab" && m.queueShortcutAvailable() || key == "enter" && waiting && !m.Suggestions.PartialSlash()
 		switch {
 		case key == "shift+tab" && len(q.items) > 0:
 			q.managing = true
@@ -86,6 +88,10 @@ func (m *Model) handleQueueKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 			m.Suggestions.Hide()
 			m.commandMenuBack = nil
 		case enqueue && strings.TrimSpace(m.Input.Value()) != "":
+			// Directory pages belong to the local picker, not a queued chat turn.
+			if page := strings.TrimSpace(m.Input.Value()); !m.Suggestions.IsMenu() && (page == "/im" || strings.HasPrefix(page, "/im ")) && m.openCommandMenu(page) {
+				return true, nil
+			}
 			var action *components.InputDraft
 			if m.Suggestions.IsMenu() {
 				item, ok := m.Suggestions.Choice()
@@ -139,6 +145,7 @@ func (m *Model) handleQueueKey(msg tea.KeyPressMsg) (bool, tea.Cmd) {
 		case "enter":
 			if len(q.items) > 0 {
 				q.editor = components.NewDraftEditor(m.Width)
+				q.editor.SetLanguage(m.language)
 				q.editor.RestoreDraft(q.items[q.selected])
 			}
 		case "delete":
@@ -170,13 +177,13 @@ func (m *Model) enqueueDraft(command *components.InputDraft, expected *string) b
 		current := owner.CurrentSessionID()
 		if expected != nil && current != *expected {
 			m.closeSessionPickers()
-			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: "会话已切换，消息已保留在输入框中。"})
+			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: m.language.Text("会话已切换，消息已保留在输入框中。", "The session changed. Your message is still in the input.")})
 			return false
 		}
 		if len(q.items) == 0 && q.awaiting == nil {
 			q.session = current
 		} else if current != q.session {
-			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: "会话已切换，消息已保留在输入框中。"})
+			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: m.language.Text("会话已切换，消息已保留在输入框中。", "The session changed. Your message is still in the input.")})
 			return false
 		}
 	}
@@ -212,17 +219,26 @@ func (m *Model) dispatchQueued() tea.Cmd {
 	}
 	value := draft.Value()
 	images := inputImageAttachments(draft.Images())
+	local := false
 	if q.confirmed != draft {
 		id := q.session
 		if m.confirmCommand(value, &id, func() tea.Cmd { q.confirmed = draft; return nil }) {
-			m.panel.cancel = func() { q.managing = true; q.selected = 0 }
-			return nil
+			if m.panel.confirm != nil {
+				m.panel.cancel = func() { q.managing = true; q.selected = 0 }
+				return nil
+			}
+			// A session with nothing to stop already has its result panel.
+			local = true
 		}
 	}
 	q.confirmed = nil
 	// Address TUI-only background commands by their captured session.
 	// Bot commands use the same session-checked run admission as chat.
-	local, cmd := m.backgroundCommand(value, &q.session)
+	local = local || m.changeLanguage(value)
+	var cmd tea.Cmd
+	if !local {
+		local, cmd = m.backgroundCommand(value, &q.session)
+	}
 	if !local {
 		local, cmd = m.taskCommand(value)
 	}
@@ -230,7 +246,7 @@ func (m *Model) dispatchQueued() tea.Cmd {
 		if rt, ok := m.Runtime.(interface {
 			ExecuteLocalCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error)
 		}); ok {
-			out, status, err := rt.ExecuteLocalCommandIfCurrent(protocol.WithCommandStatusDisplay(context.Background()), q.session, value)
+			out, status, err := rt.ExecuteLocalCommandIfCurrent(protocol.WithCommandStatusDisplay(i18n.WithLanguage(context.Background(), m.language)), q.session, value)
 			if err != nil {
 				m.showCommandResult(value, err.Error())
 				q.managing = true
@@ -275,10 +291,14 @@ func (m *Model) inlineQueuePreview() bool {
 	return len(q.items) == 1 && !q.managing && q.items[0] != q.needsEdit
 }
 
-const queueManageHint = "Shift+Tab 管理"
+func (m *Model) queueManageHint() string {
+	return m.language.Text("Shift+Tab 管理", "Shift+Tab manage")
+}
+
+func (m *Model) queueLabel() string { return m.language.Text("待发送", "Queued") }
 
 func (m *Model) inlineQueueWidth() int {
-	return m.Width - lipgloss.Width("  待发送  "+queueManageHint+"    ")
+	return m.Width - lipgloss.Width("  "+m.queueLabel()+"  "+m.queueManageHint()+"    ")
 }
 
 func (m *Model) queueHeight() int {
@@ -311,14 +331,24 @@ func (m *Model) queueEditorCanSave() bool {
 }
 
 func (m *Model) queueHelp() []string {
-	actions := []string{"↑↓ 选择", "Enter 编辑", "Del 移除", "Esc 继续"}
+	var actions []string
 	if m.queue.editor != nil {
-		actions = []string{"Ctrl+S 保存", "Enter 换行", "Esc 放弃"}
+		save := m.language.Text("Ctrl+S 保存", "Ctrl+S save")
 		if !m.queueEditorCanSave() {
-			actions[0] = "请输入消息"
+			save = m.language.Text("请输入消息", "Enter a message")
 		}
-	} else if len(m.queue.removed) > 0 {
-		actions = append([]string{"Ctrl+Z 撤销"}, actions...)
+		actions = []string{save, m.language.Text("Enter 换行", "Enter newline"), m.language.Text("Esc 放弃", "Esc discard")}
+	} else {
+		if len(m.queue.removed) > 0 {
+			actions = append(actions, m.language.Text("Ctrl+Z 撤销", "Ctrl+Z undo"))
+		}
+		if len(m.queue.items) > 1 {
+			actions = append(actions, m.language.Text("↑↓ 选择", "↑↓ select"))
+		}
+		if len(m.queue.items) > 0 {
+			actions = append(actions, m.language.Text("Enter 编辑", "Enter edit"), m.language.Text("Del 移除", "Del remove"))
+		}
+		actions = append(actions, m.language.Text("Esc 继续", "Esc resume"))
 	}
 	var lines []string
 	line := ""
@@ -344,11 +374,18 @@ func (m *Model) queueSpacing() bool {
 }
 
 func queuePreview(text string, width int) string {
-	// Stop at the visible prefix even for a very large multiline paste.
+	// Measure whole terminal cells so an emoji sequence or combining accent
+	// stays intact, even at the end of the preview.
+	if width <= 0 {
+		return ""
+	}
 	var b strings.Builder
 	space := false
-	count := 0
-	for _, r := range text {
+	columns := 0
+	for text != "" {
+		cluster, cells := ansi.FirstGraphemeCluster(text, ansi.GraphemeWidth)
+		text = text[len(cluster):]
+		r, _ := utf8.DecodeRuneInString(cluster)
 		if unicode.IsSpace(r) {
 			space = b.Len() > 0
 			continue
@@ -358,29 +395,30 @@ func queuePreview(text string, width int) string {
 		}
 		if space {
 			b.WriteByte(' ')
+			columns++
 			space = false
 		}
-		b.WriteRune(r)
-		count++
-		if count > width {
-			break
+		b.WriteString(cluster)
+		columns += cells
+		if columns > width {
+			return ansi.Truncate(b.String(), width, "…")
 		}
 	}
-	return ansi.Truncate(b.String(), max(1, width), "…")
+	return b.String()
 }
 
 func (m *Model) queueHeading() (heading, hint string, wrap bool) {
 	q := &m.queue
-	heading = fmt.Sprintf("  待发送 · %d 条", len(q.items))
-	hint = queueManageHint
+	heading = fmt.Sprintf(m.language.Text("  待发送 · %d 条", "  Queued · %d"), len(q.items))
+	hint = m.queueManageHint()
 	if q.managing {
-		hint = "已暂停"
+		hint = m.language.Text("已暂停", "Paused")
 	}
 	if len(q.items) > 0 && q.items[0] == q.needsEdit {
 		if q.managing {
-			hint = "图片未发送 · 请编辑或移除"
+			hint = m.language.Text("图片未发送 · 请编辑或移除", "Image not sent · edit or remove")
 		} else {
-			heading += " · 待编辑"
+			heading += m.language.Text(" · 待编辑", " · needs editing")
 		}
 	}
 	return heading, hint, lipgloss.Width(heading+"  "+hint) > m.Width
@@ -394,8 +432,8 @@ func (m *Model) queueView() (string, *tea.Cursor) {
 	width := max(1, m.Width)
 	clip := func(s string) string { return ansi.Truncate(s, width, "…") }
 	if m.inlineQueuePreview() {
-		label := "  " + styles.TealStyle.Render("待发送") + "  "
-		hint := styles.MutedStyle.Render(queueManageHint)
+		label := "  " + styles.TealStyle.Render(m.queueLabel()) + "  "
+		hint := styles.MutedStyle.Render(m.queueManageHint())
 		var row string
 		if room := m.inlineQueueWidth(); room >= 12 {
 			preview := queuePreview(q.items[0].Preview(), room)
@@ -411,7 +449,11 @@ func (m *Model) queueView() (string, *tea.Cursor) {
 	}
 	heading, hint, wrap := m.queueHeading()
 	title := styles.TealStyle.Bold(true).Render(heading)
-	shortcut := styles.MutedStyle.Render(hint)
+	hintStyle := styles.MutedStyle
+	if q.managing {
+		hintStyle = styles.YellowStyle
+	}
+	shortcut := hintStyle.Render(hint)
 	var rows []string
 	if wrap {
 		rows = []string{clip(title), clip("  " + shortcut)}
@@ -421,32 +463,53 @@ func (m *Model) queueView() (string, *tea.Cursor) {
 	n := m.visibleQueueRows()
 	start := 0
 	if q.managing {
-		start = max(0, q.selected-n+1)
+		start = min(max(0, q.selected-n/2), len(q.items)-n)
 	}
+	spareRow := m.queueSpacing()
 	var cursor *tea.Cursor
 	for i := start; i < start+n; i++ {
 		marker := "    "
 		style := styles.MutedStyle
 		if q.managing && i == q.selected {
 			marker = "  › "
-			style = styles.CatEyeStyle
+			style = styles.PrimaryStyle.Bold(true)
 		}
 		prefix := "  · "
 		if q.managing {
 			prefix = fmt.Sprintf("%s%*d  ", marker, len(fmt.Sprint(len(q.items))), i+1)
 		}
-		preview := queuePreview(q.items[i].Preview(), width-lipgloss.Width(prefix))
-		if q.editor != nil && i == q.selected {
-			preview = "编辑中"
+		if q.items[i] == q.needsEdit {
+			prefix += "! "
+			style = styles.YellowStyle
 		}
-		rows = append(rows, style.Render(clip(prefix+preview)))
+		room := width - lipgloss.Width(prefix)
+		text := q.items[i].Preview()
+		if q.editor != nil && i == q.selected {
+			text = m.language.Text("编辑中", "Editing")
+		}
+		if spareRow && q.managing && i == q.selected && room >= 4 {
+			preview := queuePreview(text, 2*room)
+			parts := strings.SplitN(ansi.Wrap(preview, room, ""), "\n", 3)
+			rows = append(rows, style.Render(clip(prefix+parts[0])))
+			if len(parts) > 1 {
+				tail := parts[1]
+				if len(parts) == 3 {
+					tail = ansi.Truncate(tail+"…", room, "…")
+				}
+				indent := strings.Repeat(" ", lipgloss.Width(prefix))
+				rows = append(rows, style.Render(indent+tail))
+				spareRow = false
+			}
+		} else {
+			rows = append(rows, style.Render(clip(prefix+queuePreview(text, room))))
+		}
 		if q.editor != nil && i == q.selected {
 			cursor = q.editor.Cursor()
 			cursor.Y += len(rows) - 1 // Input.Cursor includes its normal top border.
 			rows = append(rows, strings.Split(q.editor.TextView(), "\n")...)
 		}
 	}
-	if m.queueSpacing() {
+	if spareRow {
 		rows = append(rows, "")
 	}
 	if q.managing {
@@ -483,7 +546,7 @@ func (m *Model) finishQueuedInput(ev controlruntime.Event) {
 			return
 		}
 		if !found || snapshot.FinishedAt == nil {
-			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: "事件流中断，暂时无法确认消息是否已接收。请核对会话记录后决定是否重发。"})
+			m.Messages.AddMessage(message.ChatMessage{Role: "system", Content: m.language.Text("事件流中断，暂时无法确认消息是否已接收。请核对会话记录后决定是否重发。", "Event stream interrupted. Check the conversation before resending your message.")})
 			if len(q.items) > 0 && !q.managing {
 				q.managing = true
 				q.selected = 0
@@ -504,7 +567,7 @@ func (m *Model) finishQueuedInput(ev controlruntime.Event) {
 }
 
 func (m *Model) restoreUnusedImages(draft *components.InputDraft) {
-	m.commandNotice = "命令已处理，图片草稿已保留。"
+	m.commandNotice = m.language.Text("命令已处理，图片草稿已保留。", "Command handled. Your image draft was kept.")
 	if !m.Input.HasContent() && !m.queue.managing {
 		m.Input.RestoreDraft(draft)
 		return

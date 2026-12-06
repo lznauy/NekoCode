@@ -70,7 +70,7 @@ jobs:
             if [[ -z "$classifier" || -z "$base" || "$base" =~ ^0+$ ]]; then
               emit_all
             else
-              git diff --name-only -z "$base" "$HEAD_SHA" |
+              git diff --no-renames --name-only -z "$base" "$HEAD_SHA" |
                 bash "$classifier" false >> "$GITHUB_OUTPUT"
             fi
           fi

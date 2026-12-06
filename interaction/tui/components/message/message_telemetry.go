@@ -96,7 +96,7 @@ func renderFullTelemetry(t protocol.Metrics, sty *styles.Styles) string {
 	}
 	parts = append(parts, telemetryMetric("输出", text.FormatTokens(t.TurnOutput), sty.Blue, sty))
 	if t.TurnReasoning > 0 {
-		parts = append(parts, telemetryMetric("推理", text.FormatTokens(t.TurnReasoning), sty.Primary, sty))
+		parts = append(parts, telemetryMetric("其中推理", text.FormatTokens(t.TurnReasoning), sty.Primary, sty))
 	}
 	parts = append(parts, telemetryMetric("本次命中", turnHitRatio(t), sty.Teal, sty))
 	return sty.Subtle.Render("↳ ") + strings.Join(parts, sty.Subtle.Render(" · "))

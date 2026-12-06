@@ -26,10 +26,8 @@ func (recovery Recovery) reconcile(state *Snapshot, sessionID string) error {
 		}
 		if read := recovery.Usage; read != nil {
 			if usage, err := read(sessionID, task.ID); err == nil {
-				usage = withoutRetired(usage, state.RetiredByTask[task.ID])
-				if usage.TotalTokens >= task.Usage.TotalTokens {
-					task.Usage = usage
-				}
+				usage = usageDelta(usage, state.RetiredByTask[task.ID])
+				task.Usage = maxUsage(task.Usage, usage)
 			}
 		}
 		if task.Status != "queued" && task.Status != "waiting_dependencies" {

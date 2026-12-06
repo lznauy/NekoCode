@@ -107,14 +107,15 @@ func (r *Runtime) taskHost() coordination.Host {
 			Usage:     sessions.SubagentUsage,
 			Delete:    sessions.DeleteSubagent,
 		},
-		SuperAgent: r.superAgent,
-		Gate:       r.mutationMu,
-		Approvals:  r.approvals,
-		Questions:  r.questions,
-		Session:    r.CurrentSessionID,
-		Role:       r.currentTaskRole,
-		Notify:     r.Notify,
-		EnsureOpen: r.ensureOpen,
+		SuperAgent:     r.superAgent,
+		IsSlashCommand: r.IsSlashCommand,
+		Gate:           r.mutationMu,
+		Approvals:      r.approvals,
+		Questions:      r.questions,
+		Session:        r.CurrentSessionID,
+		Role:           r.currentTaskRole,
+		Notify:         r.Notify,
+		EnsureOpen:     r.ensureOpen,
 		Idle: func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()

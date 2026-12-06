@@ -28,8 +28,11 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	invoke := func(callCtx context.Context, run func() (core.ToolOutput, error)) (core.ToolOutput, error) {
 		output, err, receipt := observeExecution(callCtx, tc, run)
 		evidence.Executions = append(evidence.Executions, receipt)
-		if err == nil && output.ChangedPath != "" && e.state.OnFileChanged != nil {
-			e.state.OnFileChanged(callCtx, receipt.Tool, output.ChangedPath)
+		if output.ChangedPath != "" {
+			evidence.FileChanged = true
+			if e.state.OnFileChanged != nil {
+				e.state.OnFileChanged(callCtx, receipt.Tool, output.ChangedPath)
+			}
 		}
 		invocationErr = errors.Join(invocationErr, err)
 		return output, err
@@ -107,6 +110,16 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	stage = "mode"
 	if err := e.checkToolPolicy(tc.Name, entry); err != nil {
 		return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: err.Error()}
+	}
+
+	stage = "permission"
+	e.fnMu.RLock()
+	prepareMode := e.preparePermissionMode
+	e.fnMu.RUnlock()
+	if prepareMode != nil {
+		if err := prepareMode(); err != nil {
+			return core.ToolCallResult{ID: tc.ID, Name: resultName, Error: "cannot update worker permission scope: " + err.Error()}
+		}
 	}
 
 	tc = e.normalizeFilePolicyPath(tc)
@@ -259,7 +272,7 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 		escOut, escOk, escReason, escCause := e.tryPermissionEscalation(ctx, privileged, tc, execErr, confirmFn, preApproved, preApproval != nil, dec.jevSafe)
 		if escOk {
 			e.invalidateMutatedPaths(tc.Name, paths)
-			return core.ToolCallResult{ID: tc.ID, Name: resultName, Output: escOut.Text, Artifact: escOut.Artifact, ReadID: escOut.ReadID, Process: escOut.Process}
+			return core.ToolCallResult{ID: tc.ID, Name: resultName, Output: escOut.Text, DisplayDiff: escOut.DisplayDiff, Artifact: escOut.Artifact, ReadID: escOut.ReadID, Process: escOut.Process}
 		}
 		if escReason == failRetryError {
 			output = escOut
@@ -272,7 +285,7 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	}
 
 	e.invalidateMutatedPaths(tc.Name, paths)
-	return core.ToolCallResult{ID: tc.ID, Name: resultName, Output: output.Text, Artifact: output.Artifact, ReadID: output.ReadID, Process: output.Process}
+	return core.ToolCallResult{ID: tc.ID, Name: resultName, Output: output.Text, DisplayDiff: output.DisplayDiff, Artifact: output.Artifact, ReadID: output.ReadID, Process: output.Process}
 }
 
 func (e *Executor) captureMutationPaths(tc core.ToolCallItem) ([]string, error) {

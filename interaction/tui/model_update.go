@@ -2,6 +2,7 @@
 package tui
 
 import (
+	"github.com/charmbracelet/x/ansi"
 	"strings"
 	"time"
 
@@ -27,11 +28,17 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 			m.menuRefreshScheduled = true
 			cmd = tea.Batch(cmd, tea.Tick(500*time.Millisecond, func(time.Time) tea.Msg { return menuRefreshTick{} }))
 		}
+		if query := m.startStopMenuQuery(); query != nil {
+			cmd = tea.Batch(cmd, query)
+		}
 		if next := m.dispatchQueued(); next != nil {
 			cmd = tea.Batch(cmd, next)
 		}
 	}()
 
+	if key, ok := msg.(tea.KeyPressMsg); ok && key.Code == tea.KeyEsc {
+		m.stopMenu = nil
+	}
 	if s := m.tasks; s != nil {
 		s.reuseView = false
 		if event, ok := msg.(runtimeEventMsg); ok {
@@ -49,6 +56,50 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 	}
 
 	switch msg := msg.(type) {
+	case stopMenuLoaded:
+		m.applyStopMenu(msg)
+		return m, nil
+	case shellOriginLoaded:
+		return m, m.showShellOrigin(msg)
+	case shellPageLoaded:
+		m.applyShellPage(msg)
+		return m, nil
+	case shellStoppedMsg:
+		if m.tasks != nil && m.tasks.shell == msg.page {
+			msg.page.stopping = false
+			if msg.err != nil {
+				msg.page.notice = msg.err.Error()
+			} else {
+				msg.page.notice = m.language.Text("进程已停止", "Process stopped")
+			}
+			if !msg.page.loading {
+				return m, m.refreshShellPage()
+			}
+		}
+		return m, nil
+	case inboxLoaded:
+		m.applyInbox(msg)
+		return m, nil
+	case taskActionResult:
+		if m.panel == msg.panel {
+			p := m.panel
+			a := p.actions
+			p.busy = false
+			if msg.err != nil {
+				a.err = msg.err.Error()
+			} else {
+				p.setContent(ansi.Strip(msg.text))
+				a.result = true
+				a.next = msg.next
+				a.err = ""
+				if m.tasks != nil {
+					m.tasks.listDirty = true
+				}
+			}
+		}
+		return m, nil
+	case activityLoaded:
+		return m, m.applyActivity(msg)
 	case menuRefreshTick:
 		m.menuRefreshScheduled = false
 		input := m.pendingMenuRefresh
@@ -166,6 +217,13 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		return m, cmd
 
 	case tea.PasteMsg:
+		if p := m.panel; p != nil && m.state != stateQuestioning && m.state != stateConfirming && p.actions != nil {
+			a := p.actions
+			if !p.busy && !a.result && a.prompt != "" {
+				return m, m.updateTaskInput(msg)
+			}
+			return m, nil
+		}
 		if m.panel != nil && m.state != stateQuestioning {
 			return m, nil
 		}
@@ -181,14 +239,13 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 		if m.state == stateQuestioning {
 			text := strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ").Replace(msg.Content)
 			m.QuestionBar.Type(text)
+			m.resizeMessages()
 			return m, nil
 		}
 		if m.tasks != nil && m.tasks.open {
 			if m.tasks.searching {
 				text := strings.Join(strings.Fields(msg.Content), " ")
-				m.tasks.query = string([]rune(m.tasks.query + text)[:min(256, len([]rune(m.tasks.query+text)))])
-				m.tasks.listOffset = 0
-				return m, m.loadTasks()
+				return m, m.appendTaskQuery(text)
 			}
 			return m, nil
 		}
@@ -210,6 +267,24 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 
 	case tea.MouseMsg:
 		if m.panel != nil && m.state != stateConfirming && m.state != stateQuestioning {
+			if page := m.panel.inbox; page != nil && !page.detail {
+				switch msg.Mouse().Button {
+				case tea.MouseWheelUp:
+					return m, m.inboxKey(tea.KeyPressMsg{Code: tea.KeyUp})
+				case tea.MouseWheelDown:
+					return m, m.inboxKey(tea.KeyPressMsg{Code: tea.KeyDown})
+				}
+				return m, nil
+			}
+			if m.panel.activity != nil {
+				switch msg.Mouse().Button {
+				case tea.MouseWheelUp:
+					return m, m.activityKey(tea.KeyPressMsg{Code: tea.KeyUp})
+				case tea.MouseWheelDown:
+					return m, m.activityKey(tea.KeyPressMsg{Code: tea.KeyDown})
+				}
+				return m, nil
+			}
 			m.panel.body, cmd = m.panel.body.Update(msg)
 			return m, cmd
 		}
@@ -222,6 +297,9 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 				key = "down"
 			}
 			if key != "" {
+				if m.tasks.shell != nil {
+					return m, m.shellPageKey(tea.KeyPressMsg{Code: map[string]rune{"up": tea.KeyUp, "down": tea.KeyDown}[key]})
+				}
 				if d := m.tasks.detail; !m.tasks.searching && d != nil && !d.showAttempts && d.inspector == nil {
 					if d.process != nil {
 						return m, m.handleTaskProcessKey(key)
@@ -237,7 +315,6 @@ func (m *Model) Update(msg tea.Msg) (model tea.Model, cmd tea.Cmd) {
 			return m, nil
 		}
 		_, cmd := m.Messages.Update(msg)
-		m.Input.SetFollow(m.Messages.Follow)
 		return m, cmd
 	}
 

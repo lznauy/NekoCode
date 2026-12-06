@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react'
-import { memo } from 'react'
+import { memo, useEffect, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { safeReadImageBase64 } from '../../lib/wails'
 import type { UIImageRef } from '../../types/events'
 
@@ -87,7 +87,7 @@ export const ImageGrid = memo(function ImageGrid({ images }: ImageGridProps) {
       </div>
 
       {/* 灯箱 */}
-      {lightbox !== null && loaded[lightbox]?.dataUri && (
+      {lightbox !== null && loaded[lightbox]?.dataUri && createPortal(
         <div
           className="fixed inset-0 z-50 flex flex-col bg-black/90"
           onClick={() => setLightbox(null)}
@@ -118,7 +118,8 @@ export const ImageGrid = memo(function ImageGrid({ images }: ImageGridProps) {
               className="max-h-[min(70vh,800px)] max-w-[min(80vw,1200px)] object-contain"
             />
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )

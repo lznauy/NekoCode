@@ -97,7 +97,10 @@ func (d *DB) Clear() error {
 		return err
 	}
 	defer d.pool.Put(conn)
+	return clearGraph(conn)
+}
 
+func clearGraph(conn *sqlite.Conn) error {
 	if err := sqlitex.ExecuteTransient(conn, "DELETE FROM edges", nil); err != nil {
 		return err
 	}

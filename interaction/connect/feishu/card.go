@@ -1,8 +1,10 @@
 package feishu
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
+	"sort"
 	"strings"
 
 	larkcallback "github.com/larksuite/oapi-sdk-go/v3/event/dispatcher/callback"
@@ -70,33 +72,48 @@ func menuChoiceButtonText(choice connect.MenuChoice) string {
 }
 
 func commandMenuResultCard(content string) map[string]any {
-	return map[string]any{
+	text := map[string]any{"tag": "lark_md", "content": content}
+	card := map[string]any{
 		"config": map[string]any{"wide_screen_mode": true},
 		"elements": []any{
-			map[string]any{"tag": "div", "text": map[string]any{"tag": "lark_md", "content": content}},
+			map[string]any{"tag": "div", "text": text},
 		},
 	}
+	return fitCardContent(card, text, content)
 }
 
-// maxMarkdownRunes bounds markdown card content. The documented card size
-// limit is 30 KB for the whole payload; at up to 4 bytes per rune in JSON,
-// 6000 runes stays safely below it with room for the card envelope.
 const maxMarkdownRunes = 6000
+const maxMarkdownCardBytes = 30_000
 
 // markdownCard builds a card JSON 2.0 message around a single markdown
 // component, which renders close to GFM (headings, lists, tables, code
 // blocks) — run results are LLM-produced markdown and would lose all
 // formatting as a plain text message.
 func markdownCard(content string) map[string]any {
-	return map[string]any{
+	content = connect.TruncateRunes(content, maxMarkdownRunes)
+	markdown := map[string]any{"tag": "markdown", "content": content}
+	card := map[string]any{
 		"schema": "2.0",
 		"config": map[string]any{"wide_screen_mode": true},
-		"body": map[string]any{
-			"elements": []any{
-				map[string]any{"tag": "markdown", "content": content},
-			},
-		},
+		"body":   map[string]any{"elements": []any{markdown}},
 	}
+	return fitCardContent(card, markdown, content)
+}
+
+func fitCardContent(card, element map[string]any, content string) map[string]any {
+	// The transport marshals this card with encoding/json. Escaped characters
+	// such as '<' take six bytes even though each counts as a single rune.
+	encoded, _ := json.Marshal(card)
+	if len(encoded) > maxMarkdownCardBytes {
+		runes := []rune(content)
+		firstTooLarge := sort.Search(len(runes), func(n int) bool {
+			element["content"] = string(runes[:n]) + "…"
+			encoded, _ := json.Marshal(card)
+			return len(encoded) > maxMarkdownCardBytes
+		})
+		element["content"] = string(runes[:firstTooLarge-1]) + "…"
+	}
+	return card
 }
 
 // approvalCard builds the interactive approval card (msg_type=interactive):

@@ -547,3 +547,24 @@ func TestImageUnderstandToolDoesNotFollowRedirects(t *testing.T) {
 		t.Fatal("image request followed redirect to an unapproved destination")
 	}
 }
+
+func TestNativeOpenAIImageCompletionLimit(t *testing.T) {
+	ctx, path := imageUnderstandTestContext(t)
+	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
+		Name: "fast", Protocol: "openai", Model: "o4-mini", BaseURL: "https://api.openai.com/v1",
+	}})
+	tool.client = &http.Client{Transport: generationTransport(func(req *http.Request) (*http.Response, error) {
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		if body["max_completion_tokens"] != float64(1024) || body["max_tokens"] != nil {
+			t.Errorf("completion limit = %v, legacy limit = %v", body["max_completion_tokens"], body["max_tokens"])
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":"ok"}}]}`))}, nil
+	})}
+	out, err := tool.Execute(ctx, map[string]any{"path": path, "max_tokens": 1024})
+	if err != nil || out.Text != "ok" {
+		t.Fatalf("result = %q, error = %v", out.Text, err)
+	}
+}

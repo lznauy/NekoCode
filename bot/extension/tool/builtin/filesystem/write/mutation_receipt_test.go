@@ -142,3 +142,46 @@ func TestWriteArtifactFailureKeepsInlineEvidenceAndExactBytes(t *testing.T) {
 		t.Fatal("raw version comparison normalized line endings")
 	}
 }
+
+func TestWritePreservesHardLinksAndCurrentReceipt(t *testing.T) {
+	root := t.TempDir()
+	state := execution.NewExecutionState()
+	ctx := execution.WithExecutionState(testutil.Context(root), state)
+	path := filepath.Join(root, "original")
+	alias := filepath.Join(root, "alias")
+	write := func(content string) (core.ToolOutput, error) {
+		return new(WriteTool).Execute(ctx, map[string]any{"path": path, "content": content})
+	}
+	out, err := write("first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Link(path, alias); err != nil {
+		t.Skipf("hard links unavailable: %v", err)
+	}
+	state.Reads.Observe(map[string]string{out.ReadID: out.Render()})
+	again, err := write("first")
+	if err != nil || again.ReadID == "" || again.ChangedPath != "" {
+		t.Fatalf("unchanged write: %#v, %v", again, err)
+	}
+	if err := state.Reads.Check(path, []byte("first")); err != nil {
+		t.Fatalf("unchanged write invalidated the delivered receipt: %v", err)
+	}
+	if _, err := write("second"); err == nil || !strings.Contains(err.Error(), "hard link") {
+		t.Fatalf("expected a hard link error: %v", err)
+	}
+	if err := state.Reads.Check(path, []byte("first")); err != nil {
+		t.Fatalf("failed write invalidated the delivered receipt: %v", err)
+	}
+	original, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	link, err := os.Stat(alias)
+	if err != nil || !os.SameFile(original, link) {
+		t.Fatalf("hard links were split: %v", err)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "first" {
+		t.Fatalf("original was changed: %q, %v", got, err)
+	}
+}

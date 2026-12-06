@@ -2,6 +2,10 @@ package anthropic
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -218,5 +222,104 @@ func TestToolResultWireMarksOnlyErrors(t *testing.T) {
 		if err != nil || strings.Contains(string(wire), `"is_error":true`) != failed {
 			t.Fatalf("failed=%t wire=%s err=%v", failed, wire, err)
 		}
+	}
+}
+
+func TestStreamContentBlocks(t *testing.T) {
+	const startTool = `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"a","name":"read","input":{}}}`
+	const endBlock = `{"type":"content_block_stop","index":0}`
+	const endMessage = `{"type":"message_stop"}`
+	for _, tc := range []struct {
+		name       string
+		events     []string
+		wantText   string
+		incomplete bool
+	}{
+		{"text from start and delta", []string{
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Hello"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" world"}}`, endBlock, endMessage}, "Hello world", false},
+		{"open text at message stop", []string{
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Partial"}}`, endMessage}, "", true},
+		{"open text at done marker", []string{
+			`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"Partial"}}`, "[DONE]"}, "", true},
+		{"arguments for unopened index", []string{startTool,
+			`{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, endBlock, endMessage}, "", true},
+		{"arguments after tool closes", []string{startTool, endBlock,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, endMessage}, "", true},
+		{"object argument fragment", []string{startTool,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":{"path":"sample.txt"}}}`, endBlock, endMessage}, "", true},
+		{"null argument fragment", []string{startTool,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":null}}`, endBlock, endMessage}, "", true},
+		{"text inside thinking", []string{
+			`{"type":"content_block_start","index":0,"content_block":{"type":"thinking"}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"hidden"}}`, endBlock, endMessage}, "", true},
+		{"tool after end turn", []string{
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`, startTool, endBlock, endMessage}, "", true},
+		{"usage after end turn", []string{
+			`{"type":"message_delta","delta":{"stop_reason":"end_turn"}}`,
+			`{"type":"message_delta","usage":{"output_tokens":7}}`, endMessage}, "", false},
+		{"empty tool arguments", []string{startTool, endBlock, endMessage}, "", false},
+		{"partial batch", []string{startTool, endBlock,
+			`{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"b","name":"glob","input":{}}}`, endMessage}, "", true},
+		{"open tool at done marker", []string{startTool, "[DONE]"}, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for _, event := range tc.events {
+					fmt.Fprintf(w, "data: %s\n\n", event)
+				}
+			}))
+			defer server.Close()
+			tokens, errs := New("", server.URL, "test").ChatStream(t.Context(), nil, nil)
+			var text, args string
+			var usage int
+			for token := range tokens {
+				text += token.Content
+				if token.Usage != nil {
+					usage = token.Usage.CompletionTokens
+				}
+				if token.ToolCallDelta != nil {
+					args += token.ToolCallDelta.Arguments
+				}
+			}
+			err := <-errs
+			if tc.name == "usage after end turn" && usage != 7 {
+				t.Fatalf("completion usage = %d", usage)
+			}
+			if tc.name == "text inside thinking" && text != "" {
+				t.Fatalf("wrong-block text streamed: %q", text)
+			}
+			if tc.name == "tool after end turn" && args != "" {
+				t.Fatalf("late arguments streamed: %q", args)
+			}
+			if tc.incomplete {
+				if !errors.Is(err, protocol.ErrIncompleteResponse) {
+					t.Fatalf("expected incomplete response, got %v", err)
+				}
+			} else if err != nil || text != tc.wantText || (tc.events[0] == startTool && args != "{}") {
+				t.Fatalf("text=%q args=%q err=%v", text, args, err)
+			}
+		})
+	}
+}
+
+func TestNonStreamingOrderedReplay(t *testing.T) {
+	const raw = `{"content":[{"type":"text","text":"before"},{"type":"redacted_thinking","data":"opaque"},{"type":"thinking","thinking":"sample","signature":"sig"},{"type":"text","text":"after"},{"type":"tool_use","id":"r","name":"read","input":{}}]}`
+	var original response
+	if err := json.Unmarshal([]byte(raw), &original); err != nil {
+		t.Fatal(err)
+	}
+	msg := toResponse(&original).Choices[0].Message
+	got, _ := New("", "", "local").toMessages([]types.Message{msg}, types.ReasoningSettings{Replay: reasoning.ReplaySigned})
+	wire, err := json.Marshal(got[0].Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := json.Marshal(original.Content)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(wire) != string(want) {
+		t.Fatalf("replay=%s want=%s", wire, want)
 	}
 }

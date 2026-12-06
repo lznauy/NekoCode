@@ -52,6 +52,43 @@ func TestStartHostInUsesExplicitDirectory(t *testing.T) {
 	}
 }
 
+func TestHostShellHasIndependentTerminalSession(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("uses Linux ps session and process group fields")
+	}
+	// A noninteractive shell must lead its own session (no inherited controlling
+	// terminal) and process group (cancellation can signal all descendants).
+	const inspect = "printf '%s ' \"$$\"; ps -o sid=,pgid=,tty= -p \"$$\""
+	check := func(out string) {
+		t.Helper()
+		fields := strings.Fields(out)
+		if len(fields) != 4 || fields[0] != fields[1] || fields[0] != fields[2] || fields[3] != "?" {
+			t.Fatalf("expected an independent session and group with no terminal, got PID/SID/PGID/TTY %q", out)
+		}
+	}
+	out, err := RunHost(t.Context(), inspect, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check(out)
+
+	// The TUI uses the asynchronous launcher for managed shell commands.
+	proc, err := StartHostIn(t.Context(), inspect+" 2>&1", t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	waited := make(chan error, 1)
+	go func() { waited <- proc.Wait() }()
+	data, err := io.ReadAll(proc.Stdout())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-waited; err != nil {
+		t.Fatal(err)
+	}
+	check(string(data))
+}
+
 func TestRunHost_SimpleEcho(t *testing.T) {
 	out, err := RunHost(t.Context(), "echo hello_host", 10*time.Second)
 	if err != nil {

@@ -118,19 +118,26 @@ func TestReferenceIndexRebuildAndCorruptionDoNotRewriteSource(t *testing.T) {
 		t.Fatal(err)
 	}
 	index := filepath.Join(store.dir, "transcript.idx")
-	v2, err := os.ReadFile(index)
+	current, err := os.ReadFile(index)
 	if err != nil {
 		t.Fatal(err)
 	}
 	v1 := make([]byte, historyHeaderSize+100*32)
-	copy(v1[:historyHeaderSize], v2[:historyHeaderSize])
+	copy(v1[:historyHeaderSize], current[:historyHeaderSize])
 	binary.LittleEndian.PutUint64(v1[:8], 0x314958484f4b454e)
 	clear(v1[40:56])
 	binary.LittleEndian.PutUint32(v1[56:60], crc32.ChecksumIEEE(v1[:56]))
 	for i := range 100 {
-		copy(v1[historyHeaderSize+i*32:historyHeaderSize+i*32+28], v2[historyHeaderSize+i*historyEntrySize:historyHeaderSize+i*historyEntrySize+28])
+		copy(v1[historyHeaderSize+i*32:historyHeaderSize+i*32+28], current[historyHeaderSize+i*historyEntrySize:historyHeaderSize+i*historyEntrySize+28])
 	}
-	for _, legacy := range [][]byte{nil, v1, []byte("invalid cache")} {
+	v2 := append([]byte(nil), current...)
+	binary.LittleEndian.PutUint64(v2[:8], 0x324958484f4b454e)
+	binary.LittleEndian.PutUint32(v2[56:60], crc32.ChecksumIEEE(v2[:56]))
+	v3 := append([]byte(nil), current...)
+	binary.LittleEndian.PutUint64(v3[:8], 0x334958484f4b454e)
+	clear(v3[48:56])
+	binary.LittleEndian.PutUint32(v3[56:60], crc32.ChecksumIEEE(v3[:56]))
+	for _, legacy := range [][]byte{nil, v1, v2, v3, []byte("invalid cache")} {
 		if legacy == nil {
 			if err := os.Remove(index); err != nil {
 				t.Fatal(err)
@@ -143,6 +150,10 @@ func TestReferenceIndexRebuildAndCorruptionDoNotRewriteSource(t *testing.T) {
 		got, err := newHistoryStore(store.dir).ReferencePage(t.Context(), 0, 20, 64<<10, 100)
 		if err != nil || !reflect.DeepEqual(expected, got) {
 			t.Fatalf("rebuild=%+v %v", got, err)
+		}
+		rebuilt, err := os.ReadFile(index)
+		if err != nil || len(rebuilt) < historyHeaderSize || binary.LittleEndian.Uint64(rebuilt[:8]) != historyIndexMagic {
+			t.Fatalf("index version was not rebuilt: %v", err)
 		}
 	}
 	f, err := os.OpenFile(index, os.O_RDWR, 0600)

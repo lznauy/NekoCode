@@ -11,7 +11,7 @@ interface SessionItemProps {
 }
 
 export function SessionItem({ session, active, onClick, onDelete }: SessionItemProps) {
-  const age = formatAge(session.updatedAt)
+  const age = formatAge(session.createdAt)
   const [deletion, setDeletion] = useState<'idle' | 'confirming' | 'cancelled'>('idle')
 
   if (deletion === 'confirming') {
@@ -104,10 +104,9 @@ function TrashIcon() {
   )
 }
 
-function formatAge(ts: any): string {
-  // time.Time 序列化为 ISO 字符串，统一转为毫秒时间戳
-  const ms = typeof ts === 'number' ? ts * 1000 : new Date(ts).getTime()
-  const diff = (Date.now() - ms) / 1000
+function formatAge(createdAt: number): string {
+  if (!Number.isFinite(createdAt) || createdAt <= 0) return '创建时间未知'
+  const diff = Date.now() / 1000 - createdAt
   if (diff < 60) return '刚刚'
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`

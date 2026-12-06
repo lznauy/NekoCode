@@ -6,13 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"nekocode/util/fs"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
 
 	controlruntime "nekocode/runtime"
+	"nekocode/util/attachment"
+	"nekocode/util/fs"
 )
 
 // maxReplayImageBytes caps image data replayed through session/load so a
@@ -36,6 +37,9 @@ func (s *server) newSession(ctx context.Context, params json.RawMessage) (any, *
 		return nil, rpcError(-32000, "cannot create a session while a prompt is running")
 	}
 	previousID := s.backend.CurrentSessionID()
+	if err := ctx.Err(); err != nil {
+		return nil, backendError("create session", err)
+	}
 	session, err := s.backend.NewSession()
 	if err != nil {
 		return nil, s.sessionChangeFailure(previousID, "create session", err)
@@ -93,7 +97,7 @@ func (s *server) replaySession(ctx context.Context, sessionID string) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		for _, update := range historyUpdates(ctx, item, index) {
+		for _, update := range historyUpdates(ctx, sessionID, item, index) {
 			if err := s.notifySession(ctx, sessionID, update); err != nil {
 				return err
 			}
@@ -113,10 +117,16 @@ func (s *server) replaySession(ctx context.Context, sessionID string) error {
 // historyUpdates projects one persisted display message onto ACP session
 // updates: reasoning, tool blocks, text content and images are replayed so a
 // loaded session matches what the live stream would have delivered.
-func historyUpdates(ctx context.Context, item controlruntime.DisplayMessage, messageIndex int) []map[string]any {
+func historyUpdates(ctx context.Context, sessionID string, item controlruntime.DisplayMessage, messageIndex int) []map[string]any {
 	var updates []map[string]any
+	readImage := fs.ReadRegularFile
+	imageUpdate := "agent_message_chunk"
 	switch item.Role {
 	case "user":
+		imageUpdate = "user_message_chunk"
+		readImage = func(ctx context.Context, path string, limit int64) ([]byte, error) {
+			return attachment.ReadSessionFile(ctx, sessionID, path, limit)
+		}
 		if item.Content != "" {
 			updates = append(updates, textChunk("user_message_chunk", item.Content))
 		}
@@ -148,10 +158,12 @@ func historyUpdates(ctx context.Context, item controlruntime.DisplayMessage, mes
 		if item.Content != "" {
 			updates = append(updates, textChunk("agent_message_chunk", item.Content))
 		}
-		for _, ref := range item.Images {
-			if content := imageContent(ctx, ref); content != nil {
-				updates = append(updates, map[string]any{"sessionUpdate": "agent_message_chunk", "content": content})
-			}
+	default:
+		return updates
+	}
+	for _, ref := range item.Images {
+		if content := imageContent(ctx, ref, readImage); content != nil {
+			updates = append(updates, map[string]any{"sessionUpdate": imageUpdate, "content": content})
 		}
 	}
 	return updates
@@ -180,11 +192,17 @@ func (s *server) listSessions(params json.RawMessage) (any, *wireError) {
 		if filepath.Clean(session.CWD) != s.cwd || request.CWD != "" && filepath.Clean(request.CWD) != filepath.Clean(session.CWD) {
 			continue
 		}
-		items = append(items, map[string]any{
+		item := map[string]any{
 			"sessionId": session.ID,
 			"cwd":       session.CWD,
-			"updatedAt": time.Unix(session.UpdatedAt, 0).UTC().Format(time.RFC3339),
-		})
+		}
+		if session.UpdatedAt > 0 {
+			item["updatedAt"] = time.Unix(session.UpdatedAt, 0).UTC().Format(time.RFC3339)
+		}
+		if session.Name != "" {
+			item["title"] = session.Name
+		}
+		items = append(items, item)
 	}
 	return map[string]any{"sessions": items}, nil
 }
@@ -203,6 +221,9 @@ func (s *server) deleteSession(ctx context.Context, params json.RawMessage) (any
 	}
 	if !s.findWorkspaceSession(request.SessionID) {
 		return nil, rpcError(-32602, "unknown session %q", request.SessionID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, backendError("delete session", err)
 	}
 	deleteErr := s.backend.DeleteSession(request.SessionID)
 	if deleteErr != nil && !sessionMutationCommitted(deleteErr) {
@@ -473,12 +494,12 @@ func (s *server) hasActiveTurn() bool {
 
 // imageContent converts a persisted image reference into an ACP image content
 // block. Images that cannot be read (or exceed the replay cap) are skipped.
-func imageContent(ctx context.Context, ref controlruntime.ImageRef) map[string]any {
+func imageContent(ctx context.Context, ref controlruntime.ImageRef, readImage func(context.Context, string, int64) ([]byte, error)) map[string]any {
 	mime := imageMIME(ref.Path)
 	if mime == "" {
 		return nil
 	}
-	data, err := fs.ReadRegularFile(ctx, ref.Path, maxReplayImageBytes)
+	data, err := readImage(ctx, ref.Path, maxReplayImageBytes)
 	if err != nil || len(data) == 0 {
 		return nil
 	}

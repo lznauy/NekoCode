@@ -6,6 +6,7 @@ import (
 	"testing"
 
 	"nekocode/interaction/tui/styles"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
@@ -40,11 +41,12 @@ func TestInputWrapsLongTextWithoutHidingPrefix(t *testing.T) {
 
 func TestInputFooterShowsModelReasoningEffort(t *testing.T) {
 	in := NewInput(120)
+	in.SetLanguage("en")
 	in.SetPermissionMode("manual")
 	in.SetModel("deepseek/deepseek-v4-flash")
 	in.SetReasoningEffort("medium")
 	clean := ansi.Strip(in.View())
-	want := "Follow: Auto · Perm: Manual · Effort: medium · Model: deepseek/deepseek-v4-flash"
+	want := "Perm: Manual · Effort: medium · Model: deepseek/deepseek-v4-flash"
 	if !strings.Contains(clean, want) {
 		t.Fatalf("footer = %q, want %q", clean, want)
 	}
@@ -53,8 +55,64 @@ func TestInputFooterShowsModelReasoningEffort(t *testing.T) {
 	}
 }
 
+func TestInputFooterOmitsFollowIndicator(t *testing.T) {
+	in := NewInput(120)
+	in.SetModel("deepseek/deepseek-v4-flash")
+	for _, lang := range []i18n.Language{i18n.English, i18n.Chinese} {
+		in.SetLanguage(lang)
+		for _, width := range []int{120, 42} {
+			in.SetWidth(width)
+			view := ansi.Strip(in.View())
+			if strings.Contains(view, lang.Text("跟随", "Follow:")) || strings.Contains(view, lang.Text("随:", "F:")) {
+				t.Fatalf("unexpected follow indicator at width %d:\n%s", width, view)
+			}
+		}
+	}
+}
+
+func TestInputShortcutsShareTopBorder(t *testing.T) {
+	in := NewInput(80)
+	in.SetPermissionMode("full")
+	in.SetModel(strings.Repeat("long-model", 12))
+	for _, language := range []i18n.Language{i18n.Chinese, i18n.English} {
+		in.SetLanguage(language)
+		for _, width := range []int{20, 26, 27, 32, 80} {
+			in.SetWidth(width)
+			border := strings.Repeat(styles.Horizontal, width)
+			in.SetActivityHistory(false)
+			in.SetTaskObserver(false)
+			height := in.Height()
+			for _, enabled := range [][2]bool{{false, false}, {true, false}, {false, true}, {true, true}} {
+				in.SetActivityHistory(enabled[0])
+				in.SetTaskObserver(enabled[1])
+				rows := strings.Split(ansi.Strip(in.ViewWithQueueHint(true)), "\n")
+				top := rows[0]
+				if len(rows) != height || in.Height() != height || rows[len(rows)-1] != border || ansi.StringWidth(top) != width {
+					t.Fatalf("width %d: unexpected input frame: %q", width, rows)
+				}
+				if strings.Contains(top, "Alt+T") != enabled[0] || strings.Contains(top, "Ctrl+G") != enabled[1] {
+					t.Fatalf("wrong shortcuts for %v: %q", enabled, top)
+				}
+				if !strings.Contains(top, "Alt+P") {
+					t.Fatalf("missing checklist shortcut: %q", top)
+				}
+				if enabled[0] && enabled[1] {
+					full := language.Text("轮次 Alt+T", "Turns Alt+T") + "   " + language.Text("子任务 Ctrl+G", "Subtasks Ctrl+G") + "   " + language.Text("待办 Alt+P", "Todos Alt+P")
+					if width >= ansi.StringWidth(full) && !strings.Contains(top, full) {
+						t.Fatalf("width %d: missing full labels: %q", width, top)
+					}
+					if width == 80 && !strings.HasSuffix(top, full+" "+strings.Repeat(styles.Horizontal, 2)) {
+						t.Fatalf("hints should sit at the right edge: %q", top)
+					}
+				}
+			}
+		}
+	}
+}
+
 func TestInputFooterShowsAutoForUnsetEffortAndFitsNarrowWidth(t *testing.T) {
 	in := NewInput(42)
+	in.SetLanguage("en")
 	in.SetModel("deepseek/deepseek-v4-flash")
 	view := in.View()
 	if !strings.Contains(ansi.Strip(view), "E:Auto") {
@@ -390,6 +448,7 @@ func TestSanitizeInputLimitBoundsLargeInputAndNormalizesCRLF(t *testing.T) {
 func TestPlanModeRemainsVisibleOnNarrowFooter(t *testing.T) {
 	for _, width := range []int{10, 20, 42, 80, 120} {
 		in := NewInput(width)
+		in.SetLanguage("en")
 		in.SetInteractionMode("Plan", false)
 		in.SetPermissionMode("full")
 		in.SetModel("provider/a-very-long-model-name")
@@ -501,5 +560,16 @@ func TestInputWrapsKeycapAtGraphemeBoundary(t *testing.T) {
 	got := in.layout()
 	if len(got.rows) != 2 || got.rows[0].text != prefix || got.rows[1].text != "1️⃣b" || got.column != 3 {
 		t.Fatalf("keycap at right edge: rows=%+v cursor column=%d", got.rows, got.column)
+	}
+}
+
+func TestNarrowFooterShowsFullPermissionWithQueueHint(t *testing.T) {
+	in := NewInput(24)
+	in.SetLanguage("en")
+	in.SetInteractionMode("Plan", false)
+	in.SetPermissionMode("full")
+	view := ansi.Strip(in.ViewWithQueueHint(true))
+	if !strings.Contains(view, "Plan") || !strings.Contains(view, "FULL") {
+		t.Fatalf("narrow footer lost mode or permission: %s", view)
 	}
 }

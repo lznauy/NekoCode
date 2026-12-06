@@ -7,34 +7,84 @@ import (
 	"unicode/utf8"
 
 	"nekocode/interaction/tui/styles"
+	"nekocode/util/i18n"
+	"nekocode/util/text"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
 const toolOutputEdgeLines = 5
+const toolIndent = "  "
 
-func renderToolLine(b ContentBlock, width int, sty *styles.Styles) string {
+func renderToolLine(b ContentBlock, width int, sty *styles.Styles, language i18n.Language) string {
 	summary := b.ToolArgs
 	if b.Content != "" && !b.FullOutput {
 		summary = toolSummary(b)
 	}
 
-	bullet, bulletStyle := styles.BulletForBlock(b.SubID, b.SubColor, sty.Teal)
+	bullet, railStyle := styles.BulletForBlock(b.SubID, b.SubColor, sty.Teal)
 	nameStyle := sty.Blue.Bold(true)
 	if b.IsError {
 		nameStyle = sty.Red.Bold(true)
 	}
-	headPrefix := fmt.Sprintf("%s %s", bulletStyle.Render(bullet), nameStyle.Render(toolDisplayName(b)))
-	accentLine := renderToolHeader(headPrefix, summary, width, sty)
+	headPrefix := fmt.Sprintf("%s %s", railStyle.Render(bullet), nameStyle.Render(toolDisplayName(b)))
+	if b.ToolName == "shell" && !b.FullOutput {
+		return renderShellPreview(b, width, toolIndent+headPrefix, railStyle, sty, language)
+	}
+	accentLine := renderToolHeader(headPrefix, summary, width, sty, railStyle)
 
-	contentW := width - 12
-	contentW = max(contentW, 10)
+	contentW := max(1, width-lipgloss.Width(toolIndent+styles.ToolResult+" "))
 	rendered := renderToolContent(b, contentW, sty)
 	if b.JevNote != "" {
 		rendered = sty.Subtle.MaxWidth(contentW).Render(b.JevNote) + "\n" + rendered
 	}
-	return lipgloss.JoinVertical(lipgloss.Left, accentLine, renderToolBody(rendered, sty))
+	return lipgloss.JoinVertical(lipgloss.Left, accentLine, renderToolBody(rendered, railStyle))
+}
+
+func renderShellPreview(b ContentBlock, width int, prefix string, rail lipgloss.Style, sty *styles.Styles, language i18n.Language) string {
+	cmd := strings.TrimSpace(text.NormalizeTerminalOutput(b.ToolArgs))
+	cmd = strings.ReplaceAll(cmd, "\t", "    ")
+	cmd = strings.ReplaceAll(cmd, "\n", " ↵ ")
+	header := prefix
+	if cmd != "" {
+		header += " " + sty.Base.Render(ansi.Truncate(cmd, max(1, width-ansi.StringWidth(prefix)-1), "…"))
+	}
+
+	const bodyRows = 3
+	contentW := max(1, width-ansi.StringWidth(toolIndent+styles.ToolResult+" "))
+	var rows []string
+	if note := strings.Join(strings.Fields(ansi.Strip(b.JevNote)), " "); note != "" {
+		rows = append(rows, sty.Subtle.Render(ansi.Truncate(note, contentW, "…")))
+	}
+	output := strings.TrimRight(strings.ReplaceAll(ansi.Strip(b.Content), "\r\n", "\n"), "\r\n")
+	if strings.TrimSpace(output) != "" {
+		lines := strings.Split(output, "\n")
+		room := bodyRows - len(rows)
+		var marker string
+		if len(lines) > room {
+			keep := room - 1
+			skipped := len(lines) - keep
+			marker = sty.Subtle.Render(ansi.Truncate(fmt.Sprintf(language.Text("… 省略 %d 行", "… %d lines omitted"), skipped), contentW, "…"))
+			if b.IsError {
+				rows = append(rows, marker)
+				lines = lines[skipped:]
+			} else {
+				lines = lines[:keep]
+			}
+		}
+		for _, line := range lines {
+			line = strings.ReplaceAll(line, "\t", "    ")
+			rows = append(rows, sty.Muted.Render(ansi.Truncate(line, contentW, "…")))
+		}
+		if marker != "" && !b.IsError {
+			rows = append(rows, marker)
+		}
+	}
+	if len(rows) == 0 {
+		return header
+	}
+	return header + "\n" + renderToolBody(strings.Join(rows, "\n"), rail)
 }
 
 func toolDisplayName(b ContentBlock) string {
@@ -56,14 +106,14 @@ func toolDisplayName(b ContentBlock) string {
 	return b.ToolName
 }
 
-func renderToolHeader(headPrefix, summary string, width int, sty *styles.Styles) string {
-	headerPrefix := "  " + headPrefix
+func renderToolHeader(headPrefix, summary string, width int, sty *styles.Styles, railStyle lipgloss.Style) string {
+	headerPrefix := toolIndent + headPrefix
 	if summary == "" {
 		return headerPrefix
 	}
 
 	firstW := width - lipgloss.Width(headerPrefix) - 1
-	contPrefix := "    " + sty.Border.Render(styles.Vertical) + " "
+	contPrefix := toolIndent + railStyle.Render(styles.Vertical) + " "
 	contW := width - lipgloss.Width(contPrefix)
 	if contW < 8 {
 		contW = 8
@@ -160,33 +210,13 @@ func takeLineForWidth(s string, width int) (string, string) {
 	return s[:lastByte], s[lastByte:]
 }
 
-func renderToolBody(rendered string, sty *styles.Styles) string {
+func renderToolBody(rendered string, railStyle lipgloss.Style) string {
 	if rendered == "" {
 		return ""
 	}
-	return renderToolOutput(rendered, sty)
-}
-
-func renderToolOutput(rendered string, sty *styles.Styles) string {
-	corner := "└"
-	if styles.Vertical == "|" {
-		corner = "`"
-	}
-	var out strings.Builder
-	first := true
-	for line := range strings.SplitSeq(rendered, "\n") {
-		if first {
-			out.WriteString("    ")
-			out.WriteString(sty.Border.Render(corner))
-			out.WriteString("  ")
-			first = false
-		} else {
-			out.WriteString("       ")
-		}
-		out.WriteString(line)
-		out.WriteByte('\n')
-	}
-	return strings.TrimRight(out.String(), "\n")
+	prefix := toolIndent + railStyle.Render(styles.ToolResult) + " "
+	indent := strings.Repeat(" ", lipgloss.Width(prefix))
+	return strings.TrimRight(prefix+strings.ReplaceAll(rendered, "\n", "\n"+indent), "\n")
 }
 
 func editSummary(b ContentBlock) string {
@@ -401,6 +431,106 @@ func renderEditPreview(content string, width int, sty *styles.Styles) string {
 	return strings.TrimRight(out.String(), "\n")
 }
 
+// FileDiff is the compact view of one tool's numbered diff.
+type FileDiff struct {
+	Path        string
+	Heading     string
+	Lines       []string
+	firstChange int
+}
+
+func (f FileDiff) Rows(limit int) []string {
+	if limit < 1 {
+		return nil
+	}
+	n := min(limit-1, len(f.Lines))
+	start := min(f.firstChange, len(f.Lines)-n)
+	return append([]string{f.Heading}, f.Lines[start:start+n]...)
+}
+
+func LiveFileDiff(b ContentBlock, width int, sty *styles.Styles, language i18n.Language) FileDiff {
+	if b.Type != BlockTool || b.IsError || (b.ToolName != "edit" && b.ToolName != "write" && b.ToolName != "diff") {
+		return FileDiff{}
+	}
+	body, _, _ := strings.Cut(b.Content, "\n---\n")
+	path := strings.TrimSpace(b.ToolArgs)
+	if b.ToolName == "diff" || path == "" {
+		header, _, _ := strings.Cut(body, "\n")
+		path = ""
+		if isDiffHeaderLine(header) {
+			path = header[1 : len(header)-1]
+			if strings.HasPrefix(path, "write ") {
+				path = strings.TrimPrefix(path, "write ")
+			} else if i := strings.LastIndexByte(path, '#'); i >= 0 {
+				path = path[:i]
+			}
+		}
+	}
+
+	const previewLines = 8
+	var lines []string
+	first, added, removed := -1, 0, 0
+	folded := false
+	for line := range strings.SplitSeq(body, "\n") {
+		number, code, ok := strings.Cut(line, ":")
+		number = strings.TrimSpace(number)
+		digits := strings.TrimPrefix(strings.TrimPrefix(number, "+"), "-")
+		if !ok || !isDigits(digits) {
+			continue
+		}
+		switch number[0] {
+		case '+':
+			added++
+		case '-':
+			removed++
+		}
+		if first < 0 && added+removed > 0 {
+			first = len(lines)
+		}
+		// Retain up to two context lines before the first change.
+		if first < 0 && len(lines) == 2 {
+			lines = lines[1:]
+		}
+		if len(lines) < previewLines {
+			cells := max(1, width-max(4, len(digits))-3)
+			code = ansi.Truncate(strings.ReplaceAll(ansi.Strip(code), "\t", "    "), cells, "…")
+			lines = append(lines, number+":"+code)
+		} else {
+			folded = true
+		}
+	}
+	if first < 0 && (!b.Done || path == "" || b.ToolName == "diff") {
+		return FileDiff{}
+	}
+	if path == "" {
+		path = b.ToolName
+	}
+	path = strings.Join(strings.Fields(ansi.Strip(path)), " ")
+	heading := sty.Base.Render(path)
+	if b.ToolName == "diff" {
+		heading += "  " + sty.Subtle.Render(language.Text("对比", "Comparison"))
+	} else if !b.Done {
+		heading += "  " + sty.Subtle.Render(language.Text("预览", "Preview"))
+	}
+	view := FileDiff{Path: path, Heading: heading}
+	if first >= 0 {
+		counts := sty.Green.Render(fmt.Sprintf("+%d", added)) + " " + sty.Red.Render(fmt.Sprintf("−%d", removed))
+		if strings.Contains(body, "\n[Tool output truncated;") {
+			counts = sty.Subtle.Render(language.Text("节选", "Excerpt")) + " " + counts
+		}
+		view.Heading = ansi.Truncate(heading, max(1, width-ansi.StringWidth(counts)-2), "…") + "  " + counts
+		view.firstChange = first
+		for row := range strings.SplitSeq(renderEditPreview(strings.Join(lines, "\n"), max(width, 8), sty), "\n") {
+			view.Lines = append(view.Lines, ansi.Truncate(row, width, "…"))
+		}
+		if folded {
+			view.Lines = append(view.Lines, sty.Subtle.Render("…"))
+		}
+	}
+	view.Heading = ansi.Truncate(view.Heading, width, "…")
+	return view
+}
+
 func isDiffHeaderLine(line string) bool {
 	if !strings.HasPrefix(line, "[") || !strings.HasSuffix(line, "]") {
 		return false
@@ -441,7 +571,7 @@ func renderToolContent(b ContentBlock, contentW int, sty *styles.Styles) string 
 			return renderEditPreview(b.Content, contentW, sty)
 		}
 		return sty.Muted.MaxWidth(contentW).Render(b.Content)
-	case "shell", "process":
+	case "process":
 		if strings.TrimSpace(b.Content) == "" {
 			return sty.Subtle.Render("(No output)")
 		}

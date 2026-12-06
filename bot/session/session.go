@@ -37,36 +37,32 @@ func replaceRootFile(root *os.Root, name string, data []byte, perm os.FileMode) 
 		return false, err
 	}
 	defer root.Remove(temp)
-	if err := tmp.Chmod(perm); err != nil {
-		_ = tmp.Close()
-		return false, err
-	}
-	if err := writeAndSync(tmp, data); err != nil {
+	if err := writeAndSync(tmp, data, perm); err != nil {
 		return false, err
 	}
 	if err := root.Rename(temp, name); err != nil {
 		return false, err
 	}
-	folder, err := root.Open(".")
-	if err != nil {
-		return true, err
-	}
-	return true, fs.SyncAndCloseDirectory(folder)
+	return true, syncRootDir(root)
 }
 
-func writeAndSync(tmp *os.File, data []byte) error {
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
+func writeAndSync(file *os.File, data []byte, perm os.FileMode) error {
+	err := file.Chmod(perm)
+	if err == nil {
+		_, err = file.Write(data)
+	}
+	if err == nil {
+		err = file.Sync()
+	}
+	return errors.Join(err, file.Close())
+}
+
+func syncRootDir(root *os.Root) error {
+	folder, err := root.Open(".")
+	if err != nil {
 		return err
 	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	return nil
+	return fs.SyncAndCloseDirectory(folder)
 }
 
 func syncDir(path string) error {
@@ -305,7 +301,7 @@ func (m *Manager) Load(id string) (*Snapshot, error) {
 func (m *Manager) LoadLazy(id string) (*Snapshot, error) {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return nil, err
 	}
 	unlock, err := lockSession(id)
@@ -351,6 +347,9 @@ func (m *Manager) Activate(sess *Snapshot) error {
 	if sess == nil || sess.ID == "" {
 		return fmt.Errorf("session: cannot activate an empty snapshot")
 	}
+	if err := fs.ValidateSessionID(sess.ID); err != nil {
+		return err
+	}
 	m.set(sess)
 	return nil
 }
@@ -359,11 +358,9 @@ func (m *Manager) List() []Meta {
 	return list()
 }
 
-// Exists checks the durable session record without parsing it. This is used
-// by crash recovery, where an unreadable record must not be mistaken for a
-// successfully deleted session.
+// Exists checks for the main session manifest without parsing it.
 func (m *Manager) Exists(id string) (bool, error) {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return false, err
 	}
 	_, err := os.Stat(filepath.Join(dir(), id, "session.json"))
@@ -374,6 +371,24 @@ func (m *Manager) Exists(id string) (bool, error) {
 		return false, nil
 	}
 	return false, err
+}
+
+// OwnsAttachments also recognizes the durable commit header when a missing
+// manifest can still be recovered by its last writer. A discarded draft
+// removes both files and can release its images.
+func (m *Manager) OwnsAttachments(id string) (bool, error) {
+	if exists, err := m.Exists(id); exists || err != nil {
+		return exists, err
+	}
+	return hasSessionCommitHeader(id)
+}
+
+func hasSessionCommitHeader(id string) (bool, error) {
+	_, err := os.Lstat(filepath.Join(dir(), id, commitHeaderName))
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	return err == nil, err
 }
 
 func (m *Manager) Delete(id string) error {
@@ -391,7 +406,7 @@ func ExportMessages(msgs []types.Message, path string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("marshal context: %w", err)
 	}
-	if err := fs.WriteFileWithDir(path, data, 0o644); err != nil {
+	if err := writeAtomic(path, data, 0600); err != nil {
 		return "", fmt.Errorf("write file: %w", err)
 	}
 	return path, nil

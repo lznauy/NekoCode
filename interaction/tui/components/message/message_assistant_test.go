@@ -29,13 +29,13 @@ func TestAssistantMessagePreservesToolBlockIndentation(t *testing.T) {
 	if !strings.Contains(clean, "────────────") {
 		t.Fatalf("assistant message should start with a separator:\n%s", clean)
 	}
-	if !strings.Contains(clean, "\n  ฅ Ran") {
+	if !strings.Contains(clean, "\n  ╭ Ran") {
 		t.Fatalf("assistant tool header should preserve inner indentation:\n%s", clean)
 	}
-	if !strings.Contains(clean, "\n    └  hello") {
+	if !strings.Contains(clean, "\n  ╰─ hello") {
 		t.Fatalf("assistant shell output connector should stay under Ran:\n%s", clean)
 	}
-	if strings.Contains(clean, "\n└  hello") || strings.Contains(clean, "\n│") {
+	if strings.Contains(clean, "\n╰─ hello") || strings.Contains(clean, "\n│") {
 		t.Fatalf("assistant render stripped tool indentation:\n%s", clean)
 	}
 	if !strings.Contains(clean, "\n  • This is") {
@@ -89,7 +89,7 @@ func TestAssistantMessageRendersRestoredReasoning(t *testing.T) {
 	m.SetReasoning("Inspect repository before editing.")
 
 	clean := ansi.Strip(m.Render(80))
-	if !strings.Contains(clean, "thinking") || !strings.Contains(clean, "Inspect repository before editing.") {
+	if !strings.Contains(clean, "Thinking") || !strings.Contains(clean, "Inspect repository before editing.") {
 		t.Fatalf("assistant reasoning was not rendered:\n%s", clean)
 	}
 }

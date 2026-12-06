@@ -12,6 +12,7 @@ from unittest.mock import patch
 
 from agent_eval.catalog import ROOT, load_case, load_suite
 from agent_eval.compare import compare
+from agent_eval.history import collect
 from agent_eval.runner import run_trial, model_observation
 from agent_eval.storage import EVALUATION_CONTRACT_VERSION, read_json, tree_hash, write_json
 from agent_eval.telemetry import Telemetry
@@ -39,12 +40,19 @@ for line in sys.stdin:
    answer=json.dumps({'verdict':'no_bug','reason':'The context manager closes the handle in finally.','files':['cache.py']})
    es=[{'id':'start','run_id':'run-one','type':'run_started','source':{'kind':'headless','id':'task'}},{'id':'tool-1','run_id':'run-one','type':'tool_started','payload':{'tool_name':'read','input':{'path':'cache.py'}}},{'id':'done-1','run_id':'run-one','type':'run_done','payload':{'output':answer}}]
    if os.environ.get('EVAL_TEST_BEHAVIOR')=='different-log-answer':es[-1]['payload']['output']='private log is not the delivered answer'
+   if os.environ.get('EVAL_TEST_BEHAVIOR')=='damaged-events':
+    es += [{'id':'bad-source','run_id':'bad','type':'run_started','source':None},
+           {'id':'bad-run','run_id':['bad'],'type':'run_failed'}]
    if os.environ.get('EVAL_TEST_BEHAVIOR')=='coordinator-failed':es += [{'id':'cs','run_id':'coord','type':'run_started','source':{'kind':'task_completion'}},{'id':'cf','run_id':'coord','type':'run_failed','payload':{}}]
    if mode=='super-agent' and os.environ.get('EVAL_TEST_BEHAVIOR')!='missing-background':(root/'sessions'/sid/'background.json').write_text(json.dumps({'version':2,'tasks':[]}))
    (d/'events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in es))
    logs=root/'logs';logs.mkdir(parents=True,exist_ok=True)
    call={'session':sid,'call_id':'call-one','source':'main','model':'' if os.environ.get('EVAL_TEST_BEHAVIOR')=='missing-model' else 'fixed','in':100,'out':20,'total':120,'new':80,'cached':20,'cache_usage_reported':True,'execution':{'run_id':'run-one'},'seq':1}
-   (logs/'llm-calls.jsonl').write_text(json.dumps(call)+'\n')
+   if os.environ.get('EVAL_TEST_BEHAVIOR')=='invalid-call-id':call['call_id']=['bad']
+   if os.environ.get('EVAL_TEST_BEHAVIOR')!='late-usage':(logs/'llm-calls.jsonl').write_text(json.dumps(call)+'\n')
+  if uid=='task' and os.environ.get('EVAL_TEST_BEHAVIOR')=='invalid-result':
+   emit({'type':'result','user_message_uuid':uid,'result':None})
+   continue
   if uid=='task' and os.environ.get('EVAL_TEST_BEHAVIOR')=='step-limit':
    emit({'type':'result','user_message_uuid':uid,'is_error':True,'stop_reason':'step_limit','subtype':'error_step_limit','result':'Outstanding verification'})
    continue
@@ -60,12 +68,20 @@ for line in sys.stdin:
    emit({'type':'result','user_message_uuid':'coordinator-run','result':answer.replace('finally.', 'finally; coordinator confirmed.'),'is_error':False})
  elif f['type']=='control_request':
   subtype=f['request']['subtype']
-  if subtype=='shutdown':response(f,{});break
+  if subtype=='shutdown':
+   if os.environ.get('EVAL_TEST_BEHAVIOR')=='late-usage':(logs/'llm-calls.jsonl').write_text(json.dumps(call)+'\n')
+   response(f,{});break
   if subtype=='model.set':response(f,{'model':'fixed'})
   elif subtype=='server.info':response(f,{'model':{'model':'fixed'},'tools':['read'], **({'execution_budget':{'limit':1,'admitted':0,'work_remaining':0,'handoff_remaining':0,'coordinator_remaining':1}} if os.environ.get('EVAL_TEST_BEHAVIOR','').startswith('native-budget') else {})})
   elif subtype=='extensions.list':response(f,{})
   elif subtype=='context.snapshot':
    polls+=1
+   behavior=os.environ.get('EVAL_TEST_BEHAVIOR')
+   if behavior in ('empty-snapshot','foreign-snapshot','admitting-turn'):
+    body={'empty-snapshot':{},'foreign-snapshot':{'session_id':'another-session','context':{}},
+          'admitting-turn':{'session_id':sid,'context':{},'run_id':'','user_message_uuid':'coordinator'}}[behavior]
+    response(f,body)
+    continue
    response(f,{'session_id':sid,'context':{}, **({'run_id':'run-one'} if os.environ.get('EVAL_TEST_BEHAVIOR')=='native-budget-slow-tool' and polls<=4 else {})})
 '''
 
@@ -87,6 +103,15 @@ class EvalTests(unittest.TestCase):
         different,_=model_observation({'model':'fixed'},[main,{**worker,'model':'different'}])
         self.assertNotEqual(base,different)
 
+    def test_malformed_model_identity_preserves_other_observations(self):
+        main = {"source": "main", "model": "fixed", "effective_effort": "low"}
+        compact = {"source": "compaction", "model": "small"}
+        for invalid in ({"model": ["unknown"]}, {"effective_effort": 3}, {"source": {}}):
+            with self.subTest(invalid=invalid):
+                fingerprint, auxiliary = model_observation({"model": "fixed"}, [main, compact, {**main, **invalid}])
+                self.assertIsNone(fingerprint)
+                self.assertEqual(auxiliary, {"compaction": [("small", "", "")]})
+
     def test_catalog_resources_and_suite(self):
         suite, cases = load_suite('smoke')
         self.assertEqual(len(cases), 3)
@@ -97,6 +122,24 @@ class EvalTests(unittest.TestCase):
         helper = copied/'cases/snake/browser.cjs'
         helper.write_text(helper.read_text()+'\n// verifier changed\n')
         self.assertNotEqual(first['fingerprint'], load_case('snake', copied)['fingerprint'])
+
+    def test_catalog_rejects_malformed_manifests(self):
+        directory = self.root / 'cases' / 'review-clean'
+        shutil.copytree(ROOT / 'cases' / 'review-clean', directory)
+        suite = dict(schema_version=1, id='selected', version=1, cases=['review-clean'])
+        for field, value in [('cases', {'review-clean': True}), ('cases', [{}]),
+                             ('schema_version', True), ('schema_version', 1.0)]:
+            write_json(self.root / 'suites' / 'selected.json', {**suite, field: value})
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                load_suite('selected', self.root)
+
+        path = directory / 'case.json'
+        case = read_json(path)
+        for value in [None, {**case, 'schema_version': True}, {**case, 'budgets': None},
+                      {**case, 'prompt': []}, {**case, 'fixture': ''}]:
+            write_json(path, value)
+            with self.subTest(manifest=value), self.assertRaises(ValueError):
+                load_case('review-clean', self.root)
 
     def test_conduit_seed_fails_and_known_product_passes(self):
         case = load_case('conduit-lite')
@@ -158,6 +201,42 @@ class EvalTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             run_trial(case,self.fake_binary(),'fixed','standard',self.root/'telemetry',self.root/'trial',1)
 
+    def test_invalid_public_result_completes_trial_with_protocol_error(self):
+        trial = self.root / 'trial'
+        telemetry = self.root / 'telemetry'
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry), 'EVAL_TEST_BEHAVIOR': 'invalid-result'}):
+            outcome = run_trial(load_case('review-clean'), self.fake_binary(), 'fixed', 'standard', telemetry, trial, 1)
+        self.assertEqual(outcome['stop_reason'], 'harness_error')
+        self.assertIn('result', outcome['error'])
+        self.assertFalse(outcome['success'])
+        self.assertEqual(read_json(trial / 'state.json')['status'], 'finished')
+        self.assertEqual((trial / 'answer.txt').read_text(), '')
+
+    def test_empty_fixture_starts_agent(self):
+        source = self.root / 'case'
+        shutil.copytree(ROOT / 'cases/review-clean', source)
+        shutil.rmtree(source / 'fixture')
+        (source / 'fixture').mkdir()
+        telemetry = self.root / 'telemetry'
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry)}):
+            result = run_trial(load_case('review-clean', case_dir=source), self.fake_binary(),
+                               'fixed', 'standard', telemetry, self.root / 'trial', 1)
+        self.assertEqual(result['stop_reason'], 'settled', result)
+        self.assertEqual(result['cost']['model_calls'], 1)
+
+    def test_unknown_handoff_outcome_preserves_completed_trial(self):
+        telemetry = self.root / 'telemetry'
+        trial = self.root / 'trial'
+        task = dict(id='worker', session_id='test-session', status='completed', notified=True, review={'outcome': 'unknown'})
+        write_json(telemetry / 'sessions/test-session/background.json', {'version': 2, 'tasks': [task]})
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry)}):
+            result = run_trial(load_case('review-clean'), self.fake_binary(), 'fixed', 'standard', telemetry, trial, 1)
+        self.assertTrue(result['success'], result)
+        audit = read_json(trial / 'outcome.json')['coordination']
+        self.assertIsNone(audit['handoff_outcomes'])
+        self.assertEqual(audit['all_runtime_tool_errors'], 0)
+        self.assertIn('invalid review outcome', ' '.join(audit['limitations']))
+
     def test_unreadable_journal_preserves_trial_outcome(self):
         telemetry = self.root / "telemetry"
         trial = self.root / "trial"
@@ -166,7 +245,7 @@ class EvalTests(unittest.TestCase):
         with patch.dict(os.environ, {"EVAL_TEST_TELEMETRY": str(telemetry)}):
             run_trial(load_case("review-clean"), self.fake_binary(), "fixed", "standard", telemetry, trial, 1)
         outcome = json.loads((trial / "outcome.json").read_text())
-        self.assertEqual(outcome["integrity"]["telemetry_read_errors"], {str(journal): "NotRegularFile"})
+        self.assertEqual(outcome["integrity"]["telemetry_read_errors"], {journal.as_posix(): "NotRegularFile"})
         self.assertEqual(outcome["cost"]["tool_started"], 1)
         self.assertEqual(json.loads((trial / "state.json").read_text())["status"], "finished")
 
@@ -193,10 +272,39 @@ class EvalTests(unittest.TestCase):
         self.assertIsNone(outcome['cost']['model_calls'])
         self.assertTrue((self.root/'bad/outcome.json').exists())
 
+    def test_damaged_lifecycle_events_do_not_prevent_trial_archival(self):
+        trial = self.root / 'damaged-events'
+        telemetry = self.root / 'telemetry'
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry), 'EVAL_TEST_BEHAVIOR': 'damaged-events'}):
+            outcome = run_trial(load_case('review-clean'), self.fake_binary(), 'fixed', 'standard', telemetry, trial, 1)
+        self.assertTrue(outcome['success'])
+        self.assertEqual(outcome['integrity']['telemetry_read_errors'],
+                         {'sessions/test-session/runs/run-one/events.jsonl': 'InvalidJournalRecord'})
+        self.assertEqual(read_json(trial/'state.json')['status'], 'finished')
+
+    def test_non_string_call_id_cannot_establish_complete_cost(self):
+        telemetry = self.root / 'telemetry'
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry), 'EVAL_TEST_BEHAVIOR': 'invalid-call-id'}):
+            result = run_trial(load_case('review-clean'), self.fake_binary(), 'fixed', 'standard', telemetry, self.root/'trial', 1)
+        self.assertFalse(result['integrity']['all_call_ids_present'])
+        self.assertEqual(result['cost']['observed_total_tokens'], 120)
+
     def test_missing_actual_model_has_no_observed_fingerprint(self):
         with patch.dict(os.environ,{'EVAL_TEST_TELEMETRY':str(self.root/'telemetry'),'EVAL_TEST_BEHAVIOR':'missing-model'}):
             result=run_trial(load_case('review-clean'),self.fake_binary(),'fixed','standard',self.root/'telemetry',self.root/'unknown-model',1)
         self.assertIsNone(read_json(self.root/'unknown-model/receipt.json')['observed_model_fingerprint'])
+
+    def test_settlement_requires_an_idle_snapshot_from_the_bound_session(self):
+        case = load_case('review-clean')
+        case['manifest']['budgets']['wall_seconds'] = 5
+        for behavior, stop in [('empty-snapshot', 'harness_error'), ('foreign-snapshot', 'harness_error'),
+                               ('admitting-turn', 'wall_budget')]:
+            with self.subTest(behavior=behavior), patch.dict(os.environ, {
+                    'EVAL_TEST_TELEMETRY': str(self.root / 'telemetry'), 'EVAL_TEST_BEHAVIOR': behavior}):
+                outcome = run_trial(case, self.fake_binary(), 'fixed', 'standard',
+                                    self.root / 'telemetry', self.root / behavior, 1)
+                self.assertEqual(outcome['stop_reason'], stop)
+                self.assertFalse(outcome['success'])
 
     def test_super_missing_state_cannot_settle(self):
         case=load_case('review-clean')
@@ -224,6 +332,15 @@ class EvalTests(unittest.TestCase):
         self.assertFalse(result['verification']['product_passed'])
         self.assertFalse(result['public_final_answer_present'])
         self.assertEqual((self.root/'budget/answer.txt').read_text(), '')
+
+    def test_shutdown_usage_is_counted_before_scoring(self):
+        case = load_case('review-clean')
+        case['manifest']['budgets']['total_tokens'] = 10
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(self.root/'telemetry'), 'EVAL_TEST_BEHAVIOR': 'late-usage'}):
+            result = run_trial(case, self.fake_binary(), 'fixed', 'standard', self.root/'telemetry', self.root/'late', 1)
+        self.assertEqual(result['cost']['observed_total_tokens'], 120)
+        self.assertEqual(result['stop_reason'], 'token_budget')
+        self.assertFalse(result['success'])
 
     def test_unbudgeted_run_observes_cost_without_enforcing_case_limits(self):
         case = load_case('review-clean')
@@ -326,9 +443,131 @@ class EvalTests(unittest.TestCase):
         directory=self.root/name
         trial=directory/'trials/one';trial.mkdir(parents=True)
         write_json(directory/'run.json',{'run_id':name,'trials':['trials/one']})
-        write_json(trial/'receipt.json',{'case_id':'snake','repeat':1,'case_fingerprint':fingerprint,'model_requested':model,'mode':'standard','interaction_policy':'deny','external_config_fingerprint':'a'*64,'environment':{},'telemetry_adapter':'test','evaluation_contract_version':EVALUATION_CONTRACT_VERSION,'evaluator_fingerprint':'test','observed_model_fingerprint':'fixed-model','budgets':{'calls':10}})
+        write_json(trial/'receipt.json',{'case_id':'snake','repeat':1,'case_fingerprint':fingerprint,'model_requested':model,'mode':'standard','interaction_policy':'deny','external_config_fingerprint':'a'*64,'environment':{},'telemetry_adapter':'test','evaluation_contract_version':EVALUATION_CONTRACT_VERSION,'evaluator_fingerprint':'test','observed_model_fingerprint':'fixed-model','budgets':{'wall_seconds':60,'model_calls':10,'total_tokens':100,'verifier_seconds':10}})
         write_json(trial/'outcome.json',{'success':success,'stop_reason':'settled' if success else 'wall_budget','verification':{'error':None,'required_passed':8 if success else 4},'cost':{'total_tokens':tokens,'model_calls':4,'input_tokens':tokens-10,'output_tokens':10,'fresh_tokens':None,'cached_tokens':None,'tool_started':3},'elapsed_s':20,'integrity':{'calls_observed':True,'all_call_ids_present':True}})
         return directory
+
+    def test_unrepresentable_elapsed_time_is_unknown_in_reports(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/outcome.json"
+        outcome = read_json(path)
+        outcome["elapsed_s"] = "overflow"
+        path.write_text(json.dumps(outcome).replace('"overflow"', '1e400'))
+        report = compare(base, candidate, self.root / "comparison")
+        self.assertEqual(report["counts"], {"both_success": 1})
+        self.assertEqual(report["successful_pair_cost"]["total_tokens"]["paired_success_samples"], 1)
+        self.assertEqual(report["successful_pair_cost"]["elapsed_s"]["paired_success_samples"], 0)
+        records = {r["run_id"]: r for r in collect(self.root)["records"]}
+        self.assertIsNone(records["candidate"]["elapsed_s"])
+        self.assertEqual(records["base"]["elapsed_s"], 20)
+        json.dumps(report, allow_nan=False)
+
+    def test_median_of_finite_durations_stays_finite(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        for run, seconds in [(base, 0), (candidate, 1e308)]:
+            trial = run / "trials/one"
+            write_json(trial / "outcome.json", {**read_json(trial / "outcome.json"), "elapsed_s": seconds})
+            second = shutil.copytree(trial, run / "trials/two")
+            write_json(second / "receipt.json", {**read_json(second / "receipt.json"), "repeat": 2})
+            write_json(run / "run.json", {"run_id": run.name, "trials": ["trials/one", "trials/two"]})
+        report = compare(base, candidate, self.root / "comparison")
+        self.assertEqual(report["successful_pair_cost"]["elapsed_s"], {
+            "paired_success_samples": 2, "median_candidate_minus_baseline": 1e308,
+        })
+
+    def test_comparison_rejects_malformed_matching_identity_fields(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        original = read_json(base / "trials/one/receipt.json")
+        for field, value in [("model_requested", []), ("case_fingerprint", 1), ("telemetry_adapter", True),
+                             ("environment", "unknown"), ("environment", {"python": False})]:
+            with self.subTest(field=field, value=value):
+                for run in (base, candidate):
+                    write_json(run / "trials/one/receipt.json", {**original, field: value})
+                report = compare(base, candidate, self.root / f"compare-{field}-{type(value).__name__}")
+                self.assertEqual(report["counts"], {"incomparable": 1})
+                self.assertIn(field, " ".join(report["pairs"][0]["reasons"]))
+                self.assertFalse(report["cost_per_delivery"])
+
+    def test_comparison_rejects_non_integer_execution_budgets(self):
+        base = self.make_run("baseline")
+        candidate = self.make_run("candidate")
+        limits = {"wall_seconds": 60, "model_calls": 1, "total_tokens": 100, "verifier_seconds": 10}
+        unlimited = {**limits, "wall_seconds": None, "model_calls": None, "total_tokens": None}
+        for index, (left, right, expected) in enumerate([
+            (limits, {**limits, "model_calls": True}, "incomparable"),
+            ({**limits, "verifier_seconds": 1.5}, {**limits, "verifier_seconds": 1.5}, "incomparable"),
+            (unlimited, unlimited, "both_success"),
+        ]):
+            for run, budgets in [(base, left), (candidate, right)]:
+                path = run / "trials/one/receipt.json"
+                write_json(path, {**read_json(path), "budgets": budgets})
+            result = compare(base, candidate, self.root / f"comparison-{index}")
+            self.assertEqual(result["counts"], {expected: 1})
+            if expected == "incomparable":
+                self.assertIn("budgets", " ".join(result["pairs"][0]["reasons"]))
+                self.assertFalse(result["cost_per_delivery"])
+
+    def test_comparison_reports_damaged_outcome_evidence_per_pair(self):
+        base = self.make_run("baseline")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/outcome.json"
+        original = read_json(path)
+        for i, (field, value) in enumerate([
+            ("verification", None), ("verification", {}), ("verification", {"required_passed": True}),
+            ("verification", {"required_passed": 2, "required_total": 1}),
+            ("verification", {"required_passed": 1, "required_total": True}),
+            ("verification", {"required_passed": 1, "required_total": 2}),
+            ("stop_reason", None),
+        ]):
+            with self.subTest(field=field, value=value):
+                write_json(path, {**original, field: value})
+                result = compare(base, candidate, self.root / f"report-{i}")
+                self.assertEqual(result["counts"], {"incomparable": 1})
+                self.assertIn(field, " ".join(result["pairs"][0]["reasons"]))
+                self.assertFalse(result["cost_per_delivery"])
+
+    def test_comparison_excludes_contradictory_success_flags(self):
+        base = self.make_run('base')
+        candidate = self.make_run('candidate')
+        path = candidate / 'trials/one/outcome.json'
+        original = read_json(path)
+        for i, updates in enumerate([
+            {'stop_reason': 'wall_budget'},
+            {'error': 'run failed'},
+            {'verification': {**original['verification'], 'product_passed': False}},
+            {'success': False, 'error': None,
+             'verification': {**original['verification'], 'product_passed': True}},
+        ]):
+            with self.subTest(updates=updates):
+                write_json(path, {**original, **updates})
+                report = compare(base, candidate, self.root / f'contradiction-{i}')
+                self.assertEqual(report['counts'], {'incomparable': 1})
+                self.assertFalse(report['cost_per_delivery'])
+                self.assertIn('success', ' '.join(report['pairs'][0]['reasons']))
+
+    def test_comparison_accepts_valid_verification_counts(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate", success=False)
+        for run, passed in [(base, 8), (candidate, 5)]:
+            path = run / "trials/one/outcome.json"
+            outcome = read_json(path)
+            outcome["verification"].update(required_passed=passed, required_total=8)
+            write_json(path, outcome)
+        result = compare(base, candidate, self.root / "report")
+        self.assertEqual(result["counts"], {"regression": 1})
+
+    def test_comparison_rejects_invalid_trial_manifest(self):
+        base = self.make_run('base')
+        candidate = self.make_run('candidate')
+        for entries in ['', {}, [str(candidate / 'trials/one')], ['.'], [42]]:
+            with self.subTest(entries=entries):
+                write_json(candidate / 'run.json', {'run_id': 'candidate', 'trials': entries})
+                with self.assertRaisesRegex(ValueError, 'trials list|trial path'):
+                    compare(base, candidate, self.root / 'comparison')
+                self.assertFalse((self.root / 'comparison').exists())
 
     def test_comparison_quality_before_cost_and_case_hash_matching(self):
         base=self.make_run('base')
@@ -357,6 +596,115 @@ class EvalTests(unittest.TestCase):
         incomplete=self.make_run('incomplete');(incomplete/'trials/one/outcome.json').unlink()
         self.assertEqual(compare(base,incomplete,self.root/'compare-incomplete')['counts'],{'incomparable':1})
 
+    def test_comparison_rejects_duplicate_case_and_repeat_in_one_run(self):
+        base = self.make_run('baseline')
+        candidate = self.make_run('candidate')
+        shutil.copytree(base/'trials/one', base/'trials/two')
+        manifest = read_json(base/'run.json')
+        manifest['trials'].append('trials/two')
+        write_json(base/'run.json', manifest)
+        with self.assertRaisesRegex(ValueError, 'duplicate.*snake.*1'):
+            compare(base, candidate, self.root/'comparison')
+        self.assertFalse((self.root/'comparison').exists())
+
+    def test_legacy_receipt_identity_cannot_match_a_different_repeat(self):
+        from agent_eval.history import collect
+        base = self.make_run("baseline")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/receipt.json"
+        receipt = read_json(path)
+        for index, (case_id, repeat) in enumerate([("snake", True), ("snake", 0), ([], 1)]):
+            with self.subTest(case_id=case_id, repeat=repeat):
+                write_json(path, {**receipt, "case_id": case_id, "repeat": repeat})
+                with self.assertRaisesRegex(ValueError, "identity"):
+                    compare(base, candidate, self.root / f"comparison-{index}")
+                data = collect(self.root)
+                self.assertEqual([r["run_id"] for r in data["records"]], ["baseline"])
+                self.assertEqual([e["run_id"] for e in data["errors"]], ["candidate"])
+
+    def test_reports_reject_results_with_missing_or_mismatched_receipts(self):
+        from agent_eval.history import collect
+        run = self.make_run('run')
+        manifest = read_json(run / 'run.json')
+        manifest['trial_specs'] = {'trials/one': {'case_id': 'snake', 'repeat': 1}}
+        write_json(run / 'run.json', manifest)
+        path = run / 'trials/one/receipt.json'
+        original = read_json(path)
+        for case_id, repeat in [('other', 1), ('snake', 2), (None, 1)]:
+            with self.subTest(case=case_id, repeat=repeat):
+                if case_id is None:
+                    path.unlink()
+                else:
+                    write_json(path, {**original, 'case_id': case_id, 'repeat': repeat})
+                history = collect(self.root)
+                self.assertEqual(history['records'], [])
+                self.assertIn('receipt', history['errors'][0]['error'])
+                with self.assertRaisesRegex(ValueError, 'receipt'):
+                    compare(run, run, self.root / 'comparison')
+
+    def test_reports_detect_missing_committed_outcome_and_misfiled_trial_artifacts(self):
+        from agent_eval.history import collect
+        run = self.make_run('archived')
+        trial = run / 'trials/one'
+        write_json(trial / 'state.json', {'status': 'finished'})
+        for name in ('receipt.json', 'outcome.json'):
+            with self.subTest(artifact=name):
+                path = trial / name
+                correct = read_json(path)
+                write_json(path, {**correct, 'trial_id': 'another-trial'})
+                self.assertEqual(collect(self.root)['records'], [])
+                with self.assertRaisesRegex(ValueError, 'trial_id'):
+                    compare(run, run, self.root / 'comparison')
+                write_json(path, correct)
+        (trial / 'outcome.json').unlink()
+        self.assertEqual(collect(self.root)['records'], [])
+        with self.assertRaisesRegex(ValueError, 'outcome'):
+            compare(run, run, self.root / 'comparison')
+
+    def test_reports_reject_invalid_delivery_status(self):
+        from agent_eval.history import collect
+        run = self.make_run('run')
+        path = run / 'trials/one/outcome.json'
+        original = read_json(path)
+        for value in [0, 1, 'false', None]:
+            with self.subTest(value=value):
+                write_json(path, {**original, 'success': value})
+                history = collect(self.root)
+                self.assertEqual(history['records'], [])
+                self.assertIn('success', history['errors'][0]['error'])
+                with self.assertRaisesRegex(ValueError, 'success'):
+                    compare(run, run, self.root / 'comparison')
+
+    def test_unfinished_outcome_is_hidden_until_trial_is_finalized(self):
+        from agent_eval.history import collect
+        base = self.make_run('baseline')
+        candidate = self.make_run('candidate')
+        state = candidate / 'trials/one/state.json'
+        for status, classification, success in [('running', 'incomparable', None),
+                                                ('finished', 'both_success', True)]:
+            with self.subTest(status=status):
+                write_json(state, {'status': status})
+                comparison = compare(base, candidate, self.root / f'compare-{status}')
+                self.assertEqual(comparison['counts'], {classification: 1})
+                record = next(row for row in collect(self.root)['records'] if row['run_id'] == 'candidate')
+                self.assertIs(record['success'], success)
+                self.assertEqual(record['stop'], 'unfinished' if success is None else 'settled')
+
+    def test_shared_missing_metadata_is_not_evidence_of_a_comparable_run(self):
+        base = self.make_run('baseline')
+        candidate = self.make_run('candidate')
+        original = read_json(base/'trials/one/receipt.json')
+        for field in ('case_fingerprint', 'model_requested', 'mode', 'interaction_policy', 'budgets', 'environment'):
+            with self.subTest(field=field):
+                receipt = original.copy()
+                del receipt[field]
+                for run in (base, candidate):
+                    write_json(run/'trials/one/receipt.json', receipt)
+                result = compare(base, candidate, self.root/field)
+                self.assertEqual(result['counts'], {'incomparable': 1})
+                self.assertIn(field, ' '.join(result['pairs'][0]['reasons']))
+                self.assertIsNone(result['pairs'][0]['cost_delta'])
+
     def test_comparison_treats_legacy_parallel_step_sharing_as_disabled(self):
         base = self.make_run("baseline")
         candidate = self.make_run("candidate")
@@ -368,6 +716,69 @@ class EvalTests(unittest.TestCase):
             result = compare(base, candidate, self.root / f"compare-{enabled}")
             self.assertEqual(result["counts"], {expected: 1})
 
+    def test_comparison_validates_optional_receipt_fields(self):
+        base = self.make_run("baseline")
+        candidate = self.make_run("candidate")
+        original = read_json(base / "trials/one/receipt.json")
+        examples = [
+            ("parallel_step_sharing", 0, False),
+            ("parallel_step_sharing", "true", "true"),
+            ("auxiliary_models", None, {}),
+            ("auxiliary_models", {"review": []}, {"review": []}),
+        ]
+        for i, (field, left, right) in enumerate(examples):
+            with self.subTest(field=field, left=left):
+                for run, value in [(base, left), (candidate, right)]:
+                    write_json(run / "trials/one/receipt.json", {**original, field: value})
+                result = compare(base, candidate, self.root / f"report-{i}")
+                self.assertEqual(result["counts"], {"incomparable": 1})
+                self.assertIn(field, " ".join(result["pairs"][0]["reasons"]))
+                self.assertFalse(result["cost_per_delivery"])
+
+    def test_comparison_checks_models_only_for_shared_auxiliary_roles(self):
+        base = self.make_run("baseline")
+        candidate = self.make_run("candidate")
+        model = [["model", "", ""]]
+        path = base / "trials/one/receipt.json"
+        write_json(path, {**read_json(path), "auxiliary_models": {"review": model}})
+        path = candidate / "trials/one/receipt.json"
+        for i, (review, expected) in enumerate([(model, "both_success"), ([["other", "", ""]], "incomparable")]):
+            write_json(path, {**read_json(path), "auxiliary_models": {"review": review, "compact": model}})
+            result = compare(base, candidate, self.root / f"report-{i}")
+            self.assertEqual(result["counts"], {expected: 1})
+
+    def test_comparison_keeps_elapsed_time_when_call_ids_are_missing(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/outcome.json"
+        outcome = read_json(path)
+        outcome["integrity"]["all_call_ids_present"] = False
+        outcome["elapsed_s"] = 27
+        write_json(path, outcome)
+        result = compare(base, candidate, self.root / "comparison")
+        self.assertEqual(result["counts"], {"both_success": 1})
+        self.assertEqual(result["successful_pair_cost"]["elapsed_s"], {
+            "paired_success_samples": 1, "median_candidate_minus_baseline": 7,
+        })
+        self.assertEqual(result["successful_pair_cost"]["model_calls"]["paired_success_samples"], 0)
+
+    def test_independent_tool_metrics_survive_missing_model_call_ids(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        for run, calls_known, count in [(base, True, 2), (candidate, False, 5)]:
+            path = run / "trials/one/outcome.json"
+            outcome = read_json(path)
+            outcome["integrity"]["all_call_ids_present"] = calls_known
+            outcome["cost"].update(tool_requests=count, tool_started=count)
+            write_json(path, outcome)
+        result = compare(base, candidate, self.root / "comparison")
+        delta = result["pairs"][0]["cost_delta"]
+        self.assertIsNone(delta["model_calls"])
+        self.assertIsNone(delta["total_tokens"])
+        for metric in ("tool_started", "tool_requests"):
+            self.assertEqual(delta[metric], 3)
+            self.assertEqual(result["successful_pair_cost"][metric]["paired_success_samples"], 1)
+
     def test_comparison_excludes_only_metrics_from_unreadable_logs(self):
         base = self.make_run('baseline')
         candidate = self.make_run('candidate', tokens=60)
@@ -376,6 +787,8 @@ class EvalTests(unittest.TestCase):
         for name, log, unknown, known in [
             ('calls', 'logs/llm-calls.jsonl.1', 'total_tokens', 'tool_started'),
             ('events', 'sessions/s/runs/r/events.jsonl', 'tool_started', 'total_tokens'),
+            ('windows-calls', r'logs\llm-calls.jsonl.1', 'total_tokens', 'tool_started'),
+            ('windows-events', r'sessions\s\runs\r\events.jsonl', 'tool_started', 'total_tokens'),
         ]:
             with self.subTest(source=name):
                 outcome['integrity']['telemetry_read_errors'] = {log: 'PermissionError'}
@@ -390,7 +803,44 @@ class EvalTests(unittest.TestCase):
                 self.assertEqual(costs[known]['paired_success_samples'], 1)
                 self.assertEqual(costs['elapsed_s']['paired_success_samples'], 1)
                 delivery = result['cost_per_delivery']['snake']['candidate']
-                self.assertEqual(delivery['total_tokens_per_delivery'], None if name == 'calls' else 60)
+                self.assertEqual(delivery['total_tokens_per_delivery'], None if unknown == 'total_tokens' else 60)
+
+    def test_reports_exclude_invalid_cost_counts_independently(self):
+        from agent_eval.history import collect
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/outcome.json"
+        outcome = read_json(path)
+        for label, value in [("text", "120"), ("boolean", True), ("negative", -1), ("fraction", 0.5)]:
+            with self.subTest(value=value):
+                outcome["cost"]["total_tokens"] = value
+                write_json(path, outcome)
+                comparison = compare(base, candidate, self.root / label)
+                self.assertEqual(comparison["counts"], {"both_success": 1})
+                self.assertEqual(comparison["successful_pair_cost"]["total_tokens"]["paired_success_samples"], 0)
+                delivery = comparison["cost_per_delivery"]["snake"]["candidate"]
+                self.assertIsNone(delivery["total_tokens_per_delivery"])
+                self.assertEqual(delivery["model_calls_per_delivery"], 4)
+                history = next(row for row in collect(self.root)["records"] if row["run_id"] == "candidate")
+                self.assertIsNone(history["cost"]["total_tokens"])
+
+    def test_comparison_requires_boolean_call_integrity_flags(self):
+        base = self.make_run("base")
+        candidate = self.make_run("candidate")
+        path = candidate / "trials/one/outcome.json"
+        original = read_json(path)
+        for label, integrity in [
+            ("text_flag", {**original["integrity"], "calls_observed": "false"}),
+            ("numeric_flag", {**original["integrity"], "all_call_ids_present": 1}),
+            ("null_integrity", None),
+            ("invalid_errors", {**original["integrity"], "telemetry_read_errors": "unknown"}),
+        ]:
+            with self.subTest(label=label):
+                write_json(path, {**original, "integrity": integrity})
+                result = compare(base, candidate, self.root / label)
+                self.assertEqual(result["successful_pair_cost"]["model_calls"]["paired_success_samples"], 0)
+                self.assertIsNone(result["cost_per_delivery"]["snake"]["candidate"]["total_tokens_per_delivery"])
+                self.assertEqual(result["successful_pair_cost"]["elapsed_s"]["paired_success_samples"], 1)
 
     def test_delivery_cost_counts_failed_attempts_without_imputing_unknown_cost(self):
         from agent_eval.compare import delivery_cost
@@ -453,6 +903,50 @@ class ToolCostTests(unittest.TestCase):
                 cost = protocol_tool_cost(path, "s")
                 self.assertEqual(cost["same_image_rechecks"], expected)
                 self.assertEqual(cost["image_rate_limits"], 1)
+
+    def test_image_rechecks_need_unambiguous_sha256(self):
+        from agent_eval.telemetry import protocol_tool_cost
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "protocol.jsonl"
+            for approvals, expected in [
+                ([("one", "a" * 64), ("two", "A" * 64)], 1),
+                ([("one", "g" * 64), ("two", "g" * 64)], None),
+                ([("one", "b" * 64), ("one", "a" * 64), ("two", "a" * 64)], None),
+                ([("one", "a" * 64), ("one", "a" * 64), ("two", "b" * 64)], 0),
+            ]:
+                with self.subTest(approvals=approvals):
+                    frames = [dict(type="control_request", request=dict(tool_name="image_understand",
+                              tool_use_id=call, input={"_nekocode_approved_image_sha256": digest}))
+                              for call, digest in approvals]
+                    frames.append(dict(type="assistant", session_id="s", user_message_uuid="task", message={
+                        "content": [dict(type="tool_use", id=call, name="image_understand", input={})
+                                    for call in ("one", "two")]}))
+                    path.write_text("".join(json.dumps(dict(direction="agent", message=f)) + "\n" for f in frames))
+                    cost = protocol_tool_cost(path, "s")
+                    self.assertEqual(cost["same_image_rechecks"], expected)
+                    self.assertEqual(cost["tool_requests"], 2)
+
+    def test_reused_tool_ids_do_not_mix_image_metrics_across_runs(self):
+        from agent_eval.telemetry import protocol_tool_cost
+        frames = []
+        for run, tool in [('first', 'image_understand'), ('second', 'read')]:
+            if tool == 'image_understand':
+                frames.append(dict(type='control_request', request=dict(tool_name=tool, tool_use_id='same',
+                                   input={'_nekocode_approved_image_sha256': 'a' * 64})))
+            for kind, block in [('assistant', dict(type='tool_use', id='same', name=tool, input={})),
+                                ('user', dict(type='tool_result', tool_use_id='same', is_error=tool == 'read', content='HTTP 429' if tool == 'read' else 'ok'))]:
+                frames.append(dict(type=kind, run_id=run, session_id='s', user_message_uuid='task', message={'content': [block]}))
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / 'protocol.jsonl'
+            def metrics():
+                path.write_text(''.join(json.dumps({'direction': 'agent', 'message': frame}) + '\n' for frame in frames))
+                return protocol_tool_cost(path, 's')
+            self.assertEqual(metrics()['image_rate_limits'], 0)
+            self.assertEqual(metrics()['same_image_rechecks'], 0)
+            frames[3]['message']['content'][0]['name'] = 'image_understand'
+            # Older captures omit run identity on approval frames. A single
+            # digest cannot establish what both calls inspected.
+            self.assertIsNone(metrics()['same_image_rechecks'])
 
     def test_protocol_requests_deduplicate_and_exclude_setup_children(self):
         from agent_eval.telemetry import protocol_tool_cost
@@ -546,8 +1040,9 @@ class CoordinationAuditTests(unittest.TestCase):
         self.assertEqual(audit['all_runtime_tool_errors'],1)
         self.assertEqual(audit['task_result_read_errors'],1)
         self.assertEqual(audit['handoff_outcomes'], dict.fromkeys(('complete','continue','blocked','decision'),0))
-        with self.assertRaisesRegex(ValueError, 'invalid review outcome'):
-            coordination_audit([], {'tasks':[{'id':'worker','review':{}}]})
+        invalid = coordination_audit([], {'tasks':[{'id':'worker','review':{}}]})
+        self.assertIsNone(invalid['handoff_outcomes'])
+        self.assertIn('invalid review outcome', ' '.join(invalid['limitations']))
         self.assertNotIn('legacy_review',audit)
         self.assertNotIn('terminal_tasks_without_structured_findings',audit)
         self.assertIsNone(coordination_audit([],None)['handoff_outcomes'])

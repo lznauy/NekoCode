@@ -3,6 +3,7 @@ package modelbudget
 import (
 	"context"
 	"errors"
+	"math"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -118,5 +119,36 @@ func TestParallelAttemptSizeIsStableWithinBatch(t *testing.T) {
 	}
 	if ParallelStepLimit(ctx) != 0 || ParallelStepLimit(WithParallelWorkers(ctx, 1)) != 0 || ParallelStepLimit(WithParallelWorkers(t.Context(), 13)) != 0 {
 		t.Fatal("unexpected limit outside a budgeted batch")
+	}
+}
+
+func TestCancellationDuringSettlementPreservesAdmission(t *testing.T) {
+	b, _ := New(20)
+	ctx := WithBudget(t.Context(), b)
+	for range b.Snapshot().WorkRemaining {
+		if err := Admit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ctx, cancel := context.WithCancel(WithRole(ctx, Coordinator, ""))
+	defer cancel()
+	ctx = WithHandoffSettlement(ctx, func(*Budget) { cancel() })
+	before := b.Snapshot()
+	if err := Admit(ctx); !errors.Is(err, context.Canceled) {
+		t.Errorf("admission returned %v", err)
+	}
+	if after := b.Snapshot(); after != before {
+		t.Fatalf("cancelled admission changed budget: %+v -> %+v", before, after)
+	}
+}
+
+func TestObservedTokensSaturate(t *testing.T) {
+	b, _ := NewWithLimits(10, true, 1000)
+	b.snapshot.ObservedTokens = math.MaxInt64 - 3
+	for range 2 {
+		b.ObserveTokens(8, true)
+		if got := b.Snapshot().ObservedTokens; got != math.MaxInt64 {
+			t.Fatalf("observed tokens = %d", got)
+		}
 	}
 }

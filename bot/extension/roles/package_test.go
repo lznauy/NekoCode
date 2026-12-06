@@ -3,9 +3,22 @@ package roles
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
+
+func TestLegacyTodoRoleTools(t *testing.T) {
+	const manifest = "schema_version: 2\nid: planner\ninstructions: Plan work.\ntools: [builtin/todo_write, builtin/todo_update]\n"
+	want := []string{"todo_create", "todo_update"}
+	p, err := parsePackage([]byte(manifest), RoleFile{}, func(name string) bool { return slices.Contains(want, name) })
+	if err != nil || !slices.Equal(p.Tools, want) {
+		t.Fatalf("legacy role tools = %v, err = %v", p.Tools, err)
+	}
+	if _, err := parsePackage([]byte(manifest), RoleFile{}, func(name string) bool { return name == "todo_update" }); err == nil {
+		t.Fatal("accepted a role whose host lacks todo_create")
+	}
+}
 
 func TestPackageDiscoveryAndSelection(t *testing.T) {
 	home, project := t.TempDir(), t.TempDir()

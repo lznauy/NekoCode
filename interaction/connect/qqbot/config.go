@@ -45,9 +45,9 @@ func setupInstructions() string {
 1. 在 QQ 机器人开放平台（q.qq.com）创建机器人，拿到 AppID 和 AppSecret。
 2. 在这里配置：
 
-/connect qqbot add <appid> <appsecret>
+/im connect qqbot add <appid> <appsecret>
 
-沙箱环境可用 /connect qqbot sandbox on 切换。
+沙箱环境可用 /im connect qqbot sandbox on 切换。
 
 Config path: %s`, configPath())
 }

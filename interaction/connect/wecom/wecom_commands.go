@@ -10,7 +10,7 @@ import (
 	"nekocode/protocol"
 )
 
-const usageAdd = "Usage: /connect wecom add <bot-id> <secret>"
+const usageAdd = "Usage: /im connect wecom add <bot-id> <secret>"
 
 func (c *Connector) CommandMenu(_ context.Context, args []string) (protocol.CommandMenu, bool) {
 	return connect.ConnectorCommandMenu("wecom", args, nil)
@@ -42,7 +42,7 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 		case "status":
 			return c.status()
 		default:
-			return fmt.Sprintf("Unknown WeCom command %q.\nUsage: /connect wecom <connect|add|pair|unpair|reset|start|stop|status>", args[0]), nil
+			return fmt.Sprintf("Unknown WeCom command %q.\nUsage: /im connect wecom <connect|add|pair|unpair|reset|start|stop|status>", args[0]), nil
 		}
 	}
 	return c.connect(ctx)
@@ -74,14 +74,17 @@ func (c *Connector) add(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 	nextBotID := strings.TrimSpace(args[0])
-	if cfg.BotID != "" && cfg.BotID != nextBotID {
+	botChanged := cfg.BotID != "" && cfg.BotID != nextBotID
+	if botChanged {
 		cfg.unpair()
-		c.clearDeliveryState()
 	}
 	cfg.BotID = nextBotID
 	cfg.Secret = strings.TrimSpace(args[1])
 	if err := saveConfig(cfg); err != nil {
 		return "", err
+	}
+	if botChanged {
+		c.clearDeliveryState()
 	}
 	if c.base.IsRunning() {
 		_ = c.Stop()
@@ -89,7 +92,7 @@ func (c *Connector) add(ctx context.Context, args []string) (string, error) {
 	if err := c.Start(ctx); err != nil {
 		return "", err
 	}
-	return "WeCom 凭证已保存，正在连接。\n运行 /connect wecom pair 绑定你的企业微信账号。", nil
+	return "WeCom 凭证已保存，正在连接。\n运行 /im connect wecom pair 绑定你的企业微信账号。", nil
 }
 
 func (c *Connector) pair(ctx context.Context) (string, error) {
@@ -101,7 +104,7 @@ func (c *Connector) pair(ctx context.Context) (string, error) {
 		return setupInstructions(), nil
 	}
 	if cfg.Owner != nil {
-		return fmt.Sprintf("WeCom 已与 %s 配对。请先运行 /connect wecom unpair 再绑定其他账号。", cfg.Owner.UserID), nil
+		return fmt.Sprintf("WeCom 已与 %s 配对。请先运行 /im connect wecom unpair 再绑定其他账号。", cfg.Owner.UserID), nil
 	}
 	nonce, err := connect.NewNonce(9)
 	if err != nil {

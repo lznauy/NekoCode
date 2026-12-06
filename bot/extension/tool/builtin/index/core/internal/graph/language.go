@@ -2,15 +2,18 @@ package graph
 
 import (
 	"path/filepath"
-	"strings"
 )
 
 var extToLang = map[string]string{
 	".go":   "go",
 	".js":   "javascript",
 	".jsx":  "javascript",
+	".mjs":  "javascript",
+	".cjs":  "javascript",
 	".ts":   "typescript",
 	".tsx":  "typescript",
+	".mts":  "typescript",
+	".cts":  "typescript",
 	".py":   "python",
 	".rs":   "rust",
 	".java": "java",
@@ -35,23 +38,10 @@ func detectLanguage(g *Graph) string {
 	maxCount := 0
 	lang := "unknown"
 	for l, c := range langs {
-		if c > maxCount {
+		if c > maxCount || c == maxCount && l < lang {
 			maxCount = c
 			lang = l
 		}
 	}
 	return lang
-}
-
-func detectModule(g *Graph) string {
-	for _, n := range g.Nodes {
-		if n.PkgPath != "" && strings.Contains(n.PkgPath, ".") {
-			parts := strings.Split(n.PkgPath, "/")
-			if len(parts) >= 3 {
-				return strings.Join(parts[:3], "/")
-			}
-			return n.PkgPath
-		}
-	}
-	return ""
 }

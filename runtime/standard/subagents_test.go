@@ -3,6 +3,8 @@ package standard
 import (
 	"testing"
 
+	controlruntime "nekocode/runtime"
+
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
@@ -54,5 +56,28 @@ func TestSubagentHistoryKeepsReadToolAndMarksContextHeader(t *testing.T) {
 	attempts, err := adapter.SubagentAttempts("parent", "child", 0, 10)
 	if err != nil || len(attempts.Attempts) != 1 || attempts.Attempts[0].ID != summaries[0].LatestAttempt.ID {
 		t.Fatalf("attempt page mismatch: %+v err=%v", attempts, err)
+	}
+}
+
+func TestSubagentSummariesPreserveMissingTimestamps(t *testing.T) {
+	rows, err := subagentSummaries([]session.SubagentInfo{{ID: "legacy", LatestAttempt: &session.SubagentAttempt{Status: "running"}}}, nil)
+	if err != nil || len(rows) != 1 || rows[0].LatestAttempt == nil {
+		t.Fatalf("summaries %v, error %v", rows, err)
+	}
+	task := rows[0]
+	if !task.CreatedAt.IsZero() || !task.UpdatedAt.IsZero() || !task.LatestAttempt.StartedAt.IsZero() || !task.LatestAttempt.EndedAt.IsZero() {
+		t.Fatalf("unexpected timestamps: task %v / %v, attempt %v / %v", task.CreatedAt, task.UpdatedAt, task.LatestAttempt.StartedAt, task.LatestAttempt.EndedAt)
+	}
+}
+
+func TestTaskListResultBelongsToCurrentSubmission(t *testing.T) {
+	item := controlruntime.SubagentSummary{ID: "worker", BeforeAttempt: true, Status: "interrupted", Result: "last result", LatestAttempt: &controlruntime.SubagentAttemptSummary{ID: "prior", Seq: 1, Result: "last result"}}
+	summary := taskListSummary(item)
+	if !summary.BeforeAttempt || summary.Result != "" || summary.LatestAttempt == nil || summary.LatestAttempt.Result != item.Result {
+		t.Fatalf("result assigned to the wrong submission: %+v", summary)
+	}
+	item.BeforeAttempt = false
+	if got := taskListSummary(item); got.Result != item.Result {
+		t.Errorf("completed execution lost result: %+v", got)
 	}
 }

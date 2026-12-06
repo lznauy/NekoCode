@@ -10,49 +10,57 @@ import (
 
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/processing"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/text"
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 )
 
 const taskPollInterval = 500 * time.Millisecond
+const taskListPageSize = 1000
 
 const taskActiveResyncInterval = 5 * time.Second
 const taskIdleResyncInterval = 30 * time.Second
 
 type taskOverlay struct {
-	allSessions                       bool
-	open                              bool
-	background                        string
-	renderedView                      string
-	reuseView                         bool
-	backgroundWidth, backgroundHeight int
-	generation                        uint64
-	sessionID                         string
-	items                             []controlruntime.SubagentSummary
-	selected                          string
-	query                             string
-	searching                         bool
-	listOffset                        int
-	listPage                          controlruntime.SubagentPage
-	listRequest                       uint64
-	listLoading                       bool
-	listLoaded                        bool // background refreshes retain the settled empty state
-	listDirty                         bool
-	listQueriedAt                     time.Time
-	listError                         string
-	appliedQuery                      string
-	appliedOffset                     int
-	detail                            *taskDetail
-	savedDetail                       *taskDetail
-	streamCancel                      context.CancelFunc
-	stream                            <-chan controlruntime.Event
-	streamRequest                     uint64
-	subscribeRetryAt                  time.Time
+	shell            *shellProcessPage
+	allSessions      bool
+	open             bool
+	renderedView     string
+	reuseView        bool
+	generation       uint64
+	sessionID        string
+	items            []controlruntime.SubagentSummary
+	selected         string
+	query            string
+	searching        bool
+	listOffset       int
+	listPage         controlruntime.SubagentPage
+	listRequest      uint64
+	listLoading      bool
+	listLoaded       bool // background refreshes retain the settled empty state
+	listDirty        bool
+	listQueriedAt    time.Time
+	listError        string
+	appliedQuery     string
+	appliedOffset    int
+	detail           *taskDetail
+	savedDetail      *taskDetail
+	streamCancel     context.CancelFunc
+	stream           <-chan controlruntime.Event
+	streamRequest    uint64
+	subscribeRetryAt time.Time
+}
+
+type taskPromptFailure struct {
+	cause error
+	start int
 }
 
 type taskDetail struct {
+	promptErr           *taskPromptFailure
 	fullPrompt          string
 	fullPromptLoaded    bool
 	id                  string
@@ -89,7 +97,7 @@ type taskDetail struct {
 	newAttempt          bool
 	seenTranscriptSeq   int
 	showAttempts        bool
-	attemptIndex        int
+	selectedAttemptID   string
 	committedResults    map[string]controlruntime.SubagentRecord
 	processing          *processing.ProcessingItem
 	liveMessage         *taskLiveMessage
@@ -125,6 +133,7 @@ type taskHistoryMsg struct {
 	following           bool
 	prompt              string
 	promptLoaded        bool
+	promptErr           *taskPromptFailure
 	generation, request uint64
 	id                  string
 	before              int
@@ -173,7 +182,6 @@ func (m *Model) toggleTasks() tea.Cmd {
 		s = m.tasks
 	}
 	s.open = true
-	s.background = ""
 	s.renderedView = ""
 	m.Messages.SetRenderingSuspended(true)
 	s.generation++
@@ -195,7 +203,7 @@ func (m *Model) closeTasks() {
 		return
 	}
 	s.open = false
-	s.background = ""
+	s.shell = nil
 	s.renderedView = ""
 	m.Messages.SetRenderingSuspended(false)
 	s.generation++
@@ -226,15 +234,21 @@ func taskTick(generation uint64) tea.Cmd {
 
 func (m *Model) loadTasks() tea.Cmd {
 	s := m.tasks
+	if s.appliedQuery != s.query || s.appliedOffset != s.listOffset {
+		s.items = nil
+		s.selected = ""
+		s.listLoaded = false
+		s.listPage = controlruntime.SubagentPage{}
+	}
 	s.listDirty = false
 	s.listQueriedAt = time.Now()
 	s.listRequest++
 	s.listLoading = true
 	generation, request := s.generation, s.listRequest
-	filter := controlruntime.SubagentFilter{AllSessions: s.allSessions, SessionID: s.sessionID, Query: s.query, Offset: s.listOffset, Limit: 1000}
+	filter := controlruntime.SubagentFilter{AllSessions: s.allSessions, SessionID: s.sessionID, Query: s.query, Offset: s.listOffset, Limit: taskListPageSize}
 	reader := m.Runtime.(controlruntime.SubagentReader)
 	return func() tea.Msg {
-		page, err := reader.Subagents(filter)
+		page, err := controlruntime.TaskPageForDisplay(reader.Subagents(filter))
 		return taskListMsg{generation, request, page, err}
 	}
 }
@@ -247,6 +261,15 @@ func (d *taskDetail) currentCursor() int {
 		return taskAttemptCursor(d.attempt)
 	}
 	return d.cursors[len(d.cursors)-1]
+}
+
+func (m *Model) refreshTaskHistoryAndAttempts() tea.Cmd {
+	d := m.tasks.detail
+	cursor := d.currentCursor()
+	if d.err != "" {
+		cursor = d.historyRetryBefore
+	}
+	return tea.Batch(m.loadTaskHistory(cursor), m.loadTaskAttempts())
 }
 
 func taskAttemptCursor(attempt *controlruntime.SubagentAttemptSummary) int {
@@ -264,11 +287,37 @@ func cloneTaskAttempt(attempt *controlruntime.SubagentAttemptSummary) *controlru
 	return &copy
 }
 
+func taskAwaitingStart(status string) bool {
+	return status == "queued" || status == "waiting_dependencies"
+}
+
+func taskBeforeAttempt(info controlruntime.SubagentSummary) bool {
+	return info.BeforeAttempt || taskAwaitingStart(info.Status)
+}
+
+// A retry can enter the queue after a submission stopped before execution.
+// Both submissions still point to the same last archived attempt.
+func newTaskAdmission(previous, next controlruntime.SubagentSummary) bool {
+	if !taskBeforeAttempt(next) {
+		return false
+	}
+	return !taskBeforeAttempt(previous) || previous.Prompt != next.Prompt ||
+		taskAwaitingStart(next.Status) && !taskAwaitingStart(previous.Status)
+}
+
+func (d *taskDetail) discardQueuedPrompt() {
+	d.request++
+	d.fullPrompt, d.fullPromptLoaded = "", false
+	d.loading, d.historyLoaded = false, false
+	d.err = ""
+	d.promptErr = nil
+}
+
 func (d *taskDetail) isLatestAttempt() bool {
 	if d.attempt == nil {
-		return d.info.LatestAttempt == nil || d.info.Status == "queued"
+		return d.info.LatestAttempt == nil || taskBeforeAttempt(d.info)
 	}
-	return d.info.LatestAttempt != nil && d.info.LatestAttempt.ID == d.attempt.ID
+	return !taskBeforeAttempt(d.info) && d.info.LatestAttempt != nil && d.info.LatestAttempt.ID == d.attempt.ID
 }
 
 func (d *taskDetail) atLatestTail() bool {
@@ -283,8 +332,7 @@ func (d *taskDetail) acceptsAttempt(id string) bool {
 }
 
 func (d *taskDetail) active() bool {
-	status := d.detailStatus()
-	return status == "running" || status == "queued" || strings.HasPrefix(status, "waiting_")
+	return activeTaskStatus(d.detailStatus())
 }
 
 func (d *taskDetail) detailStatus() string {
@@ -329,7 +377,10 @@ func (m *Model) loadTaskHistory(before int) tea.Cmd {
 	if d == nil {
 		return nil
 	}
-	if !d.info.Recorded || d.attempt == nil && d.info.Status == "queued" {
+	if !d.info.Recorded && d.attempt != nil {
+		return nil
+	}
+	if !d.info.Recorded || d.attempt == nil && taskBeforeAttempt(d.info) {
 		reader, ok := m.Runtime.(interface {
 			BackgroundTaskPrompt(string, string) (string, error)
 		})
@@ -374,7 +425,7 @@ func (m *Model) loadTaskHistory(before int) tea.Cmd {
 	return func() tea.Msg {
 		page, err := reader.SubagentHistory(parent, id, before, 100)
 		reply := taskHistoryMsg{generation: generation, request: request, id: id, before: before, page: page, err: err, following: following, viewport: viewport}
-		if err != nil || !needPrompt {
+		if err != nil || !needPrompt || page.Total < promptStart {
 			return reply
 		}
 		end := page.Total
@@ -397,7 +448,7 @@ func (m *Model) loadTaskHistory(before int) tea.Cmd {
 				// loading older attempts or scanning the entire transcript.
 				head, promptErr := reader.SubagentHistory(parent, id, sequence+1, 1)
 				if promptErr != nil {
-					reply.err = fmt.Errorf("读取完整任务提示词: %w", promptErr)
+					reply.promptErr = &taskPromptFailure{cause: promptErr}
 					return reply
 				}
 				record = find(head)
@@ -414,7 +465,7 @@ func (m *Model) loadTaskHistory(before int) tea.Cmd {
 				break
 			}
 		}
-		reply.err = fmt.Errorf("未找到本轮完整任务提示词（起始记录 %d）", promptStart)
+		reply.promptErr = &taskPromptFailure{start: promptStart}
 		return reply
 	}
 }
@@ -503,6 +554,12 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		if !s.open || msg.generation != s.generation {
 			return true, nil
 		}
+		if s.shell != nil {
+			if s.shell.loading {
+				return true, taskTick(s.generation)
+			}
+			return true, tea.Batch(m.refreshShellPage(), taskTick(s.generation))
+		}
 		now := time.Now()
 		var cmds []tea.Cmd
 		if m.shouldRefreshTaskList(now) {
@@ -517,7 +574,12 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 				cmds = append(cmds, m.refreshTaskInspector())
 				d.dirty = false
 			}
-			if !d.loading && d.err == "" && d.info.Recorded && (!d.historyLoaded || ((d.follow || d.process != nil) && d.isLatestAttempt() && d.info.TranscriptSeq > d.page.Total)) {
+			transcriptChanged := d.info.TranscriptSeq > d.page.Total
+			if d.attempt != nil && d.atLatestTail() {
+				// Total can include records committed after this page's cursor was chosen.
+				transcriptChanged = d.attempt.TranscriptStart <= d.attempt.TranscriptEnd && d.attempt.TranscriptEnd > d.page.End
+			}
+			if !d.loading && d.err == "" && d.info.Recorded && (!d.historyLoaded || (d.follow || d.process != nil) && !taskBeforeAttempt(d.info) && d.isLatestAttempt() && transcriptChanged) {
 				cmds = append(cmds, m.loadTaskHistory(d.currentCursor()))
 			}
 		}
@@ -537,6 +599,10 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		if !s.allSessions {
 			s.sessionID = msg.page.SessionID
 		}
+		if s.listOffset > 0 && s.listOffset >= msg.page.Total && len(msg.page.Items) == 0 {
+			s.listOffset = max(0, msg.page.Total-1) / taskListPageSize * taskListPageSize
+			return true, m.loadTasks()
+		}
 		selectLast := s.appliedQuery == s.query && s.listOffset < s.appliedOffset
 		resetOrder := s.appliedQuery != s.query || s.appliedOffset != s.listOffset
 		s.items = mergeTaskRows(s.items, msg.page.Items, resetOrder)
@@ -552,23 +618,24 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 			if s.detail != nil && sameTask(item, s.detail.info) {
 				d := s.detail
 				currentAttempt := item.LatestAttempt
-				if item.Status == "queued" {
+				if taskBeforeAttempt(item) {
 					currentAttempt = nil
 				}
 				followLatest := d.isLatestAttempt() && d.follow && d.process == nil && !d.showAttempts && d.inspector == nil
 				if d.attempt == nil && !d.info.Recorded && currentAttempt != nil {
 					d.attempt = cloneTaskAttempt(currentAttempt)
 					d.cursors = []int{taskAttemptCursor(d.attempt)}
-					d.historyLoaded = false
+					d.discardQueuedPrompt()
 				}
-				sameAttempt := d.attempt == nil && (currentAttempt == nil || item.Status == "queued") || d.attempt != nil && currentAttempt != nil && d.attempt.ID == currentAttempt.ID
+				enteredAdmission := newTaskAdmission(d.info, item)
+				sameAttempt := d.attempt == nil && currentAttempt == nil || d.attempt != nil && currentAttempt != nil && d.attempt.ID == currentAttempt.ID
 				if sameAttempt {
 					d.attempt = cloneTaskAttempt(currentAttempt)
 				} else if currentAttempt != nil {
 					d.newAttempt = true
 				}
 				d.info = item
-				if !sameAttempt && currentAttempt != nil && followLatest {
+				if enteredAdmission && (followLatest || d.attempt == nil) || followLatest && !sameAttempt && currentAttempt != nil {
 					detailCmd = m.selectTaskAttempt(currentAttempt)
 					continue
 				}
@@ -608,7 +675,21 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 			d.attempts.Attempts = append(msg.page.Attempts, d.attempts.Attempts...)
 			d.attempts.Before, d.attempts.HasMore, d.attempts.Total = msg.page.Before, msg.page.HasMore, msg.page.Total
 		} else {
+			// A refresh reads only the newest page. Keep previously loaded
+			// history when the two ranges overlap or meet.
+			if msg.page.HasMore && d.attempts.Before > 0 && d.attempts.Before < msg.page.Before && msg.page.Before-1 <= d.attempts.End {
+				older := d.attempts.Attempts
+				cut := sort.Search(len(older), func(i int) bool { return older[i].Seq >= msg.page.Before })
+				msg.page.Attempts = append(older[:cut:cut], msg.page.Attempts...)
+				msg.page.Before = d.attempts.Before
+				msg.page.HasMore = d.attempts.HasMore
+			}
 			d.attempts = msg.page
+		}
+		if d.showAttempts {
+			if attempts := d.attemptDisplayList(); len(attempts) > 0 {
+				d.selectedAttemptID = attempts[d.selectedAttemptIndex(attempts)].ID
+			}
 		}
 		return true, nil
 	case taskPromptMsg:
@@ -622,6 +703,7 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 			return true, nil
 		}
 		d.err = ""
+		d.promptErr = nil
 		d.fullPrompt, d.fullPromptLoaded = msg.prompt, msg.prompt != ""
 		d.historyLoaded = true
 		m.rebuildTaskDetail()
@@ -640,6 +722,7 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		}
 		d.err = ""
 		d.historyRetryBefore = 0
+		d.promptErr = msg.promptErr
 		if msg.promptLoaded {
 			d.fullPrompt, d.fullPromptLoaded = msg.prompt, true
 		}
@@ -653,7 +736,7 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		previousCursor := d.loadedCursor
 		movingNewer := msg.before != previousCursor && (msg.before == 0 || previousCursor != 0 && msg.before > previousCursor)
 		foundCursor := -1
-		if d.isLatestAttempt() && len(d.cursors) == 1 && msg.before > d.cursors[0] {
+		if d.attempt != nil && d.isLatestAttempt() && len(d.cursors) == 1 && msg.before > d.cursors[0] {
 			d.cursors[0] = msg.before
 		}
 		for i, cursor := range d.cursors {
@@ -669,6 +752,9 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		} else {
 			d.cursors = append(d.cursors, msg.before)
 		}
+		if p := d.process; p != nil && msg.before != previousCursor {
+			p.browsingOlder = !movingNewer
+		}
 		hadPage := len(d.page.Records) > 0
 		d.page = msg.page
 		if d.liveMessage != nil && d.liveMessage.sequence <= msg.page.End {
@@ -680,7 +766,7 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		d.loadedCursor = msg.before
 		if d.isLatestAttempt() {
 			if d.atLatestTail() {
-				d.seenTranscriptSeq = max(d.seenTranscriptSeq, msg.page.Total)
+				d.seenTranscriptSeq = max(d.seenTranscriptSeq, msg.page.End)
 			}
 			d.newRecords = max(0, d.info.TranscriptSeq-d.seenTranscriptSeq)
 		} else {
@@ -688,7 +774,7 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 		}
 		knownCalls := make(map[string]bool)
 		results := make(map[string]controlruntime.SubagentRecord)
-		for _, record := range msg.page.Records {
+		for _, record := range d.visibleRecords() {
 			if record.ToolCallID != "" {
 				results[record.ToolCallID] = record
 			}
@@ -764,16 +850,19 @@ func (m *Model) handleTaskMessage(msg tea.Msg) (bool, tea.Cmd) {
 			s.subscribeRetryAt = time.Now().Add(taskActiveResyncInterval)
 			return true, nil
 		} // the next subscription or committed read resynchronizes
+		if parent := m.taskParentSession(); parent != "" && msg.event.SessionID != "" && msg.event.SessionID != parent {
+			return true, listenTaskEvent(s.stream, s.generation, s.streamRequest, d.id)
+		}
 		if msg.event.Sequence > 0 && msg.event.Sequence <= d.eventSeq {
 			return true, listenTaskEvent(s.stream, s.generation, s.streamRequest, d.id)
 		}
-		if p, ok := msg.event.Payload.(controlruntime.SubAgentPayload); ok && msg.event.Type == controlruntime.EventSubAgentStarted && p.AttemptID != "" && d.attempt == nil && (!d.info.Recorded || d.info.Status == "queued") &&
+		if p, ok := msg.event.Payload.(controlruntime.SubAgentPayload); ok && msg.event.Type == controlruntime.EventSubAgentStarted && p.AttemptID != "" && d.attempt == nil && (!d.info.Recorded || taskAwaitingStart(d.info.Status)) &&
 			(d.info.LatestAttempt == nil || p.AttemptSeq > d.info.LatestAttempt.Seq && p.AttemptID != d.info.LatestAttempt.ID) {
 			d.attempt = &controlruntime.SubagentAttemptSummary{ID: p.AttemptID, Seq: p.AttemptSeq, Status: p.Status, Prompt: p.Prompt}
+			d.info.BeforeAttempt = false
+			d.info.Status = p.Status
 			d.info.LatestAttempt = cloneTaskAttempt(d.attempt)
-			d.request++
-			d.loading = false
-			d.historyLoaded = false
+			d.discardQueuedPrompt()
 		}
 		if p, ok := msg.event.Payload.(controlruntime.SubAgentOutput); ok {
 			d.applyLiveOutput(msg.event, p)
@@ -858,57 +947,63 @@ func (m *Model) shouldRefreshTaskList(now time.Time) bool {
 	return elapsed >= interval
 }
 
-func (m *Model) openSelectedTask() tea.Cmd {
-	s := m.tasks
+func (s *taskOverlay) selectedItem() controlruntime.SubagentSummary {
 	for _, item := range s.items {
-		if s.selectionKey(item) != s.selected {
-			continue
+		if s.selectionKey(item) == s.selected {
+			return item
 		}
-		currentAttempt := item.LatestAttempt
-		if item.Status == "queued" {
-			currentAttempt = nil
-		}
-		restored := false
-		if s.detail == nil || !sameTask(s.detail.info, item) {
-			s.generation++
-			if s.listLoading {
-				s.listDirty = true
-			}
-			s.listLoading = false
-			if s.savedDetail != nil && sameTask(s.savedDetail.info, item) {
-				restored = true
-				s.detail = s.savedDetail
-				d := s.detail
-				sameAttempt := d.attempt == nil && currentAttempt == nil || d.attempt != nil && currentAttempt != nil && d.attempt.ID == currentAttempt.ID
-				if sameAttempt {
-					d.attempt = cloneTaskAttempt(currentAttempt)
-				}
-				d.info = item
-				if item.Status == "queued" {
-					d.attempt = nil
-					d.fullPrompt = ""
-					d.fullPromptLoaded = false
-					d.historyLoaded = false
-				}
-				s.savedDetail = nil
-				if !sameAttempt && currentAttempt != nil {
-					return tea.Batch(m.selectTaskAttempt(currentAttempt), m.loadTaskAttempts(), taskTick(s.generation), taskAnimationTick(s.generation))
-				}
-				if d.isLatestAttempt() {
-					d.newRecords = max(0, item.TranscriptSeq-d.seenTranscriptSeq)
-				}
-			} else {
-				s.detail = &taskDetail{id: item.ID, info: item, attempt: cloneTaskAttempt(currentAttempt), follow: true, cursors: []int{taskAttemptCursor(currentAttempt)}, seenTranscriptSeq: item.TranscriptSeq, tools: make(map[string]liveTaskTool), committedResults: make(map[string]controlruntime.SubagentRecord), list: components.NewList()}
-			}
-		}
-		m.resizeTasks()
-		historyCmd := m.loadTaskHistory(s.detail.currentCursor())
-		if restored || s.detail.showProcess || historyCmd == nil {
-			m.rebuildTaskDetail()
-		}
-		return tea.Batch(m.subscribeTask(), historyCmd, m.loadTaskAttempts(), taskTick(s.generation), taskAnimationTick(s.generation))
 	}
-	return nil
+	return controlruntime.SubagentSummary{}
+}
+
+func (m *Model) openSelectedTask() tea.Cmd {
+	item := m.tasks.selectedItem()
+	if item.ID == "" {
+		return nil
+	}
+	attempt := item.LatestAttempt
+	if taskBeforeAttempt(item) {
+		attempt = nil
+	}
+	return m.openTaskItem(item, attempt)
+}
+
+func (m *Model) openTaskItem(item controlruntime.SubagentSummary, currentAttempt *controlruntime.SubagentAttemptSummary) tea.Cmd {
+	s := m.tasks
+	restored := false
+	if s.detail == nil || !sameTask(s.detail.info, item) {
+		s.generation++
+		if s.listLoading {
+			s.listDirty = true
+		}
+		s.listLoading = false
+		if s.savedDetail != nil && sameTask(s.savedDetail.info, item) {
+			restored = true
+			s.detail = s.savedDetail
+			d := s.detail
+			sameAttempt := d.attempt == nil && currentAttempt == nil || d.attempt != nil && currentAttempt != nil && d.attempt.ID == currentAttempt.ID
+			if sameAttempt {
+				d.attempt = cloneTaskAttempt(currentAttempt)
+			}
+			enteredAdmission := newTaskAdmission(d.info, item)
+			d.info = item
+			s.savedDetail = nil
+			if enteredAdmission || !sameAttempt && (currentAttempt != nil || taskBeforeAttempt(item)) {
+				return tea.Batch(m.selectTaskAttempt(currentAttempt), m.loadTaskAttempts(), taskTick(s.generation), taskAnimationTick(s.generation))
+			}
+			if d.isLatestAttempt() {
+				d.newRecords = max(0, item.TranscriptSeq-d.seenTranscriptSeq)
+			}
+		} else {
+			s.detail = &taskDetail{id: item.ID, info: item, attempt: cloneTaskAttempt(currentAttempt), follow: true, cursors: []int{taskAttemptCursor(currentAttempt)}, seenTranscriptSeq: item.TranscriptSeq, tools: make(map[string]liveTaskTool), committedResults: make(map[string]controlruntime.SubagentRecord), list: components.NewList()}
+		}
+	}
+	m.resizeTasks()
+	historyCmd := m.loadTaskHistory(s.detail.currentCursor())
+	if restored || s.detail.showProcess || historyCmd == nil {
+		m.rebuildTaskDetail()
+	}
+	return tea.Batch(m.subscribeTask(), historyCmd, m.loadTaskAttempts(), taskTick(s.generation), taskAnimationTick(s.generation))
 }
 
 func (d *taskDetail) attemptList() []controlruntime.SubagentAttemptSummary {
@@ -917,8 +1012,13 @@ func (d *taskDetail) attemptList() []controlruntime.SubagentAttemptSummary {
 		if candidate == nil {
 			return
 		}
-		for _, attempt := range attempts {
+		for i, attempt := range attempts {
 			if attempt.ID == candidate.ID {
+				// The task list and the archive page are loaded independently.
+				if attempt.EndedAt.IsZero() && candidate.TranscriptEnd >= attempt.TranscriptEnd &&
+					(!candidate.EndedAt.IsZero() || candidate.TranscriptEnd > attempt.TranscriptEnd) {
+					attempts[i] = *candidate
+				}
 				return
 			}
 		}
@@ -938,6 +1038,15 @@ func (d *taskDetail) attemptDisplayList() []controlruntime.SubagentAttemptSummar
 	return attempts
 }
 
+func (d *taskDetail) selectedAttemptIndex(attempts []controlruntime.SubagentAttemptSummary) int {
+	for i, attempt := range attempts {
+		if attempt.ID == d.selectedAttemptID {
+			return i
+		}
+	}
+	return 0
+}
+
 func (m *Model) toggleTaskAttempts() tea.Cmd {
 	d := m.tasks.detail
 	if d == nil {
@@ -947,14 +1056,11 @@ func (m *Model) toggleTaskAttempts() tea.Cmd {
 	if !d.showAttempts {
 		return nil
 	}
-	d.attemptIndex = 0
+	d.selectedAttemptID = ""
 	if d.attempt != nil {
-		for i, attempt := range d.attemptDisplayList() {
-			if attempt.ID == d.attempt.ID {
-				d.attemptIndex = i
-				break
-			}
-		}
+		d.selectedAttemptID = d.attempt.ID
+	} else if attempts := d.attemptDisplayList(); len(attempts) > 0 {
+		d.selectedAttemptID = attempts[0].ID
 	}
 	if len(d.attempts.Attempts) == 0 {
 		return m.loadTaskAttempts()
@@ -965,6 +1071,7 @@ func (m *Model) toggleTaskAttempts() tea.Cmd {
 func (m *Model) selectTaskAttempt(attempt *controlruntime.SubagentAttemptSummary) tea.Cmd {
 	d := m.tasks.detail
 	d.attempt = cloneTaskAttempt(attempt)
+	d.promptErr = nil
 	d.fullPrompt, d.fullPromptLoaded = "", false
 	d.showAttempts = false
 	d.showProcess = false
@@ -974,7 +1081,10 @@ func (m *Model) selectTaskAttempt(attempt *controlruntime.SubagentAttemptSummary
 	d.newAttempt = false
 	d.follow = true
 	d.newRecords = 0
-	d.seenTranscriptSeq = attempt.TranscriptEnd
+	d.seenTranscriptSeq = d.info.TranscriptSeq
+	if attempt != nil {
+		d.seenTranscriptSeq = attempt.TranscriptEnd
+	}
 	d.page = controlruntime.SubagentHistoryPage{SessionID: m.taskParentSession(), SubagentID: d.id}
 	cursor := taskAttemptCursor(d.attempt)
 	d.cursors = []int{cursor}
@@ -993,6 +1103,9 @@ func (m *Model) selectTaskAttempt(attempt *controlruntime.SubagentAttemptSummary
 	d.entries = nil
 	d.list.SetItems()
 	d.request++
+	if attempt == nil {
+		m.rebuildTaskDetail()
+	}
 	// The previous subscription may have discarded this attempt's deltas while
 	// another attempt was selected. Rebuild its live state from replay as well
 	// as loading the committed transcript, and reject the old stream's replies.
@@ -1005,7 +1118,13 @@ func (m *Model) stepTaskAttempt(delta int) tea.Cmd {
 		return nil
 	}
 	if d.attempt == nil {
-		if delta > 0 && d.info.LatestAttempt != nil {
+		if d.info.LatestAttempt == nil {
+			return nil
+		}
+		// A new submission follows all saved attempts. A legacy detail
+		// without a selected execution precedes the first known attempt.
+		previous := taskBeforeAttempt(d.info)
+		if (previous && delta < 0) || (!previous && delta > 0) {
 			return m.selectTaskAttempt(d.info.LatestAttempt)
 		}
 		return nil
@@ -1029,9 +1148,23 @@ func (m *Model) stepTaskAttempt(delta int) tea.Cmd {
 		return nil
 	}
 	if target >= len(attempts) {
+		if taskBeforeAttempt(d.info) {
+			return m.selectTaskAttempt(nil)
+		}
 		return nil
 	}
 	return m.selectTaskAttempt(&attempts[target])
+}
+
+func (m *Model) appendTaskQuery(input string) tea.Cmd {
+	s := m.tasks
+	query := text.TruncateByRune(s.query+input, 256)
+	if query == s.query {
+		return nil
+	}
+	s.query = query
+	s.listOffset = 0
+	return m.loadTasks()
 }
 
 func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
@@ -1051,45 +1184,52 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 				s.query = s.query[:len(s.query)-size]
 			}
 		default:
-			if msg.Text != "" {
-				if utf8.RuneCountInString(s.query) < 256 {
-					s.query += msg.Text
-				}
-			} else {
-				return nil
-			}
+			return m.appendTaskQuery(msg.Text)
 		}
 		s.listOffset = 0
 		return m.loadTasks()
 	}
+	if msg.String() == "tab" || msg.String() == "shift+tab" {
+		if _, ok := m.Runtime.(shellProcessReader); ok {
+			if s.shell != nil {
+				s.shell = nil
+				return nil
+			}
+			s.shell = &shellProcessPage{}
+			return m.refreshShellPage()
+		}
+		return nil
+	}
+	if s.shell != nil {
+		return m.shellPageKey(msg)
+	}
 	if d := s.detail; d != nil {
 		if d.showAttempts {
 			attempts := d.attemptDisplayList()
-			if len(attempts) == 0 {
-				d.attemptIndex = 0
-			} else {
-				d.attemptIndex = max(0, min(d.attemptIndex, len(attempts)-1))
-			}
+			index := d.selectedAttemptIndex(attempts)
 			switch msg.String() {
 			case "esc", "/":
 				d.showAttempts = false
 			case "up":
-				d.attemptIndex = max(0, d.attemptIndex-1)
+				index = max(0, index-1)
 			case "down":
-				if d.attemptIndex == len(attempts)-1 && d.attempts.HasMore && !d.attemptsLoading {
+				if index == len(attempts)-1 && d.attempts.HasMore && !d.attemptsLoading {
 					return m.loadTaskAttemptsBefore(d.attempts.Before)
 				}
-				d.attemptIndex = min(max(0, len(attempts)-1), d.attemptIndex+1)
+				index = min(max(0, len(attempts)-1), index+1)
 			case "r":
 				return m.loadTaskAttemptsBefore(d.attemptsRetryBefore)
 			case "home":
-				d.attemptIndex = 0
+				index = 0
 			case "end":
-				d.attemptIndex = max(0, len(attempts)-1)
+				index = max(0, len(attempts)-1)
 			case "enter":
 				if len(attempts) > 0 {
-					return m.selectTaskAttempt(&attempts[d.attemptIndex])
+					return m.selectTaskAttempt(&attempts[index])
 				}
+			}
+			if len(attempts) > 0 {
+				d.selectedAttemptID = attempts[index].ID
 			}
 			return nil
 		}
@@ -1097,8 +1237,19 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 			switch msg.String() {
 			case "up", "pgup", "home":
 				d.inspectorFollow = false
+				if out := d.output; out != nil {
+					if out.endPending && out.loading && out.loaded && out.requestedOffset != out.page.Offset {
+						out.request = 0
+						out.loading = false
+						out.requestedOffset = out.page.Offset
+					}
+					out.endPending = false
+				}
 			case "end":
 				d.inspectorFollow = true
+				if d.output != nil && d.output.loading {
+					d.output.endPending = true
+				}
 			}
 			if msg.String() == "esc" {
 				d.inspector = nil
@@ -1109,7 +1260,8 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 			}
 			if output := d.output; output != nil && !output.loading {
 				if msg.String() == "end" && output.loaded && output.page.HasMore {
-					return m.loadTaskOutput(max(0, output.page.Total-(64<<10)))
+					output.endPending = true
+					return m.loadTaskOutput(max(0, output.page.Total-protocol.SubagentOutputPageBytes))
 				}
 				if msg.String() == "r" {
 					if output.err != "" {
@@ -1118,10 +1270,12 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 					return m.loadTaskOutput(output.page.Offset)
 				}
 				if (msg.String() == "down" || msg.String() == "pgdown") && d.inspector.AtBottom() && output.page.HasMore {
+					d.inspectorFollow = false
 					return m.loadTaskOutput(output.page.NextOffset)
 				}
 				if (msg.String() == "up" || msg.String() == "pgup") && d.inspector.ScrollY() == 0 && len(output.offsets) > 1 {
-					return m.loadTaskOutput(output.offsets[len(output.offsets)-2])
+					previous := output.offsets[len(output.offsets)-2]
+					return m.loadTaskOutput(max(previous, output.page.Offset-protocol.SubagentOutputPageBytes))
 				}
 			}
 			scrollTaskList(d.inspector, msg.String())
@@ -1134,6 +1288,10 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.handleTaskProcessKey(msg.String())
 		}
 		switch msg.String() {
+		case "v":
+			if d.isLatestAttempt() {
+				return m.openTaskAction(d.info, "review")
+			}
 		case "/":
 			return m.toggleTaskAttempts()
 		case "esc":
@@ -1154,11 +1312,7 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 		case "enter":
 			return m.inspectVisibleTaskTool()
 		case "r":
-			cursor := d.currentCursor()
-			if d.err != "" {
-				cursor = d.historyRetryBefore
-			}
-			return tea.Batch(m.loadTaskHistory(cursor), m.loadTaskAttempts())
+			return m.refreshTaskHistoryAndAttempts()
 		case "p":
 			if d.showProcess {
 				d.showProcess = false
@@ -1200,22 +1354,20 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 		return nil
 	}
 	switch msg.String() {
-	case "m", "i":
-		target := "/background"
-		if msg.String() == "i" {
-			target = "/inbox"
-		}
-		if _, ok := m.Runtime.(backgroundController); !ok {
+	case "+":
+		return m.openTaskAction(s.selectedItem(), "add")
+	case "x":
+		return m.openTaskAction(s.selectedItem(), "stop")
+	case "i":
+		if _, ok := m.Runtime.(demandController); !ok {
 			return nil
 		}
-		m.closeTasks()
-		m.manageTaskDraft = m.Input.CaptureDraft()
-		m.Input.Reset()
-		m.Input.SetValue(target)
-		m.openCommandMenu(target)
-		return nil
+		return m.openInbox(s.sessionID, "")
 	case "a":
 		s.allSessions = !s.allSessions
+		s.listPage = controlruntime.SubagentPage{}
+		s.listLoaded = false
+		s.listError = ""
 		s.listOffset = 0
 		s.selected = ""
 		s.items = nil
@@ -1257,7 +1409,7 @@ func (m *Model) handleTaskKey(msg tea.KeyPressMsg) tea.Cmd {
 			return m.loadTasks()
 		}
 		if index < 0 && s.listOffset > 0 {
-			s.listOffset = max(0, s.listOffset-1000)
+			s.listOffset = max(0, s.listOffset-taskListPageSize)
 			return m.loadTasks()
 		}
 		if len(s.items) > 0 {
@@ -1304,6 +1456,9 @@ func scrollTaskList(list *components.List, key string) {
 }
 
 func (m *Model) taskCommand(value string) (bool, tea.Cmd) {
+	if strings.TrimSpace(value) == "/turns" {
+		return true, m.openActivity()
+	}
 	if strings.TrimSpace(value) != "/tasks" {
 		return false, nil
 	}
@@ -1313,10 +1468,34 @@ func (m *Model) taskCommand(value string) (bool, tea.Cmd) {
 	return true, m.toggleTasks()
 }
 
-func taskStatus(status string) string {
-	labels := map[string]string{"running": "● 运行中", "waiting_approval": "! 等待审批", "waiting_question": "? 等待回答", "completed": "✓ 完成", "partial": "◐ 部分完成", "failed": "× 失败", "interrupted": "■ 已中断", "unavailable": "× 记录不可用", "unknown": "· 已结束", "queued": "◷ 排队", "waiting_dependencies": "◷ 等待上游", "blocked": "■ 上游未成功", "not_started": "■ 未启动"}
-	if label := labels[status]; label != "" {
-		return label
+func (m *Model) taskStatus(status string) string {
+	switch status {
+	case "running":
+		return m.language.Text("● 运行中", "● Running")
+	case "waiting_approval":
+		return m.language.Text("! 等待审批", "! Awaiting approval")
+	case "waiting_question":
+		return m.language.Text("? 等待回答", "? Awaiting answer")
+	case "completed":
+		return m.language.Text("✓ 完成", "✓ Completed")
+	case "partial":
+		return m.language.Text("◐ 部分完成", "◐ Partially completed")
+	case "failed":
+		return m.language.Text("× 失败", "× Failed")
+	case "interrupted":
+		return m.language.Text("■ 已中断", "■ Interrupted")
+	case "unavailable":
+		return m.language.Text("× 记录不可用", "× Record unavailable")
+	case "unknown":
+		return m.language.Text("· 已结束", "· Ended")
+	case "queued":
+		return m.language.Text("◷ 排队", "◷ Queued")
+	case "waiting_dependencies":
+		return m.language.Text("◷ 等待上游", "◷ Awaiting dependencies")
+	case "blocked":
+		return m.language.Text("■ 上游未成功", "■ Blocked by dependency")
+	case "not_started":
+		return m.language.Text("■ 未启动", "■ Not started")
 	}
 	return fmt.Sprintf("· %s", status)
 }
@@ -1373,10 +1552,13 @@ func (m *Model) taskParentSession() string {
 	}
 	return m.tasks.sessionID
 }
+
+type taskDeleter interface {
+	DeleteSubagent(context.Context, string, string) error
+}
+
 func (m *Model) requestTaskDelete() tea.Cmd {
-	rt, ok := m.Runtime.(interface {
-		DeleteSubagent(context.Context, string, string) error
-	})
+	rt, ok := m.Runtime.(taskDeleter)
 	if !ok {
 		return nil
 	}
@@ -1392,7 +1574,7 @@ func (m *Model) requestTaskDelete() tea.Cmd {
 		parent, id := item.SessionID, item.ID
 		m.preConfirmState = m.state
 		m.state = stateConfirming
-		m.ConfirmBar.SetDestructive("删除任务", fmt.Sprintf("删除 %s 的任务记录和专属输出？工作区修改及 worktree 会保留。", id), "删除", func(confirmed bool) {
+		m.ConfirmBar.SetDestructive(m.language.Text("删除任务", "Delete task"), fmt.Sprintf(m.language.Text("删除 %s 的任务记录和专属输出？工作区修改及 worktree 会保留。", "Delete the records and saved output for %s? Workspace changes and the worktree will be kept."), id), m.language.Text("删除", "Delete"), func(confirmed bool) {
 			if !confirmed || m.tasks != s || !s.open || s.generation != generation {
 				return
 			}
@@ -1418,7 +1600,7 @@ func (m *Model) requestTaskDelete() tea.Cmd {
 			s.listError = ""
 			s.listPage.Total = max(0, s.listPage.Total-removed)
 			if len(kept) == 0 && s.listOffset > 0 {
-				s.listOffset = max(0, s.listOffset-1000)
+				s.listOffset = max(0, s.listOffset-taskListPageSize)
 			}
 			selectedExists := false
 			for _, row := range kept {

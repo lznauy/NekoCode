@@ -8,6 +8,9 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
+// ResultCardRuneLimit is the maximum successful reply shown in a result card.
+const ResultCardRuneLimit = 1800
+
 // ApprovalMessage renders the pending-approval push (tool summary); the
 // decision itself travels on the inline keyboard built from intent actions.
 func ApprovalMessage(p controlruntime.ApprovalView) string {
@@ -17,7 +20,7 @@ func ApprovalMessage(p controlruntime.ApprovalView) string {
 // QuestionMessage renders the pending-question push; free-form and
 // multi-part questions include the /answer and /dismiss instructions.
 func QuestionMessage(p controlruntime.QuestionView) string {
-	return compactMessage(htmlTitle("提问"), questionSummary(p))
+	return htmlTitle("提问") + "\n" + questionSummary(p)
 }
 
 // StoppedMessage is the push text for a cancelled run.
@@ -39,7 +42,7 @@ func (t *Tracker) doneReplyLocked(card *taskCard) string {
 
 	lines := make([]string, 0, 3)
 	if strings.TrimSpace(card.Result) != "" {
-		lines = append(lines, markdownBody(card.Result, 1800))
+		lines = append(lines, markdownBody(card.Result, ResultCardRuneLimit))
 	}
 	lines = appendDiffShortcut(lines, card, true)
 	return compactMessage(lines...)
@@ -178,5 +181,12 @@ func isDiffLike(toolName, preview string) bool {
 	if toolName == "edit" || toolName == "write" || toolName == "diff" {
 		return true
 	}
-	return strings.Contains(preview, "\n---") && strings.Contains(preview, "\n+++")
+	var previousFileHeader bool
+	for line := range strings.SplitSeq(preview, "\n") {
+		if previousFileHeader && strings.HasPrefix(line, "+++ ") {
+			return true
+		}
+		previousFileHeader = strings.HasPrefix(line, "--- ")
+	}
+	return false
 }

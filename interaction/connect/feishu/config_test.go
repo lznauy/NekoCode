@@ -88,3 +88,23 @@ func TestConfigured(t *testing.T) {
 		t.Fatal("app id + secret should be configured")
 	}
 }
+
+func TestConnectorStatusViewTracksPairedOwner(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	cfg := Config{AppID: "example", AppSecret: "example-secret"}
+	cfg.finishPairing("owner", "chat")
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	conn := New(nil)
+	devices := conn.ConnectorStatusView().Devices
+	if len(devices) != 1 || devices[0].ID != cfg.Owner.UserID || devices[0].PairedAt != cfg.Owner.PairedAt || devices[0].LastSeen != cfg.Owner.LastSeen {
+		t.Fatalf("paired owner missing from device overview: %+v", devices)
+	}
+	if _, err := conn.unpair(); err != nil {
+		t.Fatal(err)
+	}
+	if devices := conn.ConnectorStatusView().Devices; len(devices) != 0 {
+		t.Fatalf("unpaired owner still present in device overview: %+v", devices)
+	}
+}

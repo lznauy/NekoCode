@@ -17,6 +17,7 @@ import (
 	"nekocode/interaction/tui/components/message"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -87,7 +88,8 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 		Text:   value,
 		Images: images,
 	}
-	ctx := protocol.WithCommandStatusDisplay(context.Background())
+	commandInput := m.Runtime.IsSlashCommand(value) || strings.HasPrefix(strings.TrimSpace(value), "$")
+	ctx := protocol.WithCommandStatusDisplay(i18n.WithLanguage(context.Background(), m.language))
 	var err error
 	var id controlruntime.RunID
 	if sessionID != nil {
@@ -101,7 +103,7 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 	}
 	if err != nil {
 		m.transitionTo(stateReady)
-		if m.showCommandResult(value, err.Error()) {
+		if commandInput && m.showCommandResult(value, err.Error()) {
 			return nil
 		}
 		m.Messages.AddMessage(message.ChatMessage{
@@ -110,7 +112,9 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 		})
 		return nil
 	}
-	m.trackCommand(id, value)
+	if commandInput {
+		m.trackCommand(id, value)
+	}
 	// Admission can assign the first draft its session ID before RunStarted
 	// reaches the event loop. Bind subsequent drafts to that exact run.
 	if id != "" && m.displayedSession == "" && !m.sessionLoading {
@@ -174,7 +178,7 @@ func (m *Model) tryLocalCommandForSession(value string, sessionID *string) (bool
 		return true, nil
 	}
 	var cmd tea.Cmd
-	handled := m.changeModelSetting(value)
+	handled := m.changeLanguage(value) || m.changeModelSetting(value)
 	if !handled {
 		handled, cmd = m.backgroundCommand(value, sessionID)
 	}
@@ -207,7 +211,7 @@ func (m *Model) tryLocalCommandForSession(value string, sessionID *string) (bool
 }
 
 func (m *Model) executeInteractiveCommand(value string, sessionID *string) (string, controlruntime.LocalCommandResult, error) {
-	ctx := protocol.WithCommandStatusDisplay(context.Background())
+	ctx := protocol.WithCommandStatusDisplay(i18n.WithLanguage(context.Background(), m.language))
 	if scoped, ok := m.Runtime.(interface {
 		ExecuteInteractiveCommandIfCurrent(context.Context, string, string) (string, controlruntime.LocalCommandResult, error)
 	}); ok && sessionID != nil {
@@ -234,7 +238,7 @@ func (m *Model) showLocalCommandResult(value, out string, status controlruntime.
 		return true, nil
 	case controlruntime.LocalCommandRequiresIdle:
 		if m.state == stateProcessing {
-			m.showCommandResult(value, "请在当前任务结束后执行此命令")
+			m.showCommandResult(value, m.language.Text("请在当前任务结束后执行此命令", "Wait for the current task to finish before running this command."))
 			return true, nil
 		}
 	}
@@ -242,7 +246,7 @@ func (m *Model) showLocalCommandResult(value, out string, status controlruntime.
 }
 
 func interactiveTool(toolName string) bool {
-	return toolName == "todo_write" || toolName == "question"
+	return protocol.IsTodoTool(toolName) || toolName == "todo_write" || toolName == "question"
 }
 
 type completedTurn struct {
@@ -310,6 +314,10 @@ type sessionLoadedMsg struct {
 // Projection and initial layout may read large tool histories. Neither may
 // run inside Update: doing so freezes the spinner and keyboard handling.
 func (m *Model) loadSessionMessages() tea.Cmd {
+	if p := m.panel; p != nil && p.activity != nil && p.activity.session != m.Runtime.(activitySource).CurrentSessionID() {
+		p.activity.stopLoad()
+		m.panel = nil
+	}
 	// A completed run waiting for the previous projection must never be applied
 	// to another session. Loading alone also must not masquerade as a live run.
 	if m.sessionLoadDone != nil || (m.sessionLoading && !m.sessionLoadWaitForRun) {
@@ -363,6 +371,7 @@ func (m *Model) loadSessionWindowFor(sessionID string, before, pageIndex int) te
 	m.setPhase(phaseSessionLoading)
 	m.Messages.SetProcessingStatus(phaseSessionLoading)
 	rt, width, height, telemetry := m.Runtime, m.Messages.Width(), m.Messages.Height(), m.refreshTelemetry
+	language := m.language
 	turn := m.refreshTurn
 	turns := append([]*completedTurn(nil), m.transientTurns...)
 	// The snapshot belongs to the newest turn, never to an older history page.
@@ -411,6 +420,14 @@ func (m *Model) loadSessionWindowFor(sessionID string, before, pageIndex int) te
 				}
 				cursor = page.Before
 			}
+			// Split the oldest two windows evenly when taking a full window
+			// would leave a short first page (e.g. one record out of 201).
+			// Read again at the new boundary so tool groups are projected there.
+			half := page.End / 2
+			if remaining := page.Before - 1; remaining > 0 && remaining < half && half < limit {
+				limit = half
+				continue
+			}
 			for _, msg := range page.Messages {
 				if msg.Sequence <= 0 {
 					loaded.err = fmt.Errorf("session history message is missing its sequence")
@@ -420,6 +437,7 @@ func (m *Model) loadSessionWindowFor(sessionID string, before, pageIndex int) te
 			history, pending := withCompletedTurns(page, turns, turn, telemetry)
 			pendingTurns = pending
 			prepared = components.NewMessages(width, height, &sty)
+			prepared.SetLanguage(language)
 			prepared.ReplaceHistoryWindow(history, page.Before, page.End, page.Total, page.HasMore, pageIndex > 0)
 			if prepared.HistoryWindowBytes(history) <= 8<<20 || limit == 1 {
 				window = &page
@@ -467,6 +485,7 @@ func (m *Model) applySessionLoaded(msg sessionLoadedMsg) tea.Cmd {
 			msg.messages.MoveProcessingFrom(m.Messages)
 		}
 		m.Messages = msg.messages
+		m.Messages.SetLanguage(m.language)
 		m.displayedSession = msg.sessionID
 		m.transientTurns = msg.pendingTurns
 		for _, notice := range m.sessionLoadNotices {
@@ -717,16 +736,16 @@ func restoredChatMessages(history []controlruntime.DisplayMessage) []message.Cha
 	for _, dm := range history {
 		var blocks []block.ContentBlock
 		for _, b := range dm.Blocks {
-			brief, content := interaction.ToolBrief(b.ToolName, b.Args), b.Content
-			if b.ToolName == "子任务" {
-				brief, content = b.Content, "Ctrl+G 查看任务记录"
+			if b.ToolName == "子任务" && (b.Summary || b.CallID == "" && b.Args == "") {
+				blocks = append(blocks, block.ContentBlock{Type: block.BlockSubtaskSummary, Content: b.Content, Done: true})
+				continue
 			}
 			blocks = append(blocks, block.ContentBlock{
 				Type:       block.BlockTool,
 				ToolName:   b.ToolName,
-				ToolArgs:   brief,
+				ToolArgs:   interaction.ToolBrief(b.ToolName, b.Args),
 				ToolAction: interaction.ToolAction(b.ToolName, b.Args),
-				Content:    content,
+				Content:    b.Content,
 				Done:       true,
 				IsError:    b.IsError,
 			})

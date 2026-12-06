@@ -15,7 +15,8 @@ func suggestSimilar(ctx context.Context, path string) []string {
 	if err != nil {
 		return nil
 	}
-	base := strings.ToLower(filepath.Base(path))
+	requested := filepath.Base(path)
+	base := strings.ToLower(requested)
 	entries, _ := os.ReadDir(dir)
 
 	type match struct {
@@ -24,17 +25,16 @@ func suggestSimilar(ctx context.Context, path string) []string {
 	}
 	var matches []match
 	for _, e := range entries {
-		if e.IsDir() {
+		if e.IsDir() || e.Name() == requested {
 			continue
 		}
 		name := strings.ToLower(e.Name())
-		if name == base {
-			continue
-		}
 		score := 0
-		if strings.Contains(name, base) || strings.Contains(base, name) {
+		if name == base {
+			score = 11
+		} else if strings.Contains(name, base) || strings.Contains(base, name) {
 			score = 10
-		} else if d := levenshtein(name, base); d <= 3 {
+		} else if d := levenshtein([]rune(name), []rune(base)); d <= 3 {
 			score = max(0, 8-d)
 		}
 		if score > 0 {
@@ -52,7 +52,7 @@ func suggestSimilar(ctx context.Context, path string) []string {
 	return out
 }
 
-func levenshtein(a, b string) int {
+func levenshtein(a, b []rune) int {
 	m, n := len(a), len(b)
 	if m == 0 {
 		return n

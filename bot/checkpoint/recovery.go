@@ -24,7 +24,7 @@ type pendingRewind struct {
 }
 
 func (m *Manager) rewindStages(session string) ([]string, error) {
-	dir := filepath.Join(m.root, session)
+	dir := m.sessionDir(session)
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil, nil
@@ -50,7 +50,7 @@ func (m *Manager) RecoveryPaths(session string) ([]string, error) {
 }
 
 func (m *Manager) recoveryPathsLocked(session string) ([]string, error) {
-	if !validID(session) {
+	if !validSessionID(session) {
 		return nil, fmt.Errorf("checkpoint: invalid session %q", session)
 	}
 	stages, err := m.rewindStages(session)
@@ -220,7 +220,7 @@ func (m *Manager) appliedRewindFiles(stageDir string, journal rewindJournal) ([]
 }
 
 func (m *Manager) ensureRecovered(session string) error {
-	if !validID(session) {
+	if !validSessionID(session) {
 		return fmt.Errorf("checkpoint: invalid session %q", session)
 	}
 	matches, err := m.rewindStages(session)
@@ -257,7 +257,7 @@ func (m *Manager) ensureRecovered(session string) error {
 			if err := os.RemoveAll(stageDir); err != nil {
 				return fmt.Errorf("checkpoint: clean acknowledged rewind %s: %w", stageDir, err)
 			}
-			if err := syncPath(filepath.Join(m.root, session)); err != nil {
+			if err := syncPath(m.sessionDir(session)); err != nil {
 				return fmt.Errorf("checkpoint: sync acknowledged rewind cleanup: %w", err)
 			}
 			continue
@@ -327,7 +327,7 @@ func (m *Manager) AcknowledgeRecovered(session, rewindID string) error {
 	if err := os.RemoveAll(pending.stageDir); err != nil {
 		return fmt.Errorf("checkpoint: clean acknowledged rewind: %w", err)
 	}
-	if err := syncPath(filepath.Join(m.root, session)); err != nil {
+	if err := syncPath(m.sessionDir(session)); err != nil {
 		return fmt.Errorf("checkpoint: sync acknowledged rewind cleanup: %w", err)
 	}
 	delete(m.pending[session], rewindID)
@@ -404,7 +404,7 @@ func (m *Manager) rollbackRewind(stageDir string, journal rewindJournal) error {
 	if err := syncPath(stageDir); err != nil {
 		return fmt.Errorf("sync rewind staging source: %w", err)
 	}
-	sessionDir := filepath.Join(m.root, journal.Session)
+	sessionDir := m.sessionDir(journal.Session)
 	if err := syncPath(sessionDir); err != nil {
 		return fmt.Errorf("sync restored checkpoint turns: %w", err)
 	}

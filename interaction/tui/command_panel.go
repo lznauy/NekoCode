@@ -13,12 +13,16 @@ import (
 	"nekocode/interaction/tui/components/message"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 	"nekocode/util/text"
 )
 
 // Only the command verb and safe navigation targets belong in panel chrome.
 // In particular, connector arguments can contain credentials.
 type commandPanel struct {
+	inbox                    *inboxPage
+	actions                  *taskActions
+	activity                 *activityBrowser
 	title, parent, selection string
 	content, copyText, draft string
 	body                     viewport.Model
@@ -42,6 +46,20 @@ func newCommandPanel(input string) *commandPanel {
 	p.body.SoftWrap = true
 	args := f[1:]
 	switch name {
+	case "/im":
+		p.parent = "/im"
+		if len(args) > 0 {
+			verb := strings.ToLower(args[0])
+			switch verb {
+			case "connect", "disconnect":
+				p.parent += " " + verb
+				if len(args) > 1 && verb == "connect" {
+					p.parent += " " + args[1]
+				} else if verb == "disconnect" {
+					p.selection = strings.TrimSpace(input)
+				}
+			}
+		}
 	case "/mcp-login", "/mcp-cancel", "/mcp-logout":
 		p.parent, p.selection = "/mcp", strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(input), f[0]))
 	case "/mcp":
@@ -52,7 +70,9 @@ func newCommandPanel(input string) *commandPanel {
 		if len(args) > 1 {
 			p.selection = strings.Join(args[1:], " ")
 		}
-	case "/connect", "/disconnect":
+	case "/disconnect":
+		p.parent, p.selection = name, strings.TrimSpace(input)
+	case "/connect":
 		p.parent = name
 		if len(args) > 0 {
 			p.parent = "/connect " + args[0]
@@ -72,19 +92,8 @@ func newCommandPanel(input string) *commandPanel {
 				p.selection = strings.Join(f[:3], " ")
 			}
 		}
-	case "/task-find", "/task-export", "/task-stop", "/task-add", "/task-review":
-		p.parent = "/background"
-		if len(args) > 0 {
-			p.parent += " " + args[0]
-		}
-	case "/tasks-stop", "/background":
-		p.parent = "/background"
-	case "/inbox", "/demand-resume", "/demand-discard":
-		p.parent = "/inbox"
-		if len(args) > 0 {
-			p.selection = args[0]
-		}
-	case "/context", "/plan", "/export", "/new", "/fork": // Standalone result.
+	case "/background", "/inbox", "/demand-resume", "/demand-discard", "/task-find", "/task-export", "/task-add", "/task-review", "/task-stop", "/tasks-stop",
+		"/context", "/todos", "/plan", "/export", "/new", "/fork": // Standalone result.
 	default:
 		p.parent = name
 		if strings.HasPrefix(name, "$") {
@@ -106,13 +115,16 @@ func cleanPanelText(s string) string {
 func (p *commandPanel) setContent(s string) {
 	p.content = strings.TrimSpace(cleanPanelText(s))
 	p.copyText = p.content
-	if url := message.LastBareURL(p.content); url != "" {
+	if url := message.LastBareURL(p.content); p.title != "/todos" && url != "" {
 		p.copyText = url
 	}
 	p.busy = false
 	body := p.content
-	if p.title == "/context" {
+	switch p.title {
+	case "/context":
 		body = message.ColorizeContextGlyphs(body)
+	case "/todos":
+		body = todoPanelRows(body, p.body.Width())
 	}
 	p.body.SetContent(body)
 	p.body.GotoTop()
@@ -153,7 +165,20 @@ func (m *Model) returnFromPanel(p *commandPanel) {
 
 func (m *Model) handlePanelKey(msg tea.KeyPressMsg) tea.Cmd {
 	p := m.panel
+	if p.inbox != nil {
+		return m.inboxKey(msg)
+	}
+	if p.actions != nil {
+		return m.taskActionKey(msg)
+	}
+	if p.activity != nil {
+		return m.activityKey(msg)
+	}
 	switch msg.String() {
+	case "alt+p":
+		if p.title == "/todos" {
+			m.returnFromPanel(p)
+		}
 	case "ctrl+c", "esc", "left":
 		m.returnFromPanel(p)
 	case "y", "Y":
@@ -180,7 +205,7 @@ func (m *Model) handlePanelKey(msg tea.KeyPressMsg) tea.Cmd {
 
 func (m *Model) panelView() tea.View {
 	p := m.panel
-	w, h := m.taskSize()
+	w, h := m.commandPanelSize()
 	width, height := taskContentSize(w, h)
 	if p.body.Width() != width {
 		p.body.SetWidth(width)
@@ -190,28 +215,48 @@ func (m *Model) panelView() tea.View {
 	}
 	status := ""
 	if p.busy {
-		status = m.Spinner.View() + " 正在执行…"
+		status = m.Spinner.View() + m.language.Text(" 正在执行…", " Running…")
 	}
-	hint := "Esc 返回 · c 复制"
+	hint := m.language.Text("Esc 返回 · c 复制", "Esc back · c copy")
 	if p.busy {
-		hint = "Esc 返回，操作继续"
+		hint = m.language.Text("Esc 返回，操作继续", "Esc back (operation continues)")
 	}
 	if !p.busy && p.body.TotalLineCount() > height {
-		hint += " · ↑↓ 滚动 · PgUp/PgDn 翻页"
+		hint += m.language.Text(" · ↑↓ 滚动 · PgUp/PgDn 翻页", " · ↑↓ scroll · PgUp/PgDn page")
 	}
 	if p.nextPage != nil {
-		hint = "n 下一页 · " + hint
+		hint = m.language.Text("n 下一页 · ", "n next page · ") + hint
 	}
 	if p.confirm != nil {
-		hint = "y 确认 · Esc 取消"
+		hint = m.language.Text("y 确认 · Esc 取消", "y confirm · Esc cancel")
 	}
-	termW, termH := m.taskTerminalSize()
-	panel := renderPanelFrame(w, h, p.title, status, p.body.View(), hint)
-	layout := lipgloss.Place(termW, termH, lipgloss.Center, lipgloss.Center, panel)
-	v := tea.NewView(layout)
+	var panel string
+	if a := p.activity; a != nil && a.level == turnOverview && !p.busy && a.err == nil && a.overview != nil {
+		panel = m.activityOverviewPanel(w, h)
+	} else if a != nil && a.level == turnList && !p.busy && a.err == nil && len(a.turns) > 0 {
+		panel = m.activityTurnListPanel(w, h)
+	} else {
+		var body string
+		if p.inbox != nil {
+			status, body, hint = m.inboxBody(width, height)
+		} else if p.actions != nil {
+			status, body, hint = m.taskActionBody(width, height)
+		} else if p.activity != nil {
+			status, body, hint = m.activityBody(width, height)
+		} else {
+			body = p.body.View()
+		}
+		panel = renderPanelFrame(w, h, p.title, status, body, hint)
+	}
+	v := tea.NewView(m.centeredPanel(panel))
 	v.AltScreen = true
 	v.MouseMode = tea.MouseModeCellMotion
 	return v
+}
+
+func (m *Model) centeredPanel(panel string) string {
+	w, h := m.taskTerminalSize()
+	return lipgloss.Place(w, h, lipgloss.Center, lipgloss.Center, panel)
 }
 
 // Model work is identified by the runtime's input acknowledgement. Until then,
@@ -221,6 +266,7 @@ func (m *Model) trackCommand(id controlruntime.RunID, input string) {
 	m.commandRun, m.runPanel = id, p
 	if p != nil && strings.HasPrefix(p.title, "$") && m.browsePage == "/skills" && len(strings.Fields(input)) == 1 {
 		p.selection = strings.TrimPrefix(p.title, "$")
+		p.parent = m.browsePage
 	}
 	if id == "" || p == nil {
 		return
@@ -235,7 +281,7 @@ func (m *Model) trackCommand(id controlruntime.RunID, input string) {
 	p.busy = true
 	m.panel = p
 	if p.title == "/index rebuild" {
-		p.body.SetContent("正在重建项目索引…")
+		p.body.SetContent(m.language.Text("正在重建项目索引…", "Rebuilding the project index…"))
 	}
 }
 
@@ -245,21 +291,21 @@ func (m *Model) commandReply(text string) {
 	p := m.runPanel
 	p.setContent(text)
 	if p.title == "/export" && filepath.IsAbs(p.content) && !strings.Contains(p.content, "\n") {
-		m.showCopyNotice("会话已导出", p.content)
+		m.showCopyNotice(m.language.Text("会话已导出", "Session exported"), p.content)
 		return
 	}
 	if strings.HasPrefix(p.title, "$") && strings.HasPrefix(p.content, "Loaded skill ") {
-		if p.selection != "" && m.canOpenResultMenu("") && m.openCommandMenu("/skills") {
-			m.Input.SetValue("/skills")
+		if p.selection != "" && m.canOpenResultMenu("") && m.openCommandMenu(p.parent) {
+			m.Input.SetValue(p.parent)
 			m.Suggestions.SelectValue(p.selection)
 		} else {
 			m.commandNotice = p.content
 		}
 		return
 	}
-	if p.title == "/a2a check" && p.selection != "" && m.panel == p && m.canOpenResultMenu("") && m.openCommandMenu("/a2a") {
+	if p.title == "/a2a check" && p.selection != "" && m.panel == p && m.canOpenResultMenu("") && m.openCommandMenu(p.parent) {
 		m.panel = nil
-		m.Input.SetValue("/a2a")
+		m.Input.SetValue(p.parent)
 		m.Suggestions.SelectValue(p.selection)
 		if m.Suggestions.SetSelectedDetail(p.selection, p.content) {
 			m.checkedAgent = p
@@ -275,7 +321,7 @@ func (m *Model) commandReply(text string) {
 
 func (m *Model) showCopyNotice(label, value string) {
 	m.noticeCopy = value
-	m.commandNotice = label + " · Ctrl+Y 复制 · " + value
+	m.commandNotice = label + m.language.Text(" · Ctrl+Y 复制 · ", " · Ctrl+Y copy · ") + value
 }
 
 // All entry points (typed, selected and queued) confirm against the same
@@ -288,11 +334,11 @@ func (m *Model) confirmCommand(value string, owner *string, run func() tea.Cmd) 
 	var description string
 	switch {
 	case strings.EqualFold(f[0], "/rewind") && len(f) <= 2:
-		description = "将工作区文件恢复到最近的检查点。"
+		description = m.language.Text("将工作区文件恢复到最近的检查点。", "Restore workspace files to the latest checkpoint.")
 		if len(f) == 2 {
-			description = "将工作区文件恢复到检查点 " + f[1] + "。"
+			description = fmt.Sprintf(m.language.Text("将工作区文件恢复到检查点 %s。", "Restore workspace files to checkpoint %s."), f[1])
 		}
-		if menu, ok := m.Runtime.CommandMenu(context.Background(), "/rewind"); ok {
+		if menu, ok := m.Runtime.CommandMenu(i18n.WithLanguage(context.Background(), m.language), "/rewind"); ok {
 			for _, item := range menu.Items {
 				if item.Value == strings.TrimSpace(value) {
 					description += "\n" + item.Label + " · " + item.Description
@@ -301,33 +347,25 @@ func (m *Model) confirmCommand(value string, owner *string, run func() tea.Cmd) 
 			}
 		}
 	case strings.EqualFold(f[0], "/worktree") && len(f) == 4 && f[1] == "remove" && f[3] == "--discard":
-		description = "永久丢弃任务 " + f[2] + " 尚未应用的修改并移除工作树。"
+		description = fmt.Sprintf(m.language.Text("永久丢弃任务 %s 尚未应用的修改并移除工作树。", "Permanently discard unapplied changes and remove the worktree for task %s."), f[2])
 	case f[0] == "/tasks-stop" && len(f) == 1:
-		description = "停止本会话的协调轮次、所有后台任务和排队需求。"
-		if rt, ok := m.Runtime.(backgroundController); ok {
-			id := rt.CurrentSessionID()
-			if owner != nil {
-				id = *owner
-			}
-			rows, err := rt.BackgroundTasks(id)
-			if err != nil {
-				description += "\n读取任务失败：" + err.Error()
-			}
-			for _, row := range rows {
-				description += "\n" + row.ID + " · " + taskStatus(row.Status) + " · " + row.Title
-			}
-			if inbox, ok := m.Runtime.(demandController); ok {
-				ds, err := inbox.BackgroundDemands(id)
-				if err != nil {
-					description += "\n读取需求失败：" + err.Error()
-				}
-				for _, d := range ds {
-					if d.Status == "queued" || d.Status == "pending" || d.Status == "claimed" {
-						description += fmt.Sprintf("\n%s · %s", d.ID, d.Input.Text)
-					}
-				}
-			}
+		rt, ok := m.Runtime.(backgroundController)
+		if !ok {
+			return false
 		}
+		id := rt.CurrentSessionID()
+		if owner != nil {
+			id = *owner
+		}
+		owner = &id
+		targets, err := m.batchStopTargets(id)
+		if err != nil {
+			return m.showCommandResult(value, err.Error())
+		}
+		if len(targets) == 0 {
+			return m.showCommandResult(value, m.language.Text("当前会话没有可停止的后台工作。", "No background work to stop in this session."))
+		}
+		description = m.language.Text("将停止本会话的 Super Agent 协调轮次和全部后台子任务，取消排队请求，并结束这批结果的自动验收。", "Stop this session’s Super Agent coordination turn and all background subtasks, cancel queued requests, and end automatic review for this batch.") + "\n\n" + strings.Join(targets, "\n")
 	default:
 		return false
 	}
@@ -336,7 +374,7 @@ func (m *Model) confirmCommand(value string, owner *string, run func() tea.Cmd) 
 	p.draft = m.Input.Value()
 	p.confirm = func() tea.Cmd {
 		if src, ok := m.Runtime.(sessionSelectionReader); owner != nil && ok && src.CurrentSessionID() != *owner {
-			m.commandNotice = "会话已切换，操作已取消。"
+			m.commandNotice = m.language.Text("会话已切换，操作已取消。", "Session changed. Operation cancelled.")
 			return nil
 		}
 		return run()
@@ -358,12 +396,12 @@ func (m *Model) mcpNotice(server, content string) {
 	}
 	if url := message.LastBareURL(content); url != "" {
 		m.noticeCopy = url
-		m.commandNotice = server + " 授权链接已就绪 · Ctrl+Y 复制"
+		m.commandNotice = server + m.language.Text(" 授权链接已就绪 · Ctrl+Y 复制", " authorization link ready · Ctrl+Y copy")
 	} else {
 		m.commandNotice = cleanPanelText(content)
 		m.noticeCopy = ""
 	}
-	if strings.TrimSpace(m.Input.Value()) == "/mcp" && m.Suggestions.IsMenu() {
-		m.loadCommandMenu("/mcp", true)
+	if page := strings.TrimSpace(m.Input.Value()); page == "/mcp" && m.Suggestions.IsMenu() {
+		m.loadCommandMenu(page, true)
 	}
 }

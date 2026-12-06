@@ -10,9 +10,9 @@ import (
 )
 
 const (
-	usageAddProfile    = "Usage: /connect telegram add [name] <bot-token>"
-	usageUseProfile    = "Usage: /connect telegram use <name>"
-	usageRemoveProfile = "Usage: /connect telegram remove <name>"
+	usageAddProfile    = "Usage: /im connect telegram add [name] <bot-token>"
+	usageUseProfile    = "Usage: /im connect telegram use <name>"
+	usageRemoveProfile = "Usage: /im connect telegram remove <name>"
 )
 
 func (c *Connector) CommandMenu(_ context.Context, args []string) (protocol.CommandMenu, bool) {
@@ -53,7 +53,7 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 			}
 			return "Telegram connector stopped.", nil
 		default:
-			return fmt.Sprintf("Unknown Telegram command %q.\nUsage: /connect telegram <connect|add|profiles|use|pair|unpair|remove|reset|status|disconnect>", args[0]), nil
+			return fmt.Sprintf("Unknown Telegram command %q.\nUsage: /im connect telegram <connect|add|profiles|use|pair|unpair|remove|reset|status|disconnect>", args[0]), nil
 		}
 	}
 	return c.connectActive(ctx)

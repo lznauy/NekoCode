@@ -158,6 +158,11 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 		}
 		defer bound.Close()
 		profile = bound.Profile
+		for _, name := range spec.RequiredTools {
+			if !slices.Contains(profile.Tools, name) {
+				return nil, fmt.Errorf("role %s cannot use required tool %q; supply its output as evidence or select a role with that tool", profile.Name, name)
+			}
+		}
 		var additional []string
 		for _, name := range spec.Skills {
 			if slices.Contains(profile.Skills, name) {

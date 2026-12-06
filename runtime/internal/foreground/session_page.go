@@ -37,3 +37,12 @@ func (r *Runtime) SessionHistoryWindow(before, limit int) (api.SessionHistoryWin
 	}
 	return callback(before, limit)
 }
+
+func (r *Runtime) SessionActivityReader() api.SessionActivityReader {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.closed {
+		return nil
+	}
+	return r.services.Sessions.Activity
+}

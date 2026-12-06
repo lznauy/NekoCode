@@ -2,9 +2,11 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"nekocode/bot/internal/modelretry"
 	"nekocode/bot/provider/anthropic"
 	"nekocode/bot/provider/openai"
@@ -12,9 +14,48 @@ import (
 	utilhttp "nekocode/util/http"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 )
+
+func TestChatStreamReturnsEncodingErrorBeforeSendingRequest(t *testing.T) {
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		http.Error(w, "missing request body", http.StatusBadRequest)
+	}))
+	defer server.Close()
+
+	t.Run("anthropic unparseable historical tool arguments", func(t *testing.T) {
+		client := anthropic.New("k", server.URL, "model")
+		messages := []types.Message{
+			{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "call", Type: "function", Function: types.FunctionCall{Name: "read", Arguments: "{"}}}},
+			{Role: "tool", ToolCallID: "call", Content: "interrupted"},
+		}
+		tokens, errs := client.ChatStream(t.Context(), messages, nil)
+		for range tokens {
+		}
+		var invalid *json.MarshalerError
+		if err := <-errs; !errors.As(err, &invalid) {
+			t.Errorf("stream returned %v, want JSON marshaling error", err)
+		}
+	})
+	t.Run("openai unencodable temperature", func(t *testing.T) {
+		client := openai.New("k", server.URL, "model")
+		client.Temperature = math.NaN()
+		tokens, errs := client.ChatStream(t.Context(), []types.Message{{Role: "user", Content: "Hello"}}, nil)
+		for range tokens {
+		}
+		var invalid *json.UnsupportedValueError
+		if err := <-errs; !errors.As(err, &invalid) {
+			t.Errorf("stream returned %v, want unsupported JSON value", err)
+		}
+	})
+	if n := requests.Load(); n != 0 {
+		t.Errorf("sent %d unencodable requests", n)
+	}
+}
 
 func TestStreamCompletionAndErrors(t *testing.T) {
 	for _, tc := range []struct {
@@ -29,6 +70,8 @@ func TestStreamCompletionAndErrors(t *testing.T) {
 		{name: "openai error", payload: `{"error":{"type":"rate_limit_error","code":"rate_limit_exceeded","message":"busy"}}`, wantErr: true, retry: true, status: 429},
 		{name: "anthropic error", protocol: "anthropic", payload: `{"type":"error","error":{"type":"overloaded_error","message":"busy"}}`, wantErr: true, retry: true, status: 529},
 		{name: "openai auth error", payload: `{"error":{"type":"authentication_error","message":"invalid"}}`, wantErr: true, status: 401},
+		{name: "openai error with malformed choices", payload: `{"choices":false,"error":{"type":"rate_limit_error"}}`, wantErr: true, retry: true, status: 429},
+		{name: "anthropic error with malformed index", protocol: "anthropic", payload: `{"index":false,"error":{"type":"authentication_error"}}`, wantErr: true, status: 401},
 		{name: "openai truncated", payload: `{"choices":[{"delta":{"content":"partial"}}]}`, wantErr: true, retry: true},
 		{name: "anthropic truncated", protocol: "anthropic", payload: `{"type":"content_block_delta","delta":{"type":"text_delta","text":"partial"}}`, wantErr: true, retry: true},
 		{name: "tool truncated", payload: `{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call","function":{"name":"x","arguments":"{"}}]}}]}`, wantErr: true, retry: true},
@@ -72,6 +115,30 @@ func TestStreamCompletionAndErrors(t *testing.T) {
 			}
 			if tc.usage && !usage {
 				t.Error("lost final usage")
+			}
+		})
+	}
+}
+
+func TestChatReturnsProviderErrorFromSuccessfulHTTPResponse(t *testing.T) {
+	for _, config := range []struct {
+		protocol, body string
+		status         int
+	}{
+		{"openai", `{"error":{"code":"rate_limit_exceeded","message":"retry later"}}`, 429},
+		{"anthropic", `{"type":"error","error":{"type":"overloaded_error","message":"retry later"}}`, 529},
+	} {
+		t.Run(config.protocol, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				io.WriteString(w, config.body)
+			}))
+			defer server.Close()
+			client := New(Config{Protocol: config.protocol, BaseURL: server.URL, Model: "example"})
+			reply, err := client.Chat(t.Context(), []types.Message{{Role: "user", Content: "Hello"}}, nil)
+			var providerErr *utilhttp.HTTPError
+			if reply != nil || !errors.As(err, &providerErr) || providerErr.StatusCode != config.status || providerErr.Body != config.body {
+				t.Fatalf("chat reply = %+v, error = %v", reply, err)
 			}
 		})
 	}

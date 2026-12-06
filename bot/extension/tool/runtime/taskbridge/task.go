@@ -84,6 +84,7 @@ type TaskAttemptSummary struct {
 }
 
 type TaskSummary struct {
+	BeforeAttempt  bool                `json:"before_attempt,omitempty"`
 	WorkspaceKind  string              `json:"workspace_kind,omitempty"`
 	QueueReason    string              `json:"queue_reason,omitempty"`
 	SchedulingNote string              `json:"scheduling_note,omitempty"`

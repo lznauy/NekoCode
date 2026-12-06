@@ -45,7 +45,7 @@ func TestManagerDisconnectCommandDoesNotDuplicateConnectorStatus(t *testing.T) {
 		t.Fatalf("Connect: %v", err)
 	}
 
-	runID, err := rt.StartRun(context.Background(), core.Input{Source: core.SourceRef{Kind: "test"}, Text: "/disconnect telegram"})
+	runID, err := rt.StartRun(context.Background(), core.Input{Source: core.SourceRef{Kind: "test"}, Text: "/im disconnect telegram"})
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
 	}

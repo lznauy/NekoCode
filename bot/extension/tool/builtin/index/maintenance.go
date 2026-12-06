@@ -11,21 +11,21 @@ import (
 // Maintain shares the tool's workspace and lifetime. Exclusive access prevents
 // rebuild or close from invalidating an in-flight query.
 func (t *IndexTool) Maintain(ctx context.Context, action string) (string, error) {
-	t.opMu.Lock()
-	defer t.opMu.Unlock()
 	if action != "status" && action != "rebuild" {
 		return "", fmt.Errorf("usage: /index [status|rebuild]")
 	}
+	ctx, finish, err := t.operation(ctx, true)
+	if err != nil {
+		return "", err
+	}
+	defer finish()
 	cwd, err := workspace.WorkingDirectory(ctx)
 	if err != nil {
 		return "", err
 	}
-	t.mu.Lock()
 	if t.closed || (t.root != "" && t.root != cwd) {
-		t.mu.Unlock()
 		return "", fmt.Errorf("index is closed or belongs to another workspace")
 	}
-	t.mu.Unlock()
 	if action == "status" {
 		mgr, err := t.ensureInit(ctx)
 		if err != nil {
@@ -33,18 +33,16 @@ func (t *IndexTool) Maintain(ctx context.Context, action string) (string, error)
 		}
 		return mgr.StatusReport()
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.mgr != nil {
 		previous := t.mgr
-		t.mgr = nil
 		if err := previous.Close(); err != nil {
 			t.mgrErr = fmt.Errorf("close index before rebuild: %w", err)
 			return "", t.mgrErr
 		}
+		t.mgr = nil
 	}
 	t.root = cwd
-	manager, backup, err := indexcore.RebuildManager(cwd)
+	manager, backup, err := indexcore.RebuildManagerContext(ctx, cwd)
 	t.mgr = manager
 	t.mgrErr = err
 	if err != nil {

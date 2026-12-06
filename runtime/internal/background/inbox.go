@@ -96,12 +96,19 @@ func (b *Service) BackgroundDemands(sessionID string) ([]backgroundstate.Demand,
 
 // ResumeDemand requeues an unstarted receipt for the role selected at admission.
 func (b *Service) ResumeDemand(ctx context.Context, sessionID string, id core.RunID, scope protocol.TaskRoleScope) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	releaseOwner, ownerErr := b.Acquire(sessionID)
 	if ownerErr != nil {
 		return ownerErr
 	}
 	defer releaseOwner()
 	b.lockMutation()
+	if err := ctx.Err(); err != nil {
+		b.unlockMutation()
+		return err
+	}
 	d := b.demands[id]
 	if b.closed || d == nil || d.SessionID != sessionID || d.Status != "pending" {
 		b.unlockMutation()
@@ -162,6 +169,9 @@ func (b *Service) DiscardBackgroundDemand(ctx context.Context, sessionID string,
 	defer releaseOwner()
 	b.lockMutation()
 	defer b.unlockMutation()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	d := b.demands[id]
 	if b.closed || d == nil || d.SessionID != sessionID {
 		return fmt.Errorf("demand not found in session")

@@ -2,11 +2,14 @@ package index
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"path/filepath"
+	"math"
 	"sort"
 	"strings"
 	"sync"
+
+	"golang.org/x/sync/semaphore"
 
 	indexcore "nekocode/bot/extension/tool/builtin/index/core"
 	"nekocode/bot/extension/tool/runtime/core"
@@ -17,18 +20,57 @@ import (
 // It lazily initializes its own Manager on first use, so registration
 // requires no external setup.
 type IndexTool struct {
-	opMu   sync.RWMutex
-	mu     sync.Mutex
-	root   string
-	closed bool
-	mgr    *indexcore.Manager
-	mgrErr error
+	once       sync.Once
+	operations *semaphore.Weighted
+	lifetime   context.Context
+	stop       context.CancelFunc
+	root       string
+	closed     bool
+	mgr        *indexcore.Manager
+	mgrErr     error
 }
 
 // NewIndexTool creates a new index tool. The Manager is built lazily on
 // first Execute using the injected workspace, or cwd for standalone use.
 func NewIndexTool() *IndexTool {
 	return &IndexTool{}
+}
+
+func (t *IndexTool) setup() {
+	t.once.Do(func() {
+		t.operations = semaphore.NewWeighted(math.MaxInt64)
+		t.lifetime, t.stop = context.WithCancel(context.Background())
+	})
+}
+
+// Normal queries share a ready manager. The first query and maintenance own
+// it exclusively. Both waiting for admission and opening the graph respect
+// the caller's deadline and the lifetime of the tool.
+func (t *IndexTool) operation(ctx context.Context, exclusive bool) (context.Context, func(), error) {
+	t.setup()
+	if t.lifetime.Err() != nil {
+		return nil, nil, fmt.Errorf("index tool is closed")
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	stop := context.AfterFunc(t.lifetime, cancel)
+	finish := func() { stop(); cancel() }
+	weight := int64(1)
+	if exclusive {
+		weight = math.MaxInt64
+	}
+	if err := t.operations.Acquire(ctx, weight); err != nil {
+		finish()
+		return nil, nil, err
+	}
+	if !exclusive && t.mgr == nil {
+		t.operations.Release(weight)
+		weight = math.MaxInt64
+		if err := t.operations.Acquire(ctx, weight); err != nil {
+			finish()
+			return nil, nil, err
+		}
+	}
+	return ctx, func() { t.operations.Release(weight); finish() }, nil
 }
 
 func (t *IndexTool) ensureInit(ctx context.Context) (*indexcore.Manager, error) {
@@ -39,8 +81,6 @@ func (t *IndexTool) ensureInit(ctx context.Context) (*indexcore.Manager, error) 
 	if err := workspace.CheckPrivateRead(ctx, cwd); err != nil {
 		return nil, err
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	if t.closed {
 		return nil, fmt.Errorf("index tool is closed")
 	}
@@ -51,20 +91,28 @@ func (t *IndexTool) ensureInit(ctx context.Context) (*indexcore.Manager, error) 
 		t.root = cwd
 	}
 	if t.mgr == nil {
-		t.mgr, t.mgrErr = indexcore.NewManager(cwd)
-		if t.mgrErr == nil {
-			t.mgrErr = t.mgr.Init()
+		manager, err := indexcore.NewManager(cwd)
+		if err != nil {
+			return nil, err
 		}
+		if err := manager.InitContext(ctx); err != nil {
+			if closeErr := manager.Close(); closeErr != nil {
+				t.mgr, t.mgrErr = manager, errors.Join(err, closeErr)
+				return nil, t.mgrErr
+			}
+			return nil, err
+		}
+		t.mgr, t.mgrErr = manager, nil
 	}
 	return t.mgr, t.mgrErr
 }
 
 // Close releases the index watcher and database owned by this tool instance.
 func (t *IndexTool) Close() error {
-	t.opMu.Lock()
-	defer t.opMu.Unlock()
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.setup()
+	t.stop()
+	_ = t.operations.Acquire(context.Background(), math.MaxInt64)
+	defer t.operations.Release(math.MaxInt64)
 	if t.closed {
 		return nil
 	}
@@ -96,8 +144,6 @@ func (t *IndexTool) Parameters() []core.Parameter {
 }
 
 func (t *IndexTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
-	t.opMu.RLock()
-	defer t.opMu.RUnlock()
 	query, _ := args["query"].(string)
 	query = strings.TrimSpace(query)
 	if query == "" {
@@ -120,6 +166,11 @@ func (t *IndexTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 			return core.ToolOutput{}, fmt.Errorf("index query %q requires a nonempty value", prefix)
 		}
 	}
+	ctx, finish, err := t.operation(ctx, false)
+	if err != nil {
+		return core.ToolOutput{}, err
+	}
+	defer finish()
 	mgr, err := t.ensureInit(ctx)
 	if err != nil {
 		return core.ToolOutput{}, fmt.Errorf("index initialization failed: %w; use grep/read for this task", err)
@@ -154,7 +205,7 @@ func querySymbol(mgr *indexcore.Manager, name string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d symbol(s) matching '%s':\n", len(symbols), name)
 	for _, s := range symbols {
-		fmt.Fprintf(&b, "  %s %s — %s:%d (%s)\n", s.Kind, s.Name, shortenPath(s.File), s.Line, s.PkgPath)
+		fmt.Fprintf(&b, "  %s %s — %s:%d (%s)\n", s.Kind, s.Name, mgr.DisplayPath(s.File), s.Line, s.PkgPath)
 	}
 	return b.String()
 }
@@ -173,18 +224,18 @@ func queryCalls(mgr *indexcore.Manager, name string, callers bool) string {
 	fmt.Fprintf(&b, "%d resolved %s relation(s) for symbols matching '%s':\n", len(relations), direction, name)
 	for _, relation := range relations {
 		if callers {
-			writeCallRelation(&b, relation.Related, relation.Symbol)
+			writeCallRelation(&b, mgr, relation.Related, relation.Symbol)
 		} else {
-			writeCallRelation(&b, relation.Symbol, relation.Related)
+			writeCallRelation(&b, mgr, relation.Symbol, relation.Related)
 		}
 	}
 	return b.String()
 }
 
-func writeCallRelation(b *strings.Builder, caller, callee indexcore.Symbol) {
+func writeCallRelation(b *strings.Builder, mgr *indexcore.Manager, caller, callee indexcore.Symbol) {
 	fmt.Fprintf(b, "  %s %s — %s:%d -> %s %s — %s:%d\n",
-		caller.Kind, caller.Name, shortenPath(caller.File), caller.Line,
-		callee.Kind, callee.Name, shortenPath(callee.File), callee.Line)
+		caller.Kind, caller.Name, mgr.DisplayPath(caller.File), caller.Line,
+		callee.Kind, callee.Name, mgr.DisplayPath(callee.File), callee.Line)
 }
 
 func queryDeps(mgr *indexcore.Manager, pkgPath string) string {
@@ -209,7 +260,7 @@ func queryFile(mgr *indexcore.Manager, name string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d file(s) matching '%s':\n", len(files), name)
 	for _, f := range files {
-		fmt.Fprintf(&b, "  %s\n", shortenPath(f.Path))
+		fmt.Fprintf(&b, "  %s\n", mgr.DisplayPath(f.Path))
 	}
 	return b.String()
 }
@@ -228,16 +279,11 @@ func querySearch(mgr *indexcore.Manager, term string) (string, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d result(s) for '%s':\n", len(nodes), term)
 	for _, n := range nodes {
-		fmt.Fprintf(&b, "  %s %s — %s:%d\n", n.Kind, n.Name, shortenPath(n.File), n.Line)
+		fmt.Fprintf(&b, "  %s %s — %s", n.Kind, n.Name, mgr.DisplayPath(n.File))
+		if n.Line > 0 {
+			fmt.Fprintf(&b, ":%d", n.Line)
+		}
+		b.WriteByte('\n')
 	}
 	return b.String(), nil
-}
-
-func shortenPath(path string) string {
-	path = filepath.ToSlash(path)
-	parts := strings.Split(path, "/")
-	if len(parts) > 3 {
-		parts = parts[len(parts)-3:]
-	}
-	return strings.Join(parts, "/")
 }

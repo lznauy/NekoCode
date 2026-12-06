@@ -6,8 +6,7 @@ import (
 	"nekocode/interaction/tui/components/message"
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
-
-	"charm.land/lipgloss/v2"
+	"nekocode/util/i18n"
 )
 
 // CompactionHistory settles finished compactions into the transcript as flat
@@ -40,7 +39,14 @@ func (h *CompactionHistory) Height(width int) int {
 	return strings.Count(h.Render(width), "\n") + 1
 }
 
+func (h *CompactionHistory) SetLanguage(language i18n.Language) {
+	for _, detail := range h.entries {
+		detail.SetLanguage(language)
+	}
+}
+
 func (p *ProcessingItem) UpdateCompaction(event protocol.CompactionEvent) {
+	p.liveRowsWidth = -1
 	defer p.invalidateLight()
 	for _, detail := range p.compactions {
 		if detail.Event.ID == event.ID {
@@ -48,7 +54,9 @@ func (p *ProcessingItem) UpdateCompaction(event protocol.CompactionEvent) {
 			return
 		}
 	}
-	p.compactions = append(p.compactions, message.NewCompactionItem(p.sty, event))
+	detail := message.NewCompactionItem(p.sty, event)
+	detail.SetLanguage(p.language)
+	p.compactions = append(p.compactions, detail)
 }
 
 func (p *ProcessingItem) HasManualCompactionResult() bool {
@@ -61,6 +69,7 @@ func (p *ProcessingItem) HasManualCompactionResult() bool {
 }
 
 func (p *ProcessingItem) SettleCompactions() {
+	p.liveRowsWidth = -1
 	for _, detail := range p.compactions {
 		if detail.Running() {
 			event := detail.Event
@@ -76,7 +85,7 @@ func (p *ProcessingItem) renderCompactions(width int) string {
 		return ""
 	}
 	var sb strings.Builder
-	sep := p.sty.Primary.Render("── compaction " + strings.Repeat("─", max(0, width-lipgloss.Width("── compaction "))))
+	sep := p.sectionRule(p.language.Text("上下文压缩", "Compaction"), width, p.sty.Primary)
 	sb.WriteString(sep)
 	sb.WriteString("\n")
 	entries := make([]string, 0, len(p.compactions))

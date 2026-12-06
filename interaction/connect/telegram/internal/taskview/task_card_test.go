@@ -223,3 +223,153 @@ func TestQuestionMessageSelectableReliesOnButtons(t *testing.T) {
 		t.Fatalf("question message missing body:\n%s", msg)
 	}
 }
+
+func TestCompactMessageCountsVisibleTextAndClosesFormatting(t *testing.T) {
+	content := strings.Repeat("<&", 1400)
+	if got, want := compactMessage(htmlPre(content)), htmlPre(content); got != want {
+		t.Fatal("escaped diff was shortened despite fitting in a single message")
+	}
+	body := strings.Repeat("猫", maxTelegramBody-2) + " & tail"
+	got := compactMessage(htmlTitle("A"), "<pre><code>"+HTMLEscape(body)+"</code></pre>")
+	want := htmlTitle("A") + "\n<pre><code>" + strings.Repeat("猫", maxTelegramBody-2) + "…</code></pre>"
+	if got != want {
+		t.Fatal("long task card lost text or ended with incomplete HTML")
+	}
+}
+
+func TestParallelReadsSettleTheirOwnCardRows(t *testing.T) {
+	tracker := NewTracker()
+	start := func(child, callID, args string) controlruntime.ToolPayload {
+		p := controlruntime.ToolPayload{ToolName: "read", SubAgentID: child, CallID: callID, Args: args}
+		tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventToolStarted, Payload: p})
+		return p
+	}
+	first := start("a", "1", `{"path":"first"}`)
+	start("a", "2", `{"path":"second"}`)
+	start("b", "1", `{"path":"third"}`)
+	first.Args = ""
+	tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventToolBlocked, Payload: first})
+	items := tracker.runs["run"].Tools
+	if len(items) != 3 || items[0].Brief != "first" || items[0].Status != "blocked" || items[1].Status != "running" || items[2].Status != "running" {
+		t.Fatalf("incorrect parallel read status: %+v", items)
+	}
+}
+
+func TestAcceptedInputPreservesCardLifecycleAndOrigin(t *testing.T) {
+	tracker := NewTracker()
+	tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventRunStarted})
+	for _, input := range []controlruntime.MessagePayload{{Content: "first"}, {Content: "steer", Steering: true}, {Content: "duplicate"}} {
+		tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventInputAccepted, Payload: input})
+		if card := tracker.runs["run"]; card.Title != "first" || card.Status != statusRunning {
+			t.Errorf("accepted %q: title %q, status %v", input.Content, card.Title, card.Status)
+		}
+	}
+}
+
+func TestConcurrentWaitsPreserveCardStatus(t *testing.T) {
+	tracker := NewTracker()
+	track := func(kind controlruntime.EventType, payload any, want cardStatus) {
+		t.Helper()
+		tracker.Track(controlruntime.Event{RunID: "run", Type: kind, Payload: payload})
+		if got := tracker.runs["run"].Status; got != want {
+			t.Errorf("%s %+v: got %v, want %v", kind, payload, got, want)
+		}
+	}
+	a, b := controlruntime.ApprovalView{ID: "a"}, controlruntime.ApprovalView{ID: "b"}
+	q := controlruntime.QuestionView{ID: "a"}
+	track(controlruntime.EventApprovalRequested, a, statusWaitingApproval)
+	track(controlruntime.EventQuestionRequested, q, statusWaitingApproval)
+	track(controlruntime.EventApprovalRequested, b, statusWaitingApproval)
+	track(controlruntime.EventApprovalResolved, a, statusWaitingApproval)
+	track(controlruntime.EventApprovalResolved, b, statusWaitingQuestion)
+	track(controlruntime.EventQuestionResolved, q, statusRunning)
+	track(controlruntime.EventRunDone, controlruntime.RunResult{}, statusDone)
+	track(controlruntime.EventQuestionRequested, q, statusDone)
+}
+
+func TestSelectableCustomQuestionIncludesReplyCommand(t *testing.T) {
+	msg := QuestionMessage(controlruntime.QuestionView{ID: "q_1", Questions: []controlruntime.QuestionItem{{
+		Question: "Which color?", Options: []controlruntime.QuestionOption{{Label: "Blue"}}, Custom: true,
+	}}})
+	if !strings.Contains(msg, "/answer q_1 &lt;answer&gt;") {
+		t.Fatalf("custom answer path missing from question card: %s", msg)
+	}
+}
+
+func TestLongMultipartQuestionRetainsQuestionsAndReplySyntax(t *testing.T) {
+	msg := QuestionMessage(controlruntime.QuestionView{ID: "q_8", Questions: []controlruntime.QuestionItem{
+		{Question: strings.Repeat("选", 4100), Custom: true}, {Question: "请解释选择", Custom: true},
+	}})
+	if !strings.Contains(msg, strings.Repeat("选", 4100)) || !strings.Contains(msg, "请解释选择") || !strings.Contains(msg, "/answer q_8") || !strings.Contains(msg, "|") {
+		t.Fatalf("long multipart question incomplete; rendered %d runes", len([]rune(msg)))
+	}
+}
+
+func TestCancelledTaskSummarySettlesPendingTools(t *testing.T) {
+	tracker := NewTracker()
+	tool := controlruntime.ToolPayload{CallID: "finished", ToolName: "read"}
+	emit := func(kind controlruntime.EventType) {
+		tracker.Track(controlruntime.Event{RunID: "run", Type: kind, Payload: tool})
+	}
+	emit(controlruntime.EventToolStarted)
+	emit(controlruntime.EventToolCompleted)
+	tool.CallID = "pending"
+	emit(controlruntime.EventToolStarted)
+	tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventRunCancelled})
+	got := tracker.LastSummary()
+	if !strings.Contains(got, "read interrupted") || !strings.Contains(got, "read done") || strings.Contains(got, "read running") {
+		t.Fatalf("cancelled task shows wrong tool states: %s", got)
+	}
+	emit(controlruntime.EventToolCompleted)
+	if got := tracker.LastSummary(); !strings.Contains(got, "已停止") || strings.Count(got, "read done") != 2 || strings.Contains(got, "interrupted") {
+		t.Fatalf("late result should update its original step: %s", got)
+	}
+}
+
+func TestLateToolCompletionKeepsLatestTask(t *testing.T) {
+	tracker := NewTracker()
+	tool := controlruntime.ToolPayload{CallID: "old-call", ToolName: "read"}
+	tracker.Track(controlruntime.Event{RunID: "old", Type: controlruntime.EventToolStarted, Payload: tool})
+	tracker.Track(controlruntime.Event{RunID: "old", Type: controlruntime.EventRunCancelled})
+	tracker.Track(controlruntime.Event{RunID: "new", Type: controlruntime.EventInputAccepted, Payload: controlruntime.MessagePayload{Content: "new task"}})
+	tracker.Track(controlruntime.Event{RunID: "new", Type: controlruntime.EventToolPreview, Payload: controlruntime.ToolPayload{ToolName: "edit", Preview: "+new change"}})
+	tracker.Track(controlruntime.Event{RunID: "old", Type: controlruntime.EventToolCompleted, Payload: tool})
+
+	for _, summary := range []string{tracker.Status(), tracker.LastSummary()} {
+		if !strings.Contains(summary, "new task") {
+			t.Errorf("latest task missing from summary: %s", summary)
+		}
+	}
+	if got := tracker.DiffSummary(""); !strings.Contains(got, "+new change") {
+		t.Errorf("latest diff missing: %s", got)
+	}
+	if got := tracker.runs["old"].Tools; len(got) != 1 || got[0].Status != "done" {
+		t.Errorf("late event did not settle original tool: %+v", got)
+	}
+}
+
+func TestCustomToolUnifiedDiffPreview(t *testing.T) {
+	tracker := NewTracker()
+	preview := func(text string) {
+		tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventToolPreview, Payload: controlruntime.ToolPayload{ToolName: "formatter", Preview: text}})
+	}
+	preview("--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+formatted")
+	if got := tracker.DiffSummary(""); !strings.Contains(got, "+formatted") {
+		t.Fatalf("missing unified diff: %s", got)
+	}
+	preview("log\n-----\nsummary\n+++++")
+	if got := tracker.DiffSummary(""); !strings.Contains(got, "+formatted") {
+		t.Fatalf("log separators replaced the diff: %s", got)
+	}
+}
+
+func TestDiffSummaryPreservesSourceWhitespace(t *testing.T) {
+	for _, newline := range []string{"\n", "\r\n"} {
+		tracker := NewTracker()
+		preview := strings.Join([]string{"[file.go#abc]", " 1:context", "-2:old", "+2:new  \t", "---", "EDIT_PREVIEW_JSON_B64 abc", ""}, newline)
+		tracker.Track(controlruntime.Event{RunID: "run", Type: controlruntime.EventToolPreview, Payload: controlruntime.ToolPayload{ToolName: "edit", Preview: preview}})
+		if got := tracker.DiffSummary(""); !strings.Contains(got, "<pre> 1:context\n-2:old\n+2:new  \t</pre>") {
+			t.Errorf("diff with %q line endings = %q", newline, got)
+		}
+	}
+}

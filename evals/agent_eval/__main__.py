@@ -6,10 +6,11 @@ import sys
 
 from .catalog import ROOT, load_case, load_suite
 from .compare import compare
+from .telemetry import comparable_cost
 from .runner import run_trial
-from .storage import configuration_receipt, new_id, read_json, source_receipt, write_json, validate_output_directory
+from .storage import EVALUATION_CONTRACT_VERSION, configuration_receipt, new_id, read_json, source_receipt, write_json, validate_output_directory
 from .verification import verify
-from .layout import TrialLayout, new_verification
+from .layout import TrialLayout, new_verification, read_final_outcome
 from .history import collect, refresh, markdown
 
 
@@ -84,25 +85,35 @@ def main():
         return 0
     if args.command == "reverify":
         layout = TrialLayout.read(args.trial)
-        receipt = read_json(args.trial / "receipt.json")
-        case = load_case(receipt["case_id"], case_dir=args.trial / "case")
+        original = read_final_outcome(args.trial)
+        if original is None:
+            raise ValueError('cannot reverify an unfinished trial')
+        receipt = layout.receipt
+        # Reverify frozen evidence with the digest format used when it was recorded.
+        contract = receipt.get("evaluation_contract_version", 0)
+        if type(contract) is not int or contract < 0:
+            raise ValueError("invalid evaluation_contract_version in trial receipt")
+        if contract > EVALUATION_CONTRACT_VERSION:
+            raise ValueError(f"unsupported evaluation_contract_version {contract} in trial receipt")
+        include_directories = contract >= 7
+        case = load_case(receipt["case_id"], case_dir=args.trial / "case", include_directories=include_directories)
         if case["fingerprint"] != receipt["case_fingerprint"]:
             raise ValueError("frozen case content changed")
         from .storage import tree_hash
-        original = read_json(args.trial / "outcome.json")
         if original.get('product_retained') is False:
             raise ValueError('this trial retained reports only; temporary review source was cleaned. Rerun the pinned case to review it again')
-        if tree_hash(args.trial / "product") != original["product_sha256"]:
+        if tree_hash(args.trial / "product", include_directories=include_directories) != original["product_sha256"]:
             raise ValueError("saved product changed")
+        answer = (args.trial / "answer.txt").read_text(encoding="utf-8")
         args.output = new_verification(args.trial, args.output)
         result = verify(case, args.trial / "product", args.output.resolve() / "results",
-                        (args.trial / "answer.txt").read_text(), events_path=layout.trace("events.jsonl"),
+                        answer, events_path=layout.trace("events.jsonl"),
                         original_workspace=receipt.get("workspace"), workspace_change_ns=receipt.get("workspace_change_ns"))
         write_json(args.output / "source.json", {"trial": str(args.trial.resolve()), "case_fingerprint": case["fingerprint"], "product_sha256": original["product_sha256"]})
         print(str(args.output.resolve()))
         return 0 if result["product_passed"] else 1
     if args.command == "verify":
-        result = verify(load_case(args.case), args.workspace, args.output.resolve(), args.answer.read_text() if args.answer else "")
+        result = verify(load_case(args.case), args.workspace, args.output.resolve(), args.answer.read_text(encoding="utf-8") if args.answer else "")
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["product_passed"] else 1
     if not args.allow_user_config:
@@ -143,23 +154,23 @@ def main():
                                     no_execution_budget=args.no_execution_budget)
                 failed |= not outcome["success"]
                 print(json.dumps({"trial": relative, "success": outcome["success"], "stop": outcome["stop_reason"]}), flush=True)
+        summary = []
+        for relative in run_data["trials"]:
+            result = read_json(directory / relative / "outcome.json")
+            summary.append({"trial": relative, "case_id": run_data["trial_specs"][relative]["case_id"],
+                            "success": result["success"], "stop": result["stop_reason"], "cost": comparable_cost(result),
+                            "required_passed": result["verification"]["required_passed"], "required_total": result["verification"]["required_total"]})
+        write_json(directory / "summary.json", {"schema_version": 1, "run_id": directory.name, "trials": summary})
+        lines = ["# Task evaluation run", "", directory.name, "", "| Case | Delivery | Required checks | End | Model calls | Total tokens |", "|---|---|---:|---|---:|---:|"]
+        lines += [f"| {r['case_id']} | {r['success']} | {r['required_passed']}/{r['required_total']} | {r['stop']} | {r['cost']['model_calls']} | {r['cost']['total_tokens']} |" for r in summary]
+        lines += ["", "Independent product checks, delivery settlement and telemetry integrity are separate. See each trial report and trace/."]
+        (directory / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         run_data["status"] = "finished"
     except BaseException:
         run_data["status"] = "interrupted"
         raise
     finally:
         write_json(directory / "run.json", run_data)
-    summary = []
-    for relative in run_data["trials"]:
-        result = read_json(directory / relative / "outcome.json")
-        summary.append({"trial": relative, "case_id": run_data["trial_specs"][relative]["case_id"],
-                        "success": result["success"], "stop": result["stop_reason"], "cost": result["cost"],
-                        "required_passed": result["verification"]["required_passed"], "required_total": result["verification"]["required_total"]})
-    write_json(directory / "summary.json", {"schema_version": 1, "run_id": directory.name, "trials": summary})
-    lines = ["# Task evaluation run", "", directory.name, "", "| Case | Delivery | Required checks | End | Model calls | Total tokens |", "|---|---|---:|---|---:|---:|"]
-    lines += [f"| {r['case_id']} | {r['success']} | {r['required_passed']}/{r['required_total']} | {r['stop']} | {r['cost']['model_calls']} | {r['cost']['total_tokens']} |" for r in summary]
-    lines += ["", "Independent product checks, delivery settlement and telemetry integrity are separate. See each trial report and trace/."]
-    (directory / "report.md").write_text("\n".join(lines) + "\n")
     return int(failed)
 
 

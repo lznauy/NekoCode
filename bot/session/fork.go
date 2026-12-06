@@ -8,12 +8,14 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
 	"nekocode/bot/policy/ledger"
 	"nekocode/bot/provider/types"
 	"nekocode/util/attachment"
+	"nekocode/util/fs"
 )
 
 // Fork persists an independent copy without changing the active identity.
@@ -108,7 +110,8 @@ func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr er
 	fork.Ledger = ledger.Snapshot{}
 	fork.PromptTokens = 0
 	fork.CompletionTokens = 0
-	fork.TrackerNewTokens = 0
+	// Keep both parts of the working-context estimate across the fork.
+	// Only cumulative usage starts over.
 	fork.CacheHitTokens = 0
 	fork.CacheMissTokens = 0
 	fork.SubCount = 0
@@ -135,10 +138,17 @@ func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr er
 				continue
 			}
 			replacement := filepath.Join(pair[1], rel)
+			// Distinct spellings can resolve to the same relative destination.
+			// Retain each spelling for the later rewrite of message text.
+			canonical := filepath.Join(pair[0], rel)
+			if existing, ok := copied[canonical]; ok {
+				copied[path] = existing
+				return existing, nil
+			}
 			if err = copyForkFile(ctx, pair[0], pair[1], rel); err != nil {
 				return "", fmt.Errorf("copy session attachment %s: %w", path, err)
 			}
-			copied[path] = replacement
+			copied[canonical], copied[path] = replacement, replacement
 			return replacement, nil
 		}
 		// Workspace/externally owned references retain their ordinary lifecycle.
@@ -187,7 +197,9 @@ func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr er
 		keys = append(keys, old)
 	}
 	sort.Slice(keys, func(i, j int) bool { return len(keys[i]) > len(keys[j]) })
+	var byFirstByte [256][]string
 	for _, old := range keys {
+		byFirstByte[old[0]] = append(byFirstByte[old[0]], old)
 		replacements = append(replacements, old, textPaths[old])
 	}
 	if len(replacements) > 0 {
@@ -200,8 +212,13 @@ func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr er
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				messages[i].Content = r.Replace(messages[i].Content)
-				messages[i].DeferredContent = r.Replace(messages[i].DeferredContent)
+				msg := &messages[i]
+				if len(msg.ReplayBlocks) == 0 {
+					msg.Content = r.Replace(msg.Content)
+				} else {
+					rewriteForkReplay(msg, &byFirstByte, textPaths)
+				}
+				msg.DeferredContent = r.Replace(msg.DeferredContent)
 			}
 		}
 	}
@@ -214,6 +231,52 @@ func forkSnapshot(ctx context.Context, source *Snapshot) (_ *Snapshot, runErr er
 	return fork, nil
 }
 
+// Rewrite text and its replay boundaries together. A path spanning multiple
+// text slots belongs to the slot containing its first byte.
+func rewriteForkReplay(msg *types.Message, keys *[256][]string, paths map[string]string) {
+	text := msg.Content
+	nextMatch := func(start int) (int, string) {
+		for i := start; i < len(text); i++ {
+			for _, key := range keys[text[i]] {
+				if strings.HasPrefix(text[i:], key) {
+					return i, key
+				}
+			}
+		}
+		return len(text), ""
+	}
+	pos, key := nextMatch(0)
+	if key == "" {
+		return
+	}
+	var out strings.Builder
+	cursor := 0
+	writeThrough := func(end int) int {
+		before := out.Len()
+		for pos < end {
+			out.WriteString(text[cursor:pos])
+			out.WriteString(paths[key])
+			cursor = pos + len(key)
+			pos, key = nextMatch(cursor)
+		}
+		if cursor < end {
+			out.WriteString(text[cursor:end])
+			cursor = end
+		}
+		return out.Len() - before
+	}
+	blocks := slices.Clone(msg.ReplayBlocks)
+	remaining := text
+	for i, slot := range blocks {
+		if slot.Type == "text" {
+			_, remaining = slot.SplitText(remaining)
+			blocks[i].TextBytes = writeThrough(len(text) - len(remaining))
+		}
+	}
+	writeThrough(len(text))
+	msg.Content, msg.ReplayBlocks = out.String(), blocks
+}
+
 // os.Root prevents stored references from escaping their owning directory,
 // including through symlink components. Only regular files are copied.
 func copyForkFile(ctx context.Context, source, target, rel string) error {
@@ -222,25 +285,11 @@ func copyForkFile(ctx context.Context, source, target, rel string) error {
 		return err
 	}
 	defer root.Close()
-	info, err := root.Stat(rel)
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("attachment is not a regular file")
-	}
-	file, err := root.Open(rel)
+	file, err := fs.OpenRegularFileAt(root, rel)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	info, err = file.Stat()
-	if err != nil {
-		return err
-	}
-	if !info.Mode().IsRegular() {
-		return fmt.Errorf("attachment is not a regular file")
-	}
 	if err = os.MkdirAll(filepath.Join(target, filepath.Dir(rel)), 0700); err != nil {
 		return err
 	}

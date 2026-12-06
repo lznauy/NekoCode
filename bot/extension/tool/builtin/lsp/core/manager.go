@@ -4,7 +4,6 @@ import (
 	"context"
 	"fmt"
 	"nekocode/bot/extension/tool/runtime/workspace"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -40,7 +39,15 @@ type Manager struct {
 
 	mu       sync.Mutex
 	clients  map[string]*client
-	starting map[string]chan struct{}
+	starting map[string]*clientStartup
+	closed   bool
+	startups sync.WaitGroup
+}
+
+type clientStartup struct {
+	done   chan struct{}
+	client *client
+	err    error
 }
 
 // NewManager creates a manager rooted at wsRoot. Specs may be built with
@@ -60,7 +67,7 @@ func NewManager(wsRoot string, specs map[string]ServerSpec) *Manager {
 		specs:    specs,
 		extIndex: extIndex,
 		clients:  map[string]*client{},
-		starting: map[string]chan struct{}{},
+		starting: map[string]*clientStartup{},
 	}
 }
 
@@ -68,6 +75,7 @@ func NewManager(wsRoot string, specs map[string]ServerSpec) *Manager {
 // session context. Idempotent.
 func (m *Manager) Close() {
 	m.mu.Lock()
+	m.closed = true
 	cs := make([]*client, 0, len(m.clients))
 	for _, c := range m.clients {
 		cs = append(cs, c)
@@ -78,6 +86,7 @@ func (m *Manager) Close() {
 		c.close()
 	}
 	m.cancel()
+	m.startups.Wait()
 }
 
 // DefaultSpecs maps a language key to its conventional server. Commands are
@@ -87,7 +96,7 @@ func DefaultSpecs() map[string]ServerSpec {
 	return map[string]ServerSpec{
 		"go":         {Command: "gopls", LanguageID: "go", Extensions: []string{".go"}, InstallHint: "go install golang.org/x/tools/gopls@latest"},
 		"rust":       {Command: "rust-analyzer", LanguageID: "rust", Extensions: []string{".rs"}, InstallHint: "rustup component add rust-analyzer"},
-		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}, LanguageID: "typescript", Extensions: []string{".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"}, InstallHint: "npm i -g typescript-language-server typescript"},
+		"typescript": {Command: "typescript-language-server", Args: []string{"--stdio"}, LanguageID: "typescript", Extensions: []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"}, InstallHint: "npm i -g typescript-language-server typescript"},
 		"python":     {Command: "pyright-langserver", Args: []string{"--stdio"}, LanguageID: "python", Extensions: []string{".py", ".pyi"}, InstallHint: "npm i -g pyright"},
 		"cpp":        {Command: "clangd", LanguageID: "cpp", Extensions: []string{".c", ".h", ".cc", ".cpp", ".cxx", ".hpp", ".hh", ".hxx"}, InstallHint: "install clangd (LLVM): apt install clangd / brew install llvm / scoop install llvm"},
 		"csharp":     {Command: "csharp-ls", LanguageID: "csharp", Extensions: []string{".cs"}, InstallHint: "dotnet tool install --global csharp-ls"},
@@ -124,7 +133,7 @@ func (m *Manager) abs(p string) string {
 // resolve returns the running client for the file's language, spawning it on
 // first use. Concurrent first-use calls (a parallel read-only tool batch) share
 // one spawn via the starting gate instead of launching duplicate servers.
-func (m *Manager) resolve(path string) (*client, error) {
+func (m *Manager) resolve(ctx context.Context, path string) (*client, error) {
 	lang := m.extIndex[strings.ToLower(filepath.Ext(path))]
 	if lang == "" {
 		return nil, fmt.Errorf("no language server configured for %s", filepath.Ext(path))
@@ -134,30 +143,66 @@ func (m *Manager) resolve(path string) (*client, error) {
 		return nil, fmt.Errorf("no language server configured for %s files", lang)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
+	if m.closed {
+		m.mu.Unlock()
+		return nil, context.Canceled
+	}
+	var disconnected *client
 	if c := m.clients[lang]; c != nil {
-		m.mu.Unlock()
-		return c, nil
+		select {
+		case <-c.conn.closed:
+			delete(m.clients, lang)
+			disconnected = c
+		default:
+			m.mu.Unlock()
+			return c, nil
+		}
 	}
-	if ch := m.starting[lang]; ch != nil {
-		m.mu.Unlock()
-		<-ch
-		return m.resolve(path)
+	start := m.starting[lang]
+	if start == nil {
+		start = &clientStartup{done: make(chan struct{})}
+		m.starting[lang] = start
+		m.startups.Add(1)
+		go m.start(lang, spec, start, disconnected)
 	}
-	ch := make(chan struct{})
-	m.starting[lang] = ch
 	m.mu.Unlock()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-m.root.Done():
+		return nil, m.root.Err()
+	case <-start.done:
+		return start.client, start.err
+	}
+}
 
+func (m *Manager) start(lang string, spec ServerSpec, start *clientStartup, disconnected *client) {
+	defer m.startups.Done()
+	if disconnected != nil {
+		// The read loop has ended. Reap the old process before opening a fresh
+		// connection with its own document versions and diagnostic cache.
+		disconnected.terminate()
+	}
 	c, err := m.spawn(spec)
-
 	m.mu.Lock()
 	delete(m.starting, lang)
-	if err == nil {
-		m.clients[lang] = c
+	if m.closed {
+		start.err = context.Canceled
+	} else {
+		start.client, start.err = c, err
+		if err == nil {
+			m.clients[lang] = c
+		}
 	}
-	close(ch)
+	close(start.done)
 	m.mu.Unlock()
-	return c, err
+	if c != nil && start.client == nil {
+		c.close()
+	}
 }
 
 func (m *Manager) spawn(spec ServerSpec) (*client, error) {
@@ -170,15 +215,12 @@ func (m *Manager) spawn(spec ServerSpec) (*client, error) {
 
 func (m *Manager) prepare(ctx context.Context, file string, line int, symbol string, occurrence ...int) (*client, string, Position, error) {
 	path := m.abs(file)
-	c, err := m.resolve(path)
+	c, err := m.resolve(ctx, path)
 	if err != nil {
 		return nil, "", Position{}, err
 	}
 	uri := pathToURI(path)
-	if err := c.ensureSynced(uri, path); err != nil {
-		return nil, "", Position{}, err
-	}
-	content, err := os.ReadFile(path)
+	content, _, err := c.ensureSynced(uri, path)
 	if err != nil {
 		return nil, "", Position{}, err
 	}
@@ -247,15 +289,16 @@ func (m *Manager) Hover(ctx context.Context, file string, line int, symbol strin
 // the server to publish a fresh set after didOpen/didChange.
 func (m *Manager) Diagnostics(ctx context.Context, file string) (string, error) {
 	path := m.abs(file)
-	c, err := m.resolve(path)
+	c, err := m.resolve(ctx, path)
 	if err != nil {
 		return "", err
 	}
 	uri := pathToURI(path)
-	if err := c.ensureSynced(uri, path); err != nil {
+	content, version, err := c.ensureSynced(uri, path)
+	if err != nil {
 		return "", err
 	}
-	result, err := c.waitDiagnostics(ctx, uri, c.docVersion(uri), 3*time.Second)
+	result, err := c.waitDiagnostics(ctx, uri, version, 3*time.Second)
 	if err != nil {
 		return "", err
 	}
@@ -264,20 +307,23 @@ func (m *Manager) Diagnostics(ctx context.Context, file string) (string, error) 
 		if len(result.items) == 0 {
 			return notice + "\nThe server reported no diagnostics for " + m.rel(path) + ".", nil
 		}
-		return notice + "\n" + formatDiagnostics(m.rel(path), path, result.items), nil
+		return notice + "\n" + formatDiagnostics(m.rel(path), content, result.items), nil
 	}
-	return formatDiagnostics(m.rel(path), path, result.items), nil
+	return formatDiagnostics(m.rel(path), content, result.items), nil
 }
 
 func (m *Manager) rel(path string) string {
-	if r, err := filepath.Rel(m.wsRoot, path); err == nil && !strings.HasPrefix(r, "..") {
+	if r, err := filepath.Rel(m.wsRoot, path); err == nil && filepath.IsLocal(r) {
 		return filepath.ToSlash(r)
 	}
 	return path
 }
 
 func (m *Manager) formatLocations(ctx context.Context, kind string, locs []Location) string {
-	locs = slices.DeleteFunc(locs, func(l Location) bool { return workspace.CheckPrivateRead(ctx, uriToPath(l.URI)) != nil })
+	locs = slices.DeleteFunc(locs, func(l Location) bool {
+		path := uriToPath(l.URI)
+		return path == "" || workspace.CheckPrivateRead(ctx, path) != nil
+	})
 	if len(locs) == 0 {
 		return "no " + kind + " found"
 	}
@@ -289,11 +335,17 @@ func (m *Manager) formatLocations(ctx context.Context, kind string, locs []Locat
 	})
 	var b strings.Builder
 	fmt.Fprintf(&b, "%d %s(s):\n", len(locs), kind)
+	var lastPath string
+	var lines sourceLines
 	for _, l := range locs {
 		p := uriToPath(l.URI)
+		if p != lastPath {
+			lines = readSourceLines(p)
+			lastPath = p
+		}
 		line := l.Range.Start.Line + 1
 		fmt.Fprintf(&b, "%s:%d", m.rel(p), line)
-		if snippet := readLine(p, l.Range.Start.Line); snippet != "" {
+		if snippet := lines.snippet(l.Range.Start.Line); snippet != "" {
 			fmt.Fprintf(&b, "  %s", snippet)
 		}
 		b.WriteByte('\n')
@@ -301,12 +353,17 @@ func (m *Manager) formatLocations(ctx context.Context, kind string, locs []Locat
 	return strings.TrimRight(b.String(), "\n")
 }
 
-func readLine(path string, line0 int) string {
-	content, err := os.ReadFile(path)
+type sourceLines []string
+
+func readSourceLines(path string) sourceLines {
+	content, err := readDocument(path)
 	if err != nil {
-		return ""
+		return nil
 	}
-	lines := strings.Split(string(content), "\n")
+	return documentLines(string(content))
+}
+
+func (lines sourceLines) snippet(line0 int) string {
 	if line0 < 0 || line0 >= len(lines) {
 		return ""
 	}

@@ -24,12 +24,12 @@ install_dir=""
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --version)
-            [ "$#" -ge 2 ] || { echo "错误: --version 需要一个版本号，例如 v0.3.3"; exit 1; }
+            [ -n "${2:-}" ] || { echo "错误: --version 需要一个版本号，例如 v0.3.3" >&2; exit 1; }
             version="$2"
             shift 2
             ;;
         --dir)
-            [ "$#" -ge 2 ] || { echo "错误: --dir 需要一个目录路径"; exit 1; }
+            [ -n "${2:-}" ] || { echo "错误: --dir 需要一个目录路径" >&2; exit 1; }
             install_dir="$2"
             shift 2
             ;;
@@ -110,6 +110,10 @@ install_binary() {
     url="https://github.com/$REPO/releases/download/$tag/$asset"
     checksum_url="https://github.com/$REPO/releases/download/$tag/SHA256SUMS"
     target="$1/$BINARY"
+    if [ -d "$target" ]; then
+        echo "错误: 安装目标是目录，请检查路径: $target" >&2
+        exit 1
+    fi
     tmp="$(mktemp "$1/.nekocode-install.XXXXXX")" || {
         echo "错误: 无法在安装目录创建临时文件。" >&2
         exit 1
@@ -124,6 +128,10 @@ install_binary() {
         echo "错误: 下载失败。请检查: 版本号是否正确、网络是否可达。" >&2
         exit 1
     }
+    if [ ! -s "$tmp" ]; then
+        echo "错误: 下载文件为空，已取消安装。" >&2
+        exit 1
+    fi
     if expected="$(legacy_checksum)"; then
         echo "使用安装器内置的 $tag 校验值。" >&2
     elif curl --proto '=https' --tlsv1.2 -fsSL "$checksum_url" -o "$sums" 2>/dev/null; then
@@ -141,9 +149,9 @@ install_binary() {
     fi
     expected="$(printf '%s' "$expected" | tr 'A-F' 'a-f')"
     if command -v sha256sum >/dev/null 2>&1; then
-        actual="$(sha256sum "$tmp" | awk '{ print $1 }')"
+        actual="$(sha256sum < "$tmp" | awk '{ print $1 }')"
     elif command -v shasum >/dev/null 2>&1; then
-        actual="$(shasum -a 256 "$tmp" | awk '{ print $1 }')"
+        actual="$(shasum -a 256 < "$tmp" | awk '{ print $1 }')"
     else
         echo "错误: 系统缺少 sha256sum 或 shasum，无法校验下载文件。" >&2
         exit 1
@@ -165,10 +173,11 @@ install_binary() {
 # ---------- 验证 ----------
 verify_binary() {
     target="$1/$BINARY"
-    if [ -x "$target" ] && [ -s "$target" ]; then
+    if [ -f "$target" ] && [ -x "$target" ] && [ -s "$target" ]; then
         echo "安装成功，文件已就绪。" >&2
     else
-        echo "警告: 文件存在但检查未通过，请手动确认: $target" >&2
+        echo "错误: 安装文件检查失败: $target" >&2
+        exit 1
     fi
 }
 

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"nekocode/util/filelock"
+	"nekocode/util/fs"
 )
 
 func TestChangeKindKeepsManifestJSONCompatible(t *testing.T) {
@@ -1770,5 +1771,170 @@ func TestRewindSiblingDeletionsRestoresDirectoryModes(t *testing.T) {
 			_, err = restarted.Rewind("s", first)
 			must(err)
 		})
+	}
+}
+
+func TestNamedSessionCheckpointLifecycle(t *testing.T) {
+	for _, id := range []string{"项目 A", ".auth-key", "session~named", ".notes"} {
+		t.Run(id, func(t *testing.T) {
+			root := t.TempDir()
+			m := New(root)
+			turn, err := m.BeginMessage(id, "named session")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Finish(id); err != nil {
+				t.Fatal(err)
+			}
+			if id == ".notes" {
+				if _, err := os.Stat(filepath.Join(root, id, turn, manifestName)); err != nil {
+					t.Fatalf("legacy checkpoint path: %v", err)
+				}
+			}
+			m = New(root)
+			if err := m.ActivateForWrite(id, nil, 0); err != nil {
+				t.Fatal(err)
+			}
+			if history, err := m.History(id); err != nil || len(history) != 1 || history[0].Turn != turn {
+				t.Fatalf("reopened history = %v, err = %v", history, err)
+			}
+			result, err := m.Rewind(id, turn)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m = New(root)
+			if err := m.ActivateForWrite(id, []string{turn}, 1); err != nil {
+				t.Fatal(err)
+			}
+			if results := m.Recovered(id); len(results) != 1 || results[0].RewindID != result.RewindID {
+				t.Fatalf("recovered rewinds = %v", results)
+			}
+			if err := m.AcknowledgeRecovered(id, result.RewindID); err != nil {
+				t.Fatal(err)
+			}
+			if err := m.Delete(id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(filepath.Join(root, macKeyName)); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestDeletingNamedSessionPreservesOtherCheckpoints(t *testing.T) {
+	root := t.TempDir()
+	m := New(root)
+	turn, err := m.BeginMessage("ordinary", "keep")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Finish("ordinary"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete(macKeyName); err != nil {
+		t.Fatal(err)
+	}
+	m = New(root)
+	if err := m.ActivateForWrite("ordinary", []string{turn}, 1); err != nil {
+		t.Fatal(err)
+	}
+	if history, err := m.History("ordinary"); err != nil || len(history) != 1 {
+		t.Fatalf("other session history = %v, err = %v", history, err)
+	}
+}
+
+func TestCheckpointOpensAfterLegacyKeyNameCollision(t *testing.T) {
+	root := t.TempDir()
+	// Older versions left this empty directory after the first turn failed.
+	if err := os.Mkdir(filepath.Join(root, macKeyName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	m := New(root)
+	if _, err := m.BeginMessage(macKeyName, "retry"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readAuthKey(filepath.Join(root, macKeyName)); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRetryRecoveryAfterCheckpointReadFailure(t *testing.T) {
+	root := t.TempDir()
+	writer := New(root)
+	for _, text := range []string{"first message", "second message"} {
+		if _, err := writer.BeginMessage("session", text); err != nil {
+			t.Fatal(err)
+		}
+		if err := writer.Finish("session"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	path := filepath.Join(writer.turnDir("session", "2"), manifestName)
+	if err := os.Rename(path, path+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	reader := New(root)
+	reader.ActivateView("session", []string{"1"}, 1)
+	if err := reader.Activate("session", nil, 0); !errors.Is(err, fs.ErrNotRegular) {
+		t.Errorf("recovery error = %v, want regular-file error", err)
+	}
+	if got := reader.Index("session"); !reflect.DeepEqual(got, []string{"1"}) || reader.Next("session") != 1 {
+		t.Fatalf("failed activation changed index: %v, next %d", got, reader.Next("session"))
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(path+".saved", path); err != nil {
+		t.Fatal(err)
+	}
+	if err := reader.RecoverNewTurns("session"); err != nil {
+		t.Fatal(err)
+	}
+	if got := reader.Index("session"); !reflect.DeepEqual(got, []string{"1", "2"}) {
+		t.Fatalf("after retry: %v", got)
+	}
+}
+
+func TestDeleteFailureRetainsActiveCheckpoint(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "checkpoints")
+	m := New(root)
+	turn, err := m.BeginMessage("session", "first")
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup := root + ".saved"
+	if err := os.Rename(root, backup); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(root, root); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if err := m.Delete("session"); err == nil {
+		t.Fatal("delete succeeded with inaccessible checkpoint directory")
+	}
+	if err := os.Remove(root); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(backup, root); err != nil {
+		t.Fatal(err)
+	}
+	if turns := m.Index("session"); !reflect.DeepEqual(turns, []string{turn}) || m.Next("session") != 1 {
+		t.Fatalf("lost checkpoint state after failed delete: %v, next %d", turns, m.Next("session"))
+	}
+	if _, err := m.BeginMessage("other", "overlap"); err == nil {
+		t.Fatal("failed delete released active turn")
+	}
+	if err := m.Finish("session"); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.Delete("session"); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Index("session")) != 0 || m.Next("session") != 0 {
+		t.Fatal("successful retry retained deleted checkpoint")
 	}
 }

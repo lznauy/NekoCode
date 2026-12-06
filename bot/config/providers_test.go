@@ -194,3 +194,32 @@ func TestProviderInputRejectsAmbiguousFields(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeReplacesSuppliedSettingsSections(t *testing.T) {
+	cfg := Config{
+		Active:                "keep/model",
+		ImageUnderstandModels: []ImageUnderstandConfig{{Name: "old", APIKey: "old-key"}},
+		Workspaces:            []WorkspaceConfig{{Path: "old", Access: "write"}},
+		Permissions:           &PermissionsConfig{Allow: []string{"read"}},
+		Jev:                   &JevConfig{APIKey: "old-key"},
+	}
+	data := []byte(`{"image_understand_models":[{"name":"new"}],"workspaces":[{"path":"new"}],"permissions":{"deny":["write"]},"jev":{"model":"new"}}`)
+	before := cfg.Clone()
+	if err := json.Unmarshal(data, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ImageUnderstandModels[0].APIKey != "" || cfg.Workspaces[0].Access != "" || len(cfg.Permissions.Allow) != 0 || cfg.Jev.APIKey != "" || cfg.Active != before.Active {
+		t.Fatal("a supplied settings section inherited fields from the previous configuration")
+	}
+}
+
+func TestFailedDecodeDoesNotModifySettings(t *testing.T) {
+	cfg := Config{Workspaces: []WorkspaceConfig{{Path: "old"}}, Jev: &JevConfig{Model: "old"}}
+	before := cfg.Clone()
+	if err := json.Unmarshal([]byte(`{"workspaces":[{"path":"new"}],"jev":{"model":"new","unknown":true}}`), &cfg); err == nil {
+		t.Fatal("accepted an unknown setting")
+	}
+	if !reflect.DeepEqual(cfg, before) {
+		t.Fatal("failed decoding modified the original settings")
+	}
+}

@@ -2,6 +2,7 @@ package eventbus
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -68,5 +69,42 @@ func TestImportUsesExplicitSequence(t *testing.T) {
 	b.ImportHistory([]core.Event{{ID: "evt_999", Sequence: 7, Version: core.ProtocolVersion, Type: core.EventRunDone}}, 0)
 	if got := b.Publish(core.Event{Type: core.EventRunStarted}); got.Sequence != 8 {
 		t.Fatalf("next sequence = %d", got.Sequence)
+	}
+}
+
+func TestImportHistoryRetainsNewestSequencesAcrossBatches(t *testing.T) {
+	b := NewEventBus()
+	defer b.Close()
+	b.historyLimit = 3
+	for _, n := range []uint64{2, 6, 3, 4, 5, 1} {
+		b.ImportHistory([]core.Event{{Sequence: n, Type: core.EventRunStarted}}, 0)
+	}
+	history := b.History(core.EventFilter{})
+	if len(history) != 3 {
+		t.Fatalf("history size = %d", len(history))
+	}
+	for i, want := range []uint64{4, 5, 6} {
+		if history[i].Sequence != want {
+			t.Fatalf("retained sequences = %d, %d, %d", history[0].Sequence, history[1].Sequence, history[2].Sequence)
+		}
+	}
+	if ev := b.Publish(core.Event{Type: core.EventRunDone}); ev.Sequence != 7 {
+		t.Fatalf("next live sequence = %d", ev.Sequence)
+	}
+}
+
+func TestLateImportHonorsByteBudgetWithoutDiscardingNewerEvents(t *testing.T) {
+	b := NewEventBus()
+	defer b.Close()
+	payload := core.DeltaPayload{Delta: strings.Repeat("x", 3<<20)}
+	for _, seq := range []uint64{1, 4, 3, 2} {
+		b.ImportHistory([]core.Event{{Sequence: seq, Type: core.EventAssistantDelta, Payload: payload}}, 0)
+	}
+	history := b.History(core.EventFilter{})
+	if len(history) != 2 || history[0].Sequence != 3 || history[1].Sequence != 4 {
+		t.Fatal("old imports displaced newer output under byte pressure")
+	}
+	if got, want := b.historyBytes, eventBytes(history[0])+eventBytes(history[1]); got != want {
+		t.Fatalf("retained byte count = %d, want %d", got, want)
 	}
 }

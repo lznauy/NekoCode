@@ -14,7 +14,7 @@ type Review struct {
 }
 
 func (e Review) Ready(session string) bool {
-	return e.Task != nil && e.SessionID == session && !e.Running && !backgroundstate.Pending(e.Status) && !e.Notified && e.Delivery == "" && (e.BudgetBinding == "" || e.HasBudget)
+	return e.Task != nil && e.SessionID == session && !e.Running && e.AwaitingNotification() && (e.BudgetBinding == "" || e.HasBudget)
 }
 
 // Runtime dispatch and UI updates stay immediate. Explicit complete/continue
@@ -24,7 +24,7 @@ func SelectReviews(order []string, lookup func(string) Review, session string, s
 	pending, urgent := map[string]bool{}, map[string]bool{}
 	for _, id := range order {
 		e := lookup(id)
-		if e.Task == nil || e.SessionID != session || !scope.Allows(e.Owner) {
+		if e.Task == nil || e.SessionID != session || !scope.AllowsReport(e.Owner) {
 			continue
 		}
 		if e.ReviewPolicy == "batch" && backgroundstate.Pending(e.Status) {
@@ -41,7 +41,7 @@ func SelectReviews(order []string, lookup func(string) Review, session string, s
 	group := ""
 	for _, id := range order {
 		e := lookup(id)
-		if !e.Ready(session) || !scope.Allows(e.Owner) {
+		if !e.Ready(session) || !scope.AllowsReport(e.Owner) {
 			continue
 		}
 		if e.ReviewPolicy == "batch" && BatchableHandoff(e.Task) && pending[e.GroupID] && !urgent[e.GroupID] {

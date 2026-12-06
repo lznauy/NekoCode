@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
+	"unicode/utf8"
 )
 
 // UserHomeDir requires an absolute path for user-level state.
@@ -37,6 +40,26 @@ func NekocodeHome() string {
 		home = account.HomeDir
 	}
 	return filepath.Join(home, ".nekocode")
+}
+
+// WorkspaceLocksDir is shared by writers across all session directories.
+const WorkspaceLocksDir = ".workspace-locks"
+
+// ValidateSessionComponent checks IDs stored both as filenames and JSON strings.
+func ValidateSessionComponent(id string) error {
+	if !utf8.ValidString(id) || strings.TrimSpace(id) == "" || id == "." || id == ".." ||
+		filepath.Base(id) != id || strings.ContainsAny(id, `/\`) || strings.IndexByte(id, 0) >= 0 {
+		return fmt.Errorf("invalid session id: %q", id)
+	}
+	return nil
+}
+
+// ValidateSessionID also excludes the shared lock directory in the session root.
+func ValidateSessionID(id string) error {
+	if strings.EqualFold(strings.TrimRight(id, " ."), WorkspaceLocksDir) {
+		return fmt.Errorf("reserved session id: %q", id)
+	}
+	return ValidateSessionComponent(id)
 }
 
 var worktreeID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}$`)
@@ -85,6 +108,9 @@ func NekocodeDirsAt(root, subdir string) []string {
 }
 
 // WriteFileWithDir creates parent directories and writes data to path.
+//
+// Deprecated: Create the parent directory and choose the permissions and write
+// operation appropriate to the file. Use WritePrivateAtomic for private state.
 func WriteFileWithDir(path string, data []byte, perm os.FileMode) error {
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
@@ -98,7 +124,7 @@ func WriteFileWithDir(path string, data []byte, perm os.FileMode) error {
 // WritePrivateAtomic replaces path with a complete 0600 file. The parent
 // directory must already exist. Readers opening path see either version.
 func WritePrivateAtomic(path string, data []byte) error {
-	tmp, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+"-*.tmp")
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".nekocode-*.tmp")
 	if err != nil {
 		return err
 	}
@@ -150,7 +176,12 @@ func SyncAndCloseDirectory(dir *os.File) error {
 // ReadJSONFile reads a JSON file and unmarshals it into T.
 func ReadJSONFile[T any](path string) (T, error) {
 	var zero T
-	data, err := os.ReadFile(path)
+	file, err := OpenRegularFile(path)
+	if err != nil {
+		return zero, err
+	}
+	defer file.Close()
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return zero, err
 	}

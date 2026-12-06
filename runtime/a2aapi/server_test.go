@@ -306,3 +306,36 @@ func TestRESTRejectsInvalidFollowUpBeforeTaskHistoryMutation(t *testing.T) {
 		t.Fatalf("history length = %d, invalid follow-up was persisted", len(history))
 	}
 }
+
+func TestMultipartTextPreservesWhitespaceInRun(t *testing.T) {
+	rt := &fakeRuntime{eventBatches: [][]controlruntime.Event{{{
+		Sequence: 1, Type: controlruntime.EventRunDone, Payload: controlruntime.RunResult{Output: "done"},
+	}}}}
+	server, err := New(rt, Options{Endpoint: "http://127.0.0.1:8765/a2a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	message := a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("  Review:\nif ready:"), a2a.NewTextPart("   "), a2a.NewTextPart("    print(ready)\n"))
+	body, err := json.Marshal(a2a.SendMessageRequest{Message: message})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec := serveA2ARequest(t, server, http.MethodPost, "/message:send", body)
+	if rec.Code != http.StatusOK || len(rt.startedInputs) != 1 {
+		t.Fatalf("status %d, response %s, started %d runs", rec.Code, rec.Body, len(rt.startedInputs))
+	}
+	if got := rt.startedInputs[0].Text; got != "  Review:\nif ready:\n   \n    print(ready)\n" {
+		t.Fatalf("run received %q", got)
+	}
+}
+
+func TestMessageTextLimitIncludesWhitespaceAndSeparators(t *testing.T) {
+	for _, parts := range [][]*a2a.Part{
+		{a2a.NewTextPart("x" + strings.Repeat(" ", maxMessagePartBytes))},
+		{a2a.NewTextPart(strings.Repeat("x", maxMessagePartBytes-1)), a2a.NewTextPart("y")},
+	} {
+		if _, err := messageText(a2a.NewMessage(a2a.MessageRoleUser, parts...)); err == nil {
+			t.Fatal("accepted oversized user text")
+		}
+	}
+}

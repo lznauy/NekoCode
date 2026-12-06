@@ -8,6 +8,7 @@ import (
 	"slices"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 
@@ -204,6 +205,9 @@ func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (pro
 	if err := ctx.Err(); err != nil {
 		return protocol.BackgroundReceipt{}, err
 	}
+	if work.ID == "" || !utf8.ValidString(work.ID) || !utf8.ValidString(work.SessionID) {
+		return protocol.BackgroundReceipt{}, fmt.Errorf("invalid background execution identity")
+	}
 	if work.ReviewPolicy != "" && work.ReviewPolicy != "immediate" && work.ReviewPolicy != "batch" {
 		return protocol.BackgroundReceipt{}, fmt.Errorf("invalid review_policy")
 	}
@@ -259,7 +263,7 @@ func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (pro
 		return protocol.BackgroundReceipt{}, fmt.Errorf("task result is leased by a dependent task")
 	}
 	old := b.entries[work.ID]
-	if old != nil && (old.SessionID != work.SessionID || !protocol.TaskRoleFromContext(ctx).Allows(old.Owner)) {
+	if old != nil && (old.SessionID != work.SessionID || !scope.AllowsApprovalUpgrade(old.Owner)) {
 		b.unlockMutation()
 		return protocol.BackgroundReceipt{}, fmt.Errorf("task belongs to another session or role")
 	}
@@ -281,7 +285,7 @@ func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (pro
 		if old.Status == "queued" || old.Status == "waiting_dependencies" || old.cancel != nil {
 			err = fmt.Errorf("task %q is still active (status=%s); use task_list to inspect its status, wait for the completion notification, then read task_result or resume", work.ID, old.Status)
 		} else {
-			err = fmt.Errorf("%w: task %q has a terminal result whose notification is not settled (delivery=%q, notified=%t); read task_result and use that report, then resume only after task_list shows delivery=delivered or notified=true", protocol.ErrBackgroundResumeDeliveryPending, work.ID, old.Delivery, old.Notified)
+			err = fmt.Errorf("%w: task %q has finished. No new attempt started. Finish independent work and end this turn so the coordinator can receive the completion notice. Resume this ID from that notice if its report requires more work", protocol.ErrBackgroundResumeDeliveryPending, work.ID)
 		}
 		b.unlockMutation()
 		return protocol.BackgroundReceipt{}, err
@@ -721,6 +725,7 @@ func (b *Service) BackgroundTaskPrompt(sessionID, id string) (string, error) {
 }
 
 func (b *Service) PendingPlan(sessionID, groupID string) int {
+	super, role := b.host.SuperAgent(), b.host.Role()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	count := 0
@@ -728,7 +733,7 @@ func (b *Service) PendingPlan(sessionID, groupID string) int {
 		if entry.SessionID != sessionID || entry.GroupID != groupID {
 			continue
 		}
-		if backgroundstate.Pending(entry.Status) {
+		if backgroundstate.Pending(entry.Status) || (super && role.AllowsReport(entry.Owner) && entry.review().Ready(sessionID)) {
 			count++
 		}
 	}

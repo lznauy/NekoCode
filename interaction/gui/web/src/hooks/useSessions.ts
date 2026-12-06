@@ -60,13 +60,30 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
   const [loading, setLoading] = useState(true)
   const [selecting, setSelecting] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [listError, setListError] = useState<string | null>(null)
   const initializedRef = useRef(false)
+  const listRequestRef = useRef(0)
   const syncGenerationRef = useRef(0)
   const operationRef = useRef(0)
   const pendingOperationRef = useRef<{ reason: string; id: string } | null>(null)
   const selectionRef = useRef<HistorySelection | null>(null)
   const latestSequence = useRef(0)
   const [awaiting, setAwaiting] = useState<HistorySelection | null>(null)
+
+  const readSessionList = useCallback(async () => {
+    const request = ++listRequestRef.current
+    try {
+      const list = normalizeSessions(await safeListSessions())
+      if (request === listRequestRef.current) {
+        setSessions(list)
+        setListError(null)
+      }
+      return list
+    } catch (err) {
+      if (request === listRequestRef.current) setListError(String(err))
+      return null
+    }
+  }, [])
 
   const confirmDisplayedSelection = useCallback(async (selection: HistorySelection) => {
     const displayed = selection.observedID
@@ -93,9 +110,8 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
     setLoading(true)
     setError(null)
     try {
-      const list = normalizeSessions(await safeListSessions())
-      if (generation !== syncGenerationRef.current) return
-      setSessions(list)
+      const list = await readSessionList()
+      if (list === null || generation !== syncGenerationRef.current) return
       if (resolveEmptySelection || !initializedRef.current) {
         // A live draft may coexist with older saved sessions.
         const change = await safeCurrentSessionHistory()
@@ -106,6 +122,9 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
           // The first run can allocate an ID before accepting any input.
           // Keep the local draft and terminal error when its history is empty.
           onChange?.(resolveEmptySelection && !change.messages?.length ? {...change, reason: 'draft'} : change)
+        } else if (change.sequence) {
+          // A committed selection can be empty even when archived sessions remain.
+          setCurrentId(null)
         } else if (!initializedRef.current && list.length > 0 && !resolveEmptySelection) {
           setCurrentId(list[0].id)
         }
@@ -116,7 +135,7 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
     } finally {
       if (generation === syncGenerationRef.current) setLoading(false)
     }
-  }, [onChange])
+  }, [onChange, readSessionList])
 
   useEffect(() => {
     refresh()
@@ -124,7 +143,11 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
 
   const receiveChange = useCallback((change: SessionChangeEvent) => {
     if (change.reason === 'rename' || (change.reason === 'delete' && change.currentChanged === false && change.changedId)) {
-      void refresh()
+      if (!initializedRef.current) {
+        void refresh()
+      } else {
+        void readSessionList()
+      }
       return
     }
     if (change.sequence) {
@@ -152,15 +175,10 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
     initializedRef.current = true
     setCurrentId(id || null)
     onChange?.(change)
-    void safeListSessions().then((list) => {
-      if (generation !== syncGenerationRef.current) return
-      setSessions(normalizeSessions(list))
-    }).catch((err) => {
-      if (generation === syncGenerationRef.current) setError(String(err))
-    }).finally(() => {
+    void readSessionList().finally(() => {
       if (generation === syncGenerationRef.current) setLoading(false)
     })
-  }, [refresh, confirmDisplayedSelection, onChange])
+  }, [refresh, confirmDisplayedSelection, onChange, readSessionList])
 
   useEffect(() => safeEventsOn('session:changed', event => receiveChange(event as SessionChangeEvent)), [receiveChange])
 
@@ -247,42 +265,41 @@ export function useSessions(onChange?: (change: SessionChangeEvent) => void): Us
   }, [confirmDisplayedSelection, currentId])
 
   const deleteSession = useCallback(async (id: string): Promise<{ sessions: SessionMeta[]; deleted: boolean }> => {
-    const operation = ++operationRef.current
+    const affectsSelection = id === currentId || id === selectionRef.current?.id
+    const operation = affectsSelection ? ++operationRef.current : operationRef.current
     const pending = { reason: 'delete', id }
-    pendingOperationRef.current = pending
+    if (affectsSelection) pendingOperationRef.current = pending
+    const ownsError = () => affectsSelection ? pendingOperationRef.current === pending : operation === operationRef.current
     setError(null)
+    let deleted = false
     try {
-      await safeDeleteSession(id)
-      const list = normalizeSessions(await safeListSessions())
-      if (operation === operationRef.current) {
-        setSessions(list)
-        setCurrentId(current => current === id ? null : current)
-      }
-      return { sessions: list, deleted: true }
-    } catch (err) {
-      if (pendingOperationRef.current === pending) setError(String(err))
       try {
-        const list = normalizeSessions(await safeListSessions())
-        const deleted = !list.some((session) => session.id === id)
-        if (operation === operationRef.current) {
-          setSessions(list)
-          if (deleted) setCurrentId(current => current === id ? null : current)
-        }
-        return { sessions: list, deleted }
-      } catch {
-        return { sessions, deleted: false }
+        await safeDeleteSession(id)
+        deleted = true
+      } catch (err) {
+        if (ownsError()) setError(String(err))
       }
+      const refreshed = await readSessionList()
+      let list = refreshed ?? sessions
+      if (refreshed) {
+        if (!deleted) deleted = !refreshed.some(session => session.id === id)
+      } else if (deleted) {
+        list = sessions.filter(session => session.id !== id)
+        setSessions(current => current.filter(session => session.id !== id))
+      }
+      if (deleted && operation === operationRef.current) setCurrentId(current => current === id ? null : current)
+      return { sessions: list, deleted }
     } finally {
       if (pendingOperationRef.current === pending) pendingOperationRef.current = null
     }
-  }, [currentId, sessions])
+  }, [currentId, sessions, readSessionList])
 
   return {
     sessions,
     currentId,
     loading,
     selecting,
-    error,
+    error: error ?? listError,
     refresh,
     createSession,
     switchSession,
@@ -318,6 +335,7 @@ export function mapDisplayMessage(m: DisplayMessage): Msg {
         output: block.content,
         status: block.isError ? 'error' : 'done',
         isError: !!block.isError,
+        fileChanged: block.fileChanged,
         collapsed: block.toolName !== 'edit' && block.toolName !== 'shell',
       })
     }

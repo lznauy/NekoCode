@@ -29,6 +29,18 @@ async function openPanel() {
   fireEvent.click(screen.getByRole('button', { name: /后台任务/ }))
 }
 describe('BackgroundTasks', () => {
+  it('keeps task and inbox controls usable when token usage cannot be loaded', async () => {
+    vi.mocked(safeBackgroundUsage).mockRejectedValue(new Error('usage unavailable'))
+    vi.mocked(safeBackgroundDemands).mockResolvedValue([
+      new backgroundstate.Demand({id: 'waiting', session_id: 'session', status: 'pending', input: {text: 'waiting demand'}}),
+    ])
+    render(<BackgroundTasks sessionID="session" busy />)
+    expect(await screen.findByRole('alert')).toHaveTextContent('usage unavailable')
+    fireEvent.click(screen.getByRole('button', {name: /后台任务/}))
+    expect(screen.getByRole('button', {name: '停止 修改文件'})).toBeEnabled()
+    expect(screen.getByText('waiting demand')).toBeInTheDocument()
+    expect(screen.getByRole('button', {name: /后台任务/})).not.toHaveTextContent('0 tokens')
+  })
   it('addresses updates and cancellation with the task and session identities', async () => {
     await openPanel()
     fireEvent.click(screen.getByRole('button', { name: '追加到 修改文件' }))

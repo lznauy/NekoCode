@@ -11,7 +11,7 @@ vi.mock('../lib/wails.ts',()=>({
  safeSendMessage:(input:string,_images:unknown,owner:string,submissionID:string)=>{state.send(input,owner,submissionID);return Promise.resolve()},safeAbort:vi.fn(),safeDeleteClipboardImage:async()=>{},safeSaveClipboardImage:vi.fn(),safeClearSelectedSkill:vi.fn(),safeContextSnapshot:vi.fn(),safeQuit:vi.fn(),safeSelectSkill:vi.fn(),safeSwitchModel:vi.fn()
 }));
 vi.mock('../hooks/useTheme.ts',()=>({useTheme:()=>({theme:'dark',toggle:vi.fn()})}));
-vi.mock('../hooks/useAutoScroll.ts',()=>({useAutoScroll:()=>({containerRef:{current:null},endRef:{current:null},follow:state.follow})}));
+vi.mock('../hooks/useAutoScroll.ts',()=>({useAutoScroll:()=>({containerRef:{current:null},follow:state.follow})}));
 vi.mock('../components/session/index.ts',()=>({SessionSidebar:({onSwitch}:any)=>createElement('button',{onClick:()=>onSwitch('second')},'Switch session')}));
 vi.mock('../components/layout/TopBar.tsx',()=>({TopBar:()=>null}));
 vi.mock('../components/chat/MessageList.tsx',()=>({MessageList:forwardRef(()=>null)}));

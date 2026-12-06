@@ -16,6 +16,10 @@ import (
 
 const resultRefPrefix = "task-result.v1."
 
+// The three file-component IDs can each expand to six JSON bytes per
+// character before base64 encoding. Keep accepting references already issued.
+const maxTaskResultRefBytes = 8 << 10
+
 type taskResultIdentity struct {
 	Parent  string `json:"parent"`
 	Task    string `json:"task"`
@@ -39,7 +43,7 @@ func ReadSynchronousSubagentResult(ctx context.Context, parentID string, q taskb
 	}
 	var pinned *taskResultIdentity
 	if q.Ref != "" {
-		if len(q.Ref) > 4096 || !strings.HasPrefix(q.Ref, resultRefPrefix) {
+		if len(q.Ref) > maxTaskResultRefBytes || !strings.HasPrefix(q.Ref, resultRefPrefix) {
 			return fail(fmt.Errorf("invalid result reference"))
 		}
 		raw, err := base64.RawURLEncoding.DecodeString(strings.TrimPrefix(q.Ref, resultRefPrefix))
@@ -57,32 +61,33 @@ func ReadSynchronousSubagentResult(ctx context.Context, parentID string, q taskb
 	if err != nil {
 		return fail(err)
 	}
-	if err := validateID(q.ID); err != nil {
+	if err := validateSubagentID(q.ID); err != nil {
 		return fail(err)
 	}
 	if len(q.ID) > 255 || len(q.AttemptID) > 255 {
 		return fail(fmt.Errorf("invalid result identity"))
 	}
-	header, err := readSubagentHeader(filepath.Join(root, q.ID, "session.json"), parentID, q.ID)
+	meta, selected, err := readSynchronousAttempt(ctx, root, parentID, q)
 	if err != nil {
 		return fail(err)
 	}
-	meta := header.Subagent
-	if q.AttemptID == "" {
-		q.AttemptID = meta.CurrentAttemptID
-	}
-	var selected *SubagentAttempt
-	for i := range meta.Attempts {
-		if meta.Attempts[i].ID == q.AttemptID {
-			selected = &meta.Attempts[i]
-			break
+	if selected.Status == "running" {
+		stopped, err := subagentOwnerAbsent(filepath.Join(root, q.ID))
+		if err != nil {
+			return fail(err)
 		}
-	}
-	if selected == nil || !protocol.TaskRoleFromContext(ctx).Allows(selected.Delegator.RoleIdentity) {
-		return fail(fmt.Errorf("attempt not found; use task_list latest_attempt.id or a previous result_ref"))
-	}
-	if selected.RuntimeResult {
-		return fail(fmt.Errorf("attempt result is owned by runtime; its committed report is unavailable, child transcript is not a substitute"))
+		if stopped {
+			// The writer can publish its final checkpoint just before releasing
+			// the lock. Recheck that exact attempt, including its owner.
+			q.AttemptID = selected.ID
+			meta, selected, err = readSynchronousAttempt(ctx, root, parentID, q)
+			if err != nil {
+				return fail(err)
+			}
+		}
+		if selected.Status == "running" && (stopped || selected.ID != meta.CurrentAttemptID) {
+			return fail(fmt.Errorf("attempt was interrupted before a final result was saved"))
+		}
 	}
 	switch selected.Status {
 	case "completed", "partial", "failed", "interrupted":
@@ -116,4 +121,29 @@ func ReadSynchronousSubagentResult(ctx context.Context, parentID string, q taskb
 		return fail(err)
 	}
 	return page, nil
+}
+
+func readSynchronousAttempt(ctx context.Context, root, parentID string, q taskbridge.ResultQuery) (*SubagentMetadata, *SubagentAttempt, error) {
+	header, err := readSubagentHeader(filepath.Join(root, q.ID, "session.json"), parentID, q.ID)
+	if err != nil {
+		return nil, nil, err
+	}
+	meta := header.Subagent
+	if q.AttemptID == "" {
+		q.AttemptID = meta.CurrentAttemptID
+	}
+	for i := range meta.Attempts {
+		attempt := &meta.Attempts[i]
+		if attempt.ID != q.AttemptID {
+			continue
+		}
+		if !protocol.TaskRoleFromContext(ctx).Allows(attempt.Delegator.RoleIdentity) {
+			break
+		}
+		if attempt.RuntimeResult {
+			return nil, nil, fmt.Errorf("attempt result is owned by runtime; its committed report is unavailable, child transcript is not a substitute")
+		}
+		return meta, attempt, nil
+	}
+	return nil, nil, fmt.Errorf("attempt not found; use task_list latest_attempt.id or a previous result_ref")
 }

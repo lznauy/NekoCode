@@ -28,7 +28,7 @@ func (r *turnRunner) continueFailedTodoUpdate() bool {
 	a.stream.discardText()
 	a.clearFinalState()
 	a.run.step++
-	a.injectHint(&policy.Hint{Type: "todo_sync", Severity: "critical", Content: "[todo_sync] 上次 todo_write 未成功：" + a.run.todoUpdateError + "。请核对当前需求的 plan_id 和工具返回，修正后重试；不得修改无关计划或虚报完成。无法修复时明确说明清单未同步及原因。"})
+	a.injectHint(&policy.Hint{Type: "todo_sync", Severity: "critical", Content: "[todo_sync] 上次待办操作 未成功：" + a.run.todoUpdateError + "。按该错误修正后重试。更新当前计划的一项只需用 todo_update 在 updates 中提交返回的 step 编号、status 及所需的 result 或 reason。无法修复时说明哪项未同步及原因。"})
 	return true
 }
 
@@ -88,7 +88,7 @@ func (r *turnRunner) continueUnfinishedPlan() bool {
 	a.clearFinalState()
 	a.run.step++
 	a.run.todoCompletionChecks++
-	a.injectHint(&policy.Hint{Type: "todo_completion", Severity: "critical", Content: "[todo_completion] 当前步骤结束不代表用户需求完成。仍有待办：" + strings.Join(remaining, "；") + "。核对原需求与已有结果，用 todo_write 如实更新；按当前模式继续执行下一步、分析或必要验证。已完成工作不要重做，不要为结束而虚报完成或删除尚未交付的项。若确实受阻，将对应项标为 blocked 并说明原因，需要用户决定时再用 question。用户取消的项标为 cancelled 并说明原因。已有受理的后台任务时可以给进度说明并让出本轮。"})
+	a.injectHint(&policy.Hint{Type: "todo_completion", Severity: "critical", Content: "[todo_completion] 当前步骤结束不代表用户需求完成。仍有待办：" + strings.Join(remaining, "；") + "。核对原需求与已有结果，用 todo_update 如实更新；按当前模式继续执行下一步、分析或必要验证。已完成工作不要重做，不要为结束而虚报完成或删除尚未交付的项。若确实受阻，将对应项标为 blocked 并说明原因，需要用户决定时再用 question。用户取消的项标为 cancelled 并说明原因。已有受理的后台任务时可以给进度说明并让出本轮。"})
 	return true
 }
 

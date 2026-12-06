@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"regexp"
 	"strings"
 	"time"
 
@@ -33,6 +32,8 @@ type StreamResult struct {
 	TextBuf            strings.Builder
 	ReasoningBuf       strings.Builder
 	ReasoningSignature string
+	ReplayBlocks       []types.ReplayBlock
+	SignedThinking     []types.SignedThinkingBlock
 	TcAccum            map[int]*ToolAccum
 	Usage              types.StreamUsage
 	Request            *types.RequestMeta
@@ -51,6 +52,8 @@ type LLMCallResult struct {
 	Text               string
 	Reasoning          string
 	ReasoningSignature string
+	ReplayBlocks       []types.ReplayBlock
+	SignedThinking     []types.SignedThinkingBlock
 	ToolCalls          []core.ToolCallItem
 }
 
@@ -68,8 +71,6 @@ type LLMCallOptions struct {
 	SessionID   string
 	Diagnostics func() calllog.PrefixDiag
 }
-
-var ansiRegex = regexp.MustCompile("\x1b\\[[0-9;]*[a-zA-Z]")
 
 // CallLLM executes a single LLM stream call and returns the result. Every
 // call — success or failure — leaves one structured record in the evidence
@@ -106,9 +107,13 @@ func CallLLM(client llm.Client, opts LLMCallOptions) (*LLMCallResult, error) {
 	}
 	// Preserve partial output so a replacement attempt can retract its preview.
 	result := &LLMCallResult{
-		Text:               ansiRegex.ReplaceAllString(stream.TextBuf.String(), ""),
+		Text:               stream.TextBuf.String(),
 		Reasoning:          stream.ReasoningBuf.String(),
-		ReasoningSignature: stream.ReasoningSignature,
+		ReasoningSignature: stream.ReasoningSignature, ReplayBlocks: stream.ReplayBlocks, SignedThinking: stream.SignedThinking,
+	}
+	// The legacy signature field can describe only a single reasoning string.
+	if len(result.SignedThinking) > 0 {
+		result.ReasoningSignature = types.SingleThinkingSignature(result.SignedThinking, result.Reasoning)
 	}
 	if err == nil {
 		result.ToolCalls, err = stream.CollectToolCalls()

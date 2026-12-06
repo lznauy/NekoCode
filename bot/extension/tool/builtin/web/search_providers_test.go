@@ -7,6 +7,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestStructuredSearchFiltersDeduplicatesAndAuthenticates(t *testing.T) {
@@ -102,5 +103,31 @@ func TestSearchPreservesLongUnfilteredProviderResponse(t *testing.T) {
 	full, err := os.ReadFile(got.Artifact.Path)
 	if err != nil || !strings.HasSuffix(string(full), "exact omitted tail") {
 		t.Fatal("parser discarded tail before storage")
+	}
+}
+
+func TestSearchCooldownRetryAfter(t *testing.T) {
+	for raw, want := range map[string]time.Duration{
+		"0": 0, time.Unix(0, 0).UTC().Format(http.TimeFormat): 0,
+		"120": 2 * time.Minute, "7200": 10 * time.Minute, "": time.Minute,
+		"2m": time.Minute, "0.5": time.Minute, "99999999999": 10 * time.Minute,
+		"999999999999999999999999": 10 * time.Minute, "  15  ": 15 * time.Second,
+	} {
+		if got := searchCooldown(raw); got != want {
+			t.Errorf("Retry-After %q: got %v, want %v", raw, got, want)
+		}
+	}
+}
+func TestOverlappingSearchCooldownsKeepLaterDeadline(t *testing.T) {
+	tool := &WebSearchTool{}
+	tool.coolSearchProvider("exa", 5*time.Minute)
+	deadline := tool.coolUntil["exa"]
+	tool.coolSearchProvider("exa", time.Second)
+	if !tool.coolUntil["exa"].Equal(deadline) {
+		t.Errorf("shorter cooldown replaced deadline %v with %v", deadline, tool.coolUntil["exa"])
+	}
+	tool.coolSearchProvider("exa", 8*time.Minute)
+	if !tool.coolUntil["exa"].After(deadline) || tool.searchCoolingDown("tavily") {
+		t.Fatal("cooldown was not extended independently")
 	}
 }

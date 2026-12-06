@@ -4,12 +4,15 @@ package search
 import (
 	"context"
 	"fmt"
-	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/extension/tool/runtime/toolutil"
-	"nekocode/bot/extension/tool/runtime/workspace"
+	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+
+	"nekocode/bot/extension/tool/runtime/core"
+	"nekocode/bot/extension/tool/runtime/toolutil"
+	"nekocode/bot/extension/tool/runtime/workspace"
+	utilfs "nekocode/util/fs"
 )
 
 type GrepTool struct {
@@ -53,6 +56,17 @@ func (t *GrepTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	safeBasePath, err := toolutil.ValidatePathReadableContext(ctx, basePath)
 	if err != nil {
 		return core.ToolOutput{}, err
+	}
+
+	if err := ctx.Err(); err != nil {
+		return core.ToolOutput{}, err
+	}
+	info, err := os.Stat(safeBasePath)
+	if err != nil {
+		return core.ToolOutput{}, fmt.Errorf("grep target: %w", err)
+	}
+	if !info.IsDir() && !info.Mode().IsRegular() {
+		return core.ToolOutput{}, fmt.Errorf("grep target %s: %w", safeBasePath, utilfs.ErrNotRegular)
 	}
 
 	bin := "rg"

@@ -54,11 +54,11 @@ func (b *QuestionBroker) Register(req protocol.QuestionRequest) func() protocol.
 }
 
 func (b *QuestionBroker) RegisterForRun(runID core.RunID, req protocol.QuestionRequest) func() protocol.QuestionReply {
-	return b.RegisterScoped(runID, runID, req)
+	return b.RegisterScoped(runID, runID, "", "", req)
 }
 
 // RegisterScoped separates cancellation ownership from the public event run ID.
-func (b *QuestionBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.QuestionRequest) func() protocol.QuestionReply {
+func (b *QuestionBroker) RegisterScoped(ownerID, runID core.RunID, sessionID, attemptID string, req protocol.QuestionRequest) func() protocol.QuestionReply {
 	select {
 	case <-req.Done:
 		return nil
@@ -71,6 +71,7 @@ func (b *QuestionBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.
 		reply:   make(chan protocol.QuestionReply, 1),
 		runID:   runID,
 		view: core.QuestionView{
+			SessionID: sessionID, AttemptID: attemptID,
 			ID:         id,
 			SubAgentID: req.SubAgentID,
 			Questions:  core.CloneQuestions(req.Questions),
@@ -89,7 +90,7 @@ func (b *QuestionBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.
 	viewCopy := rec.view.Clone()
 	b.mu.Unlock()
 
-	b.publish(rec.runID, core.EventQuestionRequested, viewCopy)
+	b.eventBus.Publish(rec.event(core.EventQuestionRequested, viewCopy))
 	// Resolutions during requested callbacks are published after every requested
 	// observer returns. Only one side owns terminal publication and the reply.
 	b.mu.Lock()
@@ -200,7 +201,7 @@ func (b *QuestionBroker) rejectAll(closeBroker bool, onlyRun core.RunID) {
 func (b *QuestionBroker) publishResolved(records []*questionRecord) {
 	events := make([]core.Event, 0, len(records))
 	for _, rec := range records {
-		events = append(events, core.Event{RunID: rec.runID, Type: core.EventQuestionResolved, Source: b.source, Payload: rec.view.Clone()})
+		events = append(events, rec.event(core.EventQuestionResolved, rec.view.Clone()))
 	}
 	b.eventBus.PublishCommitted(events, func() {
 		for _, rec := range records {
@@ -209,16 +210,12 @@ func (b *QuestionBroker) publishResolved(records []*questionRecord) {
 	})
 }
 
-func (b *QuestionBroker) publish(runID core.RunID, typ core.EventType, payload any) {
-	if b.eventBus == nil {
-		return
+func (rec *questionRecord) event(kind core.EventType, view core.QuestionView) core.Event {
+	event := core.Event{RunID: rec.runID, SessionID: view.SessionID, Type: kind, Source: view.Source, Payload: view}
+	if rec.ownerID != rec.runID {
+		event.RecordingRunID = &rec.ownerID
 	}
-	b.eventBus.Publish(core.Event{
-		RunID:   runID,
-		Type:    typ,
-		Source:  b.source,
-		Payload: payload,
-	})
+	return event
 }
 
 func (b *QuestionBroker) currentRunID() core.RunID {

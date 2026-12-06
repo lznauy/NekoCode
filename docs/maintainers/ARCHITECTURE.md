@@ -244,7 +244,7 @@ nekocode/
 │   │       │   ├── web/            #         web_search / web_fetch / web_extract / html2md
 │   │       │   ├── media/          #         image_gen、image_understand
 │   │       │   ├── task/           #         子 Agent 任务工具
-│   │       │   ├── todo/           #         todo_write 工具
+│   │       │   ├── todo/           #         todo_create / todo_update 工具
 │   │       │   ├── question/       #         question 工具
 │   │       │   ├── diff/           #         diff 工具
 │   │       │   └── index/          #         代码索引工具（条件注册）
@@ -543,7 +543,7 @@ type Tool interface {
 
 ### 工具注册
 
-`bot/extension/tool/builtin/catalog/toolbox.go` 中的 `Toolbox` 注册内置工具（shell/process/read/write/list/tree/glob/edit/grep/web_search/web_fetch/web_extract/question/todo_write/task/task_list/context_refs/evidence/diff/index）。`image_gen` 与 `image_understand` 按各自模型配置条件注册；Extension manager 统一注册 `skill` 和 constant-schema `capability` 工具。`bot/core/bot.go` 只负责 Extension、Agent 和 command parser 的顶层组装。
+`bot/extension/tool/builtin/catalog/toolbox.go` 中的 `Toolbox` 注册内置工具（shell/process/read/write/list/tree/glob/edit/grep/web_search/web_fetch/web_extract/question/todo_create / todo_update/task/task_list/context_refs/evidence/diff/index）。`image_gen` 与 `image_understand` 按各自模型配置条件注册；Extension manager 统一注册 `skill` 和 constant-schema `capability` 工具。`bot/core/bot.go` 只负责 Extension、Agent 和 command parser 的顶层组装。
 
 `Registry` 除了保存 `Tool`，还集中保存 preview 与 delegated-call target 等执行元数据。模型侧名称仍是固定的 `capability`，但解析后的 canonical identity 会随 `ToolCallItem` 贯穿权限、Pre/Post Hook、Ledger、audit、结果和 UI 回调。canonical identity 会转义 server/tool 名称中的 `%` 和 `__`，避免不同 server.tool 组合碰撞到同一条权限规则。Runner 和 Policy 都不通过 optional interface 或硬编码 MCP 参数来推断行为。
 
@@ -567,7 +567,7 @@ TUI 与 GUI 的图片粘贴统一使用 runtime `Input.Images` 附件字段。�
 | question | Sequential | Safe | `bot/extension/tool/builtin/question/` |
 | diff | Parallel | Safe | `bot/extension/tool/builtin/diff/` |
 | task | Parallel | Safe | `bot/extension/tool/builtin/task/` |
-| todo_write | Sequential | Safe | `bot/extension/tool/builtin/todo/` |
+| todo_create / todo_update | Sequential | Safe | `bot/extension/tool/builtin/todo/` |
 | tree | Parallel | Safe | `bot/extension/tool/builtin/filesystem/tree/` |
 | index | Parallel | Safe（条件注册） | `bot/extension/tool/builtin/index/` |
 | image_gen | Sequential | Safe（条件注册） | `bot/extension/tool/builtin/media/` |
@@ -771,7 +771,7 @@ Model
 
 命令菜单沿用命令注册链路：命令所属模块向 `command.Parser` 注册命令说明与动态有限候选，`protocol.CommandMenu` 经 standard adapter/runtime 投影给所有交互端。查询 `/` 或 `$` 得到根菜单，查询完整命令得到下一级菜单；`CommandCatalog` 仅由根菜单派生，用于旧 HTTP 客户端兼容，不再保存第二份命令列表。
 
-TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台原生命令列表，飞书渲染交互卡片，QQ 等文本渠道渲染编号选择。`interaction/connect.CommandMenus` 只保存有界、短期的回调 ID 映射，完整命令不会进入外部平台回调。所有叶子选择最终仍作为普通命令提交给 Runtime，不绕过命令解析、权限、session 或 checkpoint。自由文本参数不会强制菜单化；runtime 自有的 connect/disconnect 菜单根据 connector 状态动态生成。
+TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台原生命令列表，飞书渲染交互卡片，QQ 等文本渠道渲染编号选择。`interaction/connect.CommandMenus` 只保存有界、短期的回调 ID 映射，完整命令不会进入外部平台回调。所有叶子选择最终仍作为普通命令提交给 Runtime，不绕过命令解析、权限、session 或 checkpoint。自由文本参数不会强制菜单化；runtime 注册单个 `/im` 命令，`/im connect` 和 `/im disconnect` 根据渠道状态生成后续选项。
 
 ## 模块职责
 
@@ -808,7 +808,7 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 回退那一跳与 `web_fetch` 一致：忽略代理、拒绝私网。是否把 URL 交给第三方由 Agent 选择工具决定，
 不再有全局开关。
 | 媒体工具 | `bot/extension/tool/builtin/media/` | image_gen、image_understand |
-| 任务工具 | `bot/extension/tool/builtin/task/`, `bot/extension/tool/builtin/todo/` | sub-agent task 与 todo_write |
+| 任务工具 | `bot/extension/tool/builtin/task/`, `bot/extension/tool/builtin/todo/` | sub-agent task 与 todo_create / todo_update |
 | 代码索引工具 | `bot/extension/tool/builtin/index/` | 代码索引（条件注册） |
 | 上下文管理 | `bot/contextmgr/` | Build 管线 + 可配置摘要压缩 + token 估算 |
 | Project Memory | `bot/contextmgr/memory/` | 项目 Memory 文件加载与 prompt 注入 |

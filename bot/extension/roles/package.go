@@ -18,6 +18,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 	"nekocode/mode"
+	"nekocode/protocol"
 	"nekocode/util/fs"
 )
 
@@ -422,15 +423,24 @@ func parsePackage(data []byte, file RoleFile, hasTool func(string) bool) (Profil
 	}
 	for _, ref := range names {
 		name, ok := strings.CutPrefix(ref, "builtin/")
-		if !ok || !validName.MatchString(name) || hasTool != nil && !hasTool(name) {
+		if !ok || !validName.MatchString(name) {
 			return Profile{}, fmt.Errorf("unknown builtin tool %q", ref)
 		}
 		switch name {
 		case "skill", "capability", "a2a_agents", "a2a_task", "agent_profiles", "nekocode_submit_result", "task", "task_batch", "task_list", "task_result", "task_submit", "task_cancel":
 			return Profile{}, fmt.Errorf("reserved runtime tool %q", name)
 		}
-		if !slices.Contains(p.Tools, name) {
-			p.Tools = append(p.Tools, name)
+		tools := []string{name}
+		if name == protocol.LegacyTodoWriteTool {
+			tools = []string{protocol.TodoCreateTool, protocol.TodoUpdateTool}
+		}
+		for _, tool := range tools {
+			if hasTool != nil && !hasTool(tool) {
+				return Profile{}, fmt.Errorf("unknown builtin tool %q", "builtin/"+tool)
+			}
+			if !slices.Contains(p.Tools, tool) {
+				p.Tools = append(p.Tools, tool)
+			}
 		}
 	}
 	seen := map[string]bool{}

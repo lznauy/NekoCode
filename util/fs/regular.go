@@ -14,7 +14,16 @@ var ErrFileTooLarge = errors.New("file exceeds size limit")
 // OpenRegularFile rejects special nodes using the opened handle's metadata.
 // Unix opens are nonblocking so a FIFO replacement cannot trap the open itself.
 func OpenRegularFile(path string) (*os.File, error) {
-	file, err := openRegularFile(path)
+	return OpenRegularFileWithFlags(path, os.O_RDONLY, 0)
+}
+
+// OpenRegularFileWithFlags opens a regular file for reading, updating or appending.
+// Truncation must be requested on the verified handle after opening.
+func OpenRegularFileWithFlags(path string, flag int, perm os.FileMode) (*os.File, error) {
+	if flag&os.O_TRUNC != 0 {
+		return nil, &os.PathError{Op: "open", Path: path, Err: os.ErrInvalid}
+	}
+	file, err := openRegularFile(path, flag, perm)
 	if err != nil {
 		return nil, err
 	}

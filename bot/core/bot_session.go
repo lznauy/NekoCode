@@ -25,6 +25,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/util/attachment"
 	"nekocode/util/filelock"
+	"nekocode/util/i18n"
 )
 
 func (b *Bot) initSession() {
@@ -45,19 +46,20 @@ func (b *Bot) initSession() {
 		}
 	})
 	b.checkpoints = checkpoint.New("")
-	b.checkpoints.Activate(b.sess.CurrentID(), nil, 0)
+	b.setCheckpointView(b.sess.Current())
 }
 
 func (b *Bot) registerSessionCommands(p *command.Parser) {
 	p.RegisterInfo("goal", "Manage a persistent session goal", func(_ context.Context, _ *command.Command) (string, bool) {
 		return goalStatus(b.sess.CurrentGoal()), true
 	})
-	p.RegisterMenu("goal", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("goal", func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
 		g := b.sess.CurrentGoal()
-		menu := protocol.CommandMenu{Title: "会话目标"}
+		lang := i18n.FromContext(ctx, i18n.Chinese)
+		menu := protocol.CommandMenu{Title: lang.Text("会话目标", "Session goal")}
 		if g != nil {
 			menu.Title += " · " + g.Status
 			menu.Items = append(menu.Items, protocol.CommandMenuItem{Label: "查看详情", Description: g.Objective, Value: "/goal", Submit: true})
@@ -107,7 +109,10 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 			return "Export cancelled: " + err.Error(), true
 		}
 		base, tail, _ := b.ctxMgr.TranscriptTail()
-		path, count, err := b.sess.ExportHistory(base, tail, "")
+		path, count, err := b.sess.ExportHistoryContext(ctx, base, tail, "")
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "Export cancelled: " + err.Error(), true
+		}
 		if err != nil {
 			return fmt.Sprintf("Failed to %v", err), true
 		}
@@ -116,16 +121,17 @@ func (b *Bot) registerSessionCommands(p *command.Parser) {
 		}
 		return fmt.Sprintf("Context exported to %s (%d messages)", path, count), true
 	})
-	menu := func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	menu := func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
+		lang := i18n.FromContext(ctx, i18n.English)
 		current := b.sess.CurrentID()
 		sessions := b.sess.List()
 		items := make([]protocol.CommandMenuItem, 0, len(sessions))
 		for _, item := range sessions {
-			description := fmt.Sprintf("%s · %d messages · %s%s",
-				time.Unix(item.CreatedAt, 0).Local().Format("01-02 15:04"), item.MsgCount, filepath.Base(item.CWD), formatSessionSource(item))
+			description := fmt.Sprintf(lang.Text("%s · %d 条消息 · %s%s", "%s · %d messages · %s%s"),
+				time.Unix(item.CreatedAt, 0).Local().Format("01-02 15:04"), item.MsgCount, filepath.Base(item.CWD), formatSessionSource(item, lang))
 			items = append(items, protocol.CommandMenuItem{
 				Key:   item.ID,
 				Value: "/sessions " + item.ID, Label: item.ID, Tag: item.Name,
@@ -282,11 +288,7 @@ func (b *Bot) activateSessionLocked(snapshot *session.Snapshot) (*session.Snapsh
 	b.bindPermissionSession()
 	b.storeInteractionMode(snapshot.InteractionMode)
 	b.ctxMgr.Restore(saved)
-	b.deferredCheckpointSession = ""
-	if b.checkpoints != nil {
-		b.checkpoints.ActivateView(id, snapshot.CheckpointTurns, snapshot.CheckpointNext)
-		b.deferredCheckpointSession = id
-	}
+	b.setCheckpointView(snapshot)
 	// Session files may contain a prompt from an older NekoCode version. Keep
 	// conversation state, but always pair it with the current stable rules;
 	// volatile environment data is injected separately on every Build.
@@ -337,6 +339,15 @@ func (b *Bot) activateSessionLocked(snapshot *session.Snapshot) (*session.Snapsh
 	return snapshot, nil
 }
 
+// Bind the saved index now. Disk recovery runs on first write under the
+// session lease, where its error can be returned to the submitter.
+func (b *Bot) setCheckpointView(snapshot *session.Snapshot) {
+	if b.checkpoints != nil {
+		b.checkpoints.ActivateView(snapshot.ID, snapshot.CheckpointTurns, snapshot.CheckpointNext)
+		b.deferredCheckpointSession = snapshot.ID
+	}
+}
+
 // Caller holds historyMu and the writer lease for this snapshot.
 func (b *Bot) restoreWriterCheckpoints(ctx context.Context, id string) error {
 	// Another window may have crashed after this window last opened the
@@ -346,7 +357,7 @@ func (b *Bot) restoreWriterCheckpoints(ctx context.Context, id string) error {
 		return err
 	}
 	if paths == nil && b.deferredCheckpointSession != id {
-		return nil
+		return b.checkpoints.RecoverNewTurns(id)
 	}
 	if paths != nil {
 		_, release, err := filelock.UseWorkspaceWriter(ctx, b.BackgroundStatePath(id), paths)
@@ -400,9 +411,7 @@ func (b *Bot) resetConversation() (string, error) {
 	b.clearConversationState()
 	newSession := b.sess.StartNew()
 	b.bindPermissionSession()
-	if b.checkpoints != nil {
-		b.checkpoints.Activate(newSession.ID, nil, 0)
-	}
+	b.setCheckpointView(newSession)
 	b.bindSessionResources()
 	return "New session started.", nil
 }
@@ -438,9 +447,7 @@ func (b *Bot) ensureSessionIdentity() string {
 	}
 	if b.sess.CurrentID() == "" {
 		newSession := b.sess.StartNew()
-		if b.checkpoints != nil {
-			b.checkpoints.Activate(newSession.ID, nil, 0)
-		}
+		b.setCheckpointView(newSession)
 	}
 	b.bindPermissionSession()
 	b.bindSessionResources()
@@ -662,13 +669,13 @@ func checkpointChangeCounts(turn checkpoint.TurnInfo) (created, modified, delete
 	return created, modified, deleted
 }
 
-func formatSessionSource(item session.Meta) string {
+func formatSessionSource(item session.Meta, lang i18n.Language) string {
 	if item.ForkedFrom == "" {
 		return ""
 	}
-	source := " · from " + item.ForkedFrom
+	source := lang.Text(" · 源自 ", " · from ") + item.ForkedFrom
 	if item.ForkSourceDeleted {
-		source += " · source deleted"
+		source += lang.Text(" · 源会话已删除", " · source deleted")
 	}
 	return source
 }
@@ -684,7 +691,7 @@ func formatSessionList(sessions []session.Meta) string {
 		if item.Name != "" {
 			label += " [" + item.Name + "]"
 		}
-		fmt.Fprintf(&out, "  %s  %s  %d msgs  %s%s\n", label, item.Age(), item.MsgCount, item.CWD, formatSessionSource(item))
+		fmt.Fprintf(&out, "  %s  %s  %d msgs  %s%s\n", label, item.Age(), item.MsgCount, item.CWD, formatSessionSource(item, i18n.English))
 	}
 	out.WriteString("\n/sessions <id> to resume")
 	return out.String()
@@ -818,11 +825,11 @@ func (b *Bot) restoreLedger(snapshot ledger.Snapshot) {
 func (b *Bot) Checkpoints() ([]protocol.CheckpointInfo, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	return b.checkpointInfos()
+	return b.checkpointInfos(i18n.English)
 }
 
 // checkpointInfos is shared with command menus, whose caller holds b.mu.
-func (b *Bot) checkpointInfos() ([]protocol.CheckpointInfo, error) {
+func (b *Bot) checkpointInfos(lang i18n.Language) ([]protocol.CheckpointInfo, error) {
 	if b.checkpoints == nil || b.sess == nil {
 		return nil, errors.New("checkpoints unavailable")
 	}
@@ -834,16 +841,16 @@ func (b *Bot) checkpointInfos() ([]protocol.CheckpointInfo, error) {
 	for i, turn := range history {
 		created, modified, deleted := checkpointChangeCounts(turn)
 		label := turn.UserMessage
-		position := "Latest message"
+		position := lang.Text("最近一条消息", "Latest message")
 		if label == "" {
-			label = "Checkpoint " + turn.Turn
+			label = lang.Text("检查点 ", "Checkpoint ") + turn.Turn
 		}
 		if i > 0 {
-			position = fmt.Sprintf("%d messages ago", i)
+			position = fmt.Sprintf(lang.Text("%d 条消息前", "%d messages ago"), i)
 		}
 		points = append(points, protocol.CheckpointInfo{
 			ID: turn.Turn, Label: label,
-			Description: fmt.Sprintf("%s · %s · %d files · +%d ~%d -%d",
+			Description: fmt.Sprintf(lang.Text("%s · %s · %d 个文件 · +%d ~%d -%d", "%s · %s · %d files · +%d ~%d -%d"),
 				position, turn.CreatedAt.Local().Format("01-02 15:04"), len(turn.Changes), created, modified, deleted),
 		})
 	}

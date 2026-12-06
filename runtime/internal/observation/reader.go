@@ -2,6 +2,7 @@
 package observation
 
 import (
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -181,6 +182,9 @@ func normalizeTimeline(out *ObservedRunSummary, run core.RunSnapshot) {
 }
 
 func observedDuration(out ObservedRunSummary) int64 {
+	if out.StartedAt.IsZero() {
+		return 0
+	}
 	if out.FinishedAt != nil {
 		return max(out.FinishedAt.Sub(out.StartedAt).Milliseconds(), 0)
 	}
@@ -233,14 +237,25 @@ func (r Reader) ObservedRun(runID core.RunID) (ObservedRunDetail, bool) {
 			IsError: tool.IsError, SubAgentID: tool.SubAgentID,
 			StartedAt: tool.StartedAt, FinishedAt: tool.FinishedAt,
 		}
-		if tool.FinishedAt != nil {
+		if !tool.StartedAt.IsZero() && tool.FinishedAt != nil {
 			item.DurationMS = max(tool.FinishedAt.Sub(tool.StartedAt).Milliseconds(), 0)
 		}
 		tools = append(tools, item)
 	}
+	// Select metadata explicitly: the full task view also contains prompt text.
+	subagents := make([]core.SubAgentView, 0, len(run.SubAgents))
+	for _, agent := range run.SubAgents {
+		subagents = append(subagents, core.SubAgentView{
+			ID: agent.ID, SessionID: agent.SessionID, Profile: agent.Profile,
+			AttemptID: agent.AttemptID, AttemptSeq: agent.AttemptSeq,
+			Skills: agent.Skills, Color: agent.Color, Phase: agent.Phase,
+			Status: agent.Status, Active: agent.Active, Summary: agent.Summary,
+			StartedAt: agent.StartedAt, UpdatedAt: agent.UpdatedAt, FinishedAt: agent.FinishedAt,
+		})
+	}
 	return ObservedRunDetail{
 		Run: SummarizeObservedRun(run), Tools: tools,
-		Todos: len(run.Todos), SubAgents: run.SubAgents,
+		Todos: len(run.Todos), SubAgents: subagents,
 	}, true
 }
 
@@ -322,7 +337,7 @@ func (r Reader) ObservedSourceKinds() []string {
 
 // ObservedToolCatalog returns the configured tool names, sorted.
 func (r Reader) ObservedToolCatalog() []string {
-	names := r.source.ToolNames()
+	names := slices.Clone(r.source.ToolNames())
 	sort.Strings(names)
 	return names
 }

@@ -109,6 +109,12 @@ func (b *EventBus) subscribeHistory(ctx context.Context, filter core.EventFilter
 		b.mu.Unlock()
 		return nil, fmt.Errorf("runtime: event bus closed")
 	}
+	if err := ctx.Err(); err != nil {
+		b.mu.Unlock()
+		return nil, err
+	}
+	filter.Types = slices.Clone(filter.Types)
+	filter.Sources = slices.Clone(filter.Sources)
 	var history []core.Event
 	if recorded != nil {
 		history = b.recordedReplayLocked(filter, recorded)
@@ -123,7 +129,6 @@ func (b *EventBus) subscribeHistory(ctx context.Context, filter core.EventFilter
 		wake:   make(chan struct{}, 1),
 		stop:   make(chan struct{}),
 		done:   make(chan struct{}),
-		queue:  history,
 	}
 	b.subscribers[id] = sub
 	b.mu.Unlock()
@@ -140,7 +145,7 @@ func (b *EventBus) subscribeHistory(ctx context.Context, filter core.EventFilter
 			}
 			b.mu.Unlock()
 		}()
-		sub.run(ctx)
+		sub.run(ctx, history)
 	}()
 
 	return sub.out, nil
@@ -236,9 +241,20 @@ func (s *subscriber) next() (core.Event, bool) {
 	return ev, true
 }
 
-func (s *subscriber) run(ctx context.Context) {
+func (s *subscriber) run(ctx context.Context, replay []core.Event) {
 	for {
-		if ev, ok := s.next(); ok {
+		var ev core.Event
+		var ok bool
+		if len(replay) > 0 {
+			// Replay has its own bounded window. Reserve the live queue for
+			// events published while the subscriber drains this window.
+			ev, ok = replay[0], true
+			replay[0] = core.Event{}
+			replay = replay[1:]
+		} else {
+			ev, ok = s.next()
+		}
+		if ok {
 			select {
 			case s.out <- ev:
 			case <-ctx.Done():
@@ -304,17 +320,14 @@ func (b *EventBus) Publish(ev core.Event) core.Event {
 // PublishTaskStep keeps the public task ID stable while archiving the event
 // under its original attempt. Admission-only events have no recording ID.
 func (b *EventBus) PublishTaskStep(ev core.Event, recordingID core.RunID) core.Event {
-	return b.publishCommitted([]core.Event{ev}, nil, &recordingID)[0]
+	ev.RecordingRunID = &recordingID
+	return b.Publish(ev)
 }
 
 // PublishCommitted commits a batch before releasing its execution replies and
 // invoking ordinary observers. The callback must not block. It runs even when
 // the bus is nil or closed. Ordered observers retain their non-reentrant contract.
 func (b *EventBus) PublishCommitted(events []core.Event, committed func()) []core.Event {
-	return b.publishCommitted(events, committed, nil)
-}
-
-func (b *EventBus) publishCommitted(events []core.Event, committed func(), recordingID *core.RunID) []core.Event {
 	if b == nil {
 		if committed != nil {
 			committed()
@@ -344,6 +357,8 @@ func (b *EventBus) publishCommitted(events []core.Event, committed func(), recor
 		if ev.Time.IsZero() {
 			ev.Time = time.Now()
 		}
+		recordingID := ev.RecordingRunID
+		ev.RecordingRunID = nil
 		if b.closed {
 			b.mu.Unlock()
 			events[i] = ev
@@ -421,7 +436,7 @@ func (b *EventBus) History(filter core.EventFilter) []core.Event {
 	return b.historyLocked(filter)
 }
 
-// appendHistoryLocked overwrites the oldest slot once the history is full.
+// Keep the newest sequence window even when a journal contains delayed writes.
 func (b *EventBus) appendHistoryLocked(ev core.Event) {
 	size := eventBytes(ev)
 	if size > defaultEventHistoryBytes {
@@ -429,7 +444,11 @@ func (b *EventBus) appendHistoryLocked(ev core.Event) {
 	}
 	ev = cloneEvent(ev)
 	if b.historyLimit <= 0 {
-		b.history = append(b.history, ev)
+		i := len(b.history)
+		for i > 0 && b.history[i-1].Sequence > ev.Sequence {
+			i--
+		}
+		b.history = slices.Insert(b.history, i, ev)
 		b.historyCount = len(b.history)
 		return
 	}
@@ -438,6 +457,9 @@ func (b *EventBus) appendHistoryLocked(ev core.Event) {
 		b.historySizes = make([]int, b.historyLimit)
 	}
 	for b.historyCount > 0 && (b.historyCount == len(b.history) || b.historyBytes+size > defaultEventHistoryBytes) {
+		if ev.Sequence < b.history[b.historyStart].Sequence {
+			return // This event is now the oldest and would itself be evicted.
+		}
 		b.historyBytes -= b.historySizes[b.historyStart]
 		b.history[b.historyStart] = core.Event{}
 		b.historySizes[b.historyStart] = 0
@@ -445,6 +467,14 @@ func (b *EventBus) appendHistoryLocked(ev core.Event) {
 		b.historyCount--
 	}
 	index := (b.historyStart + b.historyCount) % len(b.history)
+	for i := b.historyCount; i > 0; i-- {
+		prev := (b.historyStart + i - 1) % len(b.history)
+		if b.history[prev].Sequence <= ev.Sequence {
+			break
+		}
+		b.history[index], b.historySizes[index] = b.history[prev], b.historySizes[prev]
+		index = prev
+	}
 	b.history[index] = ev
 	b.historySizes[index] = size
 	b.historyCount++
@@ -525,6 +555,8 @@ func eventMatches(filter core.EventFilter, ev core.Event) bool {
 		case core.ApprovalView:
 			id = p.SubAgentID
 		case core.QuestionView:
+			id = p.SubAgentID
+		case core.InteractionQueuePayload:
 			id = p.SubAgentID
 		}
 		if id != filter.SubAgentID {

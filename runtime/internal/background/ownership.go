@@ -275,7 +275,7 @@ func (b *Service) releaseIdleOwners() error {
 			}
 		}
 		for _, e := range b.entries {
-			if e.SessionID == id && (e.cancel != nil || backgroundstate.Pending(e.Status) || e.work.Run != nil || super && id == current && scope.Allows(e.Owner) && e.review().Ready(id)) {
+			if e.SessionID == id && (e.cancel != nil || backgroundstate.Pending(e.Status) || e.work.Run != nil || super && id == current && scope.AllowsReport(e.Owner) && e.review().Ready(id)) {
 				busy = true
 				break
 			}

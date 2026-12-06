@@ -3,6 +3,7 @@ package token
 import (
 	"encoding/json"
 	"fmt"
+	"math"
 
 	"nekocode/bot/provider/types"
 )
@@ -27,13 +28,35 @@ type RequestBudgetError struct {
 	Safety      int
 }
 
+// remainingTokens returns -1 if the nonnegative costs exceed the limit.
+func remainingTokens(limit int, costs ...int) int {
+	for _, cost := range costs {
+		if cost > limit {
+			return -1
+		}
+		limit -= cost
+	}
+	return limit
+}
+
+// InputCapacity excludes the fixed costs that shortening history cannot reduce.
+func (e *RequestBudgetError) InputCapacity() int {
+	return remainingTokens(e.Window, e.Tools, e.Output, e.Safety)
+}
+
+// Remaining is negative for an oversized request, even at the largest window.
+func (e *RequestBudgetError) Remaining() int {
+	return remainingTokens(e.InputCapacity(), e.Messages, e.Calibration)
+}
+
 func (e *RequestBudgetError) Total() int {
-	return e.Messages + e.Tools + e.Calibration + e.Output + e.Safety
+	left := remainingTokens(math.MaxInt, e.Messages, e.Tools, e.Calibration, e.Output, e.Safety)
+	return math.MaxInt - max(0, left)
 }
 
 func (e *RequestBudgetError) Error() string {
 	status := "request budget exceeded"
-	if e.Total() <= e.Window {
+	if e.Remaining() >= 0 {
 		status = "request preparation blocked"
 	}
 	return status + ": " + e.Details() + "; compact history, reduce request content, or select a larger context window"
@@ -68,6 +91,6 @@ func EstimateRequestBudget(messages []types.Message, tools []types.ToolDef, wind
 		}
 		budget.Tools = EstimateString(string(data)) + 8*len(tools)
 	}
-	budget.Calibration = max(0, calibrated-budget.Messages-budget.Tools)
+	budget.Calibration = max(0, remainingTokens(calibrated, budget.Messages, budget.Tools))
 	return budget, nil
 }

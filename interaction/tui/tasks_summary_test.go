@@ -7,7 +7,9 @@ import (
 	"time"
 
 	"github.com/charmbracelet/x/ansi"
+	"nekocode/interaction/tui/components/processing"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 )
 
 func TestTaskHistoryDoesNotReloadUnchangedOrEmptyRecords(t *testing.T) {
@@ -39,7 +41,7 @@ func TestTaskDispatchAppearsInActivity(t *testing.T) {
 		}})
 	}
 	view := ansi.Strip(m.Messages.Render())
-	for _, want := range []string{"activity", "task", "explore", "inspect first", "inspect second"} {
+	for _, want := range []string{"工具调用", "task", "explore", "inspect first", "inspect second"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("dispatch missing %q: %s", want, view)
 		}
@@ -54,6 +56,38 @@ func TestTaskDispatchAppearsInActivity(t *testing.T) {
 	view = ansi.Strip(m.Messages.Render())
 	if !strings.Contains(view, "inspect second") || strings.Contains(view, "full delegated response") {
 		t.Fatalf("successful dispatch vanished or expanded its output: %s", view)
+	}
+}
+
+func TestLiveTaskSummaryUsesAvailableWidth(t *testing.T) {
+	m := openedTaskModel(t)
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSubAgentStarted, Payload: controlruntime.SubAgentPayload{ID: "child", Status: "running"}})
+	prompt := strings.Repeat("检查", 85) + " 最后核对结果"
+	m.applyRuntimeToolEvent(controlruntime.Event{Type: controlruntime.EventToolStarted, Payload: controlruntime.ToolPayload{
+		CallID: "dispatch", ToolName: "task", Args: fmt.Sprintf(`{"profile":"builtin/explore","skills":["check"],"prompt":%q}`, prompt),
+	}})
+	for _, lang := range []i18n.Language{i18n.Chinese, i18n.English} {
+		m.setLanguage(lang)
+		m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
+			p.UseHistorySummary(lang)
+			for _, width := range []int{450, 100, 450} {
+				view := ansi.Strip(p.Render(width))
+				if strings.Count(view, lang.Text("子任务", "Subtasks")) != 1 || !strings.Contains(view, "Ctrl+G") {
+					t.Errorf("incorrect subtask label: %s", view)
+				}
+				if width == 450 && !strings.Contains(view, prompt) {
+					t.Errorf("wide card lost task text: %s", view)
+				}
+				if width == 100 {
+					for _, line := range strings.Split(view, "\n") {
+						if _, right, ok := strings.Cut(line, "builtin/explore"); ok && !strings.HasSuffix(strings.TrimRight(right, " │"), "…") {
+							t.Errorf("narrow task row missing overflow marker: %s", line)
+						}
+					}
+				}
+			}
+		})
 	}
 }
 
@@ -97,11 +131,16 @@ func TestPartialTaskDetailsSurviveEmptyParentResponse(t *testing.T) {
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSubAgentStarted, Payload: controlruntime.SubAgentPayload{ID: "partial", Status: "running"}})
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSubAgentEnded, Payload: controlruntime.SubAgentPayload{ID: "partial", Status: "partial"}})
-	m.applyRuntimeToolEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: controlruntime.ToolPayload{CallID: "partial", ToolName: "task", Output: "[Subagent returned a partial result]\nstep limit reached"}})
+	m.applyRuntimeToolEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: controlruntime.ToolPayload{CallID: "partial", ToolName: "task", IsError: true, Output: "[Subagent returned a partial result]\n[Subagent ID: child]\nstep limit reached\n\nHandoff outcome: blocked\nNext action: resume\n\nVerification coverage: ..."}})
 	m.handleDone(doneMsg{})
 	view := ansi.Strip(m.Messages.Render())
 	if !strings.Contains(view, "子任务未完成") || !strings.Contains(view, "step limit reached") {
 		t.Fatalf("partial task details were hidden after completion: %s", view)
+	}
+	for _, metadata := range []string{"[Subagent", "Handoff outcome:", "Next action:", "Verification coverage:"} {
+		if strings.Contains(view, metadata) {
+			t.Fatalf("main chat expanded the handoff: %s", view)
+		}
 	}
 }
 
@@ -146,7 +185,7 @@ func (r *taskSnapshotRuntime) LookupRun(controlruntime.RunID) (controlruntime.Ru
 
 func TestTaskSummaryReconcilesDroppedLifecycleEvents(t *testing.T) {
 	r := &taskSnapshotRuntime{snapshot: controlruntime.RunSnapshot{SubAgents: []controlruntime.SubAgentView{{ID: "child", Status: "completed"}}}}
-	m, err := NewModel(r)
+	m, err := newChineseTestModel(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -194,5 +233,12 @@ func TestTaskListReconcilesWhenLifecycleEventsAreMissing(t *testing.T) {
 				t.Fatal("missing lifecycle event leaves the open list stale")
 			}
 		})
+	}
+}
+
+func TestTaskLabelPreservesMultibyteIDs(t *testing.T) {
+	got := (&Model{}).taskLabel(controlruntime.SubagentSummary{ID: "后台任务一二三四五", Title: "执行"})
+	if got != "后台任务一二三四 · 执行" {
+		t.Fatalf("label = %q", got)
 	}
 }

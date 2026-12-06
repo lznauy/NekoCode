@@ -10,7 +10,7 @@ import (
 )
 
 func TestLoadOrBuildInvalidatesOldParserResults(t *testing.T) {
-	for _, oldVersion := range []string{"", "legacy"} {
+	for _, oldVersion := range []string{"", "1", "2", "3", "legacy"} {
 		t.Run("version="+oldVersion, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "methods.go")
@@ -38,7 +38,7 @@ func TestLoadOrBuildInvalidatesOldParserResults(t *testing.T) {
 				t.Fatal(err)
 			}
 			g, err := i.LoadOrBuild(dir)
-			if oldVersion != "" {
+			if oldVersion == "legacy" {
 				if err == nil || !strings.Contains(err.Error(), "/index rebuild") {
 					t.Fatalf("incompatible graph accepted: %v", err)
 				}
@@ -63,6 +63,10 @@ func TestLoadOrBuildInvalidatesOldParserResults(t *testing.T) {
 func setupTestProject(t *testing.T) string {
 	t.Helper()
 	dir := t.TempDir()
+
+	if err := os.WriteFile(filepath.Join(dir, "go.mod"), []byte("module myproject\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
 
 	// main.go — imports and calls handler
 	os.WriteFile(filepath.Join(dir, "main.go"), []byte(`package main
@@ -307,8 +311,7 @@ func TestResolveReferences(t *testing.T) {
 	e := &graphpkg.Edge{FromID: mainFn.ID, ToID: 0, Kind: graphpkg.EdgeCalls, CalleeName: "Handle"}
 	g.AddEdge(e)
 
-	indexer := &Indexer{}
-	indexer.ResolveReferences(g)
+	resolveReferences(g, "")
 
 	if e.ToID != handleFn.ID {
 		t.Errorf("ResolveReferences: ToID = %d, want %d", e.ToID, handleFn.ID)
@@ -328,8 +331,7 @@ func TestResolveReferencesSamePackagePriority(t *testing.T) {
 	e := &graphpkg.Edge{FromID: mainFn.ID, ToID: 0, Kind: graphpkg.EdgeCalls, CalleeName: "Process"}
 	g.AddEdge(e)
 
-	indexer := &Indexer{}
-	indexer.ResolveReferences(g)
+	resolveReferences(g, "")
 
 	// Should prefer same-package candidate
 	if e.ToID != processMain.ID {

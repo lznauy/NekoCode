@@ -67,6 +67,29 @@ func TestSubscriptionEndsWhenClientCancels(t *testing.T) {
 	}
 }
 
+func TestSubscriptionCancellationBeforeFirstSnapshot(t *testing.T) {
+	for _, duringRead := range []bool{false, true} {
+		ctx, cancel := context.WithCancel(t.Context())
+		store := newRetainedTaskStore(1, func(readCtx context.Context) (string, error) {
+			if duringRead && readCtx == ctx {
+				cancel()
+			}
+			return "owner", nil
+		})
+		if _, err := store.Create(t.Context(), storedTaskForTest("task", a2a.TaskStateCompleted)); err != nil {
+			t.Fatal(err)
+		}
+		if !duringRead {
+			cancel()
+		}
+		handler := &taskSubscriptionHandler{store: store}
+		for event, err := range handler.SubscribeToTask(ctx, &a2a.SubscribeToTaskRequest{ID: "task"}) {
+			t.Errorf("canceled subscription delivered event %T, err %v", event, err)
+		}
+		cancel()
+	}
+}
+
 func TestSubscriptionChecksTaskOwner(t *testing.T) {
 	type ownerKey struct{}
 	store := newRetainedTaskStore(1, func(ctx context.Context) (string, error) { return ctx.Value(ownerKey{}).(string), nil })

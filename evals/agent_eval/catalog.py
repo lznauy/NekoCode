@@ -8,19 +8,35 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def inside(root, relative):
+    if not isinstance(relative, str) or not relative.strip():
+        raise ValueError("case input path must be a nonempty string")
     path = (root / relative).resolve()
     if not path.is_relative_to(root.resolve()):
         raise ValueError(f"path escapes case: {relative}")
     return path
 
 
-def load_case(name, root=ROOT, case_dir=None):
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+EXECUTION_LIMITS = ("wall_seconds", "model_calls", "total_tokens")
+
+
+def valid_budgets(budgets, *, allow_unlimited=False):
+    if not isinstance(budgets, dict) or set(budgets) != {*EXECUTION_LIMITS, "verifier_seconds"}:
+        return False
+    if type(budgets["verifier_seconds"]) is not int or budgets["verifier_seconds"] < 1:
+        return False
+    limits = [budgets[name] for name in EXECUTION_LIMITS]
+    return (all(type(limit) is int and limit > 0 for limit in limits)
+            or (allow_unlimited and all(limit is None for limit in limits)))
+
+
+def load_case(name, root=ROOT, case_dir=None, *, include_directories=True):
+    if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         raise ValueError("invalid case ID")
     directory = Path(case_dir) if case_dir else Path(root) / "cases" / name
     data = read_json(directory / "case.json")
     allowed = {"schema_version", "id", "version", "title", "tags", "prompt", "fixture", "verifier", "requirements", "budgets", "source", "kind"}
-    if set(data) - {'repository'} != allowed or data["schema_version"] != 1 or data["id"] != name:
+    if (not isinstance(data, dict) or set(data) - {'repository'} != allowed
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["id"] != name):
         raise ValueError(f"invalid case manifest: {name}")
     if type(data["version"]) is not int or data["version"] < 1:
         raise ValueError("case version must be a positive integer")
@@ -40,9 +56,7 @@ def load_case(name, root=ROOT, case_dir=None):
     if any(not isinstance(i, str) or not i for i in ids) or len(set(ids)) != len(ids):
         raise ValueError("requirement IDs must be unique")
     budgets = data["budgets"]
-    if set(budgets) != {"wall_seconds", "model_calls", "total_tokens", "verifier_seconds"}:
-        raise ValueError("invalid budgets")
-    if any(type(v) is not int or v < 1 for v in budgets.values()):
+    if not valid_budgets(budgets):
         raise ValueError("budgets must be positive integers")
     paths = {key: inside(directory, data[key]) for key in ['prompt', 'verifier']}
     repository = data.get('repository')
@@ -63,8 +77,9 @@ def load_case(name, root=ROOT, case_dir=None):
     if not all(paths[k].is_file() for k in ['prompt', 'verifier']):
         raise ValueError('case input missing')
     receipt = {'manifest': json_hash(data), 'prompt': digest(paths['prompt'].read_bytes()),
-               'fixture': tree_hash(paths['fixture']) if paths['fixture'] is not None else None,
-               'verifier': digest(paths['verifier'].read_bytes()), 'all_case_resources': tree_hash(directory)}
+               'fixture': tree_hash(paths['fixture'], include_directories=include_directories) if paths['fixture'] is not None else None,
+               'verifier': digest(paths['verifier'].read_bytes()),
+               'all_case_resources': tree_hash(directory, include_directories=include_directories)}
     return {"manifest": data, "paths": paths, "directory": directory, "receipt": receipt,
             "fingerprint": json_hash(receipt)}
 
@@ -73,10 +88,14 @@ def load_suite(name, root=ROOT):
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
         raise ValueError("invalid suite ID")
     data = read_json(Path(root) / "suites" / (name + ".json"))
-    if set(data) != {"schema_version", "id", "version", "cases"} or data["schema_version"] != 1 or data["id"] != name:
+    if (not isinstance(data, dict) or set(data) != {"schema_version", "id", "version", "cases"}
+            or type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["id"] != name):
         raise ValueError("invalid suite")
     if type(data["version"]) is not int or data["version"] < 1:
         raise ValueError("invalid suite version")
-    if not data["cases"] or len(set(data["cases"])) != len(data["cases"]):
+    cases = data["cases"]
+    if not isinstance(cases, list) or not all(isinstance(case, str) for case in cases):
+        raise ValueError("suite cases must be an array of case IDs")
+    if not cases or len(set(cases)) != len(cases):
         raise ValueError("suite cases must be nonempty and unique")
-    return data, [load_case(case, root) for case in data["cases"]]
+    return data, [load_case(case, root) for case in cases]

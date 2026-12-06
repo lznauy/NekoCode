@@ -49,8 +49,8 @@ func formatEditResult(path string, oldText, newText string, hunks []editHunk, ne
 func shownLinesForHunks(hunks []editHunk, total, context int) map[int]bool {
 	shown := make(map[int]bool)
 	for _, h := range hunks {
-		start := maxInt(1, h.NewStart-context)
-		end := minInt(total, maxInt(h.NewEnd, h.NewStart)+context)
+		start := max(1, h.NewStart-context)
+		end := min(total, max(h.NewEnd, h.NewStart)+context)
 		for line := start; line <= end; line++ {
 			shown[line] = true
 		}
@@ -62,9 +62,6 @@ func shownLinesForHunks(hunks []editHunk, total, context int) map[int]bool {
 func buildChangedLineSet(hunks []editHunk) map[int]bool {
 	result := make(map[int]bool)
 	for _, h := range hunks {
-		if len(h.NewLines) == 0 {
-			continue
-		}
 		for line := h.NewStart; line <= h.NewEnd; line++ {
 			if line > 0 {
 				result[line] = true
@@ -87,18 +84,4 @@ func writeGap(sb *strings.Builder, lastShown, next int) {
 			fmt.Fprintf(sb, "… (%d unchanged lines)\n", gap)
 		}
 	}
-}
-
-func minInt(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}
-
-func maxInt(a, b int) int {
-	if a > b {
-		return a
-	}
-	return b
 }

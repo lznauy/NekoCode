@@ -17,36 +17,42 @@ func (m *Model) View() tea.View {
 		return tea.NewView("Loading...")
 	}
 
-	if m.panel != nil && m.state != stateConfirming && m.state != stateQuestioning {
+	inspection := m.state != stateConfirming && m.state != stateQuestioning
+	todos := inspection && m.panel != nil && m.panel.title == "/todos"
+	if inspection && m.panel != nil && !todos {
 		return m.panelView()
 	}
-
-	overlay := m.tasks != nil && m.tasks.open && m.state != stateConfirming && m.state != stateQuestioning
-	if overlay && m.tasks.background != "" && m.tasks.backgroundWidth == m.Width && m.tasks.backgroundHeight == m.Height {
+	if inspection && m.tasks != nil && m.tasks.open {
 		m.Messages.SetRenderingSuspended(true)
-		return m.taskOverlayTeaView(m.tasks.background)
+		v := m.taskOverlayTeaView()
+		if todos {
+			return m.todoPopupView(v.Content)
+		}
+		return v
 	}
-	// Refresh the background once on opening/resize, and render the live main
-	// view whenever approval or question controls temporarily own focus.
 	m.Messages.SetRenderingSuspended(false)
-	if !overlay && m.tasks != nil {
-		m.tasks.background = ""
-	}
 
 	var parts []string
 	historyHint := ""
+	confirmBar := m.confirmBarView()
 
 	if m.Messages.Len() == 0 && m.queueHeight() == 0 {
 		parts = append(parts, m.Splash.View())
 	} else {
 		// Streaming and history replacement can change overflow without a
 		// window-size event. Reserve the scrollbar row before composing a frame.
-		m.resizeMessages()
-		// Horizontal scrollbar sits on top of the header when content overflows.
+		m.resizeMessageViewport(confirmBar)
+		// Horizontal scrollbar rides on the framed header's top border when
+		// width permits, or sits above the compact header on narrow screens.
 		totalHeight, viewportHeight, percent := m.Messages.ScrollbarMetrics()
 		m.Scrollbar.Update(totalHeight, viewportHeight, percent)
-		if hbar := m.Scrollbar.ViewHorizontal(m.Width); hbar != "" {
-			parts = append(parts, hbar)
+		if m.Header.Height() >= 3 {
+			m.Header.SetTopTrack(m.Scrollbar.ViewHorizontal(max(0, m.Width-2)))
+		} else {
+			m.Header.SetTopTrack("")
+			if hbar := m.Scrollbar.ViewHorizontal(m.Width); hbar != "" {
+				parts = append(parts, hbar)
+			}
 		}
 		header := m.sessionHeaderView(time.Now())
 		if !m.sessionLoading {
@@ -69,10 +75,8 @@ func (m *Model) View() tea.View {
 		parts = append(parts, lipgloss.NewStyle().Width(msgWidth).Render(m.Messages.Render()))
 	}
 
-	if m.state == stateConfirming {
-		if bar := m.ConfirmBar.View(m.Width, m.Height); bar != "" {
-			parts = append(parts, bar)
-		}
+	if confirmBar != "" {
+		parts = append(parts, confirmBar)
 	}
 	questionIdx := -1
 	if m.state == stateQuestioning {
@@ -105,12 +109,8 @@ func (m *Model) View() tea.View {
 
 	view := lipgloss.JoinVertical(lipgloss.Left, parts...)
 
-	if overlay {
-		m.tasks.renderedView = ""
-		m.tasks.background = view
-		m.tasks.backgroundWidth, m.tasks.backgroundHeight = m.Width, m.Height
-		m.Messages.SetRenderingSuspended(true)
-		return m.taskOverlayTeaView(view)
+	if todos {
+		return m.todoPopupView(view)
 	}
 
 	v := tea.NewView(view)
@@ -152,10 +152,17 @@ func (m *Model) View() tea.View {
 	return v
 }
 
-func (m *Model) taskOverlayTeaView(background string) tea.View {
+func (m *Model) confirmBarView() string {
+	if m.state == stateConfirming {
+		return m.ConfirmBar.View(m.Width, m.Height)
+	}
+	return ""
+}
+
+func (m *Model) taskOverlayTeaView() tea.View {
 	content := m.tasks.renderedView
 	if !m.tasks.reuseView || content == "" {
-		content = m.taskOverlayView(background)
+		content = m.centeredPanel(m.taskPanelView(m.commandPanelSize()))
 		m.tasks.renderedView = content
 	}
 	v := tea.NewView(content)
@@ -171,22 +178,40 @@ func (m *Model) sessionHeaderView(now time.Time) string {
 	if !m.sessionLoading || m.sessionLoadStarted.IsZero() || now.Sub(m.sessionLoadStarted) < sessionLoadHintDelay {
 		return header
 	}
-	// Reuse the header's separator row so showing the hint never resizes or
+	// Reuse the header's bottom border row so showing the hint never resizes or
 	// scrolls the message viewport. Existing spinner ticks repaint this row.
-	firstLine, _, _ := strings.Cut(header, "\n")
+	lines := strings.Split(strings.TrimSuffix(header, "\n"), "\n")
 	hint := ansi.Truncate(m.Spinner.View()+" "+m.sessionLoadLabel, max(1, m.Width), "…")
-	return firstLine + "\n" + styles.MutedStyle.Render(hint) + "\n"
+	if len(lines) >= 2 {
+		lines[len(lines)-1] = styles.MutedStyle.Render(hint)
+		return strings.Join(lines, "\n") + "\n"
+	}
+	return header
 }
 
 func (m *Model) placeHistoryHintInHeader(header, hint string) (string, bool) {
-	firstLine, rest, ok := strings.Cut(header, "\n")
-	if !ok {
+	lines := strings.Split(strings.TrimSuffix(header, "\n"), "\n")
+	if len(lines) < 2 {
 		return header, false
 	}
-	content := strings.TrimRight(firstLine, " ")
+	if len(lines) == 3 {
+		// Framed header: top border, content row, bottom border.
+		vert := styles.BorderStyle.Render(styles.Vertical)
+		inner := strings.TrimSuffix(strings.TrimPrefix(lines[1], vert), vert)
+		trimmed := strings.TrimRight(inner, " ")
+		innerW := m.Width - 2
+		spacing := innerW - ansi.StringWidth(trimmed) - ansi.StringWidth(hint) - 1
+		if spacing < 2 {
+			return header, false
+		}
+		lines[1] = vert + trimmed + strings.Repeat(" ", spacing) + styles.MutedStyle.Render(hint) + " " + vert
+		return strings.Join(lines, "\n") + "\n", true
+	}
+	content := strings.TrimRight(lines[0], " ")
 	spacing := m.Width - ansi.StringWidth(content) - ansi.StringWidth(hint) - 1
 	if spacing < 2 {
 		return header, false
 	}
-	return content + strings.Repeat(" ", spacing) + styles.MutedStyle.Render(hint) + " \n" + rest, true
+	lines[0] = content + strings.Repeat(" ", spacing) + styles.MutedStyle.Render(hint) + " "
+	return strings.Join(lines, "\n") + "\n", true
 }

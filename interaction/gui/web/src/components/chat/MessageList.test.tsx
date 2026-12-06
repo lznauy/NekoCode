@@ -5,7 +5,7 @@ import type { Msg } from '../../types/events'
 
 describe('MessageList', () => {
   it('shows the new conversation empty state when there are no messages', () => {
-    render(<MessageList msgs={[]} endRef={{ current: null }} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
+    render(<MessageList msgs={[]} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
 
     expect(screen.getByText('从一个具体任务开始')).toBeInTheDocument()
     expect(screen.getByText('了解项目')).toBeInTheDocument()
@@ -13,7 +13,7 @@ describe('MessageList', () => {
 
   it('uses prompt starters as real actions', () => {
     const onPromptSelect = vi.fn()
-    render(<MessageList msgs={[]} endRef={{ current: null }} onPromptSelect={onPromptSelect} toggleStep={vi.fn()} />)
+    render(<MessageList msgs={[]} onPromptSelect={onPromptSelect} toggleStep={vi.fn()} />)
 
     fireEvent.click(screen.getByText('排查失败'))
 
@@ -25,12 +25,10 @@ describe('MessageList', () => {
       { id: 'u1', role: 'user', text: 'hello', streaming: false },
       { id: 'a1', role: 'assistant', text: 'hi', streaming: false },
     ]
-    const endRef = { current: null as HTMLDivElement | null }
-    const { container } = render(<MessageList msgs={msgs} endRef={endRef} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
+    const { container } = render(<MessageList msgs={msgs} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
     expect(screen.getByText('hello')).toBeInTheDocument()
     expect(screen.getByText('hi')).toBeInTheDocument()
     expect(container.querySelector('[data-testid="virtual-message-list"]')).toBeNull()
-    expect(endRef.current).toBeInstanceOf(HTMLDivElement)
   })
 
   it('virtualizes long static histories', () => {
@@ -40,7 +38,7 @@ describe('MessageList', () => {
       text: `message ${i}`,
       streaming: false,
     }))
-    const { container } = render(<MessageList msgs={msgs} endRef={{ current: null }} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
+    const { container } = render(<MessageList msgs={msgs} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
 
     expect(container.querySelector('[data-testid="virtual-message-list"]')).toBeTruthy()
   })
@@ -52,7 +50,7 @@ describe('MessageList', () => {
       text: `message ${i}`,
       streaming: i === 89,
     }))
-    const { container } = render(<MessageList msgs={msgs} endRef={{ current: null }} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
+    const { container } = render(<MessageList msgs={msgs} onPromptSelect={vi.fn()} toggleStep={vi.fn()} />)
 
     expect(container.querySelector('[data-testid="virtual-message-list"]')).toBeNull()
   })

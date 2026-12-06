@@ -18,10 +18,8 @@ import (
 // without treating normal stream completion as an error.
 var ErrStreamDone = errors.New("stream complete")
 
-// DoJSONRequest marshals body to JSON, sends an HTTP POST with the given
-// headers, and returns the raw response bytes. Callers handle their own
-// unmarshaling since different providers use different response shapes.
-func DoJSONRequest(ctx context.Context, url string, headers map[string]string, body any) ([]byte, error) {
+// PostJSON sends a JSON request. The caller owns the response body.
+func PostJSON(ctx context.Context, client *nethttp.Client, url string, headers map[string]string, body any) (*nethttp.Response, error) {
 	jsonBody, err := json.Marshal(body)
 	if err != nil {
 		return nil, err
@@ -36,21 +34,38 @@ func DoJSONRequest(ctx context.Context, url string, headers map[string]string, b
 		req.Header.Set(k, v)
 	}
 
-	resp, err := SharedHTTPClientTimeout.Do(req)
+	return client.Do(req)
+}
+
+// DoJSONRequest marshals body to JSON, sends an HTTP POST with the given
+// headers, and returns the raw response bytes. Callers handle their own
+// unmarshaling since different providers use different response shapes.
+func DoJSONRequest(ctx context.Context, url string, headers map[string]string, body any) ([]byte, error) {
+	resp, err := PostJSON(ctx, SharedHTTPClientTimeout, url, headers, body)
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != nethttp.StatusOK {
-		return nil, responseError(resp)
+		return nil, responseError(ctx, resp)
 	}
-	return io.ReadAll(resp.Body)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if err := providerResponseError(data); err != nil {
+		return nil, err
+	}
+	return data, nil
 }
 
-func responseError(resp *nethttp.Response) error {
+func responseError(ctx context.Context, resp *nethttp.Response) error {
 	const limit = 64 << 10
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if len(body) > limit {
 		return utilhttp.NewHTTPError(resp.StatusCode, string(body[:limit])+" [truncated]")
 	}
@@ -72,6 +87,14 @@ func StreamSSE(
 	parseEvent func(data string, tokenCh chan<- StreamToken) error,
 	complete ...func() bool,
 ) {
+	if err := ReadSSE(ctx, resp, tokenCh, parseEvent, complete...); err != nil {
+		errCh <- err
+	}
+}
+
+// ReadSSE consumes one response synchronously and returns its terminal error.
+func ReadSSE(ctx context.Context, resp *nethttp.Response, tokenCh chan<- StreamToken,
+	parseEvent func(string, chan<- StreamToken) error, complete ...func() bool) error {
 	defer func() { _ = resp.Body.Close() }()
 
 	done := make(chan struct{})
@@ -85,18 +108,22 @@ func StreamSSE(
 	}()
 
 	if resp.StatusCode != nethttp.StatusOK {
-		errCh <- responseError(resp)
-		return
+		return responseError(ctx, resp)
 	}
 
 	const maxEventBytes = 1024 * 1024
 	scanner := bufio.NewScanner(resp.Body)
-	scanner.Split(splitSSELine)
-	scanner.Buffer(make([]byte, 0, 64*1024), maxEventBytes)
+	var lines sseLines
+	scanner.Split(lines.split)
+	// A maximum-size payload still has room for the field prefix and framing.
+	scanner.Buffer(make([]byte, 0, 64*1024), maxEventBytes+len("\ufeffdata: \r\n"))
 	var event strings.Builder
 	hasData := false
 	firstLine := true
 	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		line := scanner.Text()
 		if firstLine {
 			line = strings.TrimPrefix(line, "\ufeff")
@@ -112,8 +139,7 @@ func StreamSSE(
 				extra++
 			}
 			if extra > maxEventBytes-event.Len() {
-				errCh <- errors.New("SSE event exceeds 1 MiB limit")
-				return
+				return errors.New("SSE event exceeds 1 MiB limit")
 			}
 			if hasData {
 				event.WriteByte('\n')
@@ -129,52 +155,49 @@ func StreamSSE(
 		event.Reset()
 		hasData = false
 		if data == "[DONE]" {
-			return
+			return nil
 		}
 		if err := parseEvent(data, tokenCh); err != nil {
 			if errors.Is(err, ErrStreamDone) {
-				return
+				return ctx.Err()
 			}
-			errCh <- err
-			return
+			return err
 		}
 	}
 	// SSE dispatches only at a blank line; an unfinished event is discarded.
 
 	if ctx.Err() != nil {
-		errCh <- ctx.Err()
-		return
+		return ctx.Err()
 	}
 	if err := scanner.Err(); err != nil {
-		errCh <- err
-		return
+		return err
 	}
 	if len(complete) == 0 || !complete[0]() {
-		errCh <- io.ErrUnexpectedEOF
+		return io.ErrUnexpectedEOF
 	}
+	return nil
 }
 
-// splitSSELine recognizes all SSE line endings: LF, CRLF, and bare CR.
-func splitSSELine(data []byte, atEOF bool) (advance int, token []byte, err error) {
-	for i, b := range data {
-		if b == '\n' {
-			return i + 1, data[:i], nil
-		}
-		if b == '\r' {
-			if i+1 == len(data) && !atEOF {
-				return 0, nil, nil
-			}
-			advance = i + 1
-			if advance < len(data) && data[advance] == '\n' {
-				advance++
-			}
-			return advance, data[:i], nil
+// A CR ends the line immediately. Its optional LF may arrive in a later read.
+type sseLines struct{ afterCR bool }
+
+func (lines *sseLines) split(data []byte, atEOF bool) (advance int, token []byte, err error) {
+	start := 0
+	if lines.afterCR && len(data) > 0 {
+		lines.afterCR = false
+		if data[0] == '\n' {
+			start = 1
 		}
 	}
-	if atEOF && len(data) > 0 {
-		return len(data), data, nil
+	if i := bytes.IndexAny(data[start:], "\r\n"); i >= 0 {
+		end := start + i
+		lines.afterCR = data[end] == '\r'
+		return end + 1, data[start:end], nil
 	}
-	return 0, nil, nil
+	if atEOF && len(data) > start {
+		return len(data), data[start:], nil
+	}
+	return start, nil, nil
 }
 
 // SendStreamToken lets a canceled consumer stop reading without stranding the producer.
@@ -195,10 +218,24 @@ func SendStreamToken(ctx context.Context, out chan<- StreamToken, token StreamTo
 // StreamError preserves the provider error payload and maps its error type to
 // the HTTP status contract consumed by retry classification.
 func StreamError(data string) error {
-	var envelope struct {
-		Error json.RawMessage `json:"error"`
+	return providerResponseError([]byte(data))
+}
+
+// ErrorEnvelope is shared by ordinary responses and streaming events.
+type ErrorEnvelope struct {
+	Error json.RawMessage `json:"error"`
+}
+
+func providerResponseError(data []byte) error {
+	var envelope ErrorEnvelope
+	if json.Unmarshal(data, &envelope) != nil {
+		return nil
 	}
-	if json.Unmarshal([]byte(data), &envelope) != nil || len(envelope.Error) == 0 || string(envelope.Error) == "null" {
+	return envelope.ResponseError(data)
+}
+
+func (envelope ErrorEnvelope) ResponseError(data []byte) error {
+	if len(envelope.Error) == 0 || string(envelope.Error) == "null" {
 		return nil
 	}
 	var detail struct {
@@ -225,5 +262,5 @@ func StreamError(data string) error {
 			status = 413
 		}
 	}
-	return utilhttp.NewHTTPError(status, data)
+	return utilhttp.NewHTTPError(status, string(data))
 }

@@ -3,7 +3,6 @@ package command
 import (
 	"context"
 	"nekocode/bot/provider/types"
-	"strings"
 	"testing"
 
 	"nekocode/bot/config"
@@ -46,7 +45,7 @@ func TestNewCommandDelegatesReset(t *testing.T) {
 	if calls != 1 {
 		t.Fatalf("reset calls = %d, want 1", calls)
 	}
-	if result, handled := handler.Execute(context.Background(), "/clear", manager); !handled || !strings.Contains(result, "Unknown command") {
+	if result, handled := handler.Execute(context.Background(), "/clear", manager); handled || result != "" {
 		t.Fatalf("removed /clear result=%q handled=%v", result, handled)
 	}
 }
@@ -134,11 +133,28 @@ func TestSelectedAndCommandSkillsHaveExplicitWorkflowProvenance(t *testing.T) {
 	if messages[0].SkillDelivery.Source != "command" || messages[0].SkillDelivery.Name != "review" || messages[0].SkillDelivery.ContentHash != types.SkillContentHash("command workflow") {
 		t.Fatal("command lost skill admission identity")
 	}
-	if len(messages) != 2 || messages[0].IsConversationUser() || !messages[1].IsConversationUser() {
-		t.Fatal("workflow and user argument provenance mixed")
+	if len(messages) != 1 || messages[0].IsConversationUser() {
+		t.Fatal("command preparation must add only the workflow")
 	}
 	manager.BuildRequest(ctxmgr.ModelRequest{})
 	if manager.PrefixDiagnostics().SkillMessages != 1 {
 		t.Fatal("command workflow absent from diagnostic")
+	}
+}
+
+func TestSelectedSkillSurvivesOrdinaryInputAndHistoryChanges(t *testing.T) {
+	manager := ctxmgr.New(ctxmgr.Config{})
+	handler := New(Deps{CtxMgr: manager})
+	manager.Add("user", "prior turn")
+	handler.SelectSkill(manager, "workflow", "review")
+	handler.Execute(t.Context(), "use the selected skill", manager)
+	if got := manager.Snapshot().Messages; len(got) != 2 || got[1].Content != "workflow" {
+		t.Fatalf("selected workflow missing before agent turn: %+v", got)
+	}
+	manager.RemoveMessages(0, 0)
+	manager.Add("user", "next turn")
+	handler.ClearSkill(manager)
+	if got := manager.Snapshot().Messages; len(got) != 1 || got[0].Content != "next turn" {
+		t.Fatalf("clearing shifted workflow changed the wrong message: %+v", got)
 	}
 }

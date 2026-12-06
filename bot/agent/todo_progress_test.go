@@ -58,9 +58,9 @@ func TestTodoReminderResetAndUnexecutedCalls(t *testing.T) {
 	}{
 		{name: "no tasks", result: activity},
 		{name: "done", items: []protocol.TodoItem{{Status: "completed"}}, result: activity},
-		{name: "updated", items: []protocol.TodoItem{{Status: "pending"}}, result: core.ToolCallResult{Name: "todo_write"}},
+		{name: "updated", items: []protocol.TodoItem{{Status: "pending"}}, result: core.ToolCallResult{Name: "todo_update"}},
 		{name: "blocked", items: []protocol.TodoItem{{Status: "pending"}}, result: core.ToolCallResult{Name: "inspect", Error: "blocked"}, want: 4},
-		{name: "failed update", items: []protocol.TodoItem{{Status: "pending"}}, result: core.ToolCallResult{Name: "todo_write", Error: "invalid", Evidence: activity.Evidence}, want: 5},
+		{name: "failed update", items: []protocol.TodoItem{{Status: "pending"}}, result: core.ToolCallResult{Name: "todo_update", Error: "invalid", Evidence: activity.Evidence}, want: 5},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newTestAgent()
@@ -100,7 +100,7 @@ func TestTodoReminderDoesNotAskForToolsDuringSynthesis(t *testing.T) {
 		t.Fatal("missing synthesis request")
 	}
 	if messagesContain(model.messages[0], "[todo_progress]") {
-		t.Fatal("tool-free synthesis asks for todo_write")
+		t.Fatal("tool-free synthesis asks for todo_update")
 	}
 }
 
@@ -114,14 +114,14 @@ func TestTodoUpdateNotifiesHostAndResetsReminder(t *testing.T) {
 				a.deps.ctxMgr.SetTodos(items)
 			}})
 			defer restore()
-			tool := &todo.TodoWriteTool{}
+			tool := &todo.UpdateTool{}
 			_, update := a.ToolInteraction()
 			tool.SetApplyFn(update)
 			a.deps.toolRegistry.Register(tool)
 			a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{ID: "step", Content: "work", Status: "pending"}})
 			a.run.todoBatches = 5
-			a.toolRunner.executeAndFeedback([]core.ToolCallItem{{ID: "update", Name: "todo_write", Args: map[string]any{
-				"todos": []any{map[string]any{"id": "step", "content": "work", "status": status, "result": "fixture completed"}},
+			a.toolRunner.executeAndFeedback([]core.ToolCallItem{{ID: "update", Name: "todo_update", Args: map[string]any{
+				"updates": []any{map[string]any{"step": 1, "status": status, "result": "fixture completed"}},
 			}}}, "", func(event protocol.StepEvent) {
 				if event.Action == protocol.StepActionExecuteTool && (!notified || event.IsError) {
 					t.Fatal("todo update was not delivered before tool completion")

@@ -33,3 +33,34 @@ func TestExecuteLocalCommandFork(t *testing.T) {
 		t.Fatalf("plain text: status=%v, want NotCommand", status)
 	}
 }
+
+func TestLocalTodosReadsTheCompleteRestoredChecklist(t *testing.T) {
+	manager := ctxmgr.New(ctxmgr.Config{})
+	bot := &Bot{ctxMgr: manager}
+	bot.cmd = command.New(command.Deps{CtxMgr: manager})
+	read := func() string {
+		t.Helper()
+		report, status := bot.ExecuteLocalCommand(t.Context(), "/todos")
+		if status != protocol.LocalCommandExecuted {
+			t.Fatalf("unexpected status %v", status)
+		}
+		return report
+	}
+	if got := read(); got != "No items in the active checklist." {
+		t.Fatal(got)
+	}
+	manager.SetTodos([]protocol.TodoItem{
+		{Step: 2, Content: "Reviewed", Status: "completed", Result: "Tests passed"},
+		{Step: 4, Content: "Release", Status: "blocked", Reason: "Waiting for review"},
+	})
+	saved := manager.Snapshot()
+	manager.SetTodos(nil)
+	manager.Restore(saved)
+	if got := read(); got != "Completed 1/2\n✓ 2. Reviewed\n    Tests passed\n! 4. Release\n    Waiting for review" {
+		t.Fatal(got)
+	}
+	manager.SetTodos([]protocol.TodoItem{{Content: "Released", Status: "completed", Result: "Tagged"}})
+	if got := read(); got != "Completed 1/1\n✓ 1. Released\n    Tagged" {
+		t.Fatal(got)
+	}
+}

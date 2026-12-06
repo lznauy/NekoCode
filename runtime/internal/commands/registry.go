@@ -39,21 +39,47 @@ func (r *Registry) Register(name, description string, handler Handler) {
 	r.entries[name] = command{description: strings.TrimSpace(description), handle: handler}
 }
 
-func (r *Registry) Execute(ctx context.Context, input string) (string, bool, error) {
-	fields := strings.Fields(strings.TrimSpace(input))
+func (r *Registry) Contains(input string) bool {
+	if !strings.HasPrefix(strings.TrimSpace(input), "/") {
+		return false
+	}
+	_, ok := r.lookup(commandFields(input))
+	return ok
+}
+
+func (r *Registry) lookup(fields []string) (command, bool) {
 	if len(fields) == 0 {
-		return "", false, nil
+		return command{}, false
 	}
 	head := strings.ToLower(fields[0])
 	if !strings.HasPrefix(head, "/") {
-		return "", false, nil
+		return command{}, false
 	}
 	r.mu.RLock()
 	command, ok := r.entries[strings.TrimPrefix(head, "/")]
 	r.mu.RUnlock()
+	return command, ok
+}
+
+func (r *Registry) Execute(ctx context.Context, input string) (string, bool, error) {
+	fields := commandFields(input)
+	command, ok := r.lookup(fields)
 	if !ok {
 		return "", false, nil
 	}
 	response, err := command.handle(ctx, fields[1:])
 	return response, true, err
+}
+
+// Older text clients may still submit the original IM verbs.
+func commandFields(input string) []string {
+	fields := strings.Fields(input)
+	if len(fields) > 0 {
+		switch strings.ToLower(fields[0]) {
+		case "/connect", "/disconnect":
+			fields[0] = fields[0][1:]
+			return append([]string{"/im"}, fields...)
+		}
+	}
+	return fields
 }

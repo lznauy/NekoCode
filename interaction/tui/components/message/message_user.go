@@ -25,16 +25,24 @@ func (m *UserMessageItem) Render(width int) string {
 	if m.cache.width == cw && m.cache.rendered != "" {
 		return m.cache.rendered
 	}
+	padding, marker := 1, " › "
+	if cw < 7 {
+		padding, marker = 0, "› "
+	}
+	if cw < 4 {
+		marker = ""
+	}
+	contentW := cw - 2*padding - ansi.StringWidth(marker)
+	body := renderUserBody(m.content, contentW)
+	indent := strings.Repeat(" ", ansi.StringWidth(marker))
 	bg := lipgloss.Color("#242424")
-	bgOn := strings.TrimSuffix(lipgloss.NewStyle().Background(bg).Render(""), "\x1b[m")
-	prefix := m.sty.Yellow.Bold(true).Background(bg).Render(" ›") + bgOn
-	contentW := max(cw-4, 10)
-	body := strings.TrimSpace(ansi.Strip(RenderMarkdown(strings.TrimSpace(m.content), contentW)))
-	body = prefixUserBody(body, prefix)
+	prompt := m.sty.Yellow.Bold(true).Background(bg).Render(marker)
+	// The marker ends with an SGR reset, so restore the row background for the text after it.
+	body = prompt + ansi.NewStyle().BackgroundColor(bg).String() + strings.ReplaceAll(body, "\n", "\n"+indent)
 	block := lipgloss.NewStyle().
 		Width(cw).
 		MaxWidth(cw).
-		Padding(1, 1).
+		Padding(1, padding).
 		Background(bg).
 		Render(body)
 	out := strings.TrimRight(block, "\n")
@@ -45,31 +53,21 @@ func (m *UserMessageItem) Render(width int) string {
 }
 
 func (m *UserMessageItem) Height(width int) int {
-	cw := fullMessageWidth(width)
-	if m.cache.height > 0 && m.cache.width == cw {
-		return m.cache.height
+	if m.cache.width != fullMessageWidth(width) || m.cache.height == 0 {
+		m.Render(width)
 	}
-	lines := strings.Count(m.content, "\n") + 1
-	return lines + 2
+	return m.cache.height
 }
 
-func prefixUserBody(body, prefix string) string {
-	body = stripLeadingSpaces(body)
-	lines := strings.Split(body, "\n")
-	var out strings.Builder
-	first := true
-	for _, line := range lines {
-		if out.Len() > 0 {
-			out.WriteByte('\n')
-		}
-		if first {
-			out.WriteString(prefix)
-			out.WriteByte(' ')
-			first = false
-		} else {
-			out.WriteString("  ")
-		}
-		out.WriteString(line)
+func renderUserBody(content string, width int) string {
+	// Replace only Glamour's document margins with the prompt gutter.
+	// Code indentation, list nesting and table alignment belong to the body.
+	document := renderMarkdownDocument(content, max(10, width+2*defaultMargin))
+	lines := strings.Split(ansi.Strip(document), "\n")
+	margin := strings.Repeat(" ", defaultMargin)
+	for i, line := range lines {
+		lines[i] = strings.TrimRight(strings.TrimPrefix(line, margin), " ")
 	}
-	return out.String()
+	body := strings.Trim(strings.Join(lines, "\n"), "\n")
+	return ansi.Hardwrap(body, width, true)
 }

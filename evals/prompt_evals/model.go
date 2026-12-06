@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"strings"
+	"net/url"
 	"time"
 )
 
@@ -40,7 +40,11 @@ func (c *modelClient) Chat(ctx context.Context, messages []message, tools []tool
 	if err != nil {
 		return nil, err
 	}
-	request, err := http.NewRequestWithContext(ctx, "POST", strings.TrimRight(c.config.BaseURL, "/")+"/chat/completions", bytes.NewReader(data))
+	endpoint, err := url.JoinPath(c.config.BaseURL, "chat/completions")
+	if err != nil {
+		return nil, err
+	}
+	request, err := http.NewRequestWithContext(ctx, "POST", endpoint, bytes.NewReader(data))
 	if err != nil {
 		return nil, err
 	}

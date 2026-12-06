@@ -2,6 +2,7 @@ package attachment
 
 import (
 	"bytes"
+	"errors"
 	"image"
 	"image/color"
 	"image/jpeg"
@@ -9,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+
+	"nekocode/util/fs"
 )
 
 // renderPNG encodes a solid-color image as PNG for the given dimensions.
@@ -152,5 +155,12 @@ func TestInspectImageDecodesGIFHeaders(t *testing.T) {
 	}
 	if mime != "image/gif" || width != 64 || height != 32 {
 		t.Fatalf("InspectImage = %q %dx%d, want image/gif 64x32", mime, width, height)
+	}
+}
+
+func TestInspectImageRequiresRegularFile(t *testing.T) {
+	_, _, _, err := InspectImage(t.TempDir())
+	if !errors.Is(err, fs.ErrNotRegular) {
+		t.Fatalf("special file treated as image data: %v", err)
 	}
 }

@@ -24,13 +24,15 @@ func committedSubagentStatus(status string) bool {
 // Admission contains the scalar scheduler facts needed by a list reader.
 // The scheduler captures these under its own lock before projection or storage callbacks.
 type Admission struct {
-	Owner                               protocol.RoleIdentity
-	ID, SessionID, AttemptID            string
-	Status, QueueReason, SchedulingNote string
-	Delivery, Isolation, Profile        string
-	Title, Prompt, Result, Error        string
-	AttemptSeq                          int
-	Notified, Running                   bool
+	Owner                                                   protocol.RoleIdentity
+	ID, SessionID, AttemptID                                string
+	Status, QueueReason, SchedulingNote                     string
+	Delivery, Isolation, Profile                            string
+	Title, Prompt, Result, Error                            string
+	DeliveryError                                           string
+	DeliveryAttempts, PendingInstructions, BackgroundTokens int
+	AttemptSeq                                              int
+	Notified, Running                                       bool
 }
 
 func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveViews []core.SubAgentView, admissions map[string]Admission, deleted func(string, string) bool) (api.SubagentPage, error) {
@@ -47,6 +49,9 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 
 	latestQueued := make(map[string]core.SubAgentView)
 	for _, live := range liveViews {
+		if i, ok := byID[live.ID]; ok && items[i].Status == "unavailable" {
+			continue
+		}
 		if filter.RoleScope != (protocol.TaskRoleScope{}) {
 			if entry, ok := admissions[live.ID]; ok {
 				if !filter.RoleScope.Allows(entry.Owner) || live.AttemptID != entry.AttemptID {
@@ -75,7 +80,8 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 			continue
 		}
 		if live.Status == "queued" || live.Status == "interrupted" {
-			if previous, ok := latestQueued[live.ID]; !ok || live.UpdatedAt.After(previous.UpdatedAt) {
+			if previous, ok := latestQueued[live.ID]; !ok || live.StartedAt.After(previous.StartedAt) ||
+				live.StartedAt.Equal(previous.StartedAt) && live.UpdatedAt.After(previous.UpdatedAt) {
 				latestQueued[live.ID] = live
 			}
 		}
@@ -93,30 +99,42 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 		items = append(items, item)
 		return len(items) - 1
 	}
-	for _, live := range latestAttempts {
+	for id, live := range latestAttempts {
 		i := ensure(live, true)
 		item := &items[i]
 		latest := item.LatestAttempt
 		if latest != nil {
 			if live.AttemptSeq < latest.Seq || live.AttemptSeq == latest.Seq && live.AttemptID != latest.ID {
+				delete(latestAttempts, id)
 				continue
 			}
 			if live.AttemptSeq == latest.Seq {
-				if committedSubagentStatus(item.Status) {
+				if committedSubagentStatus(item.Status) || latest.Status == "interrupted" && !latest.EndedAt.IsZero() {
+					delete(latestAttempts, id)
 					continue
 				}
-				item.Status, item.Phase, item.UpdatedAt = live.Status, live.Phase, live.UpdatedAt
+				item.Status, item.Phase = live.Status, live.Phase
+				if live.UpdatedAt.After(item.UpdatedAt) {
+					item.UpdatedAt = live.UpdatedAt
+				}
 				latest.Status = live.Status
 				latest.Summary = live.Summary
+				if live.FinishedAt != nil {
+					latest.EndedAt = *live.FinishedAt
+				}
 				continue
 			}
 		} else if item.Recorded && live.AttemptSeq < item.RunCount {
+			delete(latestAttempts, id)
 			continue
 		}
 		item.Status, item.Phase, item.UpdatedAt = live.Status, live.Phase, live.UpdatedAt
+		item.Skills = slices.Clone(live.Skills)
+		item.Prompt = live.Prompt
 		item.Result = ""
 		item.RunCount = max(item.RunCount, live.AttemptSeq)
 		item.LatestAttempt = liveAttemptSummary(live)
+		item.Background = admissions[id].AttemptID == live.AttemptID
 	}
 	for id, live := range latestQueued {
 		if actual, ok := latestAttempts[id]; ok && (actual.Active || !live.UpdatedAt.After(actual.UpdatedAt)) {
@@ -129,6 +147,8 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 			continue
 		}
 		i := ensure(live, false)
+		items[i].BeforeAttempt = true
+		items[i].Background = false
 		items[i].Status, items[i].Phase, items[i].UpdatedAt = live.Status, live.Phase, live.UpdatedAt
 		if live.Prompt != "" {
 			items[i].Prompt = live.Prompt
@@ -156,6 +176,19 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 		// Before this attempt's first child checkpoint, the scheduler owns
 		// its durable identity and outcome, including failures in worker setup.
 		item := &items[i]
+		if admissionOnly || !item.BeforeAttempt && (item.LatestAttempt == nil || entry.AttemptID == item.LatestAttempt.ID || entry.AttemptSeq > item.LatestAttempt.Seq) {
+			item.Background = true
+		}
+		item.QueueReason, item.SchedulingNote = entry.QueueReason, entry.SchedulingNote
+		item.Delivery, item.Notified = entry.Delivery, entry.Notified
+		item.DeliveryError, item.DeliveryAttempts = entry.DeliveryError, entry.DeliveryAttempts
+		item.PendingInstructions, item.BackgroundTokens = entry.PendingInstructions, entry.BackgroundTokens
+		if entry.Isolation != "" {
+			item.Isolation = entry.Isolation
+		}
+		if item.Status == "unavailable" {
+			continue
+		}
 		awaitingCheckpoint := !item.Recorded
 		if item.Recorded {
 			saved := recorded[i]
@@ -164,7 +197,8 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 		}
 		latest := item.LatestAttempt
 		replaceAttempt := latest == nil || entry.AttemptSeq > latest.Seq
-		if awaitingCheckpoint && item.Status != "unavailable" && entry.AttemptID != "" && (replaceAttempt || latest.ID == entry.AttemptID) {
+		if awaitingCheckpoint && entry.AttemptID != "" && (replaceAttempt || latest.ID == entry.AttemptID) {
+			item.BeforeAttempt = false
 			if replaceAttempt {
 				item.LatestAttempt = &api.SubagentAttemptSummary{ID: entry.AttemptID, Seq: entry.AttemptSeq}
 				item.Status, item.Phase = entry.Status, ""
@@ -177,14 +211,10 @@ func Project(filter api.SubagentFilter, recorded []api.SubagentSummary, liveView
 			}
 			item.LatestAttempt.Status, item.LatestAttempt.Result, item.LatestAttempt.Prompt = item.Status, entry.Result, entry.Prompt
 		}
-		item.QueueReason, item.SchedulingNote = entry.QueueReason, entry.SchedulingNote
-		item.Delivery, item.Notified = entry.Delivery, entry.Notified
-		if entry.Isolation != "" {
-			item.Isolation = entry.Isolation
-		}
 		if !admissionOnly {
 			continue
 		}
+		item.BeforeAttempt = true
 		item.Status, item.Phase, item.Error = entry.Status, "", entry.Error
 		if entry.Prompt != "" {
 			item.Prompt = entry.Prompt

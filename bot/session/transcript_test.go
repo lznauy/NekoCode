@@ -602,3 +602,37 @@ func TestSaveAdjacentTaskSequencesAboveFloatPrecision(t *testing.T) {
 		t.Fatalf("saved sequence = %d, want %d", loaded.TaskUpdateSequence, snapshot.TaskUpdateSequence)
 	}
 }
+
+func TestLongCompactionIDCanPublishIndependentBackups(t *testing.T) {
+	isolateSaveTestHome(t)
+	m := New(t.TempDir())
+	s := m.Current()
+	s.Messages = []types.Message{{Role: "user", Content: "before compaction"}}
+	s.Transcript = types.CloneMessages(s.Messages)
+	if err := m.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("猫", 80)
+	first, err := m.BackupCurrent(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := m.BackupCurrent(id)
+	if err != nil || first == second {
+		t.Fatalf("repeat backup = %q, %v; previous %q", second, err, first)
+	}
+	for _, path := range []string{first, second} {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		stored, err := decodeManifest(raw, s.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		messages, _, err := readMessageSlot(nil, filepath.Dir(path), stored.Messages)
+		if err != nil || len(messages) != 1 || messages[0].Content != "before compaction" {
+			t.Fatalf("backed up messages = %+v, %v", messages, err)
+		}
+	}
+}

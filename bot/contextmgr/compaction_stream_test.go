@@ -230,7 +230,11 @@ func TestSummaryStreamMergesSplitUsage(t *testing.T) {
 }
 
 func TestCompactionRejectsIncompleteProviderStream(t *testing.T) {
-	for _, token := range []types.StreamToken{{FinishReason: "length"}, {FinishReason: "content_filter"}, {Refused: true}} {
+	for _, token := range []types.StreamToken{
+		{FinishReason: "length"}, {FinishReason: "content_filter"}, {Refused: true},
+		{FinishReason: "tool_calls"}, {FinishReason: "tool_use"},
+		{ToolCallDelta: &types.ToolCallDelta{ID: "a", Name: "read", Arguments: "{}"}},
+	} {
 		client := &controlledSummaryClient{tokens: make(chan types.StreamToken, 2), errs: make(chan error)}
 		client.tokens <- types.StreamToken{Content: "<summary>Part of the previous conversation.</summary>"}
 		client.tokens <- token
@@ -273,4 +277,21 @@ func TestCancelledCompactionKeepsUsageWhenProviderLeavesStreamOpen(t *testing.T)
 			t.Fatalf("compaction exceeded cancellation grace period: %v", elapsed)
 		}
 	})
+}
+
+func TestAfterCompactionRunsWhenOnlyStaleHintsAreRemoved(t *testing.T) {
+	m := New(Config{})
+	m.Add("user", "old hint", types.MessageSourceHint)
+	m.Add("user", "actual request")
+	var called int
+	m.SetAfterCompaction(func() {
+		called++
+		if got := m.Snapshot().Messages; len(got) != 1 || got[0].Content != "actual request" {
+			t.Errorf("callback observed stale history: %+v", got)
+		}
+	})
+	applied, err := m.Summarize(t.Context())
+	if !applied || err != nil || called != 1 {
+		t.Fatalf("applied=%v err=%v callbacks=%d", applied, err, called)
+	}
 }

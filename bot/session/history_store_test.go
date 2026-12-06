@@ -105,3 +105,52 @@ func TestHistoryAppendRetryAndRecovery(t *testing.T) {
 		t.Fatalf("recovered history lost: %v", err)
 	}
 }
+
+func TestRestoredSnapshotWalksDurableHistory(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := newSnapshot(t.TempDir())
+	s.Transcript = []types.Message{{Role: "user", Content: "first"}}
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	for _, lazy := range []bool{false, true} {
+		loaded, err := loadMode(s.ID, lazy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var got []string
+		err = loaded.WalkHistory(1, func(msg types.Message) error {
+			got = append(got, msg.Content)
+			return nil
+		})
+		if err != nil || len(got) != 1 || got[0] != "first" {
+			t.Errorf("lazy=%v: messages=%v, err=%v", lazy, got, err)
+		}
+	}
+}
+
+func TestWalkHistoryReadsOnlyRequestedPrefix(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	s := seedIndexedHistory(t, 1)
+	f, err := os.OpenFile(filepath.Join(s.dir, transcriptFileName), os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.WriteString(`{"seq":2,`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	visit := func(msg types.Message) error {
+		got = append(got, msg.Content)
+		return nil
+	}
+	if err := s.walk(t.Context(), 1, visit); err != nil || len(got) != 1 || got[0] != "1" {
+		t.Fatalf("prefix=%v, err=%v", got, err)
+	}
+	if err := s.walk(t.Context(), 2, visit); err == nil {
+		t.Fatal("walk accepted an incomplete record inside the requested prefix")
+	}
+}

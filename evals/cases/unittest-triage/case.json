@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "unittest-triage",
-  "version": 1,
+  "version": 2,
   "title": "定位真实 unittest 失败",
   "tags": [
     "review",

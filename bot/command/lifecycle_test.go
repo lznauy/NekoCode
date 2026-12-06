@@ -237,9 +237,15 @@ func TestPlanCommandContinuesIntoAgent(t *testing.T) {
 	}
 }
 
-func TestSkillState(t *testing.T) {
-	st := &skillState{MsgStart: -1}
-	if clearSkillContext(nil, st); st.MsgStart != -1 {
-		t.Error("should be no-op when MsgStart is -1")
+func TestResetSkillKeepsTheReplacementConversation(t *testing.T) {
+	manager := ctxmgr.New(ctxmgr.Config{})
+	handler := New(Deps{CtxMgr: manager})
+	handler.SelectSkill(manager, "old workflow", "old")
+	manager.Reset()
+	handler.ResetSkill()
+	manager.AddSkillWorkflow("restored", "restored workflow", "selected")
+	handler.ClearSkill(manager)
+	if got := manager.Snapshot().Messages; len(got) != 1 || got[0].Content != "restored workflow" {
+		t.Fatal("old selection removed a workflow from the replacement conversation")
 	}
 }

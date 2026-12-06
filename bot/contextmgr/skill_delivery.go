@@ -11,12 +11,29 @@ func skillAdmission(name, source, content string, sequence int) types.SkillDeliv
 }
 
 // AddSkillWorkflow preserves explicit identity without parsing workflow text.
-func (m *Manager) AddSkillWorkflow(name, content, source string) {
+func (m *Manager) AddSkillWorkflow(name, content, source string) int {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	message := types.Message{Role: "user", Content: content, Source: types.MessageSourceSkillWorkflow, SkillName: name,
 		SkillDelivery: skillAdmission(name, source, content, m.state.transcriptBase+len(m.state.transcript)+1)}
 	m.addMessageLocked(message)
+	return message.SkillDelivery.OriginSequence
+}
+
+// RemoveSkillWorkflow removes the active workflow even if compaction moved it.
+// The admission and the original workflow stay in the durable transcript.
+func (m *Manager) RemoveSkillWorkflow(sequence int) {
+	if sequence <= 0 {
+		return
+	}
+	m.state.mu.Lock()
+	defer m.state.mu.Unlock()
+	for i, message := range m.state.ctx.Messages {
+		if message.Source == types.MessageSourceSkillWorkflow && message.SkillDelivery.OriginSequence == sequence {
+			m.removeMessagesLocked(i, i)
+			return
+		}
+	}
 }
 
 // RecordSkillWorkflows records request-scoped delegated workflows after request

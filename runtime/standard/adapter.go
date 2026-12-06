@@ -200,6 +200,10 @@ func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.Sessio
 		if m.Role == "user" {
 			continue
 		}
+		// Identify legacy tool placeholders before truncation adds a preview notice.
+		if m.Role == "assistant" {
+			m.Content = m.PublicAssistantText()
+		}
 		m.Content = historyPreview(m.Content)
 		m.ReasoningContent = historyPreview(m.ReasoningContent)
 		m.ToolCalls = slices.Clone(m.ToolCalls)
@@ -217,15 +221,24 @@ func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.Sessio
 	return controlruntime.SessionHistoryWindow{SessionID: new(raw.SessionID), Messages: messages, Before: raw.Before, End: raw.End, HasMore: raw.HasMore, Total: raw.Total}, nil
 }
 
+func (a *adapter) CurrentAssistantRole() (id, displayName string) {
+	role := a.bot.Role()
+	id = role.HistoryID()
+	if role == nil || role.DisplayName == id {
+		return id, ""
+	}
+	return id, role.DisplayName
+}
+
 // Resolve the configured name only for messages attributed to this role.
 func (a *adapter) labelSessionRoles(messages []controlruntime.DisplayMessage) {
-	role := a.bot.Role()
-	if role == nil || role.DisplayName == "" || role.DisplayName == role.HistoryID() {
+	id, name := a.CurrentAssistantRole()
+	if name == "" {
 		return
 	}
 	for i := range messages {
-		if messages[i].RoleID == role.HistoryID() {
-			messages[i].RoleDisplayName = role.DisplayName
+		if messages[i].RoleID == id {
+			messages[i].RoleDisplayName = name
 		}
 	}
 }
@@ -260,6 +273,7 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 		Commands: controlruntime.CommandsServices{
 			ExecuteCommand:      a.ExecuteCommand,
 			ExecuteLocalCommand: a.bot.ExecuteLocalCommand,
+			IsSlashCommand:      a.bot.IsSlashCommand,
 			CommandMenu:         a.bot.CommandMenu,
 			Steer:               a.bot.Steer,
 			SteerImages:         a.bot.SteerImages,
@@ -318,12 +332,16 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 			},
 			SessionMessagesPage: a.SessionMessagesPage,
 			HistoryWindow:       a.SessionHistoryWindow,
+			Activity:            a,
 			ResumeSession:       a.bot.ResumeSession,
 			NewSession:          a.NewSession,
 			DeleteSession:       a.bot.DeleteSession,
 			RenameSession:       a.bot.RenameSession,
 		},
 		Tools: controlruntime.ToolsServices{
+			ShellProcesses:      a.bot.ShellProcesses,
+			ShellProcessPage:    a.bot.ShellProcessPage,
+			StopShellProcess:    a.bot.StopShellProcess,
 			WorkspaceRoot:       a.bot.WorkspaceRoot,
 			WorkspaceWriteRoots: a.bot.WorkspaceWriteRoots,
 			Checkpoints:         a.bot.Checkpoints,

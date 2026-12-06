@@ -61,6 +61,9 @@ func (s *Compactor) Summarize(history []types.Message, prevArchive string, budge
 		prefix = prune(history, keepStart)
 	}
 	toSummarize := withoutInternalContext(prefix)
+	if len(toSummarize) == 0 {
+		return prevArchive, recent, originalLen - len(recent), nil
+	}
 
 	archive, err := s.summarizeBatches(toSummarize, prevArchive, summarizer)
 	if err != nil {
@@ -189,5 +192,6 @@ func retainLatestRuntimeContext(messages []types.Message) []types.Message {
 }
 
 func (s *Compactor) Threshold(budget int) int {
-	return token.EffectiveWindow(budget) * s.autoCompactPercent / 100
+	window := token.EffectiveWindow(budget)
+	return (window/100)*s.autoCompactPercent + (window%100)*s.autoCompactPercent/100
 }

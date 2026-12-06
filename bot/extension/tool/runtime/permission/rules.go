@@ -19,6 +19,7 @@ import (
 	"maps"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/netpolicy"
+	"nekocode/protocol"
 	"strings"
 	"time"
 )
@@ -485,7 +486,9 @@ func (e *Engine) matcherFor(toolName string) SpecifierMatcher {
 }
 
 func toolNameMatches(ruleTool, callTool string) bool {
-	return namePatternMatches(strings.ToLower(ruleTool), strings.ToLower(callTool))
+	pattern, name := strings.ToLower(ruleTool), strings.ToLower(callTool)
+	return namePatternMatches(pattern, name) ||
+		(protocol.IsTodoTool(name) && namePatternMatches(pattern, protocol.LegacyTodoWriteTool))
 }
 
 func ruleToolMatches(r Rule, name string) bool {

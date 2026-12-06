@@ -93,3 +93,47 @@ func TestPendingResultGuidanceMatchesStatus(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedResultRecoveryCallCanRereadFirstPage(t *testing.T) {
+	tool := NewResultTool()
+	tool.Wire(func(_ context.Context, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
+		if q.Ref != "shared" {
+			return taskbridge.ResultPage{}, fmt.Errorf("missing shared result reference")
+		}
+		if q.Offset != 0 {
+			return taskbridge.ResultPage{}, fmt.Errorf("page unavailable")
+		}
+		return q.Paginate("ab", taskbridge.ResultPage{ID: "task", AttemptID: "attempt", Ref: q.Ref})
+	})
+	args := map[string]any{"result_ref": "shared", "limit": 1}
+	first, err := tool.Execute(t.Context(), args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var page struct {
+		NextCall map[string]any `json:"next_call"`
+	}
+	if err := json.Unmarshal([]byte(first.Text), &page); err != nil {
+		t.Fatal(err)
+	}
+	for name, continuation := range map[string]map[string]any{
+		"cursor":         page.NextCall,
+		"shared preview": {"result_ref": "shared", "offset": 1, "limit": 1},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := tool.Execute(t.Context(), continuation)
+			if err == nil {
+				t.Fatal("expected page error")
+			}
+			_, recovery, ok := strings.Cut(err.Error(), "recovery_call (reread pinned first page): ")
+			var args map[string]any
+			if !ok || json.Unmarshal([]byte(recovery), &args) != nil {
+				t.Fatalf("missing recovery arguments: %v", err)
+			}
+			retried, err := tool.Execute(t.Context(), args)
+			if err != nil || retried.Text != first.Text {
+				t.Fatalf("reread = %q, %v", retried.Text, err)
+			}
+		})
+	}
+}

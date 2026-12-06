@@ -3,6 +3,8 @@ package connect
 import (
 	"cmp"
 	"context"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -12,7 +14,9 @@ import (
 	"sync"
 	"time"
 
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/attachment"
 	sharedhttp "nekocode/util/http"
 )
 
@@ -85,16 +89,24 @@ func DownloadImage(ctx context.Context, rawURL, dst string) error {
 	}
 	defer func() { _ = resp.Body.Close() }()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		data, _ := io.ReadAll(resp.Body)
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		return sharedhttp.NewHTTPError(resp.StatusCode, string(data))
 	}
-	out, err := os.Create(dst)
+	return WriteDownloadedImage(dst, resp.Body)
+}
+
+// WriteDownloadedImage stores incoming data up to the runtime attachment limit.
+// DownloadToTemp removes the partial file if the download fails.
+func WriteDownloadedImage(dst string, src io.Reader) error {
+	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = out.Close() }()
-	_, err = io.Copy(out, resp.Body)
-	return err
+	n, err := io.Copy(out, io.LimitReader(src, attachment.MaxImageBytes+1))
+	if n > attachment.MaxImageBytes {
+		err = fmt.Errorf("image exceeds the %d-byte attachment limit", attachment.MaxImageBytes)
+	}
+	return errors.Join(err, out.Close())
 }
 
 // DownloadToTemp saves the result of a download into a uniquely named
@@ -132,6 +144,15 @@ func AppendMarker(text, marker string) string {
 		return marker
 	}
 	return text + "\n" + marker
+}
+
+// AppendDownloadedImage keeps the message-specific marker unless it collides
+// with the caption or a marker already assigned to another download.
+func AppendDownloadedImage(text string, images []controlruntime.ImageAttachment, marker, path string) (string, []controlruntime.ImageAttachment) {
+	if strings.Contains(text, marker) {
+		marker = protocol.NumberedImageLabels(1, text)[0]
+	}
+	return AppendMarker(text, marker), append(images, DownloadedImage(marker, path))
 }
 
 // DownloadedImage gives an admitted run ownership of this one-shot download.

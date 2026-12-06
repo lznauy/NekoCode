@@ -8,9 +8,11 @@ import (
 	"time"
 
 	"nekocode/interaction/tui/styles"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/x/ansi"
 )
 
 // TickMsg 驱动 Splash 猫眼闪烁的定时消息。
@@ -21,12 +23,13 @@ func BlinkTick() tea.Cmd {
 	return tea.Every(time.Millisecond*500, func(t time.Time) tea.Msg { return TickMsg{} })
 }
 
-const inputReserved = 7 // Input.Height()=5 + 2 separator lines in View()
+const inputReserved = 8 // One-line composer with shortcut hints, plus two separator lines.
 
 type Splash struct {
-	width  int
-	height int
-	blink  bool
+	Language i18n.Language
+	width    int
+	height   int
+	blink    bool
 }
 
 func NewSplash(width, height int) *Splash {
@@ -43,10 +46,14 @@ func (s *Splash) Blink() {
 }
 
 func (s *Splash) View() string {
-	w := max(60, s.width)
-	h := max(20, s.height)
+	w := max(1, s.width)
+	available := max(1, s.height-inputReserved)
 
 	center := lipgloss.NewStyle().Width(w).Align(lipgloss.Center)
+	if available < 6 || w < 27 {
+		title := ansi.Truncate(styles.PrimaryStyle.Bold(true).Render("NEKOCODE"), w, "")
+		return strings.Repeat("\n", (available-1)/2) + center.Render(title)
+	}
 	cat := s.renderCat()
 	title := s.renderTitle()
 	sep := s.renderSeparator()
@@ -74,11 +81,7 @@ func (s *Splash) View() string {
 	lines = append(lines, center.Render(subtitle))
 
 	contentBlock := strings.Join(lines, "\n")
-	contentH := len(lines)
-
-	// Input.Height()=5 + 2 separator lines in tui.go View().
-	reserved := inputReserved
-	topPad := max(0, (h-reserved-contentH)/2)
+	topPad := max(0, (available-len(lines))/2)
 
 	var b strings.Builder
 	for range topPad {
@@ -117,5 +120,5 @@ func (s *Splash) renderSeparator() string {
 }
 
 func (s *Splash) renderSubtitle() string {
-	return styles.MutedStyle.Render("Ready to chat  >^.^<")
+	return styles.MutedStyle.Render(s.Language.Text("可以开始聊天了  >^.^<", "Ready to chat  >^.^<"))
 }

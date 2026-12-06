@@ -228,14 +228,14 @@ func readFrame(r *bufio.Reader, limit int) ([]byte, error) {
 }
 
 func (c *connection) flushWrites(timeout time.Duration) {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 	done := make(chan error, 1)
 	select {
 	case c.writeQ <- outboundMessage{done: done}:
-	default:
+	case <-timer.C:
 		return
 	}
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
 	select {
 	case <-done:
 	case <-timer.C:

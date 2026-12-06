@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -16,7 +17,9 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	larkws "github.com/larksuite/oapi-sdk-go/v3/ws"
 
+	"nekocode/interaction/connect"
 	"nekocode/logger"
+	"nekocode/util/attachment"
 	"nekocode/util/fs"
 )
 
@@ -46,6 +49,19 @@ type feishuClient struct {
 	api       *lark.Client
 }
 
+// The SDK buffers REST responses before returning them to downloadImage.
+type imageDownloadContextKey struct{}
+
+type resourceHTTPClient struct{ *http.Client }
+
+func (c resourceHTTPClient) Do(req *http.Request) (*http.Response, error) {
+	resp, err := c.Client.Do(req)
+	if err == nil && req.Context().Value(imageDownloadContextKey{}) == true {
+		resp.Body = http.MaxBytesReader(nil, resp.Body, attachment.MaxImageBytes)
+	}
+	return resp, err
+}
+
 func newFeishuClient(appID, appSecret string) *feishuClient {
 	return &feishuClient{
 		appID:     appID,
@@ -56,6 +72,7 @@ func newFeishuClient(appID, appSecret string) *feishuClient {
 		api: lark.NewClient(appID, appSecret,
 			lark.WithLogLevel(larkcore.LogLevelError),
 			lark.WithLogger(sdkLogger{}),
+			lark.WithHttpClient(resourceHTTPClient{http.DefaultClient}),
 		),
 	}
 }
@@ -179,6 +196,7 @@ func (c *feishuClient) sendFile(ctx context.Context, chatID, path string) error 
 // downloadImage fetches an inbound message image to dst via the
 // message-resource API.
 func (c *feishuClient) downloadImage(ctx context.Context, messageID, imageKey, dst string) error {
+	ctx = context.WithValue(ctx, imageDownloadContextKey{}, true)
 	resp, err := c.api.Im.MessageResource.Get(ctx, larkim.NewGetMessageResourceReqBuilder().
 		MessageId(messageID).
 		FileKey(imageKey).
@@ -190,7 +208,7 @@ func (c *feishuClient) downloadImage(ctx context.Context, messageID, imageKey, d
 	if !resp.Success() {
 		return fmt.Errorf("feishu download image failed: code=%d msg=%s", resp.Code, resp.Msg)
 	}
-	return resp.WriteFile(dst)
+	return connect.WriteDownloadedImage(dst, resp.File)
 }
 
 // serveWS subscribes to im.message.receive_v1 and card.action.trigger over

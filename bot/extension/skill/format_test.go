@@ -104,3 +104,11 @@ func TestFormatForContext(t *testing.T) {
 		t.Error("missing file")
 	}
 }
+
+func TestWorkflowWrapperDoesNotBreakFinalCodeFence(t *testing.T) {
+	input := "Example:\n```go\nreturn nil\n```"
+	got := FormatForContext(&Skill{Name: "example", Content: input})
+	if !strings.HasSuffix(got, input+"\n</skill_content>") {
+		t.Fatalf("final Markdown fence lost its own line: %q", got)
+	}
+}

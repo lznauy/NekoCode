@@ -2,12 +2,14 @@
 package processing
 
 import (
+	"strconv"
 	"strings"
 
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/components/message"
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 const (
@@ -17,15 +19,21 @@ const (
 )
 
 type ProcessingItem struct {
-	compactions  []*message.CompactionItem
-	sty          *styles.Styles
-	spinnerView  string
-	statusText   string
-	skill        string
-	tokenPrompt  int
-	tokenCompl   int
-	compactCount int
-	todos        string
+	historyAvailable bool
+	language         i18n.Language
+	liveRowsWidth    int
+	liveRowsHeight   int
+	liveRows         []string
+	liveDiffWidth    int
+	liveDiffs        []block.FileDiff
+	compactions      []*message.CompactionItem
+	sty              *styles.Styles
+	spinnerView      string
+	statusText       string
+	skill            string
+	tokenUsage       string
+	compactCount     int
+	todos            string
 
 	blocks       []block.ContentBlock
 	thinkingText strings.Builder
@@ -42,24 +50,47 @@ type ProcessingItem struct {
 	cachedThinking  string
 	cachedThinkingW int
 
-	cachedActivity  string
-	cachedActivityW int
-	cachedActivityN int
+	cachedActivity        string
+	cachedActivityW       int
+	cachedActivityN       int
+	cachedActivityCompact bool
 
 	cachedChanges  string
 	cachedChangesW int
 	cachedChangesN int
 
-	cachedTodos  string
-	cachedTodosW int
+	cachedTodos        string
+	cachedCompactTodos string
+	cachedTodosW       int
 
 	subSlots        []subSlot
 	subagentSummary string
 }
 
+// UseHistorySummary keeps the live card compact when a separate execution inspector is available.
+func (p *ProcessingItem) UseHistorySummary(language i18n.Language) {
+	if !p.historyAvailable {
+		p.historyAvailable = true
+		p.invalidate()
+	}
+	p.SetLanguage(language)
+}
+
+func (p *ProcessingItem) SetLanguage(language i18n.Language) {
+	if p.language != language {
+		p.language = language
+		p.cachedTodosW = -1
+		for _, detail := range p.compactions {
+			detail.SetLanguage(language)
+		}
+		p.invalidate()
+	}
+}
+
 func (p *ProcessingItem) SetSubagentSummary(summary string) {
 	if p.subagentSummary != summary {
 		p.subagentSummary = summary
+		p.liveRowsWidth = -1
 		p.invalidateLight()
 	}
 }
@@ -88,10 +119,12 @@ func (p *ProcessingItem) SetStatusText(text string) {
 		p.invalidateLight()
 	}
 }
-func (p *ProcessingItem) SetTokens(prompt, completion int) {
-	p.tokenPrompt = prompt
-	p.tokenCompl = completion
-	p.invalidateLight()
+func (p *ProcessingItem) SetLiveOutputTokens(output int) {
+	usage := strconv.Itoa(max(0, output))
+	if p.tokenUsage != usage {
+		p.tokenUsage = usage
+		p.invalidateLight()
+	}
 }
 func (p *ProcessingItem) SetCompactCount(n int) {
 	if p.compactCount != n {
@@ -101,6 +134,11 @@ func (p *ProcessingItem) SetCompactCount(n int) {
 }
 func (p *ProcessingItem) SetBlocks(blocks []block.ContentBlock) {
 	p.blocks = blocks
+	p.ClearStreams()
+}
+
+// ClearStreams discards the interrupted model response while preserving tool activity.
+func (p *ProcessingItem) ClearStreams() {
 	p.thinkingText.Reset()
 	p.outputText.Reset()
 	p.invalidate()
@@ -115,11 +153,13 @@ func (p *ProcessingItem) SetTodos(text string) {
 
 func (p *ProcessingItem) AppendThinkingText(delta string) {
 	p.thinkingText.WriteString(delta)
+	p.liveRowsWidth = -1
 	p.cachedThinkingW = -1
 	p.invalidateLight()
 }
 func (p *ProcessingItem) AppendStreamText(delta string) {
 	p.outputText.WriteString(delta)
+	p.liveRowsWidth = -1
 	p.cachedOutputW = -1
 	p.invalidateLight()
 }
@@ -130,12 +170,14 @@ func (p *ProcessingItem) SetStreamText(output, thinking string) {
 	if p.outputText.String() != output {
 		p.outputText.Reset()
 		p.outputText.WriteString(output)
+		p.liveRowsWidth = -1
 		p.cachedOutputW = -1
 		p.invalidateLight()
 	}
 	if p.thinkingText.String() != thinking {
 		p.thinkingText.Reset()
 		p.thinkingText.WriteString(thinking)
+		p.liveRowsWidth = -1
 		p.cachedThinkingW = -1
 		p.invalidateLight()
 	}
@@ -146,6 +188,7 @@ func (p *ProcessingItem) SetStreamText(output, thinking string) {
 // not been flushed into a block yet.
 func (p *ProcessingItem) DiscardStreamText() {
 	p.outputText.Reset()
+	p.liveRowsWidth = -1
 	p.cachedOutputW = -1
 	p.invalidateLight()
 }
@@ -153,12 +196,15 @@ func (p *ProcessingItem) AddToolBlock(b block.ContentBlock) {
 	// Flush any accumulated stream text into a thought block before the
 	// tool block. Without this, LLM text that arrives between tool calls
 	// accumulates in outputText and leaks into the final assistant answer.
-	if out := strings.TrimSpace(p.outputText.String()); out != "" {
-		p.blocks = append(p.blocks, block.ContentBlock{
-			Type:    block.BlockThought,
-			Content: out,
-		})
-		p.outputText.Reset()
+	// A child call does not end the parent's response.
+	if b.SubID == "" {
+		if out := strings.TrimSpace(p.outputText.String()); out != "" {
+			p.blocks = append(p.blocks, block.ContentBlock{
+				Type:    block.BlockThought,
+				Content: out,
+			})
+			p.outputText.Reset()
+		}
 	}
 	p.blocks = append(p.blocks, b)
 	p.invalidate()
@@ -180,14 +226,13 @@ func (p *ProcessingItem) AddThinkBlock(content string) {
 	p.invalidate()
 }
 func (p *ProcessingItem) Clear() {
-	p.blocks = nil
 	p.todos = ""
-	p.thinkingText.Reset()
-	p.outputText.Reset()
-	p.invalidate()
+	p.SetBlocks(nil)
 }
 
 func (p *ProcessingItem) invalidate() {
+	p.liveDiffWidth = -1
+	p.liveRowsWidth = -1
 	p.cachedOutputW = -1
 	p.cachedThinkingW = -1
 	p.invalidateLight()

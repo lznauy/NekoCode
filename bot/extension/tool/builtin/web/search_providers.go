@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -233,11 +234,16 @@ func renderSearchHits(hits []searchHit, n int, domains []string) (string, error)
 }
 
 func searchCooldown(raw string) time.Duration {
-	if seconds, err := time.ParseDuration(raw + "s"); err == nil && seconds > 0 {
-		return min(seconds, 10*time.Minute)
+	raw = strings.TrimSpace(raw)
+	if raw != "" && strings.Trim(raw, "0123456789") == "" {
+		seconds, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || seconds >= 600 {
+			return 10 * time.Minute
+		}
+		return time.Duration(seconds) * time.Second
 	}
-	if date, err := http.ParseTime(raw); err == nil && time.Until(date) > 0 {
-		return min(time.Until(date), 10*time.Minute)
+	if date, err := http.ParseTime(raw); err == nil {
+		return max(0, min(time.Until(date), 10*time.Minute))
 	}
 	return time.Minute
 }
@@ -253,5 +259,7 @@ func (t *WebSearchTool) coolSearchProvider(provider string, duration time.Durati
 	if t.coolUntil == nil {
 		t.coolUntil = map[string]time.Time{}
 	}
-	t.coolUntil[provider] = time.Now().Add(duration)
+	if until := time.Now().Add(duration); until.After(t.coolUntil[provider]) {
+		t.coolUntil[provider] = until
+	}
 }

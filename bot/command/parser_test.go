@@ -11,6 +11,9 @@ import (
 
 func TestParserParse(t *testing.T) {
 	p := NewParser()
+	for _, name := range []string{"help", "plan", "stats"} {
+		p.Register(name, nil)
+	}
 
 	tests := []struct {
 		input      string
@@ -81,7 +84,7 @@ func TestParserExecute(t *testing.T) {
 
 	// Unknown command.
 	msg, handled := p.Execute(context.Background(), &Command{Name: "unknown"})
-	if !handled || msg != "Unknown command: /unknown. Type /help for available commands." {
+	if handled || msg != "" {
 		t.Errorf("unexpected: %q, %v", msg, handled)
 	}
 
@@ -198,9 +201,21 @@ func TestReasoningEffortCommand(t *testing.T) {
 
 func TestAbsolutePathFallsThroughCommandRouting(t *testing.T) {
 	p := NewParser()
-	for _, input := range []string{"/tmp/example.py", "/tmp/path with spaces/file"} {
+	for _, input := range []string{"/tmp", "/tmp/example.py", "/tmp/path with spaces/file", "/不存在 查一下", "/clear", "/help/file"} {
 		if _, handled := p.Execute(context.Background(), p.Parse(input)); handled {
 			t.Errorf("path handled as command: %q", input)
 		}
+	}
+}
+
+func TestLocalSubcommandsUseRegisteredName(t *testing.T) {
+	p := NewParser()
+	p.Register(" MixedCase ", func(context.Context, *Command) (string, bool) { return "", true })
+	p.SetLocalSubcommands(" MixedCase ", "list")
+	if known, local := p.CommandAvailability("/mixedcase list"); !known || !local {
+		t.Fatalf("command known=%v, local=%v", known, local)
+	}
+	if _, local := p.CommandAvailability("/MIXEDCASE change"); local {
+		t.Fatal("unlisted operation marked local")
 	}
 }

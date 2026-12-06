@@ -1,6 +1,7 @@
 package wecom
 
 import (
+	"crypto/rand"
 	"fmt"
 	"strings"
 	"sync"
@@ -18,10 +19,11 @@ var configMu sync.Mutex
 
 // Config is the persisted configuration for one WeCom intelligent robot.
 type Config struct {
-	snapshot *connect.SectionVersion
-	BotID    string                 `json:"bot_id,omitempty"`
-	Secret   string                 `json:"secret,omitempty"`
-	Owner    *connect.Owner[string] `json:"owner,omitempty"`
+	snapshot  *connect.SectionVersion
+	PairingID string                 `json:"pairing_id,omitempty"`
+	BotID     string                 `json:"bot_id,omitempty"`
+	Secret    string                 `json:"secret,omitempty"`
+	Owner     *connect.Owner[string] `json:"owner,omitempty"`
 	connect.Pairing
 }
 
@@ -33,12 +35,30 @@ func (c Config) isAllowed(userID string) bool { return c.Owner.Matches(userID) }
 
 func (c *Config) finishPairing(userID, chatID string) {
 	connect.SetOwner(&c.Owner, userID, "", chatID, time.Now())
+	c.PairingID = rand.Text()
 	c.Clear()
 }
 
 func (c *Config) unpair() {
 	c.Owner = nil
+	c.PairingID = ""
 	c.Clear()
+}
+
+// Legacy paired configs have an empty pairing ID. Every new binding gets
+// a distinct ID, including when the same owner pairs again in the same second.
+type deliveryBinding struct{ bot, owner, pairing string }
+
+func (c Config) deliveryBinding() deliveryBinding {
+	if c.Owner.IsZero() {
+		return deliveryBinding{}
+	}
+	return deliveryBinding{bot: c.BotID, owner: c.Owner.UserID, pairing: c.PairingID}
+}
+
+func (b deliveryBinding) current() (bool, error) {
+	cfg, err := loadConfig()
+	return err == nil && b.owner != "" && cfg.deliveryBinding() == b, err
 }
 
 func (c *Config) touchOwner(userID, chatID string) {
@@ -82,7 +102,7 @@ func setupInstructions() string {
 2. 获取 Bot ID 和 Secret。
 3. 在这里配置：
 
-/connect wecom add <bot-id> <secret>
+/im connect wecom add <bot-id> <secret>
 
 Config path: %s`, connect.DefaultFileStore().Path())
 }

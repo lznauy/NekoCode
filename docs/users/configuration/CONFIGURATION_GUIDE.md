@@ -112,6 +112,7 @@ NekoCode 对有风险的操作默认会征求你的同意，规则按 **拒绝 >
   - 服务名以单个下划线结尾或方法名以单个下划线开头时，审批界面会显示转义后的名称。例如，服务 `docs_` 的 `read` 显示为 `mcp__docs%5F__read`，服务 `docs` 的 `_read` 显示为 `mcp__docs__%5Fread`。请使用审批界面显示的精确名称填写权限规则。填写 MCP 的允许规则时，服务名与方法名的大小写也要和审批界面一致。
   - 方法名本身含有括号或末尾的星号时，可在范围内用 `=` 指定完整名称。例如，`mcp__*(=mcp__project/Docs__lookup(v2))` 只匹配服务 `project/Docs` 的 `lookup(v2)`。选择「记住」也只批准所显示的具体方法。
   - 角色清单中，`project/docs` 表示项目来源的 `docs` 服务，对应 `mcp__project/docs__lookup`。默认 Agent 的 MCP 配置如果把服务本身命名为 `project/docs`，审批名称为 `mcp__project%2Fdocs__lookup`。`user/` 同理。具名角色的允许规则按来源和实际方法名匹配。
+- 旧配置里的 `todo_write` 权限规则同时适用于 `todo_create` 和 `todo_update`。角色清单中的 `builtin/todo_write` 也会加载这两个工具。要分别控制创建和更新，可直接使用各自的名称。
 - **审批时记住**：弹窗里选「始终允许」，后续调用在匹配该项目和目标范围时可自动放行。授权保存在 `~/.nekocode/permissions/<项目路径哈希>/permissions.json`
 - **auto 模式（可选，需配置 Jev）**：`/permission auto` 开启后，未匹配用户 deny、ask、allow 的 shell 命令会交给 Jev 判断危险性——判定安全（置信度足够高）的命令直接执行，危险**或不确定**的照常按权限规则处理。硬拒绝规则和用户声明的规则优先于 Jev；内置规则是 Jev 判定危险或不可用时的回退。Jev 超时、请求失败、评分缺失或越界，以及命令超出判定限制时，会显示「jev判断失败」；需要审批时由用户手动确认。日志仅记录判定分数、缓存统计和输入摘要，不记录可能含密钥的命令或 URL 原文。auto 与 full 互斥：切到 full 会关闭 auto，反之亦然
 - **动态 Shell**：命令替换、进程替换、动态命令名、`eval`、`source`、`bash -c` 和 shell heredoc 也可以由 Jev 对完整命令判断；auto 模式下有效的安全判定可直接放行，不再仅因动态结构二次询问。Jev 判定危险、判定失败或手动模式下仍保留结构化审批，动态结构会标注在审批卡上。用户显式 ask/deny 仍优先；宽泛的 `shell(*)` 本身不会绕过结构化审批，选择「始终允许」只会记住完整命令字面量，不会自动放宽成 glob
@@ -147,7 +148,7 @@ Linux 原生沙箱可在 `permissions.sandbox` 的 Shell 规则中设置 `outbou
 | `~/.nekocode/config.json` | 模型、权限、工作区等主配置 | 需要（至少配一次模型） |
 | `~/.nekocode/.mcp.json` | 全局 MCP 服务，所有项目共享 | 可选 |
 | `~/.nekocode/.a2a.json` | [外部 A2A Agent](../integrations/A2A_GUIDE.md)，所有项目共享 | 可选 |
-| `~/.nekocode/connect.json` | IM 平台凭证和配对状态 | 由 `/connect` 命令自动管理 |
+| `~/.nekocode/connect.json` | IM 平台凭证和配对状态 | 由 `/im` 命令管理 |
 | `<项目>/NEKOCODE.md` | 项目规范，自动加载 | 可选 |
 | `<项目>/.nekocode/.mcp.json` | 项目 MCP，覆盖同名全局定义 | 可选 |
 | `~/.nekocode/roles/<id>/role.yaml`、`<项目>/.nekocode/roles/<id>/role.yaml` | 用户或项目角色；同目录的 `.mcp.json` 定义角色私有服务 | 可选 |

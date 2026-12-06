@@ -4,6 +4,7 @@ import (
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/core"
+	"nekocode/bot/provider/types"
 )
 
 const (
@@ -12,6 +13,49 @@ const (
 	workingSetLowBytes      = 2 * core.MaxOutputBytes
 	workingSetPreviewBytes  = 1024
 )
+
+// settledWorkingSetResults pairs results with calls in the same assistant
+// exchange. Only complete, unambiguous batches contribute to the recent window.
+func settledWorkingSetResults(history []types.Message) (names map[int]string, batches []int) {
+	names = make(map[int]string)
+	pending := make(map[string]string)
+	for start := 0; start < len(history); start++ {
+		message := history[start]
+		if message.Role != "assistant" || len(message.ToolCalls) == 0 {
+			continue
+		}
+		clear(pending)
+		for _, call := range message.ToolCalls {
+			if call.ID != "" {
+				pending[call.ID] = call.Function.Name
+			}
+		}
+		valid := len(pending) == len(message.ToolCalls)
+		end := start + 1
+		for ; end < len(history) && history[end].ContinuesToolBatch(); end++ {
+			result := history[end]
+			if result.Role != "tool" {
+				continue
+			}
+			name, ok := pending[result.ToolCallID]
+			if !ok {
+				valid = false
+				continue
+			}
+			names[end] = name
+			delete(pending, result.ToolCallID)
+		}
+		if valid && len(pending) == 0 {
+			batches = append(batches, start)
+		} else {
+			for index := start + 1; index < end; index++ {
+				delete(names, index)
+			}
+		}
+		start = end - 1
+	}
+	return names, batches
+}
 
 // checkpointWorkingSet shrinks already archived retrieval output only at a
 // pressure checkpoint. Between checkpoints, history remains append-only for
@@ -24,54 +68,7 @@ func (m *Manager) checkpointWorkingSet() (changed bool) {
 		return
 	}
 	history := m.state.ctx.Messages
-	// Only uniquely paired, fully settled batches are eligible. Keep the last
-	// four intact, plus every incomplete/ambiguous batch regardless of age.
-	type callState struct {
-		name                        string
-		resultIndex, calls, results int
-		settled                     bool
-	}
-	calls := make(map[string]*callState)
-	for i, msg := range history {
-		if msg.Role == "assistant" {
-			for _, call := range msg.ToolCalls {
-				state := calls[call.ID]
-				if state == nil {
-					state = &callState{}
-					calls[call.ID] = state
-				}
-				state.name = call.Function.Name
-				state.calls++
-			}
-		}
-		if msg.Role == "tool" {
-			state := calls[msg.ToolCallID]
-			if state == nil {
-				state = &callState{}
-				calls[msg.ToolCallID] = state
-			}
-			state.resultIndex = i
-			state.results++
-		}
-	}
-	var batches []int
-	for i, msg := range history {
-		if msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
-			continue
-		}
-		settled := true
-		for _, call := range msg.ToolCalls {
-			state := calls[call.ID]
-			settled = settled && call.ID != "" && state.calls == 1 && state.results == 1 && state.resultIndex > i
-		}
-		if !settled {
-			continue
-		}
-		batches = append(batches, i)
-		for _, call := range msg.ToolCalls {
-			calls[call.ID].settled = true
-		}
-	}
+	names, batches := settledWorkingSetResults(history)
 	if len(batches) <= workingSetRecentBatches {
 		return
 	}
@@ -82,11 +79,7 @@ func (m *Manager) checkpointWorkingSet() (changed bool) {
 		if i >= cutoff {
 			break
 		}
-		call := calls[msg.ToolCallID]
-		if call == nil || !call.settled || call.resultIndex != i {
-			continue
-		}
-		switch call.name {
+		switch names[i] {
 		case "read", "grep", "glob", "tree", "list":
 		default:
 			continue

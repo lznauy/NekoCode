@@ -22,7 +22,7 @@ func optionalEvidenceIDs(args map[string]any) ([]string, error) {
 	seen := make(map[string]bool, len(ids))
 	for _, id := range ids {
 		if len(id) > 128 || !strings.HasPrefix(id, "evidence.") {
-			return nil, fmt.Errorf("evidence_ids requires evidence references")
+			return nil, fmt.Errorf("evidence_ids requires tool-issued evidence references starting with evidence.; omit this optional field if none are available")
 		}
 		if _, err := refbridge.Sequence(id); err != nil {
 			return nil, fmt.Errorf("invalid evidence reference")

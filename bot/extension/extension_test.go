@@ -190,7 +190,7 @@ func TestMCPStatusCommand(t *testing.T) {
 		t.Fatalf("/mcp output missing server details: %q", out)
 	}
 
-	if got := mcpOwnerLabel("session:acp:docs"); got != "会话 acp" {
+	if got := mcpOwnerLabel("session:acp:docs", "zh"); got != "会话 acp" {
 		t.Fatalf("session owner label = %q", got)
 	}
 }

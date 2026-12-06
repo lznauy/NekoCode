@@ -1,12 +1,12 @@
 package taskview
 
 import (
-	"fmt"
 	"sort"
 	"strings"
 
 	"nekocode/protocol"
 	"nekocode/runtime/api"
+	"nekocode/runtime/internal/backgroundstate"
 )
 
 func paginate(filter api.SubagentFilter, items []api.SubagentSummary) (api.SubagentPage, error) {
@@ -35,6 +35,10 @@ func paginate(filter api.SubagentFilter, items []api.SubagentSummary) (api.Subag
 	sort.Slice(selected, func(i, j int) bool {
 		if filter.PrioritizeActive {
 			a, b := selected[i], selected[j]
+			activeA, activeB := backgroundstate.Pending(a.Status), backgroundstate.Pending(b.Status)
+			if activeA != activeB {
+				return activeA
+			}
 			if (a.Status == "completed") != (b.Status == "completed") {
 				return a.Status != "completed"
 			}
@@ -49,7 +53,7 @@ func paginate(filter api.SubagentFilter, items []api.SubagentSummary) (api.Subag
 		return selected[i].ID < selected[j].ID
 	})
 	if filter.Offset > len(selected) {
-		return api.SubagentPage{}, fmt.Errorf("subagent offset exceeds result count")
+		return api.SubagentPage{SessionID: filter.SessionID, Items: []api.SubagentSummary{}, Total: len(selected), NextOffset: len(selected)}, api.ErrTaskPagePastEnd
 	}
 	end := min(len(selected), filter.Offset+filter.Limit)
 	return api.SubagentPage{SessionID: filter.SessionID, Items: selected[filter.Offset:end], Total: len(selected), NextOffset: end, HasMore: end < len(selected)}, nil

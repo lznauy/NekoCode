@@ -3,10 +3,11 @@ package list
 import (
 	"context"
 	"fmt"
-	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/extension/tool/runtime/toolutil"
 	"os"
 	"strings"
+
+	"nekocode/bot/extension/tool/runtime/core"
+	"nekocode/bot/extension/tool/runtime/toolutil"
 )
 
 type ListTool struct {
@@ -25,6 +26,9 @@ func (t *ListTool) Parameters() []core.Parameter {
 }
 
 func (t *ListTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return core.ToolOutput{}, err
+	}
 	path, err := toolutil.RequireStringArg(args, "path")
 	if err != nil {
 		return core.ToolOutput{}, err
@@ -42,6 +46,9 @@ func (t *ListTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 
 	var sb strings.Builder
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return core.ToolOutput{}, err
+		}
 		if e.IsDir() {
 			fmt.Fprintf(&sb, "▸ %s/\n", e.Name())
 		} else {
@@ -52,6 +59,9 @@ func (t *ListTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 				fmt.Fprintf(&sb, "  %s  %s\n", e.Name(), humanSize(info.Size()))
 			}
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return core.ToolOutput{}, err
 	}
 	result := sb.String()
 	if result == "" {

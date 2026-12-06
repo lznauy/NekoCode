@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"nekocode/bot/agent"
 	"nekocode/bot/checkpoint"
@@ -19,10 +20,78 @@ import (
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
 	"nekocode/util/attachment"
+	"nekocode/util/filelock"
 	"nekocode/util/fs"
+	"nekocode/util/i18n"
 )
 
 var sessionTestActor = types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "builtin/default", Revision: "test"}}
+
+func TestExportCancelledWhileHistoryIsLockedPreservesPreviousFile(t *testing.T) {
+	b := newPersistTestBot(t)
+	b.ctxMgr.Add("user", "new message")
+	if err := b.saveSession(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.ResumeSession(b.CurrentSessionID()); err != nil {
+		t.Fatal(err)
+	}
+	locks, err := filepath.Glob(filepath.Join(fs.NekocodeDataDir("locks"), "session-*.lock"))
+	if err != nil || len(locks) != 1 {
+		t.Fatalf("session lock: %v, %v", locks, err)
+	}
+	release, err := filelock.Acquire(locks[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldPath := session.DefaultExportPath
+	exportDir := t.TempDir()
+	destination := filepath.Join(exportDir, "saved.json")
+	session.DefaultExportPath = destination
+	defer func() { session.DefaultExportPath = oldPath }()
+	if err := os.WriteFile(destination, []byte("previous export"), 0600); err != nil {
+		release()
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan struct{})
+	var result string
+	go func() {
+		defer close(done)
+		parser := b.cmd.Parser()
+		result, _ = parser.Execute(ctx, parser.Parse("/export"))
+	}()
+	defer func() {
+		release()
+		<-done
+	}()
+	for deadline := time.Now().Add(3 * time.Second); ; {
+		staging, err := filepath.Glob(filepath.Join(exportDir, ".export-*.json"))
+		if err != nil || time.Now().After(deadline) {
+			t.Fatalf("waiting for export to start: %v", err)
+		}
+		if len(staging) != 0 {
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	select {
+	case <-done:
+		if !strings.Contains(strings.ToLower(result), "cancel") {
+			t.Fatalf("export returned %q", result)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("cancelled export continued waiting for the session")
+	}
+	if got, err := os.ReadFile(destination); err != nil || string(got) != "previous export" {
+		t.Fatalf("previous export changed: %q, %v", got, err)
+	}
+	if entries, err := os.ReadDir(exportDir); err != nil || len(entries) != 1 {
+		t.Fatalf("unfinished export left behind: %v, %v", entries, err)
+	}
+}
 
 func TestSyncSessionGrantsReadOnlyAccessToItsImageDirectory(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
@@ -43,6 +112,34 @@ func TestSyncSessionGrantsReadOnlyAccessToItsImageDirectory(t *testing.T) {
 	}
 	if _, _, allowed, err := toolbox.Workspace().CheckWrite(path); err != nil || allowed {
 		t.Fatalf("session image directory became writable: allowed=%v err=%v", allowed, err)
+	}
+}
+
+func TestForkAndDeleteNamedSession(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	manager := session.New(t.TempDir())
+	source := manager.Current()
+	source.ID = ".notes"
+	source.Messages = []types.Message{{Role: "user", Content: "saved message"}}
+	source.Transcript = types.CloneMessages(source.Messages)
+	if err := manager.Save(source); err != nil {
+		t.Fatal(err)
+	}
+	fork, err := manager.Fork(t.Context(), source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.StartNew()
+	b := &Bot{sess: manager}
+	if err := b.DeleteSession(source.ID); err != nil {
+		t.Fatal(err)
+	}
+	if exists, err := manager.Exists(source.ID); exists || err != nil {
+		t.Fatalf("deleted session: exists=%v, err=%v", exists, err)
+	}
+	saved, err := manager.Load(fork.ID)
+	if err != nil || len(saved.Messages) != 1 || saved.Messages[0].Content != "saved message" {
+		t.Fatalf("forked history: %+v, %v", saved, err)
 	}
 }
 
@@ -121,6 +218,13 @@ func TestRewindMenuShowsUserMessagesAndChangedFiles(t *testing.T) {
 		menu.Items[2].Label != "Checkpoint "+empty || !strings.Contains(menu.Items[2].Description, "2 messages ago") {
 		t.Fatalf("rewind menu = %+v, %v", menu, ok)
 	}
+	zh, ok := parser.Menu(i18n.WithLanguage(t.Context(), i18n.Chinese), "/rewind")
+	if !ok || len(zh.Items) != 3 || zh.Items[0].Label != menu.Items[0].Label ||
+		!strings.Contains(zh.Items[1].Description, "1 条消息前") ||
+		!strings.Contains(zh.Items[1].Description, "1 个文件") || zh.Items[2].Label != "检查点 "+empty {
+		t.Fatalf("Chinese rewind menu: %+v", zh)
+	}
+
 	points, err := b.Checkpoints()
 	if err != nil || len(points) != len(menu.Items) {
 		t.Fatalf("checkpoints=%+v err=%v", points, err)
@@ -659,5 +763,75 @@ func TestCancelledRunPersistsWithoutStartingTailCompaction(t *testing.T) {
 	saved, err := b.sess.Load(b.CurrentSessionID())
 	if err != nil || len(saved.Transcript) < 16 {
 		t.Fatalf("history after cancellation: %v, %v", saved, err)
+	}
+}
+
+func TestAlreadyOpenSessionFindsAnotherWritersUnsavedCheckpoint(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	manager := session.New(t.TempDir())
+	id := manager.CurrentID()
+	snapshot := manager.Current()
+	snapshot.ContextRole = sessionTestActor.RoleIdentity
+	snapshot.Messages = []types.Message{{Role: "user", Actor: sessionTestActor, Content: "saved conversation"}}
+	if err := manager.Save(snapshot); err != nil {
+		t.Fatal(err)
+	}
+	b := &Bot{sess: manager, checkpoints: checkpoint.New(root)}
+	other := checkpoint.New(root)
+	if _, err := other.BeginMessage(id, "message before interruption"); err != nil {
+		t.Fatal(err)
+	}
+	// The writer exits without saving the session's new checkpoint index.
+	_, release, err := b.beginCurrentWrite(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	turn, err := b.checkpoints.BeginMessage(id, "continue")
+	if err != nil || turn != "2" {
+		t.Fatalf("next turn = %q, %v", turn, err)
+	}
+	history, err := b.checkpoints.VisibleHistory(id)
+	if err != nil || len(history) != 2 || history[1].UserMessage != "message before interruption" {
+		t.Fatalf("recovered history = %v, %v", history, err)
+	}
+}
+
+func TestStartupKeepsImagesDuringSessionRecovery(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	seedPersistConfig(t)
+	cwd := t.TempDir()
+	manager := session.New(cwd)
+	writer := manager.Current()
+	imageDir, err := attachment.ImageDir(writer.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(imageDir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(imageDir, "saved.png")
+	if err := os.WriteFile(path, []byte("saved image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	writer.Messages = []types.Message{{Role: "user", Content: "see image", Images: []types.MessageImage{{Path: path}}}}
+	writer.Transcript = types.CloneMessages(writer.Messages)
+	if err := manager.Save(writer); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(fs.NekocodeDataDir("sessions"), writer.ID, "session.json")); err != nil {
+		t.Fatal(err)
+	}
+	b, err := NewAt(cwd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	if err := manager.Save(writer); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(path); err != nil || string(data) != "saved image" {
+		t.Fatalf("recovered conversation lost its attachment: %q, %v", data, err)
 	}
 }

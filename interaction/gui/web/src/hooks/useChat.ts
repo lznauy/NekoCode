@@ -1,4 +1,4 @@
-import { isSlashCommandInput } from '../lib/commandInput'
+import { isSlashCommandInput, trimUserInput } from '../lib/commandInput'
 import { useCallback, useRef, useState } from 'react'
 import type { MutableRefObject } from 'react'
 import { persistentTool } from '../lib/toolPolicy'
@@ -166,10 +166,9 @@ export function useChat(): UseChatReturn {
 
   const pasteImages = useCallback(async (files: File[], start: number, end: number) => {
 	const generation = draftGenerationRef.current
-    const replaced = draftImagesRef.current.filter((image) => {
-      const markerStart = text.indexOf(image.label)
-      return markerStart >= 0 && start < markerStart + image.label.length && end > markerStart
-    })
+    const before = text.slice(0, start)
+    const after = text.slice(end)
+    const replaced = draftImagesRef.current.filter(image => !before.includes(image.label) && !after.includes(image.label))
 	if (draftImagesRef.current.length - replaced.length + files.length > MAX_IMAGE_ATTACHMENTS) {
 	  setError(`单条消息最多附加 ${MAX_IMAGE_ATTACHMENTS} 张图片`)
 	  return
@@ -177,24 +176,29 @@ export function useChat(): UseChatReturn {
     const saved: ImageInputAttachment[] = []
     try {
       for (const file of files) {
-		const dataURL = await fileDataURL(file)
-		const path = await safeSaveClipboardImage(dataURL)
-		let label: string
-		do {
-		  nextImageIDRef.current += 1
-		  label = `[Image #${nextImageIDRef.current}]`
-		} while (text.includes(label) || saved.some((image) => image.label === label))
-		saved.push({ label, path })
+        const dataURL = await fileDataURL(file)
+        if (generation !== draftGenerationRef.current) break
+        const path = await safeSaveClipboardImage(dataURL)
+        if (generation !== draftGenerationRef.current) {
+          deleteClipboardImage(path)
+          break
+        }
+        let label: string
+        do {
+          nextImageIDRef.current += 1
+          label = `[Image #${nextImageIDRef.current}]`
+        } while (text.includes(label) || saved.some((image) => image.label === label))
+        saved.push({ label, path })
       }
     } catch (err) {
-	  for (const image of saved) deleteClipboardImage(image.path)
-      setError(String(err))
+      for (const image of saved) deleteClipboardImage(image.path)
+      if (generation === draftGenerationRef.current) setError(String(err))
       return
     }
-	if (generation !== draftGenerationRef.current) {
-	  for (const image of saved) deleteClipboardImage(image.path)
-	  return
-	}
+    if (generation !== draftGenerationRef.current) {
+      for (const image of saved) deleteClipboardImage(image.path)
+      return
+    }
     if (saved.length === 0) return
     draftGenerationRef.current += 1
 	for (const image of replaced) deleteClipboardImage(image.path)
@@ -368,9 +372,11 @@ export function useChat(): UseChatReturn {
 
       steps[idx] = {
         ...target,
+        args: e.args || target.args,
         output,
         preview,
         isError: e.isError,
+        fileChanged: e.fileChanged,
         status: e.isError ? 'error' : 'done',
         // edit/shell 默认保持展开，write/diff 默认收起，与 ActivityRow 原本地状态一致。
         collapsed: !(e.toolName === 'edit' || e.toolName === 'shell'),
@@ -451,7 +457,7 @@ export function useChat(): UseChatReturn {
       const next = visible.map((message): Msg => {
         const m = settleCompaction(message, '压缩已结束，未收到完成详情')
         if (m.id !== sid) return m
-        const finalSteps = (m.steps ?? []).filter((s) => persistentTool(s.toolName))
+        const finalSteps = (m.steps ?? []).filter((s) => s.isError || persistentTool(s.toolName))
         const plainMessage = !e.error && finalSteps.length === 0 && !m.images?.length
         return {
           ...m,
@@ -459,6 +465,7 @@ export function useChat(): UseChatReturn {
           streamText: '',
           streaming: false,
           phase: plainMessage ? undefined : 'ready',
+          runFailed: !!e.error,
           tokens: plainMessage ? undefined : m.tokens,
           steps: plainMessage ? undefined : finalSteps,
           reasoning: plainMessage ? undefined : '',
@@ -521,6 +528,11 @@ export function useChat(): UseChatReturn {
 
   const onStatus = useCallback((e: StatusEvent) => {
     runtimeBusyRef.current = e.status !== 'idle'
+    if (e.status === 'running' && e.source === 'goal_continuation' &&
+        (!abortedRef.current || !cancellationRef.current || cancellationRef.current.terminal)) {
+      beginExternalTurn()
+      return
+    }
     if (abortedRef.current) {
       if (e.status === 'idle') {
         if (cancellationRef.current) cancellationRef.current.terminal = true
@@ -528,7 +540,6 @@ export function useChat(): UseChatReturn {
       }
       return
     }
-    if (e.status === 'running' && e.source === 'goal_continuation') beginExternalTurn()
     setBusy(e.status !== 'idle')
   }, [beginExternalTurn, finishCancellation])
 
@@ -596,7 +607,7 @@ export function useChat(): UseChatReturn {
   })
 
   const send = useCallback((input?: string, sessionID = '') => {
-	const t = (input ?? text).trim()
+	const t = trimUserInput(input ?? text)
     if (!t || busy || sendingRef.current) return
 	const sendImages = input === undefined ? draftImagesRef.current : []
 	const draftText = text
@@ -847,7 +858,7 @@ function markToolBoundary(
 }
 
 function interactiveTool(name: string): boolean {
-  return name === 'todo_write' || name === 'question'
+  return name === 'todo_create' || name === 'todo_update' || name === 'todo_write' || name === 'question'
 }
 
 function compactTool(name: string): boolean {

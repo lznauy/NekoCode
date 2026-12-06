@@ -262,12 +262,15 @@ func (a *App) SaveClipboardImage(dataURL string) (string, error) {
 		return "", fmt.Errorf("invalid clipboard image payload")
 	}
 	encoded := dataURL[comma+1:]
-	if base64.StdEncoding.DecodedLen(len(encoded)) > attachment.MaxImageBytes {
+	if len(encoded) > base64.StdEncoding.EncodedLen(attachment.MaxImageBytes) {
 		return "", fmt.Errorf("clipboard image exceeds 20 MiB limit")
 	}
 	data, err := base64.StdEncoding.DecodeString(encoded)
 	if err != nil {
 		return "", fmt.Errorf("decode clipboard image: %w", err)
+	}
+	if len(data) > attachment.MaxImageBytes {
+		return "", fmt.Errorf("clipboard image exceeds 20 MiB limit")
 	}
 	a.attachmentMu.Lock()
 	defer a.attachmentMu.Unlock()
@@ -563,7 +566,7 @@ func guiToolEvent(eventType controlruntime.EventType, p controlruntime.ToolPaylo
 	switch eventType {
 	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked:
 		blocked := eventType == controlruntime.EventToolBlocked
-		payload["args"], payload["preview"], payload["blocked"] = p.Args, p.Preview, blocked
+		payload["args"], payload["preview"], payload["blocked"] = p.DisplayArguments(), p.Preview, blocked
 		payload["subAgentColor"] = p.SubAgentColor
 		if blocked {
 			payload["preview"], payload["reason"] = p.Output, p.Output
@@ -573,7 +576,8 @@ func guiToolEvent(eventType controlruntime.EventType, p controlruntime.ToolPaylo
 		payload["preview"] = p.Preview
 		return "agent:tool_preview", payload
 	case controlruntime.EventToolCompleted:
-		payload["args"], payload["output"], payload["isError"] = p.Args, p.Output, p.IsError
+		payload["args"], payload["output"], payload["isError"] = p.DisplayArguments(), p.Output, p.IsError
+		payload["fileChanged"] = p.Evidence.FileChanged
 		payload["subAgentColor"] = p.SubAgentColor
 		return "agent:tool_done", payload
 	default:

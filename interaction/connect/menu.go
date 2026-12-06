@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -105,10 +106,10 @@ func (m *CommandMenus) HandleText(ctx context.Context, rt controlruntime.Connect
 	}
 	session := rt.CurrentSessionID()
 	if index, err := strconv.Atoi(text); err == nil {
-		if token, pending := m.numericToken(scope, index); token != "" {
+		if token, message := m.numericToken(scope, index, session); token != "" {
 			return m.Select(ctx, rt, scope, token)
-		} else if pending {
-			return MenuResult{Handled: true, Message: "请输入菜单中的有效序号。"}
+		} else if message != "" {
+			return MenuResult{Handled: true, Message: message}
 		}
 	}
 	if !strings.HasPrefix(text, "/") {
@@ -200,7 +201,10 @@ func (m *CommandMenus) query(ctx context.Context, rt controlruntime.ConnectorRun
 	}
 	state := m.pending[id]
 	state.title, state.empty, state.session = menu.Title, menu.Empty, session
-	state.items = append([]protocol.CommandMenuItem(nil), menu.Items...)
+	state.items = slices.Clone(menu.Items)
+	for i := range state.items {
+		state.items[i].Actions = slices.Clone(state.items[i].Actions)
+	}
 	m.pending[id] = state
 	return MenuResult{Prompt: m.promptLocked(id, 0), Handled: true}
 }
@@ -253,22 +257,22 @@ func (m *CommandMenus) promptLocked(id string, page int) *MenuPrompt {
 	return &MenuPrompt{Title: title, Empty: menu.empty, Choices: choices}
 }
 
-func (m *CommandMenus) numericToken(scope string, index int) (string, bool) {
+func (m *CommandMenus) numericToken(scope string, index int, session string) (token, message string) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.cleanupLocked(time.Now())
 	position, ok := m.latest[scope]
-	if !ok {
-		return "", false
+	if !ok || len(m.pending[position.id].items) == 0 {
+		return "", ""
 	}
-	if index < 1 {
-		return "", true
+	if _, ok := m.menuForSessionLocked(scope, position.id, session); !ok {
+		return "", "菜单已失效，请重新打开命令。"
 	}
 	prompt := m.promptLocked(position.id, position.page)
-	if index > len(prompt.Choices) {
-		return "", true
+	if index < 1 || index > len(prompt.Choices) {
+		return "", "请输入菜单中的有效序号。"
 	}
-	return prompt.Choices[index-1].Token, true
+	return prompt.Choices[index-1].Token, ""
 }
 
 func (m *CommandMenus) page(scope, token string, current string) (*MenuPrompt, bool) {
@@ -476,7 +480,7 @@ func ConnectorCommandMenu(platform string, args []string, profiles []string) (pr
 	if !ok || len(args) > 1 {
 		return protocol.CommandMenu{}, false
 	}
-	prefix := "/connect " + platform
+	prefix := "/im connect " + platform
 	if len(args) == 0 {
 		items := make([]protocol.CommandMenuItem, 0, len(actions))
 		for _, action := range actions {

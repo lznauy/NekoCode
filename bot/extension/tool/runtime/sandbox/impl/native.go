@@ -200,7 +200,7 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 			{ContainerID: 0, HostID: os.Getgid(), Size: 1},
 		},
 		GidMappingsEnableSetgroups: false,
-		Setpgid:                    true,
+		Setsid:                     true,
 	}
 
 	return &nativeLaunch{

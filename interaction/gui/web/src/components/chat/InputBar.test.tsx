@@ -37,8 +37,8 @@ describe('InputBar', () => {
     expect(props.onSend).not.toHaveBeenCalled()
   })
 
-  it('keeps an empty hook event or a pending menu from submitting the command', () => {
-    const { props } = setup({ text: '/hooks RunEnd' })
+  it.each(['/hooks RunEnd', '\u0085/hooks\u0085RunEnd'])('keeps %j from submitting while the hook menu is pending', (text) => {
+    const { props } = setup({ text })
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter' })
     expect(props.onSend).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', {name: '发送'})).toBeNull()
@@ -95,6 +95,14 @@ describe('InputBar', () => {
     fireEvent.keyDown(screen.getByRole('textbox'), { key: 'Enter', ...composition })
     expect(onSend).not.toHaveBeenCalled()
     expect(onSelectCommand).not.toHaveBeenCalled()
+  })
+
+  it('submits once when Enter is held down', () => {
+    const { props } = setup({ text: 'hello' })
+    const input = screen.getByRole('textbox')
+    fireEvent.keyDown(input, { key: 'Enter' })
+    fireEvent.keyDown(input, { key: 'Enter', repeat: true })
+    expect(props.onSend).toHaveBeenCalledTimes(1)
   })
 
   it('renders textarea and send button', () => {
@@ -243,6 +251,51 @@ describe('InputBar', () => {
     fireEvent.keyDown(textarea, { key: 'Backspace' })
 
     expect(onChange).toHaveBeenCalledWith('')
+  })
+
+  it('deletes the entire second occurrence of a referenced image marker', () => {
+    const label = '[Image #1]'
+    const text = label + ' then ' + label
+    const { props } = setup({ text, imageAttachments: [{ label, path: '/draft.png' }] })
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    textarea.setSelectionRange(text.length, text.length)
+    fireEvent.keyDown(textarea, { key: 'Backspace' })
+    expect(props.onChange).toHaveBeenCalledWith(label + ' then ')
+  })
+
+  it.each(['Backspace', 'Delete'])('deletes the entire selection spanning attachments on %s', key => {
+    const first = '[Image #1]', second = '[Image #2]'
+    const text = 'keep ' + first + ' between ' + second + ' tail'
+    const { props } = setup({ text, imageAttachments: [
+      { label: first, path: '/a.png' }, { label: second, path: '/b.png' },
+    ] })
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    textarea.setSelectionRange(text.indexOf(first) + 2, text.indexOf(second) + 3)
+    fireEvent.keyDown(textarea, { key })
+    expect(props.onChange).toHaveBeenCalledWith('keep  tail')
+  })
+
+  it('replaces text selected from inside an attachment when typing on the keyboard', async () => {
+    const label = '[Image #1]'
+    const text = 'A' + label + ' and B'
+    const { props } = setup({ text, imageAttachments: [{ label, path: '/draft.png' }] })
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    textarea.focus()
+    textarea.setSelectionRange(3, text.length - 1)
+    await userEvent.keyboard('x')
+    expect(props.onChange).toHaveBeenCalledWith('AxB')
+  })
+
+  it.each(['deleteContentBackward', 'deleteContentForward'])('removes an adjacent attachment on native %s', inputType => {
+    const label = '[Image #1]'
+    const { props } = setup({ text: 'A' + label + 'B', imageAttachments: [{ label, path: '/draft.png' }] })
+    const textarea = screen.getByRole('textbox') as HTMLTextAreaElement
+    const cursor = inputType === 'deleteContentBackward' ? 1 + label.length : 1
+    textarea.setSelectionRange(cursor, cursor)
+    const event = new InputEvent('beforeinput', { cancelable: true, inputType })
+    fireEvent(textarea, event)
+    expect(event.defaultPrevented).toBe(true)
+    expect(props.onChange).toHaveBeenCalledWith('AB')
   })
 
   it('replaces the whole image placeholder when text is pasted across part of it', () => {

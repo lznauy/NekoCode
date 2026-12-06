@@ -89,12 +89,17 @@ func TestOnceFinalOutput(t *testing.T) {
 }
 
 func TestOnceReturnsCommandReply(t *testing.T) {
+	var received string
 	backend := rt.New(rt.RunnerFunc(func(context.Context, string, rt.RunHost) (string, error) {
 		t.Error("local command reached the model")
 		return "", nil
 	}), rt.ServiceGroups{
 		Commands: rt.CommandsServices{
-			ExecuteCommand: func(context.Context, string, rt.RunHost) (rt.CommandResult, error) {
+			ExecuteCommand: func(_ context.Context, input string, _ rt.RunHost) (rt.CommandResult, error) {
+				received = input
+				if input == "/config list" {
+					return rt.CommandResult{Action: rt.CommandHandled, Output: `{"enabled":true}`}, nil
+				}
 				return rt.CommandResult{Action: rt.CommandHandled, Output: "active hooks"}, nil
 			},
 			CommandMenu: func(context.Context, string) (rt.CommandMenu, bool) { return rt.CommandMenu{}, false },
@@ -108,8 +113,17 @@ func TestOnceReturnsCommandReply(t *testing.T) {
 	})
 	t.Cleanup(func() { _ = backend.Close() })
 	out := &onceBuffer{}
-	if err := serveOnce(t.Context(), io.NopCloser(strings.NewReader("")), out, backend, "/workspace", Options{Prompt: "/hooks active"}); err != nil || out.String() != "active hooks\n" {
-		t.Fatalf("output=%q error=%v", out.String(), err)
+	for _, prompt := range []string{"/hooks active", "$inspect"} {
+		out.Reset()
+		if err := serveOnce(t.Context(), io.NopCloser(strings.NewReader("")), out, backend, "/workspace", Options{Prompt: prompt}); err != nil || out.String() != "active hooks\n" {
+			t.Errorf("%s: output=%q error=%v", prompt, out.String(), err)
+		}
+	}
+	const command = "/config list"
+	out.Reset()
+	err := serveOnce(t.Context(), io.NopCloser(strings.NewReader(command)), out, backend, "/workspace", Options{OutputSchema: writeOnceSchema(t, `{"type":"object"}`), OutputFormat: "json"})
+	if err != nil || received != command || !strings.Contains(out.String(), `"structured_output":{"enabled":true}`) {
+		t.Errorf("command with output schema: received %q, output %s, error %v", received, out, err)
 	}
 }
 
@@ -157,6 +171,15 @@ func TestOnceFailures(t *testing.T) {
 				var result map[string]any
 				if json.Unmarshal(out.Bytes(), &result) != nil || result["is_error"] != true {
 					t.Fatalf("missing failure JSON: %s", out.String())
+				}
+				if kind == "runner" {
+					details, ok := result["errors"].([]any)
+					if !ok || len(details) != 1 || details[0] != "model unavailable" {
+						t.Fatalf("runtime error details changed: %v", result["errors"])
+					}
+				}
+				if kind == "step_limit" && strings.Contains(err.Error(), "<nil>") {
+					t.Fatalf("missing diagnostics rendered as nil: %v", err)
 				}
 				if kind == "incomplete" && (result["subtype"] != "error_incomplete" || result["stop_reason"] != "incomplete" || result["result"] != "incomplete") {
 					t.Fatalf("partial report or completion status lost: %s", out.String())
@@ -349,6 +372,20 @@ func BenchmarkOnceCaptureToolPreview(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		if _, err := capture.Write(frame); err != nil {
 			b.Fatal(err)
+		}
+	}
+}
+
+type shortOnceOutput struct{ shortWriter }
+
+func (shortOnceOutput) Close() error { return nil }
+
+func TestOnceReportsShortFinalWrite(t *testing.T) {
+	for _, format := range []string{"json", "text"} {
+		backend := onceBackend(t, func(context.Context, string, rt.RunHost) (string, error) { return "answer", nil })
+		err := serveOnce(t.Context(), io.NopCloser(strings.NewReader("")), shortOnceOutput{}, backend, t.TempDir(), Options{Prompt: "task", OutputFormat: format})
+		if !errors.Is(err, io.ErrShortWrite) || ExitCode(err) != 1 {
+			t.Errorf("%s short write: %v", format, err)
 		}
 	}
 }

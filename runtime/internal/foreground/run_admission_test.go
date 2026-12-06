@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nekocode/runtime/api"
@@ -33,4 +34,39 @@ func TestRunAdmissionWaitHonorsDeadline(t *testing.T) {
 	if runs := rt.Runs(100); len(runs) != 0 {
 		t.Fatalf("cancelled admission created runs: %v", runs)
 	}
+}
+
+func TestAddressedSteeringWaitsForAdmissionGate(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		var delivered []string
+		rt := New(api.RunnerFunc(func(ctx context.Context, _ string, _ api.RunHost) (string, error) {
+			close(started)
+			<-ctx.Done()
+			return "", ctx.Err()
+		}), api.ServiceGroups{Commands: api.CommandsServices{
+			Steer: func(_ context.Context, text string) error { delivered = append(delivered, text); return nil },
+		}})
+		defer rt.Close()
+		id, err := rt.StartRun(t.Context(), core.Input{Text: "work"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		<-started
+		// A background scheduler pass may hold the gate after RunStarted.
+		rt.mutationMu.Lock()
+		done := make(chan error, 1)
+		go func() { done <- rt.SteerRun(t.Context(), id, core.Input{Text: "follow up"}) }()
+		synctest.Wait()
+		waiting, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		waitErr := rt.SteerRun(waiting, id, core.Input{Text: "expired"})
+		rt.mutationMu.Unlock()
+		if !errors.Is(waitErr, context.DeadlineExceeded) {
+			t.Fatalf("steering deadline = %v", waitErr)
+		}
+		if err := <-done; err != nil || len(delivered) != 1 || delivered[0] != "follow up" {
+			t.Fatalf("delivered = %v, err = %v", delivered, err)
+		}
+	})
 }

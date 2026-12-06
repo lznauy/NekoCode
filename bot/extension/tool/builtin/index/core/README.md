@@ -76,7 +76,7 @@ Parser 产出的边只有函数内调用（同文件）。跨文件引用通过 
 3. 同包优先匹配（避免歧义）
 4. 更新 `edgesByTo` 索引
 
-Import 边通过目录路径匹配：`import "myproject/handler"` → PkgPath `"handler"`。
+Go 导入根据源文件所在的工作区、模块声明和本地替换定位项目内的包。嵌套的 `go.work` 可以单独选取依赖，工作区的替换规则也适用于成员所依赖的本地模块。多个工作区对同一依赖选取不同目标时，该引用保留为未解析。JS/TS 的相对导入和直接调用 `require("相对路径")` 的依赖按源文件目录解析。
 
 ### 增量同步
 
@@ -109,6 +109,7 @@ bot.go New()
 │   │   └── NewIndexer(index.db)             ← 打开 SQLite
 │   │
 │   ├── mgr.Init()                            ← 初始化索引
+│   │   ├── NewSyncer()                       ← 扫描前注册目录监听
 │   │   ├── LoadOrBuild(root)                 ← 尝试从 DB 加载
 │   │   │   ├── DB 有数据 → LoadGraph()       ← 直接加载
 │   │   │   └── DB 为空 → IndexAll(root)      ← 全量构建
@@ -116,8 +117,7 @@ bot.go New()
 │   │   │       ├── buildGraphFromWalk()      ← 遍历+解析+写入
 │   │   │       └── resolveReferences()       ← 跨文件引用解析
 │   │   │
-│   │   └── NewSyncer() + Start()             ← 启动文件监听
-│   │       └── fsnotify.Watch(所有目录)
+│   │   └── SetGraph() + Start()              ← 将扫描期间及后续的变更同步到图
 │   │
 │   └── ctxMgr.Add("system", skeleton)        ← 注入项目概览到系统提示
 │

@@ -82,19 +82,19 @@ func (m *Manager) Handle(ctx context.Context, args []string) (string, error) {
 }
 
 // connectOverview: 连接器状态与已连接设备概览 + 用法引导。
-// /connect 无参数时展示设备列表(替代已移除的 /devices)。
+// /im connect 无参数时展示设备列表(替代已移除的 /devices)。
 func (m *Manager) connectOverview() string {
 	body := m.Devices()
 	if strings.HasPrefix(body, "No connectors") {
-		return body + "\nUsage: /connect <connector>"
+		return body + "\nUsage: /im connect <connector>"
 	}
-	return body + "\n\nUsage: /connect <connector>"
+	return body + "\n\nUsage: /im connect <connector>"
 }
 
 func (m *Manager) Disconnect(name string) (string, error) {
 	name = strings.ToLower(strings.TrimSpace(name))
 	if name == "" {
-		return m.usageFor("disconnect"), nil
+		return m.usageFor("im disconnect"), nil
 	}
 	m.mu.Lock()
 	conn, ok := m.connectors[name]
@@ -178,7 +178,7 @@ func (m *Manager) connector(ctx context.Context, name string) (Connector, error)
 	}
 	conn := factory(m.runtime)
 	// Do NOT auto-start here: Start requires credentials that are themselves
-	// configured via HandleCommand (e.g. /connect feishu add ...). Starting
+	// configured via HandleCommand (e.g. /im connect feishu add ...). Starting
 	// lazily would deadlock first-time setup — the command never runs because
 	// Start fails on missing config. Connectors start themselves from their
 	// command handlers once configured.

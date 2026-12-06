@@ -21,7 +21,7 @@ func SubagentEvidenceSource(ctx context.Context, parentID, id, attemptID string)
 	if err != nil {
 		return refbridge.Source{}, 0, 0, err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return refbridge.Source{}, 0, 0, err
 	}
 	if attemptID == "" {

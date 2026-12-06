@@ -141,9 +141,10 @@ type RunSnapshot = core.RunSnapshot
 type ToolStatus = core.ToolStatus
 
 const (
-	ToolRunning = core.ToolRunning
-	ToolDone    = core.ToolDone
-	ToolBlocked = core.ToolBlocked
+	ToolRunning     = core.ToolRunning
+	ToolDone        = core.ToolDone
+	ToolBlocked     = core.ToolBlocked
+	ToolInterrupted = core.ToolInterrupted
 )
 
 type ToolView = core.ToolView

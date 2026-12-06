@@ -87,13 +87,17 @@ func (s *Scrollbar) ViewHorizontal(width int) string {
 	}
 
 	// Slim thumb on a thin rule. Track color matches the header bottom border
-	// (#333333) so the bar reads as an extension of the header line; thumb
-	// uses the teal accent from the "深夜书房" palette.
-	trackStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#333333"))
-	thumbStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("#4ec9b0"))
+	// so the bar reads as an extension of the header line; thumb uses the
+	// primary teal accent from the "深夜书房" palette.
+	trackStyle := styles.BorderStyle
+	thumbStyle := styles.PrimaryStyle
+	if s.sty != nil {
+		trackStyle = s.sty.Border
+		thumbStyle = s.sty.Primary
+	}
 
-	left := trackStyle.Render(strings.Repeat("─", thumbPos))
-	thumb := thumbStyle.Render(strings.Repeat("─", thumbSize))
-	right := trackStyle.Render(strings.Repeat("─", trackSpace-thumbPos))
+	left := trackStyle.Render(strings.Repeat(styles.Horizontal, thumbPos))
+	thumb := thumbStyle.Render(strings.Repeat(styles.Horizontal, thumbSize))
+	right := trackStyle.Render(strings.Repeat(styles.Horizontal, trackSpace-thumbPos))
 	return left + thumb + right
 }

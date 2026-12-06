@@ -51,13 +51,13 @@ func TestMessageFromGroupEventWithAttachment(t *testing.T) {
 		t.Fatalf("imageURLs = %v, want the CDN url", msg.imageURLs)
 	}
 
-	// 无 URL 的附件（非图片）仍保留 [附件] 占位。
+	// A downloadable document retains the generic attachment marker.
 	d = `{
 		"id": "msg-004",
 		"content": "文件",
 		"group_openid": "G-123",
 		"author": {"member_openid": "M-456"},
-		"attachments": [{"content_type": "file"}]
+		"attachments": [{"content_type":"application/pdf","url":"https://example.com/document.pdf"}]
 	}`
 	msg, ok = messageFromEvent("GROUP_AT_MESSAGE_CREATE", []byte(d))
 	if !ok {

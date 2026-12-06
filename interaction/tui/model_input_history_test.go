@@ -1,13 +1,16 @@
 package tui
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 
 	"nekocode/interaction/tui/components"
+	"nekocode/util/fs"
 )
 
 func TestNormalizeInputHistory(t *testing.T) {
@@ -97,6 +100,30 @@ func TestInputHistoryRedactsTelegramToken(t *testing.T) {
 	}
 }
 
+func TestInputHistoryRedactsPreviouslySavedCredentials(t *testing.T) {
+	isolateInputHistory(t)
+	path := inputHistoryPath()
+	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(`{"entries":["/connect telegram token example-old-value","ordinary message"]}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"/connect telegram token [redacted]", "ordinary message"}
+	if !slices.Equal(loadInputHistory(), want) {
+		t.Error("recalled history does not mask a previously saved credential")
+	}
+	m := &Model{Input: components.NewInput(80)}
+	m.rememberInput("new message")
+	entries, err := readInputHistory(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(entries, append(want, "new message")) {
+		t.Error("rewritten history does not mask the old credential or preserve the other messages")
+	}
+}
+
 func TestInputHistoryRetriesPendingEntriesAfterWriteFailure(t *testing.T) {
 	isolateInputHistory(t)
 	m := &Model{Input: components.NewInput(80)}
@@ -118,5 +145,25 @@ func TestInputHistoryRetriesPendingEntriesAfterWriteFailure(t *testing.T) {
 	want := []string{"other window", "pending", "next command"}
 	if got := loadInputHistory(); !slices.Equal(got, want) {
 		t.Fatalf("saved history after retry = %q, want %q", got, want)
+	}
+}
+
+func TestRecalledMultilineInputKeepsItsIndentation(t *testing.T) {
+	isolateInputHistory(t)
+	input := "    first line\n    second line"
+	m := &Model{Input: components.NewInput(80)}
+	m.Input.SetValue(input)
+	m.rememberInput(m.Input.Value())
+	restored := components.NewInput(80)
+	restored.SetHistory(loadInputHistory())
+	restored.HistoryUp()
+	if got := restored.Value(); got != input {
+		t.Fatalf("recalled input = %q, want %q", got, input)
+	}
+}
+
+func TestReadInputHistoryRejectsSpecialFiles(t *testing.T) {
+	if _, err := readInputHistory(os.DevNull); !errors.Is(err, fs.ErrNotRegular) {
+		t.Fatalf("read input history from device: %v", err)
 	}
 }

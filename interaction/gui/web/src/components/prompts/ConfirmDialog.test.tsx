@@ -134,6 +134,13 @@ describe('ConfirmDialog', () => {
     expect(screen.getByText(/请重点确认范围/)).toBeInTheDocument()
   })
 
+  it.each(['(file.go: oldString not found in file)', '(no changes)'])('shows the backend edit preview when it contains plain text: %s', preview => {
+    render(<ConfirmDialog entry={{ id: 'edit', toolName: 'edit', args: { path: 'file.go' },
+      preview, approval: { options: onceOptions } }} onDone={vi.fn()} />)
+    expect(screen.getByText(preview)).toBeInTheDocument()
+    expect(screen.queryByText('上方差异是本次 edit 将应用的内容。')).not.toBeInTheDocument()
+  })
+
   it('renders a structured edit preview', () => {
     render(
       <ConfirmDialog

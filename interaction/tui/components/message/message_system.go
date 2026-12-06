@@ -52,7 +52,7 @@ func (m *SystemMessageItem) Render(width int) string {
 		content = m.title + "\n" + content
 	}
 	sepW := cw
-	separator := m.sty.Border.Render(strings.Repeat("─", sepW))
+	separator := m.sty.Border.Render(strings.Repeat(styles.Horizontal, sepW))
 	body := lipgloss.NewStyle().Width(cw).MaxWidth(cw).Render(renderSystemBody(content, m.sty))
 	out := separator + "\n" + body
 	m.cache.rendered = out

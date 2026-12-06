@@ -1,4 +1,4 @@
-import { isHooksBrowserInput, isSlashCommandInput } from './lib/commandInput'
+import { isHooksBrowserInput, isSlashCommandInput, trimUserInput } from './lib/commandInput'
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { SessionSidebar } from './components/session'
 import { TopBar } from './components/layout/TopBar'
@@ -45,7 +45,7 @@ export default function App() {
   const { msgs, text, setText, busy, stopping, error: chatError, send, stop, toggleStep, setMessages, clearMessages, imageAttachments, pasteImages } = useChat()
   const [modelRefreshKey, setModelRefreshKey] = useState(0)
   const model = useModelInfo(modelRefreshKey)
-  const { containerRef, endRef, follow } = useAutoScroll([msgs])
+  const { containerRef, follow } = useAutoScroll([msgs])
   const { taRef, resize } = useTextareaResize()
 
   const { theme, toggle: toggleTheme } = useTheme()
@@ -60,7 +60,10 @@ export default function App() {
   const [models, setModels] = useState<ModelConfig[]>([])
   const [skills, setSkills] = useState<SkillView[]>([])
   const [selectedSkill, setSelectedSkill] = useState('')
+  const [skillChanging, setSkillChanging] = useState(false)
   const [controlError, setControlError] = useState('')
+  const [controlsReadError, setControlsReadError] = useState('')
+  const controlsRequest = useRef(0)
   const [interactionMode, setInteractionMode] = useState<GUIInteractionMode | null>(null)
   const [modeChanging, setModeChanging] = useState(false)
   const [activeMode, setActiveMode] = useState('')
@@ -81,14 +84,14 @@ export default function App() {
   const [contextOpen, setContextOpen] = useState(false)
   const [sessionChanges, setSessionChanges] = useState(0)
   const needsHistory = !msgs.length && shouldHydrateEmptySession(currentId, hydratedSession)
-  const controlsLocked = modeChanging || sessionChanges > 0 || sessionSelecting || needsHistory ||
+  const controlsLocked = skillChanging || modeChanging || sessionChanges > 0 || sessionSelecting || needsHistory ||
     (sessionsLoading && !currentId)
   const [commandMenu, setCommandMenu] = useState<{
     menu: GUICommandMenu
     input: string
     sessionID: string | null
   } | null>(null)
-  const activeCommandMenu = !busy && !controlsLocked && !(imageAttachments.length && commandMenu?.menu.browse_root) && commandMenu?.input === text.trim() &&
+  const activeCommandMenu = !busy && !controlsLocked && !(imageAttachments.length && commandMenu?.menu.browse_root) && commandMenu?.input === trimUserInput(text) &&
     commandMenu.sessionID === currentId ? commandMenu.menu : null
 
   const withSessionChange = useCallback(async <T,>(action: () => Promise<T>) => {
@@ -133,14 +136,14 @@ export default function App() {
 
 
   useEffect(() => {
-    const input = text.trim()
+    const input = trimUserInput(text)
     setCommandMenu(null)
     if (busy || controlsLocked || (!isSlashCommandInput(input) && !input.startsWith('$'))) return
     let current = true
     const load = async () => {
       let menu = await safeCommandMenu(input, currentId ?? '')
       if (!current) return
-      if (!menu && !/\s/.test(input)) {
+      if (!menu && !/\p{White_Space}/u.test(input)) {
         const root = await safeCommandMenu(input.startsWith('$') ? '$' : '/', currentId ?? '')
         if (!current) return
         if (root) menu = {...root, items: root.items.filter(item => item.value.startsWith(input))}
@@ -154,17 +157,20 @@ export default function App() {
   }, [busy, controlsLocked, currentId, text])
 
   const refreshControls = useCallback(async () => {
-    try {
-      const [cfg, skillSnapshot] = await Promise.all([safeGetConfig(), safeSkillManagementView()])
-      setModels(cfg?.models ?? [])
-      setSkills(skillSnapshot?.skills ?? [])
-    } catch (err) {
-      setControlError('读取控制信息失败：' + String(err))
-    }
+    const version = ++controlsRequest.current
+    const [cfg, skillSnapshot] = await Promise.allSettled([safeGetConfig(), safeSkillManagementView()])
+    if (version !== controlsRequest.current) return
+    const errors: string[] = []
+    if (cfg.status === 'fulfilled') setModels(cfg.value?.models ?? [])
+    else errors.push('读取模型列表失败：' + String(cfg.reason))
+    if (skillSnapshot.status === 'fulfilled') setSkills(skillSnapshot.value?.skills ?? [])
+    else errors.push('读取技能列表失败：' + String(skillSnapshot.reason))
+    setControlsReadError(errors.join('；'))
   }, [])
 
   useEffect(() => {
-    refreshControls()
+    void refreshControls()
+    return () => { controlsRequest.current++ }
   }, [refreshControls])
 
   const switchModel = useCallback(async (name: string) => {
@@ -175,27 +181,25 @@ export default function App() {
     } catch (err) { setControlError('切换模型失败：' + String(err)) }
   }, [])
 
-  const selectSkill = useCallback(async (name: string) => {
+  const changeSkill = useCallback(async (name: string) => {
+    if (busy || controlsLocked) return
     const sessionAction = sessionActionRef.current
+    setSkillChanging(true)
     setControlError('')
     try {
-      await safeSelectSkill(name, currentId ?? '')
+      if (name) await safeSelectSkill(name, currentId ?? '')
+      else await safeClearSelectedSkill(currentId ?? '')
       if (sessionAction !== sessionActionRef.current) return
       setSelectedSkill(name)
       void refreshControls()
-    } catch (err) { if (sessionAction === sessionActionRef.current) setControlError('选择技能失败：' + String(err)) }
-  }, [refreshControls, currentId])
-
-  const clearSkill = useCallback(async () => {
-    const sessionAction = sessionActionRef.current
-    setControlError('')
-    try {
-      await safeClearSelectedSkill(currentId ?? '')
-      if (sessionAction !== sessionActionRef.current) return
-      setSelectedSkill('')
-      void refreshControls()
-    } catch (err) { if (sessionAction === sessionActionRef.current) setControlError('清除技能失败：' + String(err)) }
-  }, [refreshControls, currentId])
+    } catch (err) {
+      if (sessionAction === sessionActionRef.current) {
+        setControlError((name ? '选择技能失败：' : '清除技能失败：') + String(err))
+      }
+    } finally {
+      setSkillChanging(false)
+    }
+  }, [busy, controlsLocked, refreshControls, currentId])
 
   const handleTextChange = useCallback(
     (value: string) => {
@@ -270,10 +274,13 @@ export default function App() {
 
   const handleDeleteSession = useCallback(
     async (id: string) => {
-      const wasCurrent = id === currentId
+      if (id !== currentId) {
+        await deleteSession(id)
+        return
+      }
       const action = ++sessionActionRef.current
-      const result = wasCurrent ? await withSessionChange(() => deleteSession(id)) : await deleteSession(id)
-	  if (result.deleted && wasCurrent && action === sessionActionRef.current) clearMessages()
+      const result = await withSessionChange(() => deleteSession(id))
+      if (result.deleted && action === sessionActionRef.current) clearMessages()
     },
     [currentId, deleteSession, clearMessages, withSessionChange],
   )
@@ -366,10 +373,10 @@ export default function App() {
             <EmptyState onPromptSelect={handlePromptSelect} />
           </main>
         ) : (
-          <MessageList ref={containerRef} msgs={msgs} endRef={endRef} toggleStep={toggleStep} onPromptSelect={handlePromptSelect} />
+          <MessageList ref={containerRef} msgs={msgs} toggleStep={toggleStep} onPromptSelect={handlePromptSelect} />
         )}
         <div className="min-w-0">
-          {(controlError || chatError || sessionError) && <div role="alert" className="max-h-24 overflow-y-auto break-words border-t border-danger/30 bg-danger/10 px-5 py-2 text-xs text-danger">{controlError || chatError || sessionError}</div>}
+          {(controlError || chatError || sessionError || controlsReadError) && <div role="alert" className="max-h-24 overflow-y-auto break-words border-t border-danger/30 bg-danger/10 px-5 py-2 text-xs text-danger">{controlError || chatError || sessionError || controlsReadError}</div>}
         {interactionMode?.selected === 'super-agent' && <BackgroundTasks key={currentId ?? 'new'} sessionID={currentId ?? ''} busy={busy} />}
         <div className="px-5 py-2 text-xs"><TaskLibrary key={currentId ?? 'new'} sessionID={currentId ?? ''} /></div>
         <InputBar
@@ -387,8 +394,8 @@ export default function App() {
           onSend={handleSend}
           onStop={stop}
           onTextareaChange={resize}
-          onSelectSkill={selectSkill}
-          onClearSkill={clearSkill}
+          onSelectSkill={changeSkill}
+          onClearSkill={() => void changeSkill('')}
 		  commandMenu={activeCommandMenu}
 		  onSelectCommand={handleCommandSelect}
 		  imageAttachments={imageAttachments}
@@ -431,6 +438,7 @@ export default function App() {
       {contextOpen && <ContextPanel key={currentId} onClose={() => setContextOpen(false)} />}
       <SkillPanel
         open={skillsOpen}
+        onRefreshed={refreshControls}
         busy={busy}
         onClose={() => setSkillsOpen(false)}
         onConfigureMcp={() => {

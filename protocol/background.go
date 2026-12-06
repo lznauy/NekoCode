@@ -6,8 +6,7 @@ import (
 )
 
 // ErrBackgroundResumeDeliveryPending marks a safe lifecycle rejection. A task
-// cannot be resumed in the same coordinator turn until its completion receipt
-// has been delivered.
+// with an unclaimed completion receipt can resume when coordination claims that attempt.
 var ErrBackgroundResumeDeliveryPending = errors.New("background task notification is pending")
 
 // BackgroundWork is a host-prepared execution. Model arguments never supply
@@ -41,6 +40,9 @@ type BackgroundHost interface {
 	Confirm(ConfirmRequest) ConfirmReply
 	Ask(QuestionRequest) QuestionReply
 }
+
+// MaxBackgroundUpdateBytes bounds one instruction sent to a background task.
+const MaxBackgroundUpdateBytes = 8192
 
 // BackgroundInputSource supplies explicit user updates at model-turn boundaries.
 // It is optional so existing hosts keep their execution contract.

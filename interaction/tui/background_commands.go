@@ -3,13 +3,13 @@ package tui
 import (
 	"context"
 	"fmt"
-	"io"
-	"os"
+	"slices"
 	"strconv"
 	"strings"
 
 	tea "charm.land/bubbletea/v2"
 
+	"nekocode/mode"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 )
@@ -21,16 +21,122 @@ type backgroundController interface {
 	CancelBackgroundTask(context.Context, string, string) error
 }
 
+// Read the full session, including work outside the current task browser page.
+type batchStopWork struct {
+	coordination bool
+	tasks        []controlruntime.BackgroundTask
+	demands      []controlruntime.BackgroundDemand
+}
+
+func readBatchStopWork(rt backgroundController, session string) (batchStopWork, error) {
+	var work batchStopWork
+	if session == "" || session != rt.CurrentSessionID() {
+		return work, nil
+	}
+	if source, ok := rt.(interface {
+		Status() controlruntime.RuntimeStatus
+		InteractionMode() controlruntime.InteractionMode
+	}); ok {
+		work.coordination = source.Status().ActiveRun != "" && source.InteractionMode().Selected == mode.SuperAgent
+	}
+	var err error
+	work.tasks, err = rt.BackgroundTasks(session)
+	if err == nil {
+		if inbox, ok := rt.(demandController); ok {
+			work.demands, err = inbox.BackgroundDemands(session)
+		}
+	}
+	return work, err
+}
+
+func stoppableTask(row controlruntime.BackgroundTask) bool {
+	return activeTaskStatus(row.Status) || (!row.Notified && row.Delivery != "delivered" && row.Delivery != "stopped")
+}
+
+func stoppableDemand(d controlruntime.BackgroundDemand) bool {
+	return d.Status == "queued" || d.Status == "claimed" || d.Status == "pending"
+}
+
+func (w batchStopWork) available() bool {
+	return w.coordination || slices.ContainsFunc(w.tasks, stoppableTask) || slices.ContainsFunc(w.demands, stoppableDemand)
+}
+
+func (m *Model) batchStopTargets(session string) ([]string, error) {
+	work, err := readBatchStopWork(m.Runtime.(backgroundController), session)
+	if err != nil {
+		return nil, err
+	}
+	var lines []string
+	if work.coordination {
+		lines = append(lines, m.language.Text("当前协调轮次", "Current coordination turn"))
+	}
+	for _, row := range work.tasks {
+		if stoppableTask(row) {
+			lines = append(lines, row.ID+" · "+m.taskStatus(row.Status)+" · "+row.Title)
+		}
+	}
+	for _, d := range work.demands {
+		if stoppableDemand(d) {
+			lines = append(lines, string(d.ID)+" · "+d.Input.Text)
+		}
+	}
+	return lines, nil
+}
+
+// Keep the original TUI status command local, including on runtimes without
+// task management. A query needs only the read capability.
+func (m *Model) backgroundStatus(fields []string, scope *string) string {
+	tr := m.language.Text
+	if len(fields) > 2 {
+		return tr("用法：/background [任务 ID]", "Usage: /background [task ID]")
+	}
+	reader, ok := m.Runtime.(interface {
+		CurrentSessionID() string
+		BackgroundTasks(string) ([]controlruntime.BackgroundTask, error)
+	})
+	if !ok {
+		return tr("当前运行时无法查询后台任务", "Background task queries are unavailable in this runtime")
+	}
+	session := reader.CurrentSessionID()
+	if scope != nil && session != *scope {
+		return tr("会话已切换，请重新查询", "Session changed. Run the query again.")
+	}
+	if session == "" {
+		return tr("此命令需要已建立的会话。", "This command requires an active session.")
+	}
+	tasks, err := reader.BackgroundTasks(session)
+	if err != nil {
+		return err.Error()
+	}
+	var lines []string
+	for _, task := range tasks {
+		if len(fields) == 2 && fields[1] != task.ID {
+			continue
+		}
+		line := fmt.Sprintf(tr("%s  %s  %s · 待接收追加 %d · 验收 %s (%d 次) · %d tokens", "%s  %s  %s · %d pending instructions · review %s (%d attempts) · %d tokens"),
+			task.ID, m.taskStatus(task.Status), task.Title, len(task.PendingUpdates), task.Delivery, task.DeliveryAttempts, task.Usage.TotalTokens)
+		lines = append(lines, strings.TrimSpace(line+" "+task.DeliveryError))
+	}
+	if len(lines) == 0 {
+		return tr("暂无后台任务", "No background tasks")
+	}
+	return strings.Join(lines, "\n")
+}
+
 func (m *Model) backgroundCommand(value string, scope *string) (bool, tea.Cmd) {
 	fields := strings.Fields(value)
 	if len(fields) == 0 {
 		return false, nil
 	}
 	command := fields[0]
-	if command != "/task-review" && command != "/task-find" && command != "/task-export" && command != "/task-add" && command != "/task-stop" && command != "/background" && command != "/tasks-stop" && command != "/inbox" && command != "/demand-resume" && command != "/demand-discard" {
+	if command == "/background" {
+		m.showCommandResult(value, m.backgroundStatus(fields, scope))
+		return true, nil
+	}
+	if command != "/task-review" && command != "/task-find" && command != "/task-export" && command != "/task-add" && command != "/task-stop" && command != "/tasks-stop" && command != "/inbox" && command != "/demand-resume" && command != "/demand-discard" {
 		return false, nil
 	}
-	rt, ok := m.Runtime.(backgroundController)
+	source, ok := m.Runtime.(sessionSelectionReader)
 	if !ok {
 		return false, nil
 	}
@@ -38,166 +144,127 @@ func (m *Model) backgroundCommand(value string, scope *string) (bool, tea.Cmd) {
 	if scope != nil {
 		sessionID = *scope
 		if sessionID == "" {
-			m.showCommandResult(value, "此命令需要已建立的会话。")
+			m.showCommandResult(value, m.language.Text("此命令需要已建立的会话。", "This command requires an active session."))
 			return true, nil
 		}
 	} else {
-		sessionID = rt.CurrentSessionID()
+		sessionID = source.CurrentSessionID()
+	}
+	rt, background := m.Runtime.(backgroundController)
+	if !background && command != "/inbox" && command != "/demand-resume" && command != "/demand-discard" {
+		return false, nil
 	}
 	var out string
-	var updated bool
 	var exportPath string
 	var nextPage string
 	var err error
 	switch command {
 	case "/task-review":
-		controller, ok := m.Runtime.(interface {
-			RetryBackgroundNotification(context.Context, string, string) error
-		})
+		controller, ok := m.Runtime.(taskReviewer)
 		if !ok || len(fields) != 2 {
-			out = "用法：/task-review <任务 ID>"
+			out = m.language.Text("用法：/task-review <任务 ID>", "Usage: /task-review <task ID>")
 			break
 		}
-		updated = true
 		err = controller.RetryBackgroundNotification(context.Background(), sessionID, fields[1])
-		out = "验收已重新排队；不会重新执行任务。"
+		out = m.language.Text("验收已重新排队；不会重新执行任务。", "Review queued again. The task will not run again.")
 	case "/task-find":
-		controller, ok := m.Runtime.(interface {
-			SearchSubagentOutputs(context.Context, string, string, string, int, int) (controlruntime.TaskSearchPage, error)
-		})
+		controller, ok := m.Runtime.(outputSearcher)
 		if !ok || len(fields) < 3 {
-			out = "用法：/task-find <任务 ID> [--after=序号] <关键词>"
+			out = m.language.Text("用法：/task-find <任务 ID> [--after=序号] <关键词>", "Usage: /task-find <task ID> [--after=sequence] <query>")
 			break
 		}
 		after := 0
-		query := fields[2:]
-		if strings.HasPrefix(query[0], "--after=") {
-			after, err = strconv.Atoi(strings.TrimPrefix(query[0], "--after="))
-			query = query[1:]
+		args := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), command))
+		query := strings.TrimSpace(strings.TrimPrefix(args, fields[1]))
+		if strings.HasPrefix(fields[2], "--after=") {
+			after, err = strconv.Atoi(strings.TrimPrefix(fields[2], "--after="))
+			query = strings.TrimSpace(strings.TrimPrefix(query, fields[2]))
 			if err != nil || after < 0 || len(query) == 0 {
-				out = "用法：/task-find <任务 ID> [--after=序号] <关键词>"
+				out = m.language.Text("用法：/task-find <任务 ID> [--after=序号] <关键词>", "Usage: /task-find <task ID> [--after=sequence] <query>")
 				err = nil
 				break
 			}
 		}
 		var page controlruntime.TaskSearchPage
-		page, err = controller.SearchSubagentOutputs(context.Background(), sessionID, fields[1], strings.Join(query, " "), after, 20)
+		page, err = controller.SearchSubagentOutputs(context.Background(), sessionID, fields[1], query, after, 20)
 		for _, hit := range page.Hits {
 			out += fmt.Sprintf("#%d %s\n", hit.Sequence, hit.Preview)
 		}
 		if page.HasMore {
-			nextPage = fmt.Sprintf("/task-find %s --after=%d %s", fields[1], page.Next, strings.Join(query, " "))
+			nextPage = fmt.Sprintf("/task-find %s --after=%d %s", fields[1], page.Next, query)
 		}
 		if out == "" {
-			out = "没有匹配输出。"
+			out = m.language.Text("没有匹配输出。", "No matching output.")
 		}
 	case "/task-export":
-		controller, ok := m.Runtime.(interface {
-			ExportSubagentOutputs(context.Context, string, string, io.Writer) error
-		})
+		controller, ok := m.Runtime.(outputExporter)
 		if !ok || len(fields) < 3 {
-			out = "用法：/task-export <任务 ID> <新文件路径>"
+			out = m.language.Text("用法：/task-export <任务 ID> <新文件路径>", "Usage: /task-export <task ID> <new path>")
 			break
 		}
 		target := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), command)), fields[1]))
-		var file *os.File
-		file, err = os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-		if err == nil {
-			err = controller.ExportSubagentOutputs(context.Background(), sessionID, fields[1], file)
-			closeErr := file.Close()
-			if err == nil {
-				err = closeErr
-			}
-			if err != nil {
-				_ = os.Remove(target)
-			}
-		}
+		err = exportTaskOutput(controller, sessionID, fields[1], target)
 		if err == nil {
 			exportPath = target
 		}
 
-	case "/inbox", "/demand-resume", "/demand-discard":
-		inbox, supported := m.Runtime.(demandController)
-		if !supported {
-			out = "需求收件箱不可用"
+	case "/inbox":
+		if len(fields) > 2 {
+			out = m.language.Text("用法：/inbox [请求 ID]", "Usage: /inbox [request ID]")
 			break
 		}
-		if command == "/inbox" {
-			var demands []controlruntime.BackgroundDemand
-			demands, err = inbox.BackgroundDemands(sessionID)
-			var lines []string
-			for _, d := range demands {
-				if len(fields) > 1 && string(d.ID) != fields[1] {
-					continue
-				}
-				lines = append(lines, fmt.Sprintf("%s  %s  %s", d.ID, d.Status, d.Input.Text))
-			}
-			out = strings.Join(lines, "\n")
-			if out == "" {
-				out = "暂无排队需求记录"
-			}
+		var requestID controlruntime.RunID
+		if len(fields) == 2 {
+			requestID = controlruntime.RunID(fields[1])
+		}
+		return true, m.openInbox(sessionID, requestID)
+	case "/demand-resume", "/demand-discard":
+		inbox, supported := m.Runtime.(demandController)
+		if !supported {
+			out = m.language.Text("需求收件箱不可用", "Request inbox unavailable")
+			break
+		}
+		if len(fields) != 2 {
+			out = m.language.Text("用法：", "Usage: ") + command + m.language.Text(" <需求 ID>", " <request ID>")
+			break
+		}
+		if command == "/demand-resume" {
+			err = inbox.ResumeBackgroundDemand(context.Background(), sessionID, controlruntime.RunID(fields[1]))
+			out = m.language.Text("需求已重新排队。", "Request queued again.")
 		} else {
-			if len(fields) != 2 {
-				out = "用法：" + command + " <需求 ID>"
-				break
-			}
-			if command == "/demand-resume" {
-				updated = true
-				err = inbox.ResumeBackgroundDemand(context.Background(), sessionID, controlruntime.RunID(fields[1]))
-				out = "需求已重新排队。"
-			} else {
-				updated = true
-				err = inbox.DiscardBackgroundDemand(context.Background(), sessionID, controlruntime.RunID(fields[1]))
-				out = "已忽略需求记录。"
-			}
+			err = inbox.DiscardBackgroundDemand(context.Background(), sessionID, controlruntime.RunID(fields[1]))
+			out = m.language.Text("已忽略需求记录。", "Request discarded.")
 		}
 
 	case "/tasks-stop":
 		if len(fields) != 1 {
-			out = "用法：/tasks-stop"
+			out = m.language.Text("用法：/tasks-stop", "Usage: /tasks-stop")
 			break
 		}
 		controller, supported := m.Runtime.(interface {
 			StopBackgroundTasks(context.Context, string) error
 		})
 		if !supported {
-			out = "停止全部任务不可用"
+			out = m.language.Text("停止全部任务不可用", "Stopping all tasks is unavailable")
 			break
 		}
-		updated = true
 		err = controller.StopBackgroundTasks(protocol.WithCommandStatusDisplay(context.Background()), sessionID)
-		out = "已请求停止协调轮次、后台任务和排队需求。"
-	case "/background":
-		var tasks []controlruntime.BackgroundTask
-		tasks, err = rt.BackgroundTasks(sessionID)
-		var lines []string
-		for _, task := range tasks {
-			if len(fields) > 1 && fields[1] != task.ID {
-				continue
-			}
-			lines = append(lines, fmt.Sprintf("%s  %s  %s · 待接收追加 %d · 验收 %s (%d 次) · %d tokens %s", task.ID, taskStatus(task.Status), task.Title, len(task.PendingUpdates), task.Delivery, task.DeliveryAttempts, task.Usage.TotalTokens, task.DeliveryError))
-		}
-		out = strings.Join(lines, "\n")
-		if out == "" {
-			out = "暂无后台任务"
-		}
+		out = m.language.Text("已请求停止协调轮次、后台任务和排队需求。", "Requested a stop for coordination, background tasks and queued requests.")
 	case "/task-add":
 		if len(fields) < 3 {
-			out = "用法：/task-add <任务 ID> <追加内容>"
+			out = m.language.Text("用法：/task-add <任务 ID> <追加内容>", "Usage: /task-add <task ID> <instructions>")
 			break
 		}
 		text := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(value), command)), fields[1]))
-		updated = true
 		err = rt.AppendBackgroundTask(context.Background(), sessionID, fields[1], text)
-		out = "追加内容已排队，子任务将在下一轮请求前接收。"
+		out = m.language.Text("追加内容已排队，子任务将在下一轮请求前接收。", "Instructions queued for the next subtask turn.")
 	case "/task-stop":
 		if len(fields) != 2 {
-			out = "用法：/task-stop <任务 ID>"
+			out = m.language.Text("用法：/task-stop <任务 ID>", "Usage: /task-stop <task ID>")
 			break
 		}
-		updated = true
 		err = rt.CancelBackgroundTask(context.Background(), sessionID, fields[1])
-		out = "已请求停止该子任务。"
+		out = m.language.Text("已请求停止该子任务。", "Requested a stop for this subtask.")
 	}
 	if err != nil {
 		out = err.Error()
@@ -205,115 +272,24 @@ func (m *Model) backgroundCommand(value string, scope *string) (bool, tea.Cmd) {
 	m.showCommandResult(value, out)
 	if err == nil && nextPage != "" {
 		m.panel.nextPage = func() tea.Cmd {
-			if rt.CurrentSessionID() != sessionID {
-				m.showCommandResult(value, "会话已切换，请重新搜索")
+			if source.CurrentSessionID() != sessionID {
+				m.showCommandResult(value, m.language.Text("会话已切换，请重新搜索", "Session changed. Search again."))
 				return nil
 			}
 			_, cmd := m.backgroundCommand(nextPage, &sessionID)
 			return cmd
 		}
 	}
-	if err == nil && updated {
-		p := m.panel
-		if p != nil && m.canOpenResultMenu(value) && m.openCommandMenu(p.parent) {
-			m.panel = nil
-			m.Input.SetValue(p.parent)
-			m.Suggestions.SetStatusHint(out)
-		}
-	}
 	if exportPath != "" {
-		m.showCopyNotice("任务输出已导出", exportPath)
+		m.showCopyNotice(m.language.Text("任务输出已导出", "Task output exported"), exportPath)
 		m.panel = nil
 	}
 	return true, nil
 }
 
 type demandController interface {
+	CurrentSessionID() string
 	BackgroundDemands(string) ([]controlruntime.BackgroundDemand, error)
 	ResumeBackgroundDemand(context.Context, string, controlruntime.RunID) error
 	DiscardBackgroundDemand(context.Context, string, controlruntime.RunID) error
-}
-
-func (m *Model) taskManagementMenu(input string, owner *string) (controlruntime.CommandMenu, bool) {
-	f := strings.Fields(input)
-	if len(f) == 0 || len(f) > 2 || (f[0] != "/background" && f[0] != "/inbox") {
-		return controlruntime.CommandMenu{}, false
-	}
-	rt, ok := m.Runtime.(backgroundController)
-	if !ok {
-		return controlruntime.CommandMenu{}, false
-	}
-	id := rt.CurrentSessionID()
-	if owner != nil {
-		id = *owner
-	}
-	menu := controlruntime.CommandMenu{Title: "后台任务", Empty: "暂无后台任务"}
-	item := func(label, value, desc string, submit bool) {
-		menu.Items = append(menu.Items, controlruntime.CommandMenuItem{Label: label, Value: value, Description: desc, Submit: submit})
-	}
-	if f[0] == "/inbox" {
-		menu.Title, menu.Empty = "需求收件箱", "暂无排队需求记录"
-		inbox, ok := rt.(demandController)
-		if !ok {
-			menu.Empty = "需求收件箱不可用"
-			return menu, true
-		}
-		ds, err := inbox.BackgroundDemands(id)
-		if err != nil {
-			menu.Empty = err.Error()
-			return menu, true
-		}
-		for _, d := range ds {
-			ref := string(d.ID)
-			if len(f) == 1 {
-				item(ref, "/inbox "+ref, d.Status+" · "+strings.Join(strings.Fields(d.Input.Text), " "), false)
-				continue
-			}
-			if ref != f[1] {
-				continue
-			}
-			// A submitted detail leaf reads one receipt. It never queues the demand.
-			item("查看需求", "/inbox "+ref, d.Status, true)
-			if d.Status == "pending" {
-				item("重新排队", "/demand-resume "+ref, "", true)
-			}
-			if d.Status == "pending" || d.Status == "interrupted" || d.Status == "failed" {
-				item("忽略需求", "/demand-discard "+ref, "", true)
-			}
-			return menu, true
-		}
-		if len(f) == 2 {
-			menu.Empty = "找不到该需求"
-		}
-		return menu, true
-	}
-	tasks, err := rt.BackgroundTasks(id)
-	if err != nil {
-		menu.Empty = err.Error()
-		return menu, true
-	}
-	for _, t := range tasks {
-		if len(f) == 1 {
-			item(t.ID, "/background "+t.ID, taskStatus(t.Status)+" · "+t.Title, false)
-			continue
-		}
-		if t.ID != f[1] {
-			continue
-		}
-		menu.Title = "后台任务 · " + t.Title
-		item("查看状态", "/background "+t.ID, taskStatus(t.Status), true)
-		item("搜索输出", "/task-find "+t.ID, "输入关键词", false)
-		item("导出输出", "/task-export "+t.ID, "输入新文件路径", false)
-		item("追加指示", "/task-add "+t.ID, "输入追加内容", false)
-		item("重新验收", "/task-review "+t.ID, "只重新排队验收", true)
-		item("停止任务", "/task-stop "+t.ID, "", true)
-		return menu, true
-	}
-	if len(f) == 2 {
-		menu.Empty = "找不到该后台任务"
-		return menu, true
-	}
-	item("需求收件箱", "/inbox", "查看排队和恢复的需求", false)
-	item("停止全部", "/tasks-stop", "协调轮次、后台任务和排队需求", true)
-	return menu, true
 }

@@ -46,7 +46,7 @@ func Translate(ev controlruntime.Event) []Intent {
 		if p.Error != "" {
 			return []Intent{{Kind: IntentFailed, RunID: ev.RunID, Text: "运行失败: " + p.Error}}
 		}
-		return nil
+		return []Intent{{Kind: IntentPreviewEnd, RunID: ev.RunID}}
 
 	case controlruntime.EventRunFailed:
 		p, ok := ev.Payload.(controlruntime.RunResult)
@@ -56,6 +56,9 @@ func Translate(ev controlruntime.Event) []Intent {
 		text := "运行失败"
 		if strings.TrimSpace(p.Error) != "" {
 			text = "运行失败: " + p.Error
+		}
+		if output := strings.TrimSpace(p.Output); output != "" && output != strings.TrimSpace(p.Error) {
+			text += "\n\n部分输出：\n" + p.Output
 		}
 		return []Intent{{Kind: IntentFailed, RunID: ev.RunID, Text: text}}
 

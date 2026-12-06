@@ -162,6 +162,19 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 		}
 	}
 	defer func() {
+		// Message indexes recorded against the pre-compaction history (for
+		// example selected-skill ranges) are invalid after the replacement.
+		// Notify while compactionMu is still held but state.mu is released.
+		if applied {
+			m.usageMu.RLock()
+			after := m.afterCompaction
+			m.usageMu.RUnlock()
+			if after != nil {
+				after()
+			}
+		}
+	}()
+	defer func() {
 		if !started {
 			return
 		}
@@ -188,17 +201,6 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 			ev.Error = resultErr.Error()
 		}
 		emit()
-		// Message indexes recorded against the pre-compaction history (for
-		// example selected-skill ranges) are invalid after the replacement.
-		// Notify while compactionMu is still held but state.mu is released.
-		if applied {
-			m.usageMu.RLock()
-			after := m.afterCompaction
-			m.usageMu.RUnlock()
-			if after != nil {
-				after()
-			}
-		}
 	}()
 	summarizer := compressor.Summarizer
 	if compressor.Model != nil {
@@ -268,7 +270,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	if err != nil {
 		return false, err
 	}
-	if finalBudget.Total() > finalBudget.Window {
+	if finalBudget.Remaining() < 0 {
 		return false, finalBudget
 	}
 	m.state.ctx.Archive = archive

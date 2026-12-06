@@ -15,7 +15,7 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
-func TestTaskStatusShowsMainProcessingSections(t *testing.T) {
+func TestTaskStatusShowsOnlyCurrentOutput(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
 	d := m.tasks.detail
@@ -33,25 +33,11 @@ func TestTaskStatusShowsMainProcessingSections(t *testing.T) {
 	if d.processing == nil || d.processing.OutputText() != "正在核对结果" || d.processing.ThinkingText() != "检查修改证据" {
 		t.Fatal("task text and reasoning bypass the shared processing card")
 	}
-	m.taskPanelView(80, 24)
-	view := taskScrolledContent(d)
-	for _, section := range []string{"activity", "changes", "output", "thinking"} {
-		if !strings.Contains(view, section) {
-			t.Fatalf("missing %s section: %s", section, view)
-		}
-	}
-	w, h := m.taskSize()
-	m.taskPanelView(w, h)
-	compact := taskScrolledContent(d)
-	for _, section := range []string{"activity", "changes", "output", "thinking"} {
-		if !strings.Contains(compact, section) {
-			t.Fatalf("real overlay lost %s: %s", section, compact)
-		}
-	}
-	lines := strings.Split(ansi.Strip(d.processing.Render(d.list.Width())), "\n")
-	for i, line := range lines {
-		if strings.Contains(line, d.info.Phase) && strings.Contains(line, "...") && (i+1 >= len(lines) || !strings.Contains(lines[i+1], "└")) {
-			t.Fatal("processing card bottom border was clipped")
+	for _, height := range []int{12, 24} {
+		m.taskPanelView(80, height)
+		view := taskScrolledContent(d)
+		if !strings.Contains(view, "正在核对结果") || strings.Contains(view, "检查修改证据") || !strings.Contains(view, "main.go") {
+			t.Fatalf("unexpected live preview: %s", view)
 		}
 	}
 	if len(d.entries) != 2 {
@@ -110,6 +96,9 @@ func TestTaskAndMainStatusRenderIdentically(t *testing.T) {
 	m.Messages.SetProcessing(true)
 	for i, call := range calls {
 		payload := controlruntime.ToolPayload{CallID: call.ID, ToolName: call.Name, Args: call.Arguments, Output: "ok"}
+		if call.Name == "edit" {
+			payload.Output = "[main.go#v2]\n 1:package main\n-2:old value\n+2:new value\n---\n*2:reference copy"
+		}
 		m.applyRuntimeToolEvent(controlruntime.Event{Type: controlruntime.EventToolStarted, Payload: payload})
 		m.applyRuntimeToolEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: payload})
 		d.page.Records = append(d.page.Records, controlruntime.SubagentRecord{Sequence: i + 2, Role: "tool", ToolCallID: call.ID, Content: payload.Output})
@@ -121,7 +110,11 @@ func TestTaskAndMainStatusRenderIdentically(t *testing.T) {
 	m.Messages.ProcessThinkingText("检查证据")
 	m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
 		p.SetStatusText(d.info.Phase)
-		p.SetSubagentSummary("当前执行")
+		p.UseHistorySummary(m.language)
+		view := ansi.Strip(d.processing.Render(80))
+		if !strings.Contains(view, "- old value") || !strings.Contains(view, "+ new value") || strings.Contains(view, "reference copy") {
+			t.Fatalf("missing task diff or duplicated file view:\n%s", view)
+		}
 		for _, width := range []int{40, 80, 120} {
 			if got, want := d.processing.Render(width), p.Render(width); got != want {
 				t.Fatalf("status differs at width %d: task=%q main=%q", width, got, want)
@@ -142,7 +135,7 @@ func TestTaskInspectorPreservesSavedToolArguments(t *testing.T) {
 	call := controlruntime.SubagentToolCall{ID: "process", Name: "process", Arguments: `{"action":"wait","task_id":"job"}`}
 	d.page.Records = []controlruntime.SubagentRecord{{Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{call}}}
 	d.tools[call.ID] = liveTaskTool{done: true, payload: controlruntime.ToolPayload{}}
-	got, _ := taskToolSnapshot(d, call)
+	got, _ := d.findToolSnapshot(d.visibleRecords(), call)
 	if got.Arguments != call.Arguments {
 		t.Fatalf("inspector discarded saved parameters: %q", got.Arguments)
 	}
@@ -205,7 +198,7 @@ func TestTaskStatusSpinnerRefreshesCachedListWithoutMovingReader(t *testing.T) {
 	}
 }
 
-func TestTaskStatusKeepsAllSectionsInScrollableContent(t *testing.T) {
+func TestTaskStatusKeepsCurrentTodoAndOutputInScrollableContent(t *testing.T) {
 	m := openedTaskModel(t)
 	openTestDetail(m)
 	d := m.tasks.detail
@@ -215,10 +208,11 @@ func TestTaskStatusKeepsAllSectionsInScrollableContent(t *testing.T) {
 	})
 	d.processing.SetTodos("Tasks 0/1\n▸ 检查结果")
 	d.processing.SetStreamText("输出内容", "推理内容")
+	d.list.InvalidateItem(d.list.Len() - 1)
 	for _, height := range []int{10, 16, 24} {
 		m.taskPanelView(80, height)
 		card := taskScrolledContent(d)
-		for _, section := range []string{"activity", "changes", "tasks", "output", "thinking", "输出内容", "推理内容"} {
+		for _, section := range []string{"▸ 检查结果", "输出内容"} {
 			if !strings.Contains(card, section) {
 				t.Fatalf("scrollable card lost %s at height %d: %s", section, height, card)
 			}
@@ -274,7 +268,7 @@ func TestTaskStatusRetainsOutputAcrossToolCallsAndEmptyStreamReset(t *testing.T)
 		}
 		m.taskPanelView(80, 24)
 		visible := taskScrolledContent(d)
-		if !strings.Contains(visible, "output") || !strings.Contains(visible, want) {
+		if !strings.Contains(visible, want) {
 			t.Fatalf("compact task hid intermediate output at %s: %s", kind, visible)
 		}
 	}
@@ -358,5 +352,25 @@ func TestEnteringTaskDetailRestartsAnimationAfterGenerationChange(t *testing.T) 
 	}
 	if !found {
 		t.Fatal("entering detail invalidated animation without restarting it")
+	}
+}
+
+func TestTodoRowsKeepOneBlockerExplanation(t *testing.T) {
+	const title = "切换系统使改动生效（需 sudo 密码，本会话无法完成，需用户交互式执行 nh os switch .#physical）"
+	const reason = "nh os switch 内部 sudo 需要密码，非交互会话无 TTY 无法输入；sudo 被沙箱规则阻止。需用户在自己的终端执行。"
+	for _, tc := range []struct{ title, reason, want string }{
+		{title, reason, title + " — sudo 被沙箱规则阻止"},
+		{"Deploy (CI offline)", "CI offline", "Deploy (CI offline)"},
+		{"Switch (sudo password required)", "sudo requires a password in this terminal", "Switch (sudo password required)"},
+		{"Deploy (staging)", "CI offline", "Deploy (staging)（CI offline）"},
+		{"Deploy", "CI offline", "Deploy（CI offline）"},
+		{"Deploy (sudo password required)", "sudo requires a password; disk full", "Deploy (sudo password required) — disk full"},
+		{"Deploy (sudo password required)", "Disk full", "Deploy (sudo password required)（Disk full）"},
+		{"Deploy", "", "Deploy"},
+	} {
+		items := []controlruntime.TodoItem{{Status: "blocked", Content: tc.title, Reason: tc.reason}}
+		if got := todoItemsText(items); got != "Tasks 0/1\n! "+tc.want {
+			t.Errorf("row for %q = %q, want %q", tc.title, got, tc.want)
+		}
 	}
 }

@@ -1,6 +1,9 @@
 package contextmgr
 
 import (
+	"errors"
+	"maps"
+
 	"nekocode/bot/contextmgr/token"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -12,6 +15,7 @@ type ManagerSnapshot struct {
 	RoleTodos             RoleTodos
 	Todos                 []protocol.TodoItem
 	TodoGroup             string
+	SequentialPlans       map[string]bool
 	TodoPlans             TodoPlans
 	TaskUpdateSequence    uint64
 	SystemPrompt          string
@@ -49,6 +53,7 @@ func (m *Manager) Snapshot() ManagerSnapshot {
 		RoleTodos:             m.state.roleTodos.Clone(),
 		Todos:                 append([]protocol.TodoItem(nil), m.state.ctx.TodoItems...),
 		TodoGroup:             m.state.ctx.TodoGroup,
+		SequentialPlans:       maps.Clone(m.state.ctx.SequentialPlans),
 		TodoPlans:             m.state.ctx.TodoPlans.Clone(),
 		TaskUpdateSequence:    m.state.taskUpdateSequence,
 		SystemPrompt:          m.state.ctx.SystemPrompt,
@@ -94,6 +99,7 @@ func (m *Manager) Restore(snap ManagerSnapshot) {
 	m.state.roleTodos = snap.RoleTodos.Clone()
 	m.state.ctx.TodoItems = append([]protocol.TodoItem(nil), snap.Todos...)
 	m.state.ctx.TodoGroup = snap.TodoGroup
+	m.state.ctx.SequentialPlans = maps.Clone(snap.SequentialPlans)
 	m.state.ctx.TodoPlans = snap.TodoPlans.Clone()
 	m.state.ctx.SystemPrompt = snap.SystemPrompt
 	m.state.ctx.Skills = snap.Skills
@@ -173,6 +179,30 @@ func (m *Manager) TranscriptTail() (int, []types.Message, bool) {
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	return m.state.transcriptBase, types.CloneMessages(m.state.transcript), m.state.transcriptLazy
+}
+
+// TranscriptRecords copies selected in-memory records and identifies the positions
+// that must be read from the acknowledged disk prefix.
+func (m *Manager) TranscriptRecords(sequences []int) (map[int]types.Message, []int, int, error) {
+	m.state.mu.RLock()
+	defer m.state.mu.RUnlock()
+	base := 0
+	if m.state.transcriptLazy {
+		base = m.state.transcriptBase
+	}
+	records := make(map[int]types.Message, len(sequences))
+	var durable []int
+	for _, seq := range sequences {
+		if seq < 1 || seq > base+len(m.state.transcript) {
+			return nil, nil, 0, errors.New("invalid transcript position")
+		}
+		if seq <= base {
+			durable = append(durable, seq)
+		} else {
+			records[seq] = m.state.transcript[seq-base-1].Clone()
+		}
+	}
+	return records, durable, base, nil
 }
 
 // TranscriptPosition reads the acknowledged base, end and latest assistant sequence atomically.

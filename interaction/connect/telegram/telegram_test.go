@@ -3,12 +3,14 @@ package telegram
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"nekocode/interaction/connect"
+	"nekocode/interaction/connect/telegram/internal/taskview"
 	controlruntime "nekocode/runtime"
 )
 
@@ -276,6 +278,28 @@ func TestQuestionKeyboardMultiSelect(t *testing.T) {
 	}
 }
 
+func TestQuestionKeyboardWhileSelectionChanges(t *testing.T) {
+	c := New(nil)
+	view := controlruntime.QuestionView{ID: "q_1", Questions: []controlruntime.QuestionItem{{
+		Multiple: true, Options: []controlruntime.QuestionOption{{Label: "A"}},
+	}}}
+	in := questionIntent(view)
+	c.pendingSelect[view.ID] = map[int]bool{}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for i := range 1000 {
+			c.mu.Lock()
+			c.pendingSelect[view.ID][0] = i%2 == 0
+			c.mu.Unlock()
+		}
+	}()
+	for range 1000 {
+		c.questionKeyboard(in)
+	}
+	<-done
+}
+
 func TestTerminalizeEditsMessageOnce(t *testing.T) {
 	var edits []map[string]any
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -433,6 +457,53 @@ func TestEventSinkApprovalAndQuestionFlow(t *testing.T) {
 	}
 }
 
+func TestLongSelectableQuestionKeepsKeyboardOnLastMessage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := saveConfig(Config{ActiveProfile: "personal", Profiles: []BotProfile{{Name: "personal", Owner: &Device{UserID: 1, ChatID: 42}}}}); err != nil {
+		t.Fatal(err)
+	}
+	type message struct {
+		Text     string
+		Keyboard *inlineKeyboardMarkup `json:"reply_markup"`
+	}
+	var messages []message
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var m message
+		if err := json.NewDecoder(r.Body).Decode(&m); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		messages = append(messages, m)
+		fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d}}`, len(messages))
+	}))
+	defer server.Close()
+	client := newAPIClient("token")
+	client.base = server.URL
+	c := New(nil)
+	sink := newEventSink(c, client)
+	text := strings.Repeat("详细说明", 2000) + "最后一个条件"
+	q := controlruntime.QuestionView{ID: "q_9", Questions: []controlruntime.QuestionItem{{
+		Question: text, Options: []controlruntime.QuestionOption{{Label: "确认"}}, Custom: true,
+	}}}
+	for _, in := range connect.Translate(controlruntime.Event{Type: controlruntime.EventQuestionRequested, Payload: q}) {
+		if err := sink.Post(t.Context(), in); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var joined strings.Builder
+	for i, m := range messages {
+		plain := taskview.PlainText(m.Text)
+		if len([]rune(plain)) > previewMaxChunk || (m.Keyboard != nil) != (i == len(messages)-1) {
+			t.Fatalf("invalid split or keyboard on message %d", i+1)
+		}
+		joined.WriteString(plain)
+	}
+	ref, ok := c.pendingMsgs[q.ID]
+	if len(messages) < 2 || !strings.Contains(joined.String(), text) || !ok || ref.messageID != len(messages) || ref.text != messages[len(messages)-1].Text {
+		t.Fatal("question text or final interactive message lost")
+	}
+}
+
 // TestEventSinkResultFallsBackWhenRunUnknown is a regression test: a result
 // intent for a run the tracker never saw (race between parallel
 // subscriptions, or a run started before the connector connected) must
@@ -490,5 +561,35 @@ func TestTelegramMenuScopeFollowsProfileChatAndOwner(t *testing.T) {
 		if open == other {
 			t.Fatal("menu selections share an unrelated Telegram profile, chat or owner")
 		}
+	}
+}
+
+func TestUnpairedStartPreservesExampleInHTMLAndPlainText(t *testing.T) {
+	type body struct {
+		Text      string
+		ParseMode string `json:"parse_mode"`
+	}
+	var sent []body
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var b body
+		if err := json.NewDecoder(r.Body).Decode(&b); err != nil {
+			t.Error(err)
+		}
+		sent = append(sent, b)
+		if len(sent) == 1 {
+			w.WriteHeader(http.StatusBadRequest)
+			fmt.Fprint(w, `{"ok":false,"description":"Bad Request: can't parse entities"}`)
+			return
+		}
+		fmt.Fprint(w, `{"ok":true,"result":{}}`)
+	}))
+	defer srv.Close()
+	client := newAPIClient("dummy")
+	client.base = srv.URL
+	update := Update{Message: &Message{From: &User{ID: 12}, Chat: Chat{ID: 12, Type: "private"}, Text: "/start"}}
+	(&Connector{}).handleUpdate(t.Context(), client, &BotProfile{}, update)
+	if len(sent) != 2 || sent[0].ParseMode != "HTML" || !strings.Contains(sent[0].Text, "/start &lt;code&gt;") ||
+		sent[1].ParseMode != "" || !strings.Contains(sent[1].Text, "/start <code>") {
+		t.Fatalf("pairing example lost in delivery: %+v", sent)
 	}
 }

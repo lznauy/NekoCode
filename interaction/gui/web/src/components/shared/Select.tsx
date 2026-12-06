@@ -16,6 +16,7 @@ interface SelectProps {
 export function Select({ value, options, onChange, className }: SelectProps) {
   const [open, setOpen] = useState(false)
   const containerRef = useRef<HTMLDivElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
 
   useEffect(() => {
     if (!open) return
@@ -24,22 +25,32 @@ export function Select({ value, options, onChange, className }: SelectProps) {
         setOpen(false)
       }
     }
-    const keyHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false)
-    }
     document.addEventListener('mousedown', handler)
-    document.addEventListener('keydown', keyHandler)
     return () => {
       document.removeEventListener('mousedown', handler)
-      document.removeEventListener('keydown', keyHandler)
     }
   }, [open])
 
   const selectedLabel = options.find((o) => o.value === value)?.label ?? value
 
   return (
-    <div ref={containerRef} className={cn('relative', className)}>
+    <div
+      ref={containerRef}
+      className={cn('relative', className)}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setOpen(false)
+      }}
+      onKeyDown={(event) => {
+        if (open && event.key === 'Escape') {
+          event.stopPropagation()
+          setOpen(false)
+          triggerRef.current?.focus()
+        }
+      }}
+    >
       <button
+        ref={triggerRef}
+        aria-expanded={open}
         type="button"
         className={cn(
           'field flex items-center justify-between text-left',
@@ -65,6 +76,7 @@ export function Select({ value, options, onChange, className }: SelectProps) {
               onClick={() => {
                 onChange(opt.value)
                 setOpen(false)
+                triggerRef.current?.focus()
               }}
             >
               {opt.label}

@@ -35,6 +35,17 @@ func Scenarios() []Scenario {
 		{Name: "returned output", Events: []rt.Event{delta("preview"), done("answer")}, Display: "answer", Output: "answer"},
 		{Name: "tool preamble", Events: []rt.Event{delta("checking"), message("checking"), {Type: rt.EventToolStarted, Payload: rt.ToolPayload{ToolName: "read", CallID: "call"}}, {Type: rt.EventToolCompleted, Payload: rt.ToolPayload{ToolName: "read", CallID: "call"}}, delta("discarded"), reset, message("answer"), done("answer")}, Display: "checkinganswer", Output: "answer"},
 		{Name: "blocked tool", Events: []rt.Event{{Type: rt.EventToolBlocked, Payload: rt.ToolPayload{ToolName: "shell", CallID: "call", IsError: true, Output: "denied"}}, message("denied"), done("denied")}, Display: "denied", Output: "denied"},
+		{Name: "child tool during parent text", Events: []rt.Event{
+			delta("Hello "),
+			{Type: rt.EventToolStarted, Payload: rt.ToolPayload{ToolName: "read", CallID: "child-call", SubAgentID: "child"}},
+			{Type: rt.EventToolCompleted, Payload: rt.ToolPayload{ToolName: "read", CallID: "child-call", SubAgentID: "child"}},
+			delta("world"), message("Hello world"), done("Hello world"),
+		}, Display: "Hello world", Output: "Hello world"},
+		{Name: "parent retry after child tool", Events: []rt.Event{
+			delta("discarded"),
+			{Type: rt.EventToolBlocked, Payload: rt.ToolPayload{ToolName: "read", CallID: "child-call", SubAgentID: "child"}},
+			reset, delta("answer"), message("answer"), done("answer"),
+		}, Display: "answer", Output: "answer"},
 		{Name: "failure", Events: []rt.Event{message("checking"), delta("discarded"), reset, {Type: rt.EventRunFailed, Payload: rt.RunResult{Error: "failed"}}}, Display: "checking", SnapshotOutput: "checking"},
 		{Name: "cancellation", Events: []rt.Event{message("checking"), delta("discarded"), reset, {Type: rt.EventRunCancelled, Payload: rt.RunResult{Error: "cancelled"}}}, Display: "checking", SnapshotOutput: "checking"},
 	}

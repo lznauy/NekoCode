@@ -11,6 +11,7 @@ import (
 	"sync"
 
 	"nekocode/protocol"
+	"nekocode/util/fs"
 )
 
 // Store uses the directory containing the session state file. An empty state
@@ -30,6 +31,9 @@ func taskDir(statePath, taskKey string) string {
 }
 
 func (s *Store) Write(statePath string, r Record) (string, error) {
+	if err := r.validate(); err != nil {
+		return "", err
+	}
 	data, err := json.Marshal(r)
 	if err != nil {
 		return "", err
@@ -111,8 +115,11 @@ func (s *Store) Read(statePath, session string, query protocol.ResultQuery) (Rec
 		s.mu.Lock()
 		data = s.records[memoryKey{session, key}]
 		s.mu.Unlock()
-		if data == nil && query.Ref == "" {
-			return Record{}, "", protocol.ErrBackgroundResultNotFound
+		if data == nil {
+			if query.Ref == "" {
+				return Record{}, "", protocol.ErrBackgroundResultNotFound
+			}
+			return Record{}, "", os.ErrNotExist
 		}
 	}
 	record, actual, err := decode(data, session, key, digest)
@@ -138,7 +145,7 @@ func (s *Store) Delete(statePath, session, task string) error {
 }
 
 func readFile(path string) ([]byte, error) {
-	file, err := os.Open(path)
+	file, err := fs.OpenRegularFile(path)
 	if err != nil {
 		return nil, err
 	}

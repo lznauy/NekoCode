@@ -196,7 +196,7 @@ func TestConnectorCommandMenusExposeOnlyRealFiniteActions(t *testing.T) {
 			}
 			for i, want := range test.actions {
 				item := menu.Items[i]
-				if item.Label != want.name || item.Value != "/connect "+test.platform+" "+want.name || item.Submit != want.submit {
+				if item.Label != want.name || item.Value != "/im connect "+test.platform+" "+want.name || item.Submit != want.submit {
 					t.Errorf("item %d = %+v, want %s submit=%v", i, item, want.name, want.submit)
 				}
 			}
@@ -212,7 +212,7 @@ func TestConnectorCommandMenusResolveProfilesAndSandbox(t *testing.T) {
 		}
 		for i, name := range []string{"personal", "work"} {
 			item := menu.Items[i]
-			if item.Value != "/connect telegram "+action+" "+name || item.Label != name || !item.Submit {
+			if item.Value != "/im connect telegram "+action+" "+name || item.Label != name || !item.Submit {
 				t.Errorf("%s item %d = %+v", action, i, item)
 			}
 		}
@@ -222,7 +222,7 @@ func TestConnectorCommandMenusResolveProfilesAndSandbox(t *testing.T) {
 		t.Fatalf("empty profile menu = %+v, ok=%v", menu, ok)
 	}
 	menu, ok = ConnectorCommandMenu("qqbot", []string{"sandbox"}, nil)
-	if !ok || len(menu.Items) != 2 || menu.Items[0].Value != "/connect qqbot sandbox on" || menu.Items[1].Value != "/connect qqbot sandbox off" || !menu.Items[0].Submit || !menu.Items[1].Submit {
+	if !ok || len(menu.Items) != 2 || menu.Items[0].Value != "/im connect qqbot sandbox on" || menu.Items[1].Value != "/im connect qqbot sandbox off" || !menu.Items[0].Submit || !menu.Items[1].Submit {
 		t.Fatalf("sandbox menu = %+v, ok=%v", menu, ok)
 	}
 }
@@ -568,5 +568,59 @@ func testMenuSessionSwitch(t *testing.T, menu, command string) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("same-session command was never dispatched")
+	}
+}
+
+func TestDisplayedMenuRetainsItsActionValues(t *testing.T) {
+	menus := NewCommandMenus()
+	actions := []protocol.CommandMenuAction{{Label: "检查 A", Value: "/a2a check A"}}
+	first := openTestMenu(t, menus, "first", protocol.CommandMenu{Items: []protocol.CommandMenuItem{{Label: "A", Actions: actions}}})
+	actions[0] = protocol.CommandMenuAction{Label: "检查 B", Value: "/a2a check B"}
+	openTestMenu(t, menus, "second", protocol.CommandMenu{Items: []protocol.CommandMenuItem{{Label: "B", Actions: actions}}})
+	choice := menus.Select(t.Context(), menuRuntime{}, "first", first.Choices[0].Token)
+	if choice.Command != "/a2a check A" {
+		t.Fatalf("first menu action changed to %q", choice.Command)
+	}
+}
+
+func TestEmptyMenuDoesNotCaptureNumericInput(t *testing.T) {
+	menus := NewCommandMenus()
+	rt := staticMenuRuntime{menu: protocol.CommandMenu{Title: "Models", Empty: "No models"}}
+	empty := menus.HandleText(t.Context(), rt, "chat", "/model")
+	if empty.Prompt == nil || len(empty.Prompt.Choices) != 0 {
+		t.Fatalf("expected empty menu: %+v", empty)
+	}
+	if reply := menus.HandleText(t.Context(), rt, "chat", "42"); reply.Handled {
+		t.Fatalf("empty menu swallowed normal input: %+v", reply)
+	}
+}
+
+func TestMenuDiscoveryDoesNotCaptureNumericInput(t *testing.T) {
+	menus := NewCommandMenus()
+	rt := &delayedMenuRuntime{requested: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan MenuResult, 1)
+	go func() { done <- menus.HandleText(t.Context(), rt, "chat", "/model") }()
+	<-rt.requested
+	reply := menus.HandleText(t.Context(), rt, "chat", "42")
+	close(rt.release)
+	opened := <-done
+	if reply.Handled || opened.Prompt == nil {
+		t.Fatalf("input during discovery: %+v, finished menu: %+v", reply, opened)
+	}
+}
+
+func TestInvalidNumberExpiresMenuFromPreviousSession(t *testing.T) {
+	menus := NewCommandMenus()
+	rt := &switchingInputRuntime{current: "old"}
+	opened := menus.HandleText(t.Context(), rt, "chat", "/model")
+	rt.current = "new"
+	if reply := menus.HandleText(t.Context(), rt, "chat", "42"); !reply.Handled || !strings.Contains(reply.Message, "已失效") {
+		t.Fatalf("stale menu still active: %+v", reply)
+	}
+	if reply := menus.HandleText(t.Context(), rt, "chat", "42"); reply.Handled {
+		t.Fatalf("old menu kept intercepting new session input: %+v", reply)
+	}
+	if reply := menus.Select(t.Context(), rt, "chat", opened.Prompt.Choices[0].Token); reply.Command != "" {
+		t.Fatalf("expired button submitted a command: %+v", reply)
 	}
 }

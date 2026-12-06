@@ -103,6 +103,35 @@ func TestWriteCallRecordOnFailureKeepsErr(t *testing.T) {
 	}
 }
 
+func TestStreamOutputEstimateIsIndependentOfChunking(t *testing.T) {
+	// 12 Latin characters and 3 CJK characters estimate to 5 tokens.
+	for _, parts := range [][]string{{"abcd"}, {"a", "b", "c", "d"}} {
+		var events []types.StreamToken
+		for _, chunk := range parts {
+			events = append(events, types.StreamToken{Content: chunk})
+		}
+		events = append(events, types.StreamToken{ReasoningContent: "中文本"},
+			types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Name: "read", Arguments: "abcd"}},
+			types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Name: "read"}})
+		for _, tc := range []struct{ reported, want int }{{0, 5}, {3, 3}, {12, 12}} {
+			client := fakeStreamClient{tokens: append(events, types.StreamToken{Usage: &types.StreamUsage{PromptTokens: 100, CompletionTokens: tc.reported}})}
+			tokens, errs := client.ChatStream(t.Context(), nil, nil)
+			var count, beforeReceipt int
+			err := ConsumeStream(t.Context(), tokens, errs, &StreamResult{}, StreamCallbacks{
+				AddTokens: func(prompt, completion int) {
+					if prompt == 100 {
+						beforeReceipt = count
+					}
+					count += completion
+				},
+			}, nil)
+			if err != nil || beforeReceipt != 5 || count != tc.want {
+				t.Fatalf("chunks=%d reported=%d before=%d after=%d err=%v", len(parts), tc.reported, beforeReceipt, count, err)
+			}
+		}
+	}
+}
+
 func TestCallLLMReportsFinalPerCallUsage(t *testing.T) {
 	client := &fakeStreamClient{tokens: []types.StreamToken{{Usage: &types.StreamUsage{
 		PromptTokens: 100, CompletionTokens: 12, ReasoningTokens: 2,

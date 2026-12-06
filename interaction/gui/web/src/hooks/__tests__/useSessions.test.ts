@@ -148,6 +148,52 @@ describe('useSessions', () => {
 	expect(shouldHydrateEmptySession('normal', null)).toBe(true)
   })
 
+  it('keeps a pending history read when a different session is deleted', async () => {
+    mockSafeListSessions.mockResolvedValue([meta('current'), meta('archive')])
+    const { result } = renderHook(() => useSessions())
+    await waitFor(() => expect(result.current.currentId).toBe('current'))
+    let finish!: (messages: unknown[]) => void
+    mockSafeLoadSession.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    let history!: ReturnType<typeof result.current.switchSession>
+    act(() => { history = result.current.switchSession('current', true) })
+    mockSafeListSessions.mockResolvedValue([meta('current')])
+    await act(async () => { await result.current.deleteSession('archive') })
+    await act(async () => {
+      finish([{ role: 'user', content: 'keep my history' }])
+      expect(await history).toMatchObject([{ text: 'keep my history' }])
+    })
+  })
+
+  it('retains a confirmed deletion when the session list cannot be refreshed', async () => {
+    mockSafeListSessions.mockResolvedValue([meta('one'), meta('two')])
+    const { result } = renderHook(() => useSessions())
+    await waitFor(() => expect(result.current.currentId).toBe('one'))
+    mockSafeListSessions.mockRejectedValue(new Error('list unavailable'))
+    await act(async () => {
+      const deletion = await result.current.deleteSession('one')
+      expect(deletion.deleted).toBe(true)
+      expect(deletion.sessions.map(s => s.id)).toEqual(['two'])
+    })
+    expect(result.current.currentId).toBeNull()
+    expect(result.current.sessions.map(s => s.id)).toEqual(['two'])
+    expect(result.current.error).toContain('list unavailable')
+  })
+
+  it('ignores a list from before an archived session was deleted', async () => {
+    const original = [meta('current'), meta('archive')]
+    mockSafeListSessions.mockResolvedValue(original)
+    const { result } = renderHook(() => useSessions())
+    await waitFor(() => expect(result.current.currentId).toBe('current'))
+    let finish!: (list: SessionMeta[]) => void
+    mockSafeListSessions.mockReturnValueOnce(new Promise(resolve => { finish = resolve }))
+    let refresh!: Promise<void>
+    act(() => { refresh = result.current.refresh() })
+    mockSafeListSessions.mockResolvedValue([meta('current')])
+    await act(async () => { await result.current.deleteSession('archive') })
+    await act(async () => { finish(original); await refresh })
+    expect(result.current.sessions.map(s => s.id)).toEqual(['current'])
+  })
+
   it('binds the first send to the active draft even with no saved sessions', async () => {
     const draft = {id: 'unsaved', sequence: 4, messages: []}
     mockCurrentHistory.mockResolvedValueOnce(draft)
@@ -170,6 +216,21 @@ describe('useSessions', () => {
     expect(displayed).toHaveBeenLastCalledWith(created)
   })
 
+  it.each(['rename', 'delete'])('keeps pending current history when a different session emits %s', async reason => {
+    const displayed = vi.fn()
+    const { result } = renderHook(() => useSessions(displayed))
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    let resolve!: (value: unknown) => void
+    mockCurrentHistory.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    let pending!: Promise<void>
+    await act(async () => { pending = result.current.refresh(true) })
+    await act(async () => sessionChanged?.({ reason, changedId: 'older', currentChanged: false }))
+    const history = { id: 'active', messages: [{ role: 'user', content: 'first turn' }] }
+    await act(async () => { resolve(history); await pending })
+    expect(result.current.currentId).toBe('active')
+    expect(displayed).toHaveBeenLastCalledWith(history)
+  })
+
   it('adopts a first-run ID without clearing the composer when the history is empty', async () => {
     const displayed = vi.fn()
     const {result} = renderHook(() => useSessions(displayed))
@@ -181,6 +242,7 @@ describe('useSessions', () => {
   })
 
   it('ignores a delayed resume preceding the initial empty history snapshot', async () => {
+    mockSafeListSessions.mockResolvedValue([meta('archived')])
     mockCurrentHistory.mockResolvedValueOnce({id: '', sequence: 7, messages: []})
     const {result} = renderHook(() => useSessions())
     await waitFor(() => expect(result.current.loading).toBe(false))
@@ -267,6 +329,31 @@ describe('useSessions', () => {
 
     await waitFor(() => expect(result.current.currentId).toBe('two'))
     await waitFor(() => expect(result.current.sessions.map((session) => session.id)).toEqual(['two', 'one']))
+  })
+
+  it('clears a session list error when a later metadata refresh succeeds', async () => {
+    const { result } = renderHook(() => useSessions())
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    mockSafeListSessions.mockRejectedValueOnce(new Error('list unavailable'))
+    await act(async () => sessionChanged?.({reason: 'rename', changedId: 'one'}))
+    expect(result.current.error).toContain('list unavailable')
+    mockSafeListSessions.mockResolvedValueOnce([meta('one')])
+    await act(async () => sessionChanged?.({reason: 'rename', changedId: 'one'}))
+    expect(result.current.sessions.map(session => session.id)).toEqual(['one'])
+    expect(result.current.error).toBeNull()
+  })
+
+  it('ignores an older metadata refresh error after a newer one succeeds', async () => {
+    const { result } = renderHook(() => useSessions())
+    await waitFor(() => expect(result.current.loading).toBe(false))
+    let rejectOld!: (error: Error) => void
+    mockSafeListSessions.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOld = reject }))
+      .mockResolvedValueOnce([meta('renamed')])
+    act(() => sessionChanged?.({reason: 'rename', changedId: 'old'}))
+    await act(async () => sessionChanged?.({reason: 'rename', changedId: 'renamed'}))
+    await act(async () => rejectOld(new Error('old list failed')))
+    expect(result.current.sessions.map(session => session.id)).toEqual(['renamed'])
+    expect(result.current.error).toBeNull()
   })
 
   it('ignores stale session list results from older runtime events', async () => {

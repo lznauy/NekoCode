@@ -2,11 +2,15 @@ package connect
 
 import (
 	"fmt"
-	controlruntime "nekocode/runtime"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	controlruntime "nekocode/runtime"
+	"nekocode/util/attachment"
 )
 
 func TestLocalImagePaths(t *testing.T) {
@@ -106,5 +110,28 @@ func TestReleaseImagesOnlyCleansOwnedDownloads(t *testing.T) {
 	}
 	if _, err := os.Stat(caller); err != nil {
 		t.Fatalf("caller file removed: %v", err)
+	}
+}
+
+func TestDownloadImageToTempEnforcesAdoptionLimit(t *testing.T) {
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.(http.Flusher).Flush() // no declared Content-Length
+		block := make([]byte, 64<<10)
+		for size := 0; size <= attachment.MaxImageBytes; size += len(block) {
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	path, err := DownloadImageToTemp(t.Context(), server.URL, "download-*.png")
+	if err == nil || path != "" {
+		t.Fatalf("oversized image returned path %q, error %v", path, err)
+	}
+	entries, err := os.ReadDir(tmp)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("partial download: %v %v", entries, err)
 	}
 }

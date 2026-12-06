@@ -33,23 +33,49 @@ type Location struct {
 
 func pathToURI(p string) string {
 	p = filepath.ToSlash(p)
-	if runtime.GOOS == "windows" && len(p) > 1 && p[1] == ':' {
-		p = "/" + p // C:/x → /C:/x so the URI becomes file:///C:/x
-	}
 	u := url.URL{Scheme: "file", Path: p}
+	if runtime.GOOS == "windows" {
+		if strings.HasPrefix(p, "//") {
+			host, path, _ := strings.Cut(p[2:], "/")
+			u.Host, u.Path = host, "/"+path
+		} else if len(p) > 1 && p[1] == ':' {
+			u.Path = "/" + p
+		}
+	}
 	return u.String()
 }
 
+// uriToPath returns an empty string for locations outside the local filesystem.
 func uriToPath(uri string) string {
 	u, err := url.Parse(uri)
-	if err != nil {
-		return uri
+	if err != nil || u.Scheme != "file" || u.User != nil || u.Path == "" {
+		return ""
 	}
 	p := u.Path
-	if runtime.GOOS == "windows" && len(p) > 2 && p[0] == '/' && p[2] == ':' {
-		p = p[1:]
+	localHost := u.Host == "" || strings.EqualFold(u.Host, "localhost")
+	if runtime.GOOS == "windows" {
+		if localHost && len(p) > 2 && p[0] == '/' && p[2] == ':' {
+			p = p[1:]
+		} else if u.Host != "" {
+			p = "//" + u.Host + p
+		}
+	} else if !localHost {
+		return ""
 	}
-	return filepath.FromSlash(p)
+	path := filepath.FromSlash(p)
+	if !filepath.IsAbs(path) {
+		return ""
+	}
+	return path
+}
+
+// LSP counts CRLF, standalone CR and LF as one line break each.
+func documentLines(content string) []string {
+	if strings.Contains(content, "\r") {
+		content = strings.ReplaceAll(content, "\r\n", "\n")
+		content = strings.ReplaceAll(content, "\r", "\n")
+	}
+	return strings.Split(content, "\n")
 }
 
 // locate finds symbol on the 1-based line of content and returns the LSP
@@ -59,11 +85,11 @@ func uriToPath(uri string) string {
 // module prefix makes gopls/pyright resolve the import line or module file
 // instead of the symbol.
 func locate(content string, line1 int, symbol, enc string, occurrence ...int) (Position, error) {
-	lines := strings.Split(content, "\n")
+	lines := documentLines(content)
 	if line1 < 1 || line1 > len(lines) {
 		return Position{}, fmt.Errorf("line %d out of range (file has %d lines)", line1, len(lines))
 	}
-	text := strings.TrimSuffix(lines[line1-1], "\r")
+	text := lines[line1-1]
 	if strings.TrimSpace(symbol) == "" || strings.HasSuffix(symbol, ".") {
 		return Position{}, fmt.Errorf("symbol must contain a nonempty identifier")
 	}

@@ -545,15 +545,15 @@ func TestManagerDelegatesNestedConnectorMenusButNotDirectArguments(t *testing.T)
 		conn.statusPublishingConnector = statusPublishingConnector{rt: runtime}
 		return conn
 	})
-	menu, ok := rt.CommandMenu(context.Background(), "/connect demo")
-	if !ok || len(menu.Items) != 1 || menu.Items[0].Value != "/connect demo use" || menu.Items[0].Submit {
+	menu, ok := rt.CommandMenu(context.Background(), "/im connect demo")
+	if !ok || len(menu.Items) != 1 || menu.Items[0].Value != "/im connect demo use" || menu.Items[0].Submit {
 		t.Fatalf("actions menu = %+v, ok=%v", menu, ok)
 	}
-	menu, ok = rt.CommandMenu(context.Background(), "/connect demo use")
-	if !ok || len(menu.Items) != 1 || menu.Items[0].Value != "/connect demo use personal" || !menu.Items[0].Submit {
+	menu, ok = rt.CommandMenu(context.Background(), "/im connect demo use")
+	if !ok || len(menu.Items) != 1 || menu.Items[0].Value != "/im connect demo use personal" || !menu.Items[0].Submit {
 		t.Fatalf("profiles menu = %+v, ok=%v", menu, ok)
 	}
-	if menu, ok := rt.CommandMenu(context.Background(), "/connect demo token super-secret"); ok {
+	if menu, ok := rt.CommandMenu(context.Background(), "/im connect demo token super-secret"); ok {
 		t.Fatalf("direct credentials returned a menu: %+v", menu)
 	}
 	if conn.calls != 2 {
@@ -567,11 +567,32 @@ func TestManagerBuildsConnectorMenusFromRuntimeState(t *testing.T) {
 		return statusPublishingConnector{rt: runtime}
 	})
 
-	menu, ok := rt.CommandMenu(context.Background(), "/connect")
-	if !ok || menu.Title != "Choose connector" || len(menu.Items) != 1 || menu.Items[0].Value != "/connect demo" || menu.Items[0].Submit {
+	root, ok := rt.CommandMenu(t.Context(), "/")
+	if !ok {
+		t.Fatal("missing command directory")
+	}
+	found := false
+	for _, row := range root.Items {
+		switch row.Value {
+		case "/connect", "/disconnect":
+			t.Fatalf("duplicate IM entry %s", row.Value)
+		case "/im":
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("missing /im")
+	}
+	im, ok := rt.CommandMenu(t.Context(), "/im")
+	if !ok || len(im.Items) != 2 || im.Items[0].Value != "/im connect" || im.Items[1].Value != "/im disconnect" {
+		t.Fatalf("IM actions = %+v", im)
+	}
+
+	menu, ok := rt.CommandMenu(context.Background(), "/im connect")
+	if !ok || menu.Title != "Choose connector" || len(menu.Items) != 1 || menu.Items[0].Value != "/im connect demo" || menu.Items[0].Submit {
 		t.Fatalf("connect menu = %+v, %v", menu, ok)
 	}
-	menu, ok = rt.CommandMenu(context.Background(), "/disconnect")
+	menu, ok = rt.CommandMenu(context.Background(), "/im disconnect")
 	if !ok || len(menu.Items) != 0 || menu.Empty != "No active connectors" {
 		t.Fatalf("disconnect menu = %+v, %v", menu, ok)
 	}
@@ -726,5 +747,75 @@ func TestRuntimeCommandFailureProducesFailedRun(t *testing.T) {
 	events := rt.events.History(core.EventFilter{RunID: id, Types: []core.EventType{core.EventRunFailed}})
 	if len(events) != 1 || events[0].Payload.(core.RunResult).Error != "connector unavailable" {
 		t.Fatalf("failure events = %+v", events)
+	}
+}
+
+func TestTerminalRunSettlesOpenTools(t *testing.T) {
+	for _, terminal := range []core.RunStatus{core.RunCancelled, core.RunFailed, core.RunDone} {
+		t.Run(string(terminal), func(t *testing.T) {
+			ready := make(chan struct{})
+			rt := New(api.RunnerFunc(func(ctx context.Context, _ string, host api.RunHost) (string, error) {
+				host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "closed", ToolName: "read"})
+				host.Step(protocol.StepEvent{Action: protocol.StepActionExecuteTool, CallID: "closed", ToolName: "read", Output: "finished"})
+				host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "open", ToolName: "read", Output: "preview"})
+				close(ready)
+				switch terminal {
+				case core.RunCancelled:
+					<-ctx.Done()
+					return "", ctx.Err()
+				case core.RunFailed:
+					return "", fmt.Errorf("runner stopped")
+				default:
+					return "done", nil
+				}
+			}), api.ServiceGroups{})
+			defer rt.Close()
+			archive := t.TempDir()
+			if err := rt.EnableEventRecording(archive); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			id, err := rt.StartRun(ctx, core.Input{Text: "run"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if terminal == core.RunCancelled {
+				select {
+				case <-ready:
+				case <-ctx.Done():
+					t.Fatal(ctx.Err())
+				}
+				if err := rt.CancelRun(ctx, id); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rt.WaitRun(ctx, id); err != nil {
+				t.Fatal(err)
+			}
+			run, ok := rt.LookupRun(id)
+			if !ok || run.Status != terminal || run.FinishedAt == nil || len(run.Tools) != 2 {
+				t.Fatalf("terminal snapshot = %+v", run)
+			}
+			closed, open := run.Tools[0], run.Tools[1]
+			if closed.Status != core.ToolDone || closed.Output != "finished" || closed.FinishedAt == nil {
+				t.Fatalf("completed tool = %+v", closed)
+			}
+			if open.Status != core.ToolInterrupted || open.FinishedAt == nil || !open.FinishedAt.Equal(*run.FinishedAt) ||
+				open.Preview != "preview" || open.Output != "" || open.IsError {
+				t.Fatalf("unfinished tool after %s = %+v", terminal, open)
+			}
+			rt.Close()
+			restarted := newTestRuntime(&testBot{})
+			defer restarted.Close()
+			if err := restarted.EnableEventRecording(archive); err != nil {
+				t.Fatal(err)
+			}
+			replay, ok := restarted.LookupRun(id)
+			if !ok || len(replay.Tools) != 2 || replay.Tools[1].Status != core.ToolInterrupted ||
+				replay.Tools[1].FinishedAt == nil || !replay.Tools[1].FinishedAt.Equal(*open.FinishedAt) {
+				t.Fatalf("replayed tools = %+v", replay.Tools)
+			}
+		})
 	}
 }

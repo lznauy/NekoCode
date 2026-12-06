@@ -5,6 +5,7 @@ import "strings"
 // cleanDiffPreview strips internal headers and the structured trailer from
 // a tool diff preview, leaving the plain diff stored on the run card.
 func cleanDiffPreview(preview string) string {
+	preview = strings.ReplaceAll(preview, "\r\n", "\n")
 	lines := strings.Split(strings.TrimRight(preview, "\n"), "\n")
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
@@ -19,7 +20,7 @@ func cleanDiffPreview(preview string) string {
 		}
 		out = append(out, line)
 	}
-	return strings.TrimSpace(strings.Join(out, "\n"))
+	return strings.Join(out, "\n")
 }
 
 func isInternalDiffHeader(line string) bool {

@@ -7,11 +7,13 @@ import (
 	"nekocode/interaction"
 	"nekocode/mode"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 	"strings"
 	"time"
 
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/message"
+	"nekocode/interaction/tui/components/processing"
 	"nekocode/interaction/tui/styles"
 	controlruntime "nekocode/runtime"
 	"nekocode/util/attachment"
@@ -19,10 +21,12 @@ import (
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
+	"charm.land/lipgloss/v2"
 )
 
 type RuntimeClient interface {
 	controlruntime.Interaction
+	IsSlashCommand(string) bool
 	SteerRun(context.Context, controlruntime.RunID, controlruntime.Input) error
 	ExecuteLocalCommand(context.Context, string) (string, controlruntime.LocalCommandResult)
 	CurrentModel() controlruntime.ModelSelection
@@ -38,9 +42,9 @@ type sessionDeleter interface {
 }
 
 type Model struct {
-	checkedAgent    *commandPanel
-	manageTaskDraft *components.InputDraft
-	panel           *commandPanel
+	language     i18n.Language
+	checkedAgent *commandPanel
+	panel        *commandPanel
 	// Retain the destination until the command finishes, even if its panel closes.
 	commandRun                controlruntime.RunID
 	runPanel                  *commandPanel
@@ -80,6 +84,7 @@ type Model struct {
 	commandMenuBack       []string
 	browsePage            string
 	pendingMenuRefresh    string
+	stopMenu              *stopMenuQuery
 	menuRefreshScheduled  bool
 	commandMenuSession    *string
 	displayedSession      string
@@ -141,7 +146,11 @@ func NewModel(rt RuntimeClient) (*Model, error) {
 	if source, ok := rt.(sessionSelectionReader); ok {
 		m.displayedSession = source.CurrentSessionID()
 	}
+	m.setLanguage(loadLanguage())
 	m.Input.SetTaskObserver(canObserveTasks(rt))
+	if source, ok := rt.(activitySource); ok {
+		m.Input.SetActivityHistory(source.SessionActivityReader() != nil)
+	}
 	m.Input.SetHistory(loadInputHistory())
 	m.Input.SetImageCleanup(func(path string) { _ = attachment.DeleteImage(path) })
 	m.refreshRuntimeStatus()
@@ -190,13 +199,17 @@ func loadWorkspaceChanges(rt RuntimeClient) tea.Cmd {
 }
 
 func (m *Model) resizeMessages() {
+	m.resizeMessageViewport(m.confirmBarView())
+}
+
+func (m *Model) resizeMessageViewport(confirmBar string) {
 	follow := m.Messages.Follow
 	extra := m.queueHeight()
+	if confirmBar != "" {
+		extra += lipgloss.Height(confirmBar)
+	}
 	if m.sessionNameFocused() {
 		extra += sessionNameHeight - 1 // Replace the menu's one-line hints with a two-line editor.
-	}
-	if m.state == stateConfirming {
-		extra += m.ConfirmBar.Height(m.Width, m.Height)
 	}
 	if m.state == stateQuestioning {
 		extra += m.QuestionBar.Height(m.Width, m.Height)
@@ -212,11 +225,13 @@ func (m *Model) resizeMessages() {
 	if m.Messages.Width() != width {
 		m.Messages.SetSize(width, m.Messages.Height())
 	}
-	// Horizontal scrollbar occupies 1 row above the header when content
-	// overflows the viewport; reserve it so the message area shrinks.
-	totalHeight, _, _ := m.Messages.ScrollbarMetrics()
-	if totalHeight > msgHeight && msgHeight > 0 {
-		msgHeight--
+	// On ultra-narrow terminals without a framed header, the horizontal
+	// scrollbar occupies 1 row above the header when content overflows.
+	if m.Header.Height() < 3 {
+		totalHeight, _, _ := m.Messages.ScrollbarMetrics()
+		if totalHeight > msgHeight && msgHeight > 0 {
+			msgHeight--
+		}
 	}
 	m.Messages.SetSize(width, msgHeight)
 	if follow {
@@ -245,9 +260,13 @@ func (m *Model) transitionTo(state chatState) {
 	case stateProcessing:
 		m.processingStart = time.Now()
 		m.setPhase(PhaseWaiting)
-		m.Messages.SetProcessingStatus(PhaseWaiting)
-
 		m.Messages.SetProcessing(true)
+		m.Messages.UpdateProcessing(func(item *processing.ProcessingItem) {
+			item.SetStatusText(PhaseWaiting)
+			if source, ok := m.Runtime.(activitySource); ok && source.SessionActivityReader() != nil {
+				item.UseHistorySummary(m.language)
+			}
+		})
 		m.Input.SetSending(true)
 	case stateConfirming:
 	}
@@ -289,15 +308,12 @@ func todoItemsText(items []controlruntime.TodoItem) string {
 	}
 	done := protocol.CountCompleted(items)
 	if done == len(items) {
-		return fmt.Sprintf("✓ All %d tasks complete", done)
+		return fmt.Sprintf("✓ %d/%d", done, len(items))
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Tasks %d/%d", done, len(items))
 	for _, it := range items {
-		fmt.Fprintf(&b, "\n%s %s", it.StatusIcon(), it.Content)
-		if it.Reason != "" {
-			fmt.Fprintf(&b, "（%s）", it.Reason)
-		}
+		fmt.Fprintf(&b, "\n%s %s", it.StatusIcon(), todoRowText(it))
 	}
 	return b.String()
 }

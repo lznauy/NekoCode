@@ -71,7 +71,8 @@ sessions/<session-id>/
 ├── role-results/     默认角色和具名角色按身份与版本分目录保存的工具输出
 └── runs/             该会话的运行事件流
     └── run_<N>_<uuid>/
-        └── events.jsonl
+        ├── events.jsonl  完整运行事件
+        └── list.json     运行列表摘要，可从事件日志重建
 ```
 
 `<session-id>` 格式为 `20060102T150405-<9 位纳秒>`，**UTC 时刻**。session.json 与 transcript.jsonl 分离是为了让快照保持紧凑：历史越长，`session.json` 也不会跟着膨胀。
@@ -108,7 +109,7 @@ sessions/<parent-session-id>/subagents/<subagent-id>/
 
 子任务正文和快照随父会话保留，不受 `runs/` 的事件过期策略影响，删除父会话时一起删除。子任务不进入顶层 `/sessions` 列表。
 
-Runtime 已提供当前或指定父会话的任务列表、按任务分页读取 attempts 和完整记录，以及按 `SubAgentID` 过滤实时事件。任务列表只携带最近 attempt 的有界摘要，完整 attempts 按单任务分页查询。列表优先读取 `observation.json`，以源快照大小和修改时间校验；缓存缺失或失效时回退读取快照中的元信息，不恢复活动上下文。单条记录损坏显示为不可用，不隐藏其他任务。
+Runtime 已提供当前或指定父会话的任务列表、按任务分页读取 attempts 和完整记录，以及按 `SubAgentID` 过滤实时事件。任务列表只携带最近 attempt 的有界摘要，完整 attempts 按单任务分页查询。列表优先读取 `observation.json`，核对源快照的大小、修改时间，以及快照开头记录的版本标识和名称；缓存缺失、失效或旧快照缺少这些开头字段时，回退读取快照中的元信息，不恢复活动上下文。单条记录损坏显示为不可用，不隐藏其他任务。
 
 详情查询只读快照确认水位内的 transcript，使用现有索引定位；索引缺失、损坏或落后时回退扫描。查询不修复日志、不更新索引，也不读取尚未提交的尾部，单页目标预算为 1 MiB（单条超大记录可独立返回）。
 

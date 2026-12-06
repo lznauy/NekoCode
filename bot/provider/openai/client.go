@@ -5,28 +5,33 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
-	"net/http"
+	"fmt"
+	neturl "net/url"
+	"strings"
 
 	"nekocode/bot/provider/types"
 	"nekocode/bot/reasoning"
 	"nekocode/logger"
+	"nekocode/protocol"
 	"nekocode/util/url"
 )
 
 type streamChunk struct {
-	Choices []struct {
-		Delta        delta  `json:"delta"`
-		FinishReason string `json:"finish_reason"`
-	} `json:"choices"`
+	types.ErrorEnvelope
+	Choices           []json.RawMessage  `json:"choices"`
 	Usage             *types.StreamUsage `json:"usage"`
 	SystemFingerprint string             `json:"system_fingerprint"`
 }
 
 type delta struct {
-	Refusal          string           `json:"refusal"`
-	Content          string           `json:"content"`
-	ReasoningContent string           `json:"reasoning_content"`
-	ToolCalls        []types.ToolCall `json:"tool_calls,omitempty"`
+	Refusal          string `json:"refusal"`
+	Content          string `json:"content"`
+	ReasoningContent string `json:"reasoning_content"`
+	ToolCalls        []struct {
+		Index    *int               `json:"index"`
+		ID       string             `json:"id"`
+		Function types.FunctionCall `json:"function"`
+	} `json:"tool_calls,omitempty"`
 }
 
 type apiMessage struct {
@@ -86,19 +91,6 @@ func (c *Client) endpoint(path string) string {
 	return url.JoinURLPathWithVersion(c.BaseURL, "v1", path)
 }
 
-// newStreamRequest creates an *http.Request for streaming, reusing pre-marshaled body.
-func (c *Client) newStreamRequest(ctx context.Context, jsonBody []byte) (*http.Request, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint("chat/completions"), bytes.NewBuffer(jsonBody))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	for k, v := range c.headers() {
-		req.Header.Set(k, v)
-	}
-	return req, nil
-}
-
 func (c *Client) Chat(ctx context.Context, messages []types.Message, tools []types.ToolDef) (*types.Response, error) {
 	return c.ChatWithOptions(ctx, messages, tools, types.RequestOptions{})
 }
@@ -140,42 +132,73 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 		defer close(errCh)
 
 		body := c.buildBody(messages, tools, true)
-		jsonBody, _ := json.Marshal(body)
 		meta := c.RequestMeta()
 		if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{Request: &meta}); err != nil {
 			errCh <- err
 			return
 		}
-		req, err := c.newStreamRequest(ctx, jsonBody)
+		resp, err := types.PostJSON(ctx, types.SharedHTTPStreamClient, c.endpoint("chat/completions"), c.headers(), body)
 		if err != nil {
 			errCh <- err
 			return
 		}
 
-		resp, err := types.SharedHTTPStreamClient.Do(req)
-		if err != nil {
-			errCh <- err
-			return
-		}
-
-		finished := false
+		finishReason := ""
+		multipleChoices := false
+		unindexedChoice := false
 		types.StreamSSE(ctx, resp, tokenCh, errCh, func(data string, tokenCh chan<- types.StreamToken) error {
-			if err := types.StreamError(data); err != nil {
-				return err
-			}
 			var chunk streamChunk
-			if err := json.Unmarshal([]byte(data), &chunk); err != nil {
-				// Providers send keep-alives and occasional non-chunk payloads;
-				// ignore unparseable data but leave a diagnosis trail, since a
-				// stream of only such payloads yields an empty response.
+			raw := []byte(data)
+			if err := json.Unmarshal(raw, &chunk); err != nil {
+				if providerErr := types.StreamError(data); providerErr != nil {
+					return providerErr
+				}
+				if raw := bytes.TrimSpace(raw); len(raw) > 0 && raw[0] == '{' {
+					return fmt.Errorf("%w: malformed stream chunk", protocol.ErrIncompleteResponse)
+				}
 				logger.Log("openai stream: ignored unparseable SSE payload (%d bytes)", len(data))
 				return nil
+			}
+			if err := chunk.ResponseError(raw); err != nil {
+				return err
 			}
 			if chunk.Usage != nil {
 				chunk.Usage.SystemFingerprint = chunk.SystemFingerprint
 				chunk.Usage.Normalize()
 			}
-			if len(chunk.Choices) == 0 {
+			// This client requests one completion. Other candidate indices have
+			// independent text, tool calls, and finish reasons.
+			var primary json.RawMessage
+			for _, raw := range chunk.Choices {
+				var header struct {
+					Index json.RawMessage `json:"index"`
+				}
+				if err := json.Unmarshal(raw, &header); err != nil {
+					return fmt.Errorf("%w: malformed choice index", protocol.ErrIncompleteResponse)
+				}
+				var index int
+				if len(header.Index) == 0 {
+					unindexedChoice = true
+					if multipleChoices || len(chunk.Choices) > 1 {
+						return fmt.Errorf("%w: ambiguous choice without an index", protocol.ErrIncompleteResponse)
+					}
+				} else if string(header.Index) == "null" || json.Unmarshal(header.Index, &index) != nil || index < 0 {
+					return fmt.Errorf("%w: invalid choice index", protocol.ErrIncompleteResponse)
+				}
+				if index != 0 {
+					if unindexedChoice {
+						return fmt.Errorf("%w: multiple candidates after an unindexed choice", protocol.ErrIncompleteResponse)
+					}
+					multipleChoices = true
+				}
+				if index == 0 {
+					if primary != nil {
+						return fmt.Errorf("%w: repeated primary choice", protocol.ErrIncompleteResponse)
+					}
+					primary = raw
+				}
+			}
+			if primary == nil {
 				// Mimo sends usage in a separate final chunk with empty choices.
 				if chunk.Usage != nil {
 					if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{Usage: chunk.Usage}); err != nil {
@@ -184,15 +207,33 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 				}
 				return nil
 			}
-			if chunk.Choices[0].FinishReason != "" {
-				finished = true
+			var choice struct {
+				Delta        delta  `json:"delta"`
+				FinishReason string `json:"finish_reason"`
 			}
-			delta := chunk.Choices[0].Delta
+			if err := json.Unmarshal(primary, &choice); err != nil {
+				if terminal := types.StreamCompletionError(choice.FinishReason, false); terminal != nil {
+					return terminal
+				}
+				return fmt.Errorf("%w: malformed stream choice", protocol.ErrIncompleteResponse)
+			}
+			delta := choice.Delta
+			if finishReason != "" {
+				if delta.Content != "" || delta.ReasoningContent != "" || delta.Refusal != "" || len(delta.ToolCalls) != 0 {
+					return fmt.Errorf("%w: provider sent output after finish_reason", protocol.ErrIncompleteResponse)
+				}
+				if choice.FinishReason != "" && choice.FinishReason != finishReason {
+					return fmt.Errorf("%w: provider changed finish_reason", protocol.ErrIncompleteResponse)
+				}
+			}
+			if choice.FinishReason != "" {
+				finishReason = choice.FinishReason
+			}
 			token := types.StreamToken{
 				Content:          delta.Content,
 				ReasoningContent: delta.ReasoningContent,
 				Usage:            chunk.Usage,
-				FinishReason:     chunk.Choices[0].FinishReason,
+				FinishReason:     choice.FinishReason,
 				Refused:          delta.Refusal != "",
 			}
 			if token.Content != "" || token.ReasoningContent != "" || token.Usage != nil || token.FinishReason != "" || token.Refused {
@@ -201,27 +242,45 @@ func (c *Client) chatStream(ctx context.Context, messages []types.Message, tools
 				}
 			}
 			for _, tc := range delta.ToolCalls {
+				if tc.Index == nil || *tc.Index < 0 {
+					return fmt.Errorf("%w: tool call requires a non-negative index", protocol.ErrIncompleteResponse)
+				}
 				if err := types.SendStreamToken(ctx, tokenCh, types.StreamToken{
 					ToolCallDelta: &types.ToolCallDelta{
-						Index: tc.Index, ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
+						Index: *tc.Index, ID: tc.ID, Name: tc.Function.Name, Arguments: tc.Function.Arguments,
 					},
 				}); err != nil {
 					return err
 				}
 			}
 			return nil
-		}, func() bool { return finished })
+		}, func() bool { return finishReason != "" })
 	}()
 
 	return tokenCh, errCh
+}
+
+// SetTokenOptions applies the completion limit and requests official streamed
+// usage. Compatible endpoints keep their existing field names and options.
+func SetTokenOptions(body map[string]any, endpoint string, limit int) {
+	u, err := neturl.Parse(endpoint)
+	if err == nil && strings.EqualFold(u.Hostname(), "api.openai.com") {
+		body["max_completion_tokens"] = limit
+		if body["stream"] == true {
+			body["stream_options"] = map[string]bool{"include_usage": true}
+		}
+		return
+	}
+	body["max_tokens"] = limit
 }
 
 func (c *Client) buildBody(messages []types.Message, tools []types.ToolDef, stream bool) map[string]any {
 	settings := c.ReasoningSettings()
 	body := map[string]any{
 		"model": c.Model, "messages": c.toAPIMessages(messages, settings),
-		"max_tokens": c.GetMaxTokens(), "stream": stream,
+		"stream": stream,
 	}
+	SetTokenOptions(body, c.BaseURL, c.GetMaxTokens())
 	if c.Temperature != 0 {
 		body["temperature"] = c.Temperature
 	}
@@ -287,7 +346,10 @@ func (c *Client) toAPIMessages(messages []types.Message, reasoning types.Reasoni
 // files are skipped with a log trail so one deleted temp image cannot fail an
 // entire conversation; when nothing loads the caller keeps plain text.
 func imageContentParts(m types.Message) []contentPart {
-	parts := []contentPart{{Type: "text", Text: m.Content}}
+	parts := make([]contentPart, 0, len(m.Images)+1)
+	if m.Content != "" {
+		parts = append(parts, contentPart{Type: "text", Text: m.Content})
+	}
 	loaded := 0
 	for _, image := range m.Images {
 		data, mediaType, ok := types.LoadImage(image)

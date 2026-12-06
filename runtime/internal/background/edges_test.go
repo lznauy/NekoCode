@@ -128,8 +128,8 @@ func TestPendingBackgroundPlanScopesActiveTasks(t *testing.T) {
 	b.entries["other-session"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "other-session", SessionID: "previous", GroupID: "plan", Status: "running"}}
 	b.mu.Unlock()
 
-	if got := rt.background.PendingPlan(rt.CurrentSessionID(), "plan"); got != 5 {
-		t.Fatalf("active plan tasks = %d, want 5", got)
+	if got := rt.background.PendingPlan(rt.CurrentSessionID(), "plan"); got != 8 {
+		t.Fatalf("active tasks and pending receipts = %d, want 8", got)
 	}
 	if got := rt.background.PendingPlan(rt.CurrentSessionID(), "missing"); got != 0 {
 		t.Fatalf("unknown plan tasks = %d, want 0", got)

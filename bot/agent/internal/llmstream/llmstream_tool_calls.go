@@ -23,12 +23,20 @@ func (s *StreamResult) CollectToolCalls() ([]core.ToolCallItem, error) {
 	}
 	sort.Ints(indices)
 
+	seenIDs := make(map[string]bool, len(indices))
 	var items []core.ToolCallItem
 	for _, idx := range indices {
 		acc := s.TcAccum[idx]
 		if acc == nil {
 			return nil, fmt.Errorf("%w: missing tool call at index %d", protocol.ErrIncompleteResponse, idx)
 		}
+		if strings.TrimSpace(acc.ID) == "" || strings.TrimSpace(acc.Name) == "" {
+			return nil, fmt.Errorf("%w: tool call %d requires an ID and name", protocol.ErrIncompleteResponse, idx)
+		}
+		if seenIDs[acc.ID] {
+			return nil, fmt.Errorf("%w: duplicate tool call ID at index %d", protocol.ErrIncompleteResponse, idx)
+		}
+		seenIDs[acc.ID] = true
 		var args map[string]any
 		decoder := json.NewDecoder(strings.NewReader(acc.Args.String()))
 		decoder.UseNumber()

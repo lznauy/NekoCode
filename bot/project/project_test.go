@@ -408,3 +408,32 @@ func TestProjectMCPToggleWaitsForUserTransaction(t *testing.T) {
 		t.Fatalf("toggle passed active user transaction: %v", err)
 	}
 }
+
+func TestToggleProjectServerWithLongManifestFilename(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, length := range []int{250, 255} {
+		t.Run(fmt.Sprint(length), func(t *testing.T) {
+			p, err := New(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := filepath.Join(p.Root, strings.Repeat("m", length-len(".json"))+".json")
+			writeProjectFile(t, target, `{"mcpServers":{"docs":{"command":"example"}}}`)
+			if err := os.MkdirAll(filepath.Dir(p.MCPPath()), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(target, p.MCPPath()); err != nil {
+				t.Skipf("symlink unavailable: %v", err)
+			}
+			if errs := p.Refresh(); len(errs) != 0 {
+				t.Fatal(errs)
+			}
+			if err := p.UpdateMCPEnabled(t.Context(), "docs", false, target); err != nil {
+				t.Fatal(err)
+			}
+			if errs := p.Refresh(); len(errs) != 0 || p.Servers["docs"].Enabled {
+				t.Fatalf("reload after disabling server: %v, %v", p.Servers, errs)
+			}
+		})
+	}
+}

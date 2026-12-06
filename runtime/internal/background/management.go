@@ -26,6 +26,9 @@ func (b *Service) RetryBackgroundNotification(ctx context.Context, sessionID, id
 	defer releaseOwner()
 	b.lockMutation()
 	defer b.unlockMutation()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e := b.entries[id]
 	if b.closed || e == nil || e.SessionID != sessionID || e.cancel != nil || e.Delivery != "failed" {
 		return fmt.Errorf("only failed result reviews may be retried")
@@ -193,19 +196,19 @@ func (b *Service) AppendBackgroundTask(ctx context.Context, sessionID, id, text 
 		return err
 	}
 	text = strings.TrimSpace(text)
-	if text == "" || len(text) > 8192 {
-		return fmt.Errorf("task update must contain 1–8192 bytes")
+	if text == "" || len(text) > protocol.MaxBackgroundUpdateBytes {
+		return fmt.Errorf("task update must contain 1–%d bytes", protocol.MaxBackgroundUpdateBytes)
 	}
 	releaseOwner, ownerErr := b.Acquire(sessionID)
 	if ownerErr != nil {
 		return ownerErr
 	}
 	defer releaseOwner()
+	b.lockMutation()
+	defer b.unlockMutation()
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	b.lockMutation()
-	defer b.unlockMutation()
 	e := b.entries[id]
 	if b.closed || e == nil || e.SessionID != sessionID {
 		return fmt.Errorf("background task not found in session")
@@ -224,7 +227,10 @@ func (b *Service) AppendBackgroundTask(ctx context.Context, sessionID, id, text 
 
 // DeleteHistory removes the child's storage, results and receipt under the
 // session ownership lease. The foreground caller holds admission through commit.
-func (b *Service) DeleteHistory(parent, id string) error {
+func (b *Service) DeleteHistory(ctx context.Context, parent, id string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	releaseOwner, ownerErr := b.Acquire(parent)
 	if ownerErr != nil {
 		return ownerErr
@@ -232,6 +238,9 @@ func (b *Service) DeleteHistory(parent, id string) error {
 	defer releaseOwner()
 	b.lockMutation()
 	defer b.unlockMutation()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	e := b.entries[id]
 	if e != nil && e.SessionID != parent {
 		return fmt.Errorf("task belongs to another session")

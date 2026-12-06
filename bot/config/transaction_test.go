@@ -299,3 +299,16 @@ func TestSettingsRecoveryRespectsWriterCancellation(t *testing.T) {
 		t.Fatalf("waiting for combined save: %v", err)
 	}
 }
+
+func TestMainConfigRequiresRegularFile(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := os.MkdirAll(Path(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadForRole(false); !errors.Is(err, fs.ErrNotRegular) {
+		t.Errorf("load error = %v", err)
+	}
+	if err := Save(Default.Clone()); !errors.Is(err, fs.ErrNotRegular) {
+		t.Errorf("save error = %v", err)
+	}
+}

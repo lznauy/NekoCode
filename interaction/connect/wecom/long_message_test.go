@@ -63,6 +63,7 @@ func longMessageClient(t *testing.T, failSends ...int) (*wsClient, <-chan wsFram
 }
 
 func TestLongMessagesKeepAllContent(t *testing.T) {
+	binding := savedTestBinding(t)
 	for _, reply := range []bool{false, true} {
 		t.Run(map[bool]string{false: "markdown", true: "reply"}[reply], func(t *testing.T) {
 			client, frames := longMessageClient(t)
@@ -76,7 +77,7 @@ func TestLongMessagesKeepAllContent(t *testing.T) {
 				if splitErr != nil {
 					t.Fatal(splitErr)
 				}
-				out := outboundMessage{chatID: "chat", parts: parts}
+				out := outboundMessage{binding: binding, chatID: "chat", parts: parts}
 				err = out.send(t.Context(), client)
 			}
 			if err != nil {
@@ -131,13 +132,14 @@ func TestLongMessagesKeepAllContent(t *testing.T) {
 }
 
 func TestMarkdownRetryResumesUnacknowledgedParts(t *testing.T) {
+	binding := savedTestBinding(t)
 	client, frames := longMessageClient(t, 2, 4)
 	text := "before\n```go\n" + strings.Repeat("item\n", 10000) + "```\nafter"
 	parts, err := splitMessage(text, maxTextBytes)
 	if err != nil || len(parts) != 3 {
 		t.Fatalf("parts=%d err=%v", len(parts), err)
 	}
-	out := outboundMessage{chatID: "chat", parts: parts}
+	out := outboundMessage{binding: binding, chatID: "chat", parts: parts}
 	if err := out.send(t.Context(), client); err == nil {
 		t.Fatal("part rejection reported success")
 	}
@@ -145,7 +147,7 @@ func TestMarkdownRetryResumesUnacknowledgedParts(t *testing.T) {
 		t.Fatalf("initial retry progress: %+v", out)
 	}
 	connector := New(nil)
-	connector.enqueue(out)
+	connector.queueDelivery(out, false)
 	connector.flushPending(t.Context(), client)
 	if len(connector.pending) != 1 || len(connector.pending[0].parts) != 1 || connector.pending[0].parts[0] != parts[2] {
 		t.Fatalf("retry repeated confirmed parts: %+v", connector.pending)

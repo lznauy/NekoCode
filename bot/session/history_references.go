@@ -3,11 +3,11 @@ package session
 import (
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 
 	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/provider/types"
+	"nekocode/util/fs"
 )
 
 // ReferencePage follows links in the existing disposable transcript index.
@@ -34,12 +34,12 @@ func (s *HistoryStore) ReferencePage(ctx context.Context, before, limit, maxByte
 	if end < 1 {
 		return refbridge.SourcePage{}, nil
 	}
-	idx, err := os.Open(filepath.Join(s.dir, "transcript.idx"))
+	idx, err := fs.OpenRegularFile(filepath.Join(s.dir, "transcript.idx"))
 	if err != nil {
 		return refbridge.SourcePage{}, err
 	}
 	defer idx.Close()
-	source, err := os.Open(filepath.Join(s.dir, transcriptFileName))
+	source, err := fs.OpenRegularFile(filepath.Join(s.dir, transcriptFileName))
 	if err != nil {
 		return refbridge.SourcePage{}, err
 	}
@@ -112,7 +112,7 @@ func (s *HistoryStore) ReferenceRecord(ctx context.Context, sequence, through in
 	if sequence > through || int64(sequence) > m.count {
 		return types.Message{}, false, nil
 	}
-	idx, err := os.Open(filepath.Join(s.dir, "transcript.idx"))
+	idx, err := fs.OpenRegularFile(filepath.Join(s.dir, "transcript.idx"))
 	if err != nil {
 		return types.Message{}, false, err
 	}
@@ -121,7 +121,7 @@ func (s *HistoryStore) ReferenceRecord(ctx context.Context, sequence, through in
 	if err != nil {
 		return types.Message{}, false, err
 	}
-	source, err := os.Open(filepath.Join(s.dir, transcriptFileName))
+	source, err := fs.OpenRegularFile(filepath.Join(s.dir, transcriptFileName))
 	if err != nil {
 		return types.Message{}, false, err
 	}

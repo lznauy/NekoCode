@@ -199,3 +199,56 @@ func TestWorkingSetPreservesProviderCalibrationAndUsage(t *testing.T) {
 		t.Fatalf("usage changed: hit=%d miss=%d", hit, miss)
 	}
 }
+
+func TestWorkingSetReusedCallIDsAvoidUnnecessarySummary(t *testing.T) {
+	store := core.NewOutputStore(t.TempDir())
+	m := New(Config{ContextWindow: 1_000_000})
+	m.SetOutputStore(store)
+	for i := 0; i < 12; i++ {
+		m.Add("user", fmt.Sprintf("inspect part %d", i))
+		appendWorkingSetBatch(t, m, store, "read-1", "read", false)
+	}
+	before := m.Snapshot()
+	m.ConfigureModel(ModelContext{Window: 60000, AutoCompactPercent: 80})
+	summaries := 0
+	m.state.compressor.Summarizer = func([]types.Message, string) (string, error) {
+		summaries++
+		return "", fmt.Errorf("unexpected summary inference")
+	}
+	changed, err := m.AutoCompactIfNeeded(t.Context())
+	if err != nil || !changed || summaries != 0 {
+		t.Fatalf("settled batches with reused IDs: changed=%v summaries=%d err=%v", changed, summaries, err)
+	}
+	after := m.Snapshot()
+	if reflect.DeepEqual(before.Messages, after.Messages) || !reflect.DeepEqual(before.Transcript, after.Transcript) {
+		t.Fatal("expected shorter working context and a complete original transcript")
+	}
+	for i := len(after.Messages) - 3*workingSetRecentBatches; i < len(after.Messages); i++ {
+		if !reflect.DeepEqual(before.Messages[i], after.Messages[i]) {
+			t.Fatalf("recent record %d changed", i)
+		}
+	}
+}
+
+func TestWorkingSetDoesNotPairResultsAcrossTurns(t *testing.T) {
+	store := core.NewOutputStore(t.TempDir())
+	m := New(Config{ContextWindow: 1_000_000})
+	m.SetOutputStore(store)
+	output, err := store.BoundOutput(core.ToolOutput{Text: strings.Repeat("old evidence\n", 8000)}, core.MaxOutputBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.AddAssistant(types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "orphan", Function: types.FunctionCall{Name: "read", Arguments: "{}"}}}})
+	m.Add("user", "continue in a new exchange")
+	m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{ToolCallID: "orphan", Content: output.Text, ToolOutput: output.Artifact}}})
+	for i := 0; i < 12; i++ {
+		appendWorkingSetBatch(t, m, store, fmt.Sprint(i), "read", false)
+	}
+	before := m.Snapshot()
+	if !m.checkpointWorkingSet() {
+		t.Fatal("fixture did not reach checkpoint")
+	}
+	if !reflect.DeepEqual(before.Messages[2], m.Snapshot().Messages[2]) {
+		t.Fatal("unpaired old result was treated as a settled read")
+	}
+}

@@ -1,8 +1,11 @@
 package graph
 
 import (
+	"encoding/xml"
 	"fmt"
+	"maps"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 )
@@ -14,25 +17,30 @@ func (g *Graph) FormatSkeleton(cwd string) string {
 	}
 
 	lang := detectLanguage(g)
-	modPath := detectModule(g)
 
 	var b strings.Builder
 	b.WriteString("<project>\n")
 	fmt.Fprintf(&b, "<language>%s</language>\n", lang)
-	if modPath != "" {
-		fmt.Fprintf(&b, "<module_path>%s</module_path>\n", modPath)
+	if g.ModulePath != "" {
+		b.WriteString("<module_path>")
+		xml.EscapeText(&b, []byte(g.ModulePath))
+		b.WriteString("</module_path>\n")
 	}
 
 	pkgs := make(map[string]bool)
 	files := make(map[string]bool)
+	symbols := 0
 	for _, n := range g.Nodes {
+		if n.Kind != KindFile {
+			symbols++
+		}
 		if n.PkgPath != "" {
 			pkgs[n.PkgPath] = true
 		}
 		files[n.File] = true
 	}
 	fmt.Fprintf(&b, "<summary>%d packages, %d files, %d symbols</summary>\n",
-		len(pkgs), len(files), len(g.Nodes))
+		len(pkgs), len(files), symbols)
 
 	dirs := make(map[string]bool)
 	for f := range files {
@@ -66,7 +74,7 @@ func (g *Graph) FormatSkeleton(cwd string) string {
 		if i > 0 {
 			b.WriteString(", ")
 		}
-		b.WriteString(d)
+		xml.EscapeText(&b, []byte(d))
 	}
 	b.WriteString("</top_dirs>\n")
 
@@ -89,17 +97,14 @@ func (g *Graph) FormatSkeleton(cwd string) string {
 		}
 		if len(depMap) > 0 {
 			b.WriteString("<deps>\n")
-			count := 0
-			for pkg, deps := range depMap {
-				if count >= 20 {
-					break
-				}
-				var depList []string
-				for d := range deps {
-					depList = append(depList, d)
-				}
-				fmt.Fprintf(&b, "  %s → %s\n", pkg, strings.Join(depList, ", "))
-				count++
+			packages := slices.Sorted(maps.Keys(depMap))
+			for _, pkg := range packages[:min(20, len(packages))] {
+				deps := slices.Sorted(maps.Keys(depMap[pkg]))
+				b.WriteString("  ")
+				xml.EscapeText(&b, []byte(pkg))
+				b.WriteString(" → ")
+				xml.EscapeText(&b, []byte(strings.Join(deps, ", ")))
+				b.WriteByte('\n')
 			}
 			b.WriteString("</deps>\n")
 		}

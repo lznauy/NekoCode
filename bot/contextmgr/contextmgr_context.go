@@ -16,12 +16,15 @@ import (
 
 // ModelRequest describes one complete provider request projection.
 type ModelRequest struct {
-	// HandoffOnly avoids spending an extra model request on automatic compaction
-	// during finalization. Oversized input still fails closed; history is retained.
-	HandoffOnly    bool
-	TaskReferences TaskReferences
-	Tools          []types.ToolDef
-	PolicyHints    string
+	// HandoffOnly skips threshold-based compaction of a fitting final report.
+	// An oversized report can still compact with ordinary work budget.
+	HandoffOnly bool
+	// HandoffCorrection projects only the supplied correction messages. The full
+	// transcript and its prompt-size calibration belong to the ordinary request.
+	HandoffCorrection bool
+	TaskReferences    TaskReferences
+	Tools             []types.ToolDef
+	PolicyHints       string
 	// ExtraMessages are transient request-only instructions, e.g. synthesis
 	// prompts and delegated workflows. They are included in the final budget.
 	ExtraMessages []types.Message
@@ -60,6 +63,20 @@ func (m *Manager) BuildRequest(request ModelRequest) []types.Message {
 // projectRequest allows preflight drafts to remain invisible to request/cache
 // accounting. PrepareRequest records only its accepted final projection.
 func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Message, prefix.Shape) {
+	if request.HandoffCorrection {
+		out := request.ExtraMessages
+		systemEnd := 0
+		if len(out) > 0 && out[0].Role == "system" {
+			systemEnd = 1
+		}
+		shape := prefix.BuildShape(out, systemEnd, systemEnd, request.Tools)
+		if observe {
+			m.state.mu.Lock()
+			m.state.prefix.Observe(shape)
+			m.state.mu.Unlock()
+		}
+		return out, shape
+	}
 	runtimePrompt := m.renderRuntimeEnvironment()
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
@@ -380,12 +397,23 @@ func (m *Manager) BeginModelTurn() {
 // RecordModelUsage applies one complete provider usage event to token and
 // prefix diagnostics. The stream layer emits this once per LLM request.
 func (m *Manager) RecordModelUsage(usage types.StreamUsage) {
+	m.recordModelUsage(usage, true)
+}
+
+// RecordCorrectionUsage accounts for the short request without recalibrating the saved history.
+func (m *Manager) RecordCorrectionUsage(usage types.StreamUsage) {
+	m.recordModelUsage(usage, false)
+}
+
+func (m *Manager) recordModelUsage(usage types.StreamUsage, calibrate bool) {
 	if !usage.HasTokens() {
 		return
 	}
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
-	m.state.tracker.RecordPrompt(usage.PromptTokens)
+	if calibrate && usage.PromptTokens > 0 {
+		m.state.tracker.RecordPrompt(usage.PromptTokens)
+	}
 	if usage.CacheUsageReported {
 		m.state.tracker.RecordCache(usage.CacheHitTokens, usage.CacheMissTokens)
 		diagnosis := m.state.prefix.RecordCache(usage.CacheHitTokens, usage.CacheMissTokens)

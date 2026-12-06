@@ -58,6 +58,7 @@ type OutputEvent struct {
 // version on inspect, without changing the selected workflow or tool ceiling.
 type RunConfig struct {
 	finalizing bool
+	correction *handoffCorrection
 	// ForegroundInterval bounds one synchronous attempt. Background workers have
 	// their own coordinator and leave this zero.
 	ForegroundInterval time.Duration

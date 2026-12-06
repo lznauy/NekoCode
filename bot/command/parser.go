@@ -10,6 +10,7 @@ import (
 
 	"nekocode/bot/config"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 const (
@@ -106,7 +107,7 @@ func (p *Parser) RegisterHiddenInfo(name, description string, handler HandlerFun
 func (p *Parser) SetLocalSubcommands(name string, operations ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	key := commandKey{Prefix: SlashPrefix, Name: name}
+	key := commandKey{Prefix: SlashPrefix, Name: strings.ToLower(strings.TrimSpace(name))}
 	if entry, ok := p.handlers[key]; ok {
 		entry.localSubcommands = slices.Clone(operations)
 		p.handlers[key] = entry
@@ -116,7 +117,7 @@ func (p *Parser) SetLocalSubcommands(name string, operations ...string) {
 // CommandAvailability reports whether input names a registered command and
 // whether that command may execute while a task is in progress.
 func (p *Parser) CommandAvailability(input string) (isCommand, duringTask bool) {
-	cmd := p.Parse(input)
+	cmd := parseCommand(input)
 	if cmd.Name == "" {
 		return false, false
 	}
@@ -249,7 +250,18 @@ func (p *Parser) RootMenu(prefix string) protocol.CommandMenu {
 	return protocol.CommandMenu{Title: title, Empty: "No commands available", Items: items}
 }
 
+// Parse leaves unregistered slash names available as ordinary conversation text.
 func (p *Parser) Parse(input string) *Command {
+	cmd := parseCommand(input)
+	if cmd.Prefix == SlashPrefix {
+		if _, registered := p.lookup(commandKey{Prefix: SlashPrefix, Name: cmd.Name}); !registered {
+			return &Command{Raw: input}
+		}
+	}
+	return cmd
+}
+
+func parseCommand(input string) *Command {
 	trimmed := strings.TrimSpace(input)
 	prefix := commandPrefix(trimmed)
 	if prefix == "" {
@@ -275,6 +287,9 @@ func (p *Parser) Execute(ctx context.Context, cmd *Command) (string, bool) {
 	name := strings.ToLower(strings.TrimSpace(cmd.Name))
 	entry, exists := p.lookup(commandKey{Prefix: prefix, Name: name})
 	if !exists {
+		if prefix == SlashPrefix {
+			return "", false
+		}
 		return "Unknown command: " + prefix + name + ". Type /help for available commands.", true
 	}
 	if err := ctx.Err(); err != nil {
@@ -289,7 +304,7 @@ func (p *Parser) Menu(ctx context.Context, input string) (protocol.CommandMenu, 
 	if trimmed == SlashPrefix || trimmed == DollarPrefix {
 		return p.RootMenu(trimmed), true
 	}
-	cmd := p.Parse(input)
+	cmd := parseCommand(input)
 	if cmd.Name == "" {
 		return protocol.CommandMenu{}, false
 	}
@@ -327,6 +342,32 @@ func RegisterDefaults(p *Parser, deps Deps) {
 
 	p.RegisterLocalInfo("help", "Show available commands", func(_ context.Context, cmd *Command) (string, bool) {
 		return formatCommandHelp(p.RootMenu(SlashPrefix), p.RootMenu(DollarPrefix)), true
+	})
+
+	p.RegisterLocalInfo("todos", "View all steps in the active checklist", func(ctx context.Context, cmd *Command) (string, bool) {
+		tr := i18n.FromContext(ctx, i18n.English).Text
+		if len(cmd.Args) != 0 {
+			return tr("用法：/todos", "Usage: /todos"), true
+		}
+		if deps.CtxMgr == nil {
+			return tr("当前无法读取待办。", "Checklist unavailable."), true
+		}
+		items := deps.CtxMgr.Todos()
+		if len(items) == 0 {
+			return tr("当前计划暂无待办。", "No items in the active checklist."), true
+		}
+		var out strings.Builder
+		fmt.Fprintf(&out, tr("已完成 %d/%d", "Completed %d/%d"), protocol.CountCompleted(items), len(items))
+		for i, item := range items {
+			fmt.Fprintf(&out, "\n%s %d. %s", item.StatusIcon(), item.StepNumber(i), strings.ReplaceAll(item.Content, "\n", "\n    "))
+			if item.Reason != "" {
+				fmt.Fprintf(&out, "\n    %s", strings.ReplaceAll(item.Reason, "\n", "\n    "))
+			}
+			if item.Result != "" {
+				fmt.Fprintf(&out, "\n    %s", strings.ReplaceAll(item.Result, "\n", "\n    "))
+			}
+		}
+		return out.String(), true
 	})
 
 	p.RegisterLocalInfo("context", "Show context usage", func(_ context.Context, cmd *Command) (string, bool) {

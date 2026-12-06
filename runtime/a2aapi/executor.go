@@ -255,7 +255,25 @@ func (e *executor) Cancel(ctx context.Context, execCtx *a2asrv.ExecutorContext) 
 			yield(nil, a2a.NewError(a2a.ErrTaskNotCancelable, "NekoCode run has already finished"))
 			return
 		}
-		if err := e.rt.CancelRun(ctx, runID); err != nil {
+		if rt, ok := e.rt.(interface {
+			CancelRunWithResult(context.Context, controlruntime.RunID) (controlruntime.RunCancellation, error)
+		}); ok {
+			result, err := rt.CancelRunWithResult(ctx, runID)
+			if err != nil {
+				yield(nil, err)
+				return
+			}
+			switch result.State {
+			case controlruntime.CancellationTerminal:
+				// The foreground reader or the monitor resumed by the request
+				// interceptor still owns the terminal event and its artifacts.
+				yield(nil, a2a.NewError(a2a.ErrTaskNotCancelable, "NekoCode run has already finished"))
+				return
+			case controlruntime.CancellationAbsent:
+				yield(nil, a2a.NewError(a2a.ErrTaskNotFound, "NekoCode run for task was not found"))
+				return
+			}
+		} else if err := e.rt.CancelRun(ctx, runID); err != nil {
 			yield(nil, err)
 			return
 		}
@@ -413,6 +431,14 @@ func (e *executor) streamRunMode(ctx context.Context, execCtx *a2asrv.ExecutorCo
 			e.finishTask(ctx, execCtx, binding, event.Sequence, a2a.TaskStateCompleted, "", yield)
 			return
 		case controlruntime.EventRunFailed:
+			// A failure can include a final partial result. Without one, keep
+			// the text the client already received before the interruption.
+			if result, ok := event.Payload.(controlruntime.RunResult); ok && result.Output != "" {
+				if update := e.replaceArtifact(execCtx, binding, result.Output); update != nil && !yield(update, nil) {
+					e.abandonRun(execCtx.TaskID, binding)
+					return
+				}
+			}
 			e.finishTask(ctx, execCtx, binding, event.Sequence, a2a.TaskStateFailed, runError(event.Payload), yield)
 			return
 		case controlruntime.EventRunCancelled:

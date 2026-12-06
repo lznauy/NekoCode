@@ -51,7 +51,7 @@ WHEN NEW.path LIKE '%blocked.go' BEGIN SELECT RAISE(ABORT, 'injected file failur
 		if err != nil {
 			t.Fatal(err)
 		}
-		resolveReferences(stored)
+		resolveReferences(stored, dir)
 		assertBatchCall(t, stored)
 		if len(stored.Nodes) != len(g.Nodes) || len(stored.Edges) != len(g.Edges) {
 			t.Fatal("persistent graph and live graph diverged")

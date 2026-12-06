@@ -40,15 +40,16 @@ type ToolCallResult struct {
 	NonExecution     protocol.ToolNonExecution `json:"non_execution,omitzero"`
 	// Cause preserves physical invocation errors for host classification. Error
 	// remains the model-facing delivery text; later retries may have succeeded.
-	Cause    error                 `json:"-"`
-	ReadID   string                `json:"-"`
-	Process  ProcessObservation    `json:"process,omitzero"`
-	Evidence protocol.ToolEvidence `json:"evidence,omitzero"`
-	Artifact protocol.ToolOutputArtifact
-	ID       string
-	Name     string
-	Output   string
-	Error    string
+	Cause       error                 `json:"-"`
+	DisplayDiff string                `json:"-"`
+	ReadID      string                `json:"-"`
+	Process     ProcessObservation    `json:"process,omitzero"`
+	Evidence    protocol.ToolEvidence `json:"evidence,omitzero"`
+	Artifact    protocol.ToolOutputArtifact
+	ID          string
+	Name        string
+	Output      string
+	Error       string
 }
 
 // EffectiveOutput returns Error if non-empty, otherwise Output.
@@ -61,6 +62,18 @@ func (r ToolCallResult) TextOutput() ToolOutput {
 }
 
 func (r ToolCallResult) EffectiveOutput() string { return r.TextOutput().Render() }
+
+// EventOutput renders the tool result for live observers.
+func (r ToolCallResult) EventOutput() string {
+	if r.Name == "shell" {
+		return r.TextOutput().Text
+	}
+	receipt := r.EffectiveOutput()
+	if r.Error == "" && r.Artifact.FullDiff && r.DisplayDiff != "" {
+		return r.DisplayDiff + "\n" + receipt
+	}
+	return receipt
+}
 
 // Tool is the interface all tools implement.
 type Tool interface {

@@ -313,7 +313,7 @@ func (a *goalAudit) observe(e protocol.StepEvent) (newObservation bool) {
 	// Bookkeeping and a still-running process with no new output are not new
 	// task evidence. A real failed test can still inform the next action.
 	unchangedWait := receipt.Tool == "process" && receipt.Process.State == "running" && receipt.Process.NewOutputBytes == 0
-	if receipt.Tool != "todo_write" && !unchangedWait && rememberGoalObservation(a.goal, receipt) {
+	if !protocol.IsTodoTool(receipt.Tool) && !unchangedWait && rememberGoalObservation(a.goal, receipt) {
 		a.progress = true
 		newObservation = true
 	}

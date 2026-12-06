@@ -8,12 +8,8 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func openRegularFile(path string) (*os.File, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NONBLOCK, 0)
-	if err != nil {
-		return nil, &os.PathError{Op: "open", Path: path, Err: err}
-	}
-	return os.NewFile(uintptr(fd), path), nil
+func openRegularFile(path string, flag int, perm os.FileMode) (*os.File, error) {
+	return os.OpenFile(path, flag|unix.O_NONBLOCK, perm)
 }
 
 func openRegularFileInRoot(root *os.Root, path string) (*os.File, error) {

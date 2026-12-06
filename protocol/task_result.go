@@ -1,6 +1,10 @@
 package protocol
 
-import "errors"
+import (
+	"errors"
+	"strings"
+	"unicode/utf8"
+)
 
 const MaxResultPage = 2000
 
@@ -35,15 +39,24 @@ func (q ResultQuery) Paginate(content string, page ResultPage) (ResultPage, erro
 	if !q.ValidRange() {
 		return ResultPage{}, errors.New("invalid result pagination")
 	}
-	text := []rune(content)
-	if q.Offset > len(text) {
+	page.Total = utf8.RuneCountInString(content)
+	if q.Offset > page.Total {
 		return ResultPage{}, errors.New("result offset exceeds total")
 	}
 	page.Offset = q.Offset
-	page.Total = len(text)
 	page.NextOffset = q.Offset + min(q.Limit, page.Total-q.Offset)
 	page.HasMore = page.NextOffset < page.Total
-	page.Content = string(text[q.Offset:page.NextOffset])
+	// Decode only the requested page into new storage. WriteRune also
+	// preserves the replacement character for each malformed input byte.
+	var result strings.Builder
+	for index := 0; index < page.NextOffset; index++ {
+		r, width := utf8.DecodeRuneInString(content)
+		content = content[width:]
+		if index >= q.Offset {
+			result.WriteRune(r)
+		}
+	}
+	page.Content = result.String()
 	return page, nil
 }
 

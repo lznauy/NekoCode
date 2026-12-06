@@ -30,10 +30,12 @@ type SenderRef struct {
 }
 
 type Input struct {
-	Source SourceRef         `json:"source"`
-	Sender SenderRef         `json:"sender"`
-	Text   string            `json:"text"`
-	Images []ImageAttachment `json:"images,omitempty"`
+	// ModelPromptSuffix is applied after local command dispatch and survives queued execution.
+	ModelPromptSuffix string            `json:"model_prompt_suffix,omitempty"`
+	Source            SourceRef         `json:"source"`
+	Sender            SenderRef         `json:"sender"`
+	Text              string            `json:"text"`
+	Images            []ImageAttachment `json:"images,omitempty"`
 }
 
 type ImageAttachment = protocol.ImageAttachment
@@ -92,15 +94,17 @@ const (
 )
 
 type Event struct {
-	SessionID string    `json:"session_id,omitempty"`
-	Version   string    `json:"version,omitempty"`
-	ID        string    `json:"id"`
-	Sequence  uint64    `json:"sequence,omitempty"`
-	RunID     RunID     `json:"run_id,omitempty"`
-	Type      EventType `json:"type"`
-	Source    SourceRef `json:"source"`
-	Time      time.Time `json:"time"`
-	Payload   any       `json:"payload,omitempty"`
+	// RecordingRunID routes a background event to its execution journal before publication.
+	RecordingRunID *RunID    `json:"-"`
+	SessionID      string    `json:"session_id,omitempty"`
+	Version        string    `json:"version,omitempty"`
+	ID             string    `json:"id"`
+	Sequence       uint64    `json:"sequence,omitempty"`
+	RunID          RunID     `json:"run_id,omitempty"`
+	Type           EventType `json:"type"`
+	Source         SourceRef `json:"source"`
+	Time           time.Time `json:"time"`
+	Payload        any       `json:"payload,omitempty"`
 }
 
 // IsRunTerminal identifies the existing run settlement boundary.

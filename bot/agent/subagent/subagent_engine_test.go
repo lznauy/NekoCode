@@ -231,7 +231,7 @@ func TestRunRejectsMixedSubmitBatchWithoutExecutingTools(t *testing.T) {
 func TestRunRejectsIncompleteStructuredHandoff(t *testing.T) {
 	llm := &scriptedLLM{scripts: [][]types.StreamToken{
 		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-1", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"only a summary"}`}}},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"outcome":"complete","summary":"complete","evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "result-2", Name: submitResultToolName, Arguments: `{"evidence":[],"files":[],"verification":"not run","unfinished":[],"risks":[]}`}}},
 	}}
 	engine := New(Config{LLM: llm, Tools: tools.New()})
 
@@ -242,10 +242,10 @@ func TestRunRejectsIncompleteStructuredHandoff(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if result.Status != StatusCompleted || result.Handoff == nil || result.Handoff.Summary != "complete" {
+	if result.Status != StatusCompleted || result.Handoff == nil || result.Handoff.Summary != "only a summary" {
 		t.Fatalf("result = %+v", result)
 	}
-	if !messagesContainToolResult(llm.messages[1], "result-1") ||
+	if messagesContainToolResult(llm.messages[1], "result-1") ||
 		!messagesContainText(llm.messages[1], "requires field evidence to be an array") {
 		t.Fatalf("missing structured-handoff rejection in retry context: %+v", llm.messages[1])
 	}

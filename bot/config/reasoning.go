@@ -94,13 +94,17 @@ func ResolveReasoning(model ModelConfig) (reasoning.Settings, bool) {
 	if !ok || !capability.Supports(requested) {
 		return reasoning.Settings{}, false
 	}
+	replay := capability.Replay
+	if replay == reasoning.ReplaySigned && !strings.EqualFold(strings.TrimSpace(model.Protocol), "anthropic") {
+		replay = reasoning.ReplaySignedText
+	}
 	return reasoning.Settings{
 		Requested:     requested,
 		Effort:        requested,
 		Disabled:      requested == "none",
 		DisableEffort: capability.DisableEffort,
 		ThinkingMode:  capability.ThinkingMode,
-		Replay:        capability.Replay,
+		Replay:        replay,
 	}, true
 }
 

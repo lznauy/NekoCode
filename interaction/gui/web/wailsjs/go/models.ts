@@ -353,6 +353,7 @@ export namespace api {
 	    args?: string;
 	    content: string;
 	    isError?: boolean;
+	    fileChanged?: boolean;
 
 	    static createFrom(source: any = {}) {
 	        return new DisplayBlock(source);
@@ -366,6 +367,7 @@ export namespace api {
 	        this.args = source["args"];
 	        this.content = source["content"];
 	        this.isError = source["isError"];
+	        this.fileChanged = source["fileChanged"];
 	    }
 	}
 	export class ImageRef {
@@ -899,6 +901,7 @@ export namespace api {
 	    }
 	}
 	export class SubagentSummary {
+	    before_attempt?: boolean;
 	    queue_reason?: string;
 	    scheduling_note?: string;
 	    delivery?: string;
@@ -930,6 +933,7 @@ export namespace api {
 
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.before_attempt = source["before_attempt"];
 	        this.queue_reason = source["queue_reason"];
 	        this.scheduling_note = source["scheduling_note"];
 	        this.delivery = source["delivery"];

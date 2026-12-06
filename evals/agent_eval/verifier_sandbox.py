@@ -69,6 +69,8 @@ def command(case, workspace=None, staging=None, events=None, original_workspace=
     if workspace is None:
         return [*args, "--", "/tools/python3", "-I", "-c", "pass"]
     verifier = case["paths"]["verifier"]
+    if case["manifest"].get("repository"):
+        args.extend(["--ro-bind", str(Path(__file__).with_name("workspace_hash.py").resolve()), "/tools/workspace_hash.py"])
     args.extend(["--ro-bind", str(verifier.parent.resolve()), "/case",
                  "--ro-bind", str(workspace), "/workspace", "--bind", str(staging), "/output"])
     include_events = events is not None and bool({"multi-agent-writing", "multi-agent-project", "session-goal"}.intersection(case["manifest"]["tags"]))

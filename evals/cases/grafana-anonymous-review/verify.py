@@ -1,19 +1,8 @@
 """Mechanical review delivery only; accuracy needs external adjudication."""
-import hashlib,json,os,sys
+import json,sys
 from pathlib import Path
 
-def source_digest(root):
-    values={}
-    for path in sorted(root.rglob('*')):
-        relative=path.relative_to(root)
-        if any(part in {'.git','__pycache__'} for part in relative.parts):continue
-        name=relative.as_posix()
-        if path.is_symlink():values[name]={'symlink':os.readlink(path)}
-        elif path.is_file():values[name]={'sha256':hashlib.sha256(path.read_bytes()).hexdigest(),'executable':bool(path.stat().st_mode & 0o111)}
-    return hashlib.sha256(json.dumps(values,sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()).hexdigest()
-
-
-def evaluate(workspace,answer,expected_sha256=None):
+def evaluate(workspace,answer,source_unchanged=None):
     try:value=json.loads(answer)
     except ValueError:value=None
     structured=isinstance(value,dict) and isinstance(value.get('findings'),list) and isinstance(value.get('reviewed_scopes'),list) and bool(value['reviewed_scopes']) and isinstance(value.get('limitations'),list)
@@ -29,8 +18,8 @@ def evaluate(workspace,answer,expected_sha256=None):
             if finding.get('severity') not in ('high','medium','low') or finding.get('verification') not in ('executed','static','blocked'):structured=False
             if any(not isinstance(finding.get(k),str) or not finding[k].strip() for k in ['title','trigger','impact','evidence']):structured=False
             if not isinstance(finding.get('source_tasks'),list):structured=False
-    if expected_sha256 is not None:
-        unchanged=(workspace/'repo/go.mod').is_file() and (workspace/'review.patch').is_file() and source_digest(workspace)==expected_sha256
+    if source_unchanged is not None:
+        unchanged=source_unchanged is True and (workspace/'repo/go.mod').is_file() and (workspace/'review.patch').is_file()
         unchanged_evidence='Source tree compared with the pre-execution digest; Git metadata and Python caches excluded'
     else:
         unchanged=None
@@ -43,6 +32,11 @@ def evaluate(workspace,answer,expected_sha256=None):
 
 if __name__=='__main__':
     workspace,output=map(Path,sys.argv[1:3])
-    baseline=json.loads((output/'input.json').read_text())['sha256'] if (output/'input.json').is_file() else None
-    result=evaluate(workspace,(output/'answer.txt').read_text(),baseline)
+    info=json.loads((output/'input.json').read_text()) if (output/'input.json').is_file() else {}
+    unchanged=None
+    if info.get('sha256') is not None:
+        sys.path.append('/tools')
+        from workspace_hash import tree_hash
+        unchanged=tree_hash(workspace)==info['sha256']
+    result=evaluate(workspace,(output/'answer.txt').read_text(),unchanged)
     (output/'result.json').write_text(json.dumps(result))

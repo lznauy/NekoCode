@@ -16,7 +16,7 @@ import (
 // and v4 share that journal format. Some v3 sessions committed their only
 // conversation to the active slot instead of the journal.
 func ExportConversation(ctx context.Context, id string, out io.Writer) error {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
@@ -53,10 +53,15 @@ func ExportConversation(ctx context.Context, id string, out io.Writer) error {
 	if header.FormatVersion != 3 && header.FormatVersion != currentSnapshotVersion {
 		return fmt.Errorf("dialogue export supports v3 and v%d, found v%d", currentSnapshotVersion, header.FormatVersion)
 	}
+	// A truncated JSON array must not be reported as a complete export.
+	out = io.MultiWriter(out)
 	separator := "[\n"
 	writeMessage := func(seq int, message types.Message) error {
 		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if message.Role == "" {
+			return fmt.Errorf("invalid committed message role at record %d", seq)
 		}
 		text := message.PublicAssistantText()
 		if message.IsPublicUserInput() {
@@ -148,7 +153,7 @@ func exportJournal(ctx context.Context, root *os.Root, count int, writeMessage f
 			return fmt.Errorf("read committed transcript record %d: %w", seq, err)
 		}
 		var r transcriptRecord
-		if err := json.Unmarshal(scanner.Bytes(), &r); err != nil || r.Seq != seq || r.Message.Role == "" {
+		if err := json.Unmarshal(scanner.Bytes(), &r); err != nil || r.Seq != seq {
 			return fmt.Errorf("invalid committed transcript record %d", seq)
 		}
 		if err := writeMessage(seq, r.Message); err != nil {

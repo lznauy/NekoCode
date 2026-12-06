@@ -16,7 +16,7 @@ import (
 type QuestionTracker struct {
 	mu      sync.Mutex
 	pending map[string]controlruntime.QuestionView
-	lastID  string
+	order   []string
 }
 
 func NewQuestionTracker() *QuestionTracker {
@@ -29,8 +29,11 @@ func (t *QuestionTracker) Add(view controlruntime.QuestionView) {
 		return
 	}
 	t.mu.Lock()
-	t.pending[view.ID] = view
-	t.lastID = view.ID
+	if _, exists := t.pending[view.ID]; exists {
+		t.removeLocked(view.ID)
+	}
+	t.pending[view.ID] = view.Clone()
+	t.order = append(t.order, view.ID)
 	t.mu.Unlock()
 }
 
@@ -38,11 +41,15 @@ func (t *QuestionTracker) Add(view controlruntime.QuestionView) {
 // unknown IDs.
 func (t *QuestionTracker) Remove(id string) {
 	t.mu.Lock()
-	delete(t.pending, id)
-	if t.lastID == id {
-		t.lastID = ""
-	}
+	t.removeLocked(id)
 	t.mu.Unlock()
+}
+
+func (t *QuestionTracker) removeLocked(id string) {
+	if i := slices.Index(t.order, id); i >= 0 {
+		t.order = slices.Delete(t.order, i, i+1)
+		delete(t.pending, id)
+	}
 }
 
 // Clear drops all tracked questions when a connector's authorized identity
@@ -51,7 +58,7 @@ func (t *QuestionTracker) Remove(id string) {
 func (t *QuestionTracker) Clear() {
 	t.mu.Lock()
 	clear(t.pending)
-	t.lastID = ""
+	t.order = nil
 	t.mu.Unlock()
 }
 
@@ -60,14 +67,21 @@ func (t *QuestionTracker) View(id string) (controlruntime.QuestionView, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	v, ok := t.pending[id]
-	return v, ok
+	return v.Clone(), ok
 }
 
 // LastID returns the most recently added still-pending question ID.
 func (t *QuestionTracker) LastID() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.lastID
+	return t.lastIDLocked()
+}
+
+func (t *QuestionTracker) lastIDLocked() string {
+	if len(t.order) == 0 {
+		return ""
+	}
+	return t.order[len(t.order)-1]
 }
 
 // BuildReply builds a reply from raw text; an empty questionID targets the
@@ -120,9 +134,16 @@ func (t *QuestionTracker) BuildMultiOptionReply(questionID string, indices []int
 		return controlruntime.QuestionReply{}, "", fmt.Errorf("question %s is not a multi-select question", id)
 	}
 	item := view.Questions[0]
+	selected := make([]bool, len(item.Options))
+	for _, index := range indices {
+		if index < 0 || index >= len(selected) {
+			return controlruntime.QuestionReply{}, "", fmt.Errorf("question %s: option index %d is out of range", id, index)
+		}
+		selected[index] = true
+	}
 	var labels []string
 	for i, opt := range item.Options {
-		if slices.Contains(indices, i) {
+		if selected[i] {
 			labels = append(labels, opt.Label)
 		}
 	}
@@ -142,7 +163,7 @@ func (t *QuestionTracker) Reject(questionID string) (string, error) {
 
 func (t *QuestionTracker) resolveLocked(questionID string) (controlruntime.QuestionView, string, error) {
 	if strings.TrimSpace(questionID) == "" {
-		questionID = t.lastID
+		questionID = t.lastIDLocked()
 	}
 	view, ok := t.pending[questionID]
 	if !ok {
@@ -190,14 +211,14 @@ func parseQuestionAnswer(item controlruntime.QuestionItem, raw string) ([]string
 	if len(item.Options) == 0 {
 		return []string{raw}, nil
 	}
-	var tokens []string
-	if item.Multiple {
-		tokens = strings.Split(raw, ",")
-	} else {
-		tokens = []string{raw}
-	}
-	answers := make([]string, 0, len(tokens))
-	for _, token := range tokens {
+	var answers []string
+	for raw != "" {
+		token := raw
+		if item.Multiple {
+			token, raw = nextMultiSelectToken(raw, item.Options)
+		} else {
+			raw = ""
+		}
 		token = strings.TrimSpace(token)
 		if token == "" {
 			continue
@@ -218,6 +239,40 @@ func parseQuestionAnswer(item controlruntime.QuestionItem, raw string) ([]string
 	return answers, nil
 }
 
+// Prefer a complete displayed label over a comma within it. Numeric choices
+// can still select individual options when their labels are ambiguous.
+func nextMultiSelectToken(raw string, options []controlruntime.QuestionOption) (string, string) {
+	raw = strings.TrimSpace(raw)
+	var longest, remainder string
+optionsLoop:
+	for _, opt := range options {
+		commas := strings.Count(opt.Label, ",")
+		if commas == 0 {
+			continue
+		}
+		// Locate the token boundary in the input itself. Case conversion
+		// can change the byte length of a label.
+		start := 0
+		for range commas {
+			comma := strings.IndexByte(raw[start:], ',')
+			if comma < 0 {
+				continue optionsLoop
+			}
+			start += comma + 1
+		}
+		last, tail, _ := strings.Cut(raw[start:], ",")
+		token := strings.TrimSpace(raw[:start+len(last)])
+		if len(token) > len(longest) && strings.ToLower(token) == strings.ToLower(opt.Label) {
+			longest, remainder = token, tail
+		}
+	}
+	if longest != "" {
+		return longest, remainder
+	}
+	token, rest, _ := strings.Cut(raw, ",")
+	return token, rest
+}
+
 func matchQuestionOption(options []controlruntime.QuestionOption, token string) (string, bool) {
 	if idx, err := strconv.Atoi(token); err == nil {
 		idx--
@@ -225,20 +280,29 @@ func matchQuestionOption(options []controlruntime.QuestionOption, token string) 
 			return options[idx].Label, true
 		}
 	}
-	folded := strings.ToLower(token)
 	// Exact labels take precedence over another option's prefix.
 	for _, opt := range options {
-		if folded == strings.ToLower(opt.Label) {
+		if token == opt.Label {
 			return opt.Label, true
 		}
 	}
+	folded := strings.ToLower(token)
 	var matched string
-	matches := 0
+	matches, exactMatches := 0, 0
+	var exact string
 	for _, opt := range options {
-		if strings.HasPrefix(strings.ToLower(opt.Label), folded) {
+		label := strings.ToLower(opt.Label)
+		if label == folded {
+			exact = opt.Label
+			exactMatches++
+		}
+		if strings.HasPrefix(label, folded) {
 			matched = opt.Label
 			matches++
 		}
+	}
+	if exactMatches == 1 {
+		return exact, true
 	}
 	if matches == 1 {
 		return matched, true
@@ -257,7 +321,8 @@ func ParseAnswerCommand(text string) (questionID, answer string) {
 	if len(fields) == 0 {
 		return "", ""
 	}
-	if strings.HasPrefix(fields[0], "q_") {
+	digits, prefixed := strings.CutPrefix(fields[0], "q_")
+	if prefixed && digits != "" && strings.Trim(digits, "0123456789") == "" {
 		return fields[0], strings.TrimSpace(strings.TrimPrefix(rest, fields[0]))
 	}
 	return "", rest

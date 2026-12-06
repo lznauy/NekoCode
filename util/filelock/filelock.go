@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"nekocode/util/fs"
 )
 
 // Acquire waits for exclusive access to path. Call the returned function to
@@ -24,7 +26,24 @@ func AcquireContext(ctx context.Context, path string) (func(), error) {
 	if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 		return nil, err
 	}
-	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
+	return acquireInDir(ctx, path)
+}
+
+// AcquireInExistingDir acquires a lock without recreating its parent directory.
+func AcquireInExistingDir(path string) (func(), error) {
+	return AcquireInExistingDirContext(context.Background(), path)
+}
+
+// AcquireInExistingDirContext waits without recreating the directory and honors cancellation.
+func AcquireInExistingDirContext(ctx context.Context, path string) (func(), error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return acquireInDir(ctx, path)
+}
+
+func acquireInDir(ctx context.Context, path string) (func(), error) {
+	file, err := fs.OpenRegularFileWithFlags(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return nil, err
 	}

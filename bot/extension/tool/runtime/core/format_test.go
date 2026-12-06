@@ -76,3 +76,9 @@ func TestExecutionModeAliases(t *testing.T) {
 		t.Fatal("execution mode aliases collapsed")
 	}
 }
+
+func TestFormatArgsQuotesSignificantWhitespace(t *testing.T) {
+	if got := FormatArgs(map[string]any{"path": " notes.txt "}); got != `path=" notes.txt "` {
+		t.Fatalf("formatted path = %q", got)
+	}
+}

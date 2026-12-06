@@ -72,7 +72,7 @@ func TestAuthNoticeKeepsServerAndClipboardTarget(t *testing.T) {
 
 func TestDestructiveCommandsRequireCurrentConfirmation(t *testing.T) {
 	for _, input := range []string{"/rewind turn", "/WORKTREE remove task --discard", "/tasks-stop"} {
-		m, _ := NewModel(&backgroundFakeRuntime{})
+		m, _ := NewModel(&taskActionRuntime{state: "running"})
 		executed := false
 		if !m.confirmCommand(input, nil, func() tea.Cmd { executed = true; return nil }) {
 			t.Fatal(input)

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"nekocode/protocol"
 )
 
 func TestOutputCaptureSpillsAndPreservesOriginal(t *testing.T) {
@@ -126,5 +128,23 @@ func TestBoundOutputDoesNotClaimCompleteProcessPreview(t *testing.T) {
 	}
 	if original.Process.OutputComplete != true {
 		t.Fatal("mutated source observation")
+	}
+}
+
+func TestBoundOutputBudgetFailureKeepsExistingArtifactOnly(t *testing.T) {
+	dir := t.TempDir()
+	store := NewOutputStore(dir)
+	prior, err := store.PreserveOutput("previous result")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, output := range []ToolOutput{{Text: "fresh result"}, {Artifact: protocol.ToolOutputArtifact{Path: prior}}} {
+		if _, err := store.BoundOutput(output, 1); err == nil {
+			t.Fatal("expected a budget error")
+		}
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil || len(files) != 1 || files[0].Name() != filepath.Base(prior) {
+		t.Fatalf("files retained after failed budgeting: %v, %v", files, err)
 	}
 }

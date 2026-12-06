@@ -344,3 +344,50 @@ func TestCountLimitKeepsLiveRuns(t *testing.T) {
 		t.Fatal("incorrect eviction after completion")
 	}
 }
+
+func TestToolSnapshotKeepsStructuredArgumentsThroughCompletion(t *testing.T) {
+	const input = `{"path":"notes, draft.md"}`
+	for _, terminal := range []core.EventType{core.EventToolCompleted, core.EventToolBlocked} {
+		store := NewRunStore(0)
+		p := core.ToolPayload{ToolName: "read", CallID: "call", Input: []byte(input), Args: "preview"}
+		store.Record(core.Event{RunID: "r", Type: core.EventToolStarted, Payload: p})
+		snap, _ := store.Lookup("r")
+		if snap.Tools[0].Args != input {
+			t.Errorf("start: args = %q", snap.Tools[0].Args)
+		}
+		p.Input, p.Args = nil, ""
+		store.Record(core.Event{RunID: "r", Type: terminal, Payload: p})
+		snap, _ = store.Lookup("r")
+		if snap.Tools[0].Args != input {
+			t.Errorf("%s erased arguments: %q", terminal, snap.Tools[0].Args)
+		}
+	}
+}
+
+func TestOriginEventsPreserveExistingWaitAndTerminalState(t *testing.T) {
+	for _, tc := range []struct {
+		kind    core.EventType
+		payload any
+		want    core.RunStatus
+	}{
+		{core.EventApprovalRequested, core.ApprovalView{ID: "approval", Status: core.ApprovalPending}, core.RunWaitingApproval},
+		{core.EventRunFailed, core.RunResult{Error: "failed"}, core.RunFailed},
+	} {
+		store := NewRunStore(1)
+		store.Record(core.Event{RunID: "r", Type: tc.kind, Payload: tc.payload})
+		for _, ev := range []core.Event{
+			{RunID: "r", Type: core.EventRunStarted, SessionID: "session"},
+			{RunID: "r", Type: core.EventInputAccepted, Payload: core.MessagePayload{Content: "original"}},
+		} {
+			store.Record(ev)
+			run, _ := store.Lookup("r")
+			if run.Status != tc.want {
+				t.Errorf("%s after %s: status %s, want %s", ev.Type, tc.kind, run.Status, tc.want)
+			}
+		}
+		run, _ := store.Lookup("r")
+		if run.SessionID != "session" || run.Input != "original" {
+			t.Fatalf("lost origin metadata: %+v", run)
+		}
+	}
+}

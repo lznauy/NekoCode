@@ -31,8 +31,9 @@ type Executor struct {
 	interactionMode    mode.Snapshot
 	// Mode state is published atomically for delegated executors. Explicit
 	// deny rules apply in every mode.
-	modeState  atomic.Pointer[permissionModeState]
-	modeSource func() permissionModeState
+	modeState             atomic.Pointer[permissionModeState]
+	modeSource            func() permissionModeState
+	preparePermissionMode func() error
 	// bashAuto is the "auto" permission mode: shell calls that match no rule
 	// are judged by the optional risk judge — confidently safe commands run
 	// without a prompt, everything else asks. Needs bashAutoJudge set.
@@ -151,13 +152,53 @@ func (e *Executor) SetShellExecutedHook(fn func(command string)) {
 func (e *Executor) ConfigureChildPermissionMode(child *Executor) {
 	e.fnMu.RLock()
 	source := e.modeSource
+	prepare := e.preparePermissionMode
 	if source == nil {
 		source = e.localPermissionModeState
 	}
 	e.fnMu.RUnlock()
 	child.fnMu.Lock()
 	child.modeSource = source
+	child.preparePermissionMode = prepare
 	child.fnMu.Unlock()
+}
+
+// TrackWorkerPermissionMode records the initial scope of a background attempt.
+// A stronger mode becomes usable only after its private-history binding is saved.
+// Revocation and mode epochs always follow the originating session.
+func (e *Executor) TrackWorkerPermissionMode(expand func(string) error) protocol.AccessObservation {
+	var saved atomic.Int32
+	var mu sync.Mutex
+	e.fnMu.Lock()
+	source := e.modeSource
+	if source == nil {
+		source = e.localPermissionModeState
+	}
+	initial := source().mode
+	saved.Store(int32(initial))
+	e.modeSource = func() permissionModeState {
+		state := source()
+		state.mode = min(state.mode, permission.Mode(saved.Load()))
+		return state
+	}
+	e.preparePermissionMode = func() error {
+		if int32(source().mode) <= saved.Load() {
+			return nil
+		}
+		mu.Lock()
+		defer mu.Unlock()
+		next := source().mode
+		if int32(next) <= saved.Load() {
+			return nil
+		}
+		if err := expand(permissionModeName(next)); err != nil {
+			return err
+		}
+		saved.Store(int32(next))
+		return nil
+	}
+	e.fnMu.Unlock()
+	return e.accessObservation(initial)
 }
 
 // ConfigureChildPermissions installs the parent's policy on a fresh executor.
@@ -169,12 +210,14 @@ func (e *Executor) ConfigureChildPermissions(child *Executor) {
 	// Flatten inheritance to an atomic source: snapshots holding a child lock
 	// must never acquire a parent executor lock.
 	source := e.modeSource
+	prepare := e.preparePermissionMode
 	if source == nil {
 		source = e.localPermissionModeState
 	}
 	e.fnMu.RUnlock()
 	child.fnMu.Lock()
 	child.modeSource = source
+	child.preparePermissionMode = prepare
 	child.fnMu.Unlock()
 	child.SetBashAutoJudge(shell)
 	child.SetWebAutoJudge(web)

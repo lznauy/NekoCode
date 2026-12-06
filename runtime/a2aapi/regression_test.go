@@ -52,6 +52,32 @@ func TestRESTReplacesResetAssistantOutput(t *testing.T) {
 	}
 }
 
+func TestRESTFailedRunKeepsPartialResult(t *testing.T) {
+	const partial = "First two files processed."
+	r := &fakeRuntime{eventBatches: [][]rt.Event{{
+		{Sequence: 1, Type: rt.EventAssistantDelta, Payload: rt.DeltaPayload{Delta: "Processing..."}},
+		{Sequence: 2, Type: rt.EventRunFailed, Payload: rt.RunResult{Output: partial, Error: "third file unavailable"}},
+	}}}
+	server, err := New(r, Options{Endpoint: "http://localhost/a2a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := json.Marshal(a2a.SendMessageRequest{Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart("work"))})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := serveA2ARequest(t, server, http.MethodPost, "/message:send", body)
+	var result struct {
+		Task *a2a.Task `json:"task"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &result); err != nil {
+		t.Fatal(err)
+	}
+	if result.Task == nil || result.Task.Status.State != a2a.TaskStateFailed || taskText(result.Task) != partial {
+		t.Fatalf("incorrect failed task: %s", response.Body.String())
+	}
+}
+
 func taskText(task *a2a.Task) string {
 	var output strings.Builder
 	for _, artifact := range task.Artifacts {

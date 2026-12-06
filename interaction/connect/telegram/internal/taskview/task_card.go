@@ -33,19 +33,21 @@ type Tracker struct {
 }
 
 type taskCard struct {
-	Title     string
-	Status    cardStatus
-	LastPhase string
-	Tools     []toolCard
-	Diffs     []string
-	Result    string
-	Error     string
+	inputAccepted    bool
+	pendingApprovals map[string]bool
+	pendingQuestions map[string]bool
+	Title            string
+	Status           cardStatus
+	LastPhase        string
+	Tools            []toolCard
+	Diffs            []string
+	Result           string
+	Error            string
 }
 
 type toolCard struct {
-	Name   string
-	Brief  string
-	Status string
+	CallID, SubAgentID, AttemptID string
+	Name, Brief, Status           string
 }
 
 func NewTracker() *Tracker {
@@ -63,13 +65,21 @@ func (t *Tracker) Track(ev controlruntime.Event) {
 
 	switch ev.Type {
 	case controlruntime.EventInputAccepted:
-		if p, ok := ev.Payload.(controlruntime.MessagePayload); ok {
+		if p, ok := ev.Payload.(controlruntime.MessagePayload); ok && !p.Steering {
 			card := t.card(ev.RunID)
-			card.Title = firstLine(p.Content)
-			card.Status = statusAccepted
+			if !card.inputAccepted {
+				card.inputAccepted = true
+				card.Title = firstLine(p.Content)
+			}
+			if card.Status == statusCreated {
+				card.Status = statusAccepted
+			}
 		}
 	case controlruntime.EventRunStarted:
-		t.card(ev.RunID).Status = statusRunning
+		card := t.card(ev.RunID)
+		if card.Status == statusCreated || card.Status == statusAccepted {
+			card.Status = statusRunning
+		}
 	case controlruntime.EventPhaseChanged:
 		if p, ok := ev.Payload.(controlruntime.PhasePayload); ok {
 			t.card(ev.RunID).LastPhase = p.Phase
@@ -77,7 +87,8 @@ func (t *Tracker) Track(ev controlruntime.Event) {
 	case controlruntime.EventToolStarted:
 		if p, ok := ev.Payload.(controlruntime.ToolPayload); ok {
 			card := t.card(ev.RunID)
-			tool := toolCard{Name: p.ToolName, Brief: interaction.ToolBrief(p.ToolName, p.DisplayArguments()), Status: "running"}
+			tool := toolCard{CallID: p.CallID, SubAgentID: p.SubAgentID, AttemptID: p.AttemptID,
+				Name: p.ToolName, Brief: interaction.ToolBrief(p.ToolName, p.DisplayArguments()), Status: "running"}
 			card.Tools = append(card.Tools, tool)
 		}
 	case controlruntime.EventToolPreview:
@@ -96,34 +107,31 @@ func (t *Tracker) Track(ev controlruntime.Event) {
 			}
 			t.finishTool(t.card(ev.RunID), p, status)
 		}
-	case controlruntime.EventApprovalRequested:
-		if _, ok := ev.Payload.(controlruntime.ApprovalView); ok {
-			t.card(ev.RunID).Status = statusWaitingApproval
+	case controlruntime.EventApprovalRequested, controlruntime.EventApprovalResolved:
+		if p, ok := ev.Payload.(controlruntime.ApprovalView); ok && p.ID != "" {
+			card := t.card(ev.RunID)
+			card.updateWait(card.pendingApprovals, p.ID, ev.Type == controlruntime.EventApprovalRequested)
 		}
-	case controlruntime.EventQuestionRequested:
-		if _, ok := ev.Payload.(controlruntime.QuestionView); ok {
-			t.card(ev.RunID).Status = statusWaitingQuestion
-		}
-	case controlruntime.EventApprovalResolved, controlruntime.EventQuestionResolved:
-		card := t.card(ev.RunID)
-		if card.Status == statusWaitingApproval || card.Status == statusWaitingQuestion {
-			card.Status = statusRunning
+	case controlruntime.EventQuestionRequested, controlruntime.EventQuestionResolved:
+		if p, ok := ev.Payload.(controlruntime.QuestionView); ok && p.ID != "" {
+			card := t.card(ev.RunID)
+			card.updateWait(card.pendingQuestions, p.ID, ev.Type == controlruntime.EventQuestionRequested)
 		}
 	case controlruntime.EventRunDone:
 		if p, ok := ev.Payload.(controlruntime.RunResult); ok {
 			card := t.card(ev.RunID)
-			card.Status = statusDone
+			card.finish(statusDone)
 			card.Result = p.Output
 		}
 	case controlruntime.EventRunFailed:
 		if p, ok := ev.Payload.(controlruntime.RunResult); ok {
 			card := t.card(ev.RunID)
-			card.Status = statusFailed
+			card.finish(statusFailed)
 			card.Result = p.Output
 			card.Error = p.Error
 		}
 	case controlruntime.EventRunCancelled:
-		t.card(ev.RunID).Status = statusAborted
+		t.card(ev.RunID).finish(statusAborted)
 	}
 }
 
@@ -190,10 +198,9 @@ func (t *Tracker) card(id controlruntime.RunID) *taskCard {
 		id = "run_unknown"
 	}
 	if card, ok := t.runs[id]; ok {
-		t.last = id
 		return card
 	}
-	card := &taskCard{Status: statusCreated}
+	card := &taskCard{Status: statusCreated, pendingApprovals: make(map[string]bool), pendingQuestions: make(map[string]bool)}
 	t.runs[id] = card
 	t.order = append(t.order, id)
 	t.last = id
@@ -205,14 +212,60 @@ func (t *Tracker) card(id controlruntime.RunID) *taskCard {
 	return card
 }
 
+func (card *taskCard) finish(status cardStatus) {
+	card.Status = status
+	for i := range card.Tools {
+		if card.Tools[i].Status == "running" {
+			card.Tools[i].Status = "interrupted"
+		}
+	}
+}
+
+func (card *taskCard) updateWait(pending map[string]bool, id string, requested bool) {
+	switch card.Status {
+	case statusDone, statusFailed, statusAborted:
+		return
+	}
+	if requested {
+		pending[id] = true
+	} else if pending[id] {
+		delete(pending, id)
+	} else {
+		return
+	}
+	switch {
+	case len(card.pendingApprovals) > 0:
+		card.Status = statusWaitingApproval
+	case len(card.pendingQuestions) > 0:
+		card.Status = statusWaitingQuestion
+	default:
+		card.Status = statusRunning
+	}
+}
+
 func (t *Tracker) finishTool(card *taskCard, p controlruntime.ToolPayload, status string) {
 	brief := interaction.ToolBrief(p.ToolName, p.DisplayArguments())
+	match := -1
 	for i := len(card.Tools) - 1; i >= 0; i-- {
-		if card.Tools[i].Name == p.ToolName && card.Tools[i].Status == "running" {
-			card.Tools[i].Brief = brief
-			card.Tools[i].Status = status
-			return
+		tool := &card.Tools[i]
+		if (tool.Status != "running" && tool.Status != "interrupted") || tool.Name != p.ToolName || tool.SubAgentID != p.SubAgentID ||
+			(p.AttemptID != "" && tool.AttemptID != "" && tool.AttemptID != p.AttemptID) {
+			continue
 		}
+		if tool.CallID == p.CallID || p.CallID == "" {
+			match = i
+			break
+		}
+		if tool.CallID == "" && match < 0 {
+			match = i // Older events may omit the call ID.
+		}
+	}
+	if match >= 0 {
+		if brief != "" {
+			card.Tools[match].Brief = brief
+		}
+		card.Tools[match].Status = status
+		return
 	}
 	card.Tools = append(card.Tools, toolCard{
 		Name:   p.ToolName,

@@ -43,9 +43,21 @@ func TestCompletedRunEvictedByBytesRemainsReadable(t *testing.T) {
 func TestRunListKeepsLiveRunAfterArchiveLookup(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
 	defer rt.Close()
+	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
 	rt.runs.Record(core.Event{Sequence: 1, RunID: "live", Type: core.EventRunStarted, Time: now})
-	rt.runs.CacheRestored(core.RunSnapshot{ID: "old", Status: core.RunDone, UpdatedAt: now.Add(-time.Hour)})
+	if err := rt.beginRecordedRun("old"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.recorder.RecordError(core.Event{Sequence: 1, RunID: "old", Type: core.EventRunDone, Time: now.Add(-time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	rt.releaseRecordedRun("old")
+	if _, ok := rt.LookupRun("old"); !ok {
+		t.Fatal("archive lookup did not restore the older run")
+	}
 	runs := rt.Runs(1)
 	if len(runs) != 1 || runs[0].ID != "live" {
 		t.Fatalf("archive lookup displaced live run from latest list: %+v", runs)

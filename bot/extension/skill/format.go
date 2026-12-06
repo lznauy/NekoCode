@@ -82,6 +82,8 @@ func FormatForContext(sk *Skill) string {
 		for _, f := range sk.Files {
 			fmt.Fprintf(&sb, "- `%s`\n", f)
 		}
+	} else if !strings.HasSuffix(sk.Content, "\n") {
+		sb.WriteByte('\n')
 	}
 	sb.WriteString("</skill_content>")
 	return sb.String()

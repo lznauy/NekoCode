@@ -98,11 +98,11 @@ func TestCoordinatorLoopContinuesAfterPrematureSummary(t *testing.T) {
 	a := coordinatorWithTodos(t, 0)
 	model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
 		{{Content: "Only inspection is done."}},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "update", Name: "todo_write", Arguments: `{"todos":[{"id":"inspect","content":"inspect","status":"completed"},{"id":"fix","content":"fix","status":"completed","result":"fix verified"},{"id":"verify","content":"verify","status":"completed","result":"tests passed"}]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "update", Name: "todo_update", Arguments: `{"updates":[{"step":2,"status":"completed","result":"fix verified"},{"step":3,"status":"completed","result":"tests passed"}]}`}}},
 		{{Content: "All planned work and validation are complete."}},
 	}}
 	a.deps.llmClient = model
-	todoTool := &todo.TodoWriteTool{}
+	todoTool := &todo.UpdateTool{}
 	todoTool.SetApplyFn(a.updateTodos)
 	a.deps.toolRegistry.Register(todoTool)
 	result := a.RunContext(coordinatorContext(t.Context(), 0), "Review the completed worker evidence and continue the plan.", nil, nil)
@@ -137,22 +137,17 @@ func TestChecklistContinuesInEveryModeWithoutSubagents(t *testing.T) {
 				t.Fatal(err)
 			}
 			model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
-				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "plan", Name: "todo_write", Arguments: `{"todos":[{"content":"compare alternatives","status":"in_progress"},{"content":"deliver recommendation","status":"pending"}]}`}}},
+				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "plan", Name: "todo_create", Arguments: `{"titles":["compare alternatives","deliver recommendation"],"sequential":false}`}}},
 				{{Content: "Only the first step is done."}},
-				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "finish", Name: "todo_write", Arguments: `{"todos":[{"id":"%s","content":"compare alternatives","status":"completed","result":"compared reliability and implementation cost"},{"id":"%s","content":"deliver recommendation","status":"completed","result":"recommend the minimal shared checklist"}]}`}}},
+				{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "finish", Name: "todo_update", Arguments: `{"updates":[{"step":1,"status":"completed","result":"compared reliability and implementation cost"},{"step":2,"status":"completed","result":"recommend the minimal shared checklist"}]}`}}},
 				{{Content: "Here is the comparison and recommendation."}},
 			}}
 			a.deps.llmClient = model
-			tool := &todo.TodoWriteTool{}
-			tool.SetApplyFn(func(update protocol.TodoUpdate) (protocol.TodoPlan, error) {
-				plan, err := a.updateTodos(update)
-				if err == nil && model.calls == 1 {
-					finish := model.scripts[2][0].ToolCallDelta
-					finish.Arguments = fmt.Sprintf(finish.Arguments, plan.Items[0].ID, plan.Items[1].ID)
-				}
-				return plan, err
-			})
-			a.deps.toolRegistry.RegisterWithOptions(tool, tools.RegistrationOptions{CoordinatorAllowed: true, PlanAllowed: true})
+			tool := &todo.UpdateTool{}
+			tool.SetApplyFn(a.updateTodos)
+			opts := tools.RegistrationOptions{CoordinatorAllowed: true, PlanAllowed: true}
+			a.deps.toolRegistry.RegisterWithOptions(tool, opts)
+			a.deps.toolRegistry.RegisterWithOptions(&todo.CreateTool{UpdateTool: tool}, opts)
 			result := a.RunContext(mode.WithSnapshot(t.Context(), definition.Snapshot), "Compare the approaches and recommend one.", nil, nil)
 			if result.Error != nil || model.calls != 4 || result.FinalOutput != "Here is the comparison and recommendation." {
 				t.Fatalf("checklist ignored in %s: calls=%d result=%+v", id, model.calls, result)
@@ -233,13 +228,13 @@ func TestResumingSavedPlanCannotEndAfterTextOnlyResponse(t *testing.T) {
 	a.deps.ctxMgr.SelectTodoGroup("saved")
 	a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{ID: "verify", Content: "verify", Status: "pending"}})
 	a.deps.llmClient = &evidenceSequenceLLM{scripts: [][]types.StreamToken{
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "resume", Name: "todo_write", Arguments: `{"plan_id":"saved"}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "resume", Name: "todo_update", Arguments: `{"plan_id":"saved"}`}}},
 		{{Content: "I will continue."}},
 		{{Content: "I will continue."}},
 		{{Content: "I will continue."}},
 		{{Content: "I will continue."}},
 	}}
-	tool := &todo.TodoWriteTool{}
+	tool := &todo.UpdateTool{}
 	tool.SetApplyFn(a.updateTodos)
 	a.deps.toolRegistry.Register(tool)
 	result := a.RunContext(t.Context(), "Continue the saved plan.", nil, nil)
@@ -285,6 +280,8 @@ func TestSuccessfulTodoUpdateClearsSyncFailure(t *testing.T) {
 
 func TestStandardRunRepairsFailedTodoTransactionBeforeClosing(t *testing.T) {
 	a := newTestAgent()
+	a.deps.ctxMgr.SelectTodoGroup("verify-plan")
+	a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{ID: "v", Content: "verify", Status: "pending"}})
 	saves := 0
 	a.deps.persistTodos = func() error {
 		saves++
@@ -294,13 +291,13 @@ func TestStandardRunRepairsFailedTodoTransactionBeforeClosing(t *testing.T) {
 		return nil
 	}
 	model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "first", Name: "todo_write", Arguments: `{"todos":[{"content":"verify","status":"completed","result":"verified"}]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "first", Name: "todo_update", Arguments: `{"plan_id":"verify-plan","updates":[{"step":1,"status":"completed","result":"verified"}]}`}}},
 		{{Content: "Done."}},
-		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "retry", Name: "todo_write", Arguments: `{"todos":[{"content":"verify","status":"completed","result":"verified"}]}`}}},
+		{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "retry", Name: "todo_update", Arguments: `{"plan_id":"verify-plan","updates":[{"step":1,"status":"completed","result":"verified"}]}`}}},
 		{{Content: "Verified and saved."}},
 	}}
 	a.deps.llmClient = model
-	tool := &todo.TodoWriteTool{}
+	tool := &todo.UpdateTool{}
 	tool.SetApplyFn(a.updateTodos)
 	a.deps.toolRegistry.Register(tool)
 	result := a.RunContext(t.Context(), "Verify the work.", nil, nil)
@@ -378,11 +375,11 @@ func TestReopenedTodoDoesNotRenewCorrectionBudget(t *testing.T) {
 func TestEmptyResponseAfterToolResultsReportsUnfinishedWork(t *testing.T) {
 	for _, summary := range []string{"The checklist was saved.", ""} {
 		a := newTestAgent()
-		tool := &todo.TodoWriteTool{}
+		tool := &todo.UpdateTool{}
 		tool.SetApplyFn(a.updateTodos)
-		a.deps.toolRegistry.Register(tool)
+		a.deps.toolRegistry.Register(&todo.CreateTool{UpdateTool: tool})
 		model := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
-			{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "plan", Name: "todo_write", Arguments: `{"todos":[{"content":"verify changes","status":"pending"}]}`}}},
+			{{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "plan", Name: "todo_create", Arguments: `{"titles":["verify changes"],"sequential":false}`}}},
 			{{ReasoningContent: "thinking"}, {Content: "  "}},
 			{{Content: summary}},
 		}}
@@ -399,5 +396,35 @@ func TestEmptyResponseAfterToolResultsReportsUnfinishedWork(t *testing.T) {
 		if !containsMessage(model.messages, synthesizePrompt) || a.run.finalPersisted != (summary != "") {
 			t.Fatalf("summary=%q persisted=%t messages=%+v", summary, a.run.finalPersisted, model.messages)
 		}
+	}
+}
+
+func TestSequentialChecklistRejectsBatchAndRecoversInAgentLoop(t *testing.T) {
+	a := newTestAgent()
+	update := &todo.UpdateTool{}
+	update.SetApplyFn(a.updateTodos)
+	a.deps.toolRegistry.Register(update)
+	a.deps.toolRegistry.Register(&todo.CreateTool{UpdateTool: update})
+	model := &evidenceSequenceLLM{}
+	call := func(name, args string) {
+		model.scripts = append(model.scripts, []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{ID: fmt.Sprintf("call-%d", len(model.scripts)), Name: name, Arguments: args}}})
+	}
+	call("todo_create", `{"titles":["A","B","C","D","E","F","G","H"],"sequential":true}`)
+	var rows []string
+	for i := 1; i <= 8; i++ {
+		rows = append(rows, fmt.Sprintf(`{"step":%d,"status":"completed","result":"verified %d"}`, i, i))
+	}
+	call("todo_update", `{"updates":[`+strings.Join(rows, ",")+`]}`)
+	for _, row := range rows {
+		call("todo_update", `{"updates":[`+row+`]}`)
+	}
+	model.scripts = append(model.scripts, []types.StreamToken{{Content: "Eight steps complete."}})
+	a.deps.llmClient = model
+	var progress []int
+	restore := a.BindInteraction(Interaction{Todos: func(items []protocol.TodoItem) { progress = append(progress, protocol.CountCompleted(items)) }})
+	defer restore()
+	result := a.Run("测试下待办，建8个，然后依次完成", nil, nil)
+	if result.Error != nil || fmt.Sprint(progress) != "[0 1 2 3 4 5 6 7 8]" || !messagesContain(a.deps.ctxMgr.Snapshot().Transcript, "current step 1 first") {
+		t.Fatalf("progress=%v error=%v; expected rejected batch followed by separate updates", progress, result.Error)
 	}
 }

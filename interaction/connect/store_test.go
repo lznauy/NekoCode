@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sync"
 	"testing"
+
+	"nekocode/util/fs"
 )
 
 // TestFileStorePreservesOtherSections is the regression test for the
@@ -328,5 +330,47 @@ func TestVersionedConfigComparesOnlyItsSectionUnderLock(t *testing.T) {
 	}
 	if err := store.SaveVersioned("profile", config, version); !errors.Is(err, ErrConfigChanged) {
 		t.Fatalf("manual edit with the same revision was overwritten: %v", err)
+	}
+}
+
+func TestFileStoreReloadReplacesDestination(t *testing.T) {
+	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
+	type settings struct {
+		Name   string            `json:"name,omitempty"`
+		Labels map[string]string `json:"labels,omitempty"`
+	}
+	cfg := settings{Name: "previous", Labels: map[string]string{"old": "label"}}
+	if err := store.SaveVersioned("test", settings{Labels: map[string]string{"new": "label"}}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.LoadVersioned("test", &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Name != "" || len(cfg.Labels) != 1 || cfg.Labels["new"] != "label" {
+		t.Errorf("reload kept removed settings: %+v", cfg)
+	}
+	if _, err := store.LoadVersioned("missing", &cfg); err != nil || cfg.Name != "" || cfg.Labels != nil {
+		t.Errorf("loading an absent section returned %+v, err=%v", cfg, err)
+	}
+}
+
+func TestFileStoreFailedReloadPreservesDestination(t *testing.T) {
+	store := &FileStore{path: filepath.Join(t.TempDir(), "connect.json")}
+	if err := store.SaveVersioned("test", map[string]any{"name": "new", "unknown": true}, nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := struct {
+		Name string `json:"name"`
+	}{"previous"}
+	if _, err := store.LoadVersioned("test", &cfg); err == nil || cfg.Name != "previous" {
+		t.Fatalf("invalid reload left name %q, err=%v", cfg.Name, err)
+	}
+}
+
+func TestLoadConnectorSectionsRequiresRegularFile(t *testing.T) {
+	store := &FileStore{path: os.DevNull}
+	var config struct{}
+	if _, err := store.LoadVersioned("telegram", &config); !errors.Is(err, fs.ErrNotRegular) {
+		t.Fatalf("special file read error = %v", err)
 	}
 }

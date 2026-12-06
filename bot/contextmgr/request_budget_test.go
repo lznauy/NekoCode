@@ -276,3 +276,35 @@ func TestPrepareRequestCompactsSingleLongUserTurn(t *testing.T) {
 		t.Fatalf("called=%v messages=%d err=%v", called, len(messages), err)
 	}
 }
+
+func TestCompletionOnlyUsagePreservesPendingPromptEstimate(t *testing.T) {
+	m := New(Config{ContextWindow: 10000})
+	m.RecordModelUsage(types.StreamUsage{PromptTokens: 1500})
+	m.Add("user", strings.Repeat("x", 500))
+	before := m.Status().Tokens
+	if before <= 1500 {
+		t.Fatalf("new message did not increase estimate: %d", before)
+	}
+	m.RecordModelUsage(types.StreamUsage{CompletionTokens: 16})
+	if got := m.Status().Tokens; got != before {
+		t.Fatalf("completion-only report changed estimate from %d to %d", before, got)
+	}
+	m.RecordModelUsage(types.StreamUsage{PromptTokens: 1750})
+	if got := m.Status().Tokens; got != 1750 {
+		t.Fatalf("fresh prompt usage: %d", got)
+	}
+}
+
+func TestPrepareRequestRejectsOverflowingOutputReserve(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	for _, window := range []int{2000, maxInt} {
+		m := New(Config{ContextWindow: window})
+		m.Add("user", "hello")
+		messages, err := m.PrepareRequest(t.Context(), ModelRequest{OutputTokens: maxInt})
+		if err == nil || messages != nil {
+			t.Errorf("window %d admitted output reserve %d plus input", window, maxInt)
+		} else if budget := requireRequestBudgetError(t, err); budget.Total() < maxInt {
+			t.Errorf("overflowed total %d", budget.Total())
+		}
+	}
+}

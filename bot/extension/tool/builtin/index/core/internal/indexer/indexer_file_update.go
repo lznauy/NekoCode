@@ -1,6 +1,7 @@
 package indexer
 
 import (
+	"context"
 	"crypto/sha256"
 	"fmt"
 	"path/filepath"
@@ -13,6 +14,7 @@ type FileChange struct {
 	Path    string
 	Content []byte
 	Deleted bool
+	hash    string // Set only for content already checked during the startup scan.
 }
 
 // DeleteFile removes a file from both persistent index storage and the graph.
@@ -28,9 +30,22 @@ func (i *Indexer) UpsertFile(g *graphpkg.Graph, cwd, path string, content []byte
 // ApplyChanges commits files independently and resolves references once for the
 // batch. Earlier successful updates remain usable if a later file fails.
 // Callers must hold the graph's write lock throughout this operation.
-func (i *Indexer) ApplyChanges(g *graphpkg.Graph, cwd string, changes []FileChange) (err error) {
+func (i *Indexer) ApplyChanges(g *graphpkg.Graph, cwd string, changes []FileChange) error {
+	unlock, err := i.AcquireWriter(context.Background())
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return i.ApplyChangesWithWriter(g, cwd, changes)
+}
+
+// ApplyChangesWithWriter requires the process writer lease and the graph's write lock.
+func (i *Indexer) ApplyChangesWithWriter(g *graphpkg.Graph, cwd string, changes []FileChange) error {
 	i.mu.Lock()
 	defer i.mu.Unlock()
+	if err := i.prepareGraphWriter(g, cwd); err != nil {
+		return err
+	}
 	if err := i.applyChangesLocked(g, cwd, changes); err != nil {
 		return err
 	}
@@ -41,10 +56,15 @@ func (i *Indexer) applyChangesLocked(g *graphpkg.Graph, cwd string, changes []Fi
 	changed := false
 	defer func() {
 		if changed && g != nil {
-			resolveReferences(g)
+			resolveReferences(g, i.root)
 		}
 	}()
 	for _, change := range changes {
+		if IsGoManifest(change.Path) {
+			// Module changes rebind existing imports without re-parsing sources.
+			changed = true
+			continue
+		}
 		if change.Deleted {
 			if err = i.db.DeleteFile(change.Path); err != nil {
 				return err
@@ -56,9 +76,12 @@ func (i *Indexer) applyChangesLocked(g *graphpkg.Graph, cwd string, changes []Fi
 			changed = true
 			continue
 		}
-		hash := fmt.Sprintf("%x", sha256.Sum256(change.Content))
-		if i.db.GetFileHash(change.Path) == hash {
-			continue
+		hash := change.hash
+		if hash == "" {
+			hash = fmt.Sprintf("%x", sha256.Sum256(change.Content))
+			if i.db.GetFileHash(change.Path) == hash && (g == nil || g.HasFileNodes(change.Path)) {
+				continue
+			}
 		}
 		if g == nil {
 			// Preserve metadata-only updates while removing stale symbols atomically.
@@ -83,10 +106,8 @@ func prepareFile(g *graphpkg.Graph, path, cwd string, nodes []*graphpkg.Node, ed
 	ext := filepath.Ext(path)
 	lang := graphpkg.LanguageForFile(ext)
 	pkgPath, _ := filepath.Rel(cwd, filepath.Dir(path))
-	if pkgPath == "." {
-		pkgPath = ""
-	}
-	if ext == ".go" && pkgPath == "" && len(nodes) > 0 {
+	pkgPath = filepath.ToSlash(pkgPath)
+	if ext == ".go" && pkgPath == "." && len(nodes) > 0 {
 		pkgPath = nodes[0].PkgPath
 	}
 	nextNode, nextEdge := g.NextIDs()

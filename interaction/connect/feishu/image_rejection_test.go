@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -14,6 +15,7 @@ import (
 	larkim "github.com/larksuite/oapi-sdk-go/v3/service/im/v1"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/attachment"
 )
 
 type rejectImageRuntime struct {
@@ -79,5 +81,34 @@ func TestSessionSwitchDuringImageDownloadReleasesFile(t *testing.T) {
 	defer os.Remove(rt.path)
 	if _, err := os.Stat(rt.path); !os.IsNotExist(err) {
 		t.Fatalf("rejected download retained: %v", err)
+	}
+}
+
+func TestImageDownloadStopsBeforeSDKBuffersOversizedResource(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.Contains(r.URL.Path, "/resources/") {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"code":0,"tenant_access_token":"test","expire":7200}`))
+			return
+		}
+		w.Header().Set("Content-Type", "image/png")
+		w.(http.Flusher).Flush()
+		block := make([]byte, 64<<10)
+		for size := 0; size <= attachment.MaxImageBytes; size += len(block) {
+			if _, err := w.Write(block); err != nil {
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	c := newFeishuClient("oversize-test", "secret")
+	c.api = lark.NewClient(c.appID, c.appSecret, lark.WithOpenBaseUrl(server.URL), lark.WithHttpClient(resourceHTTPClient{server.Client()}))
+	path := filepath.Join(t.TempDir(), "image.png")
+	var limitErr *http.MaxBytesError
+	if err := c.downloadImage(t.Context(), "message", "image", path); !errors.As(err, &limitErr) {
+		t.Fatalf("SDK should stop at the attachment limit: %v", err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("unexpected download file: %v", err)
 	}
 }

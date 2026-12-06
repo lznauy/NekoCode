@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"nekocode/bot/config"
+	"nekocode/bot/provider/openai"
 	providertypes "nekocode/bot/provider/types"
 )
 
@@ -30,10 +31,10 @@ func (t *ImageUnderstandTool) executeOpenAIUnderstanding(ctx context.Context, cf
 			"role":    "user",
 			"content": content,
 		}},
-		"max_tokens":     maxTokens,
 		"stream":         true,
 		"stream_options": map[string]bool{"include_usage": true},
 	}
+	openai.SetTokenOptions(body, endpoint, maxTokens)
 	// Use the same model capability contract as the main provider. Avoid
 	// sending provider-specific thinking fields to models that lack them.
 	capability := config.ReasoningCapabilityFor(config.ModelConfig{Model: cfg.Model, Protocol: "openai"})

@@ -1,14 +1,16 @@
 package tui
 
 import (
-	"encoding/json"
-	"fmt"
+	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
+	"nekocode/interaction"
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/styles"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
@@ -18,13 +20,15 @@ import (
 const taskProcessCacheLimit = 2048
 
 type taskProcessPage struct {
-	list        *components.List
-	calls       []taskProcessCall
-	selected    string
-	follow      bool
-	unread      int
-	initialized bool
-	seekOldest  bool
+	list           *components.List
+	calls          []taskProcessCall
+	selected       string
+	follow         bool
+	unread         int
+	initialized    bool
+	seekOldest     bool
+	browsingOlder  bool
+	latestSequence int
 }
 
 type taskProcessCall struct {
@@ -37,39 +41,82 @@ type taskProcessCall struct {
 type taskProcessRow struct {
 	number                           int
 	id, name, args, status, duration string
-	selected                         bool
+	selected, failed                 bool
 }
 
-func (r taskProcessRow) Height(int) int { return 2 }
+// Keep the state on the first line even when a narrow terminal wraps the summary below it.
+func processRowHeight(width int) int {
+	if width < 54 {
+		return 2
+	}
+	return 1
+}
+
+// Reserve the column headings only when there is room for at least one complete call.
+func processListHeight(width, height int) int {
+	if processRowHeight(width) == 1 && height >= 3 {
+		return height - 1
+	}
+	return height
+}
+
+func processListBody(body string, width, height int, language i18n.Language) string {
+	if processListHeight(width, height) == height {
+		return body
+	}
+	header := taskProcessRow{name: language.Text("工具", "Tool"), args: language.Text("摘要", "Summary"), status: language.Text("状态", "Status")}
+	return header.Render(width) + "\n" + body
+}
+
+func (r taskProcessRow) Height(width int) int { return processRowHeight(width) }
+
 func (r taskProcessRow) Render(width int) string {
-	sty := styles.DefaultStyles()
+	width = max(1, width)
 	marker := "  "
+	base := styles.BaseStyle
+	muted := styles.MutedStyle
+	accent := styles.MutedStyle
 	if r.selected {
-		marker = "▸ "
+		marker = "› "
+		bg := lipgloss.Color("#303a3a")
+		base = base.Foreground(lipgloss.Color("#e0e0e0")).Background(bg)
+		muted = muted.Background(bg)
+		accent = styles.PrimaryStyle.Bold(true).Background(bg)
 	}
-	heading := fmt.Sprintf("%s%03d  %s · %s", marker, r.number, strings.Join(strings.Fields(ansi.Strip(r.name)), " "), r.status)
+	stateStyle := muted
+	if r.failed {
+		stateStyle = stateStyle.Foreground(lipgloss.Color(styles.Red))
+	}
+	ordinal := strconv.Itoa(r.number)
+	if r.number == 0 {
+		ordinal, base = "#", muted
+	}
+	number := lipgloss.PlaceHorizontal(4, lipgloss.Center, ordinal)
+	prefix := accent.Render(marker + number + " ")
+	room := max(0, width-ansi.StringWidth(prefix))
+	stateWidth := min(9, room/2)
+	nameRoom := max(0, room-stateWidth-1)
+	name := strings.Join(strings.Fields(cleanPanelText(r.name)), " ")
+	summary := strings.Join(strings.Fields(r.args), " ")
 	if r.duration != "" {
-		heading += " · " + r.duration
+		summary = strings.TrimSpace(r.duration + "  " + summary)
 	}
-	heading = ansi.Truncate(heading, max(1, width), "…")
-	detail := ansi.Truncate("       "+r.args, max(1, width), "…")
-	if r.selected {
-		style := sty.Primary.Bold(true).Background(lipgloss.Color(styles.BtnYesBg))
-		return style.Render(heading+strings.Repeat(" ", max(0, width-lipgloss.Width(heading)))) + "\n" + style.Render(detail+strings.Repeat(" ", max(0, width-lipgloss.Width(detail))))
-	}
-	return sty.Base.Render(heading) + "\n" + sty.Muted.Render(detail)
-}
-
-func processArgumentSummary(arguments string) string {
-	var fields map[string]any
-	if json.Unmarshal([]byte(arguments), &fields) == nil {
-		for _, key := range []string{"command", "path", "query", "pattern", "prompt", "action"} {
-			if value, ok := fields[key].(string); ok && value != "" {
-				return strings.Join(strings.Fields(ansi.Strip(value)), " ")
-			}
+	cell := func(value string, size int) string {
+		if size <= 0 {
+			return ""
 		}
+		value = ansi.Truncate(value, size, "…")
+		return value + strings.Repeat(" ", size-ansi.StringWidth(value))
 	}
-	return strings.Join(strings.Fields(ansi.Strip(arguments)), " ")
+	status := ansi.Truncate(r.status, stateWidth, "…")
+	tail := muted.Render(strings.Repeat(" ", max(0, stateWidth-ansi.StringWidth(status)))) + stateStyle.Render(status)
+	if processRowHeight(width) == 2 {
+		line := prefix + base.Render(cell(name, nameRoom)+" ") + tail
+		indent := min(width, ansi.StringWidth(prefix))
+		return ansi.Truncate(line, width, "") + "\n" + muted.Render(strings.Repeat(" ", indent)+cell(summary, width-indent))
+	}
+	nameWidth := min(24, width/4)
+	return prefix + base.Render(cell(name, nameWidth)) + muted.Render("  "+cell(summary, nameRoom-nameWidth-2)+" ") + tail
 }
 
 func (m *Model) enterTaskProcess() {
@@ -96,29 +143,21 @@ func (m *Model) rebuildTaskProcess() {
 	}
 	p := d.process
 	positions := make(map[string]int, len(p.calls))
-	latestSequence := 0
+	latestSequence := p.latestSequence
 	for i, c := range p.calls {
 		positions[c.entry.call.ID] = i
-		latestSequence = max(latestSequence, c.sequence)
 	}
 	records := d.visibleRecords()
-	sequences := map[string]int{}
-	for _, record := range records {
-		for _, call := range record.ToolCalls {
-			sequences[call.ID] = record.Sequence
-		}
-	}
+	saved := d.indexToolRecords(records)
 	for _, call := range d.processingToolCalls(records) {
-		if call.Name == "nekocode_submit_result" {
-			continue
-		}
-		call, result := taskToolSnapshot(d, call)
+		record := saved[call.ID]
+		call, result := d.toolSnapshot(call, record)
 		index, known := positions[call.ID]
 		if !known {
 			index = len(p.calls)
 			positions[call.ID] = index
 			p.calls = append(p.calls, taskProcessCall{})
-			if p.initialized && !p.follow && !p.seekOldest && (sequences[call.ID] == 0 || latestSequence == 0 || sequences[call.ID] > latestSequence) {
+			if p.initialized && !p.follow && !p.seekOldest && (record.sequence == 0 || latestSequence == 0 || record.sequence > latestSequence) {
 				p.unread++
 			}
 		}
@@ -126,17 +165,19 @@ func (m *Model) rebuildTaskProcess() {
 		copyCall := call
 		cached.entry.key = "process:" + call.ID
 		cached.entry.call = &copyCall
-		if sequence := sequences[call.ID]; sequence > 0 {
-			cached.sequence = sequence
+		if sequence := record.sequence; sequence > 0 {
+			if cached.sequence == 0 || sequence < cached.sequence {
+				cached.sequence = sequence
+			}
+			p.latestSequence = max(p.latestSequence, cached.sequence)
 		}
-		if result.ToolCallID != "" || result.Content != "" || result.OutputPath != "" || result.Sequence > 0 {
+		live, hasLive := d.tools[call.ID]
+		done := result.ToolCallID != "" || result.Sequence > 0 || live.done
+		if result.Sequence > 0 || cached.entry.result.Sequence == 0 && (done || result.Content != "" || result.OutputPath != "") {
 			cached.entry.result = result
 		}
-		if result.ToolCallID != "" || result.Sequence > 0 {
-			cached.done = true
-		}
-		if live, ok := d.tools[call.ID]; ok {
-			cached.done = cached.done || live.done
+		cached.done = cached.done || done
+		if hasLive {
 			var first, last int64
 			for _, execution := range live.payload.Evidence.Executions {
 				if execution.StartedAt > 0 && (first == 0 || execution.StartedAt < first) {
@@ -159,7 +200,7 @@ func (m *Model) rebuildTaskProcess() {
 	// Keep the selected call pinned if a long-lived task exceeds the cache.
 	for len(p.calls) > taskProcessCacheLimit {
 		index := 0
-		if p.seekOldest {
+		if p.seekOldest || p.browsingOlder && !p.follow {
 			index = len(p.calls) - 1
 		}
 		if p.calls[index].entry.call.ID == p.selected {
@@ -169,7 +210,7 @@ func (m *Model) rebuildTaskProcess() {
 				index--
 			}
 		}
-		p.calls = append(p.calls[:index], p.calls[index+1:]...)
+		p.calls = slices.Delete(p.calls, index, index+1)
 	}
 	p.initialized = true
 	if len(p.calls) > 0 {
@@ -199,22 +240,21 @@ func (m *Model) renderTaskProcessRows() {
 	}
 	items := make([]components.Item, 0, len(p.calls))
 	for i, c := range p.calls {
-		status := "执行中"
+		status := m.language.Text("执行中", "Running")
 		if c.done {
-			status = "完成"
+			status = m.language.Text("完成", "Done")
 			if c.entry.result.IsError {
-				status = "失败"
+				status = m.language.Text("失败", "Failed")
 			}
 		} else if !d.active() {
-			status = "未返回"
+			status = m.language.Text("未返回", "No result")
 		}
-		items = append(items, taskProcessRow{id: c.entry.call.ID, number: i + 1, name: c.entry.call.Name, args: processArgumentSummary(c.entry.call.Arguments), status: status, duration: c.duration, selected: c.entry.call.ID == p.selected})
+		items = append(items, taskProcessRow{id: c.entry.call.ID, number: i + 1, name: c.entry.call.Name, args: interaction.ToolActivityBrief(c.entry.call.Name, c.entry.call.Arguments, m.language), failed: c.entry.result.IsError, status: status, duration: c.duration, selected: c.entry.call.ID == p.selected})
 	}
 	p.list.SetItems(items...)
-	p.list.SetGap(1)
-	w, h := m.taskSize()
+	w, h := m.commandPanelSize()
 	width, height := taskContentSize(w, h)
-	p.list.SetSize(width, height)
+	p.list.SetSize(width, processListHeight(width, height))
 	if p.follow {
 		p.list.ScrollToBottom()
 	} else {
@@ -231,12 +271,18 @@ func (m *Model) renderTaskProcessRows() {
 func (m *Model) handleTaskProcessKey(key string) tea.Cmd {
 	d := m.tasks.detail
 	p := d.process
+	switch key {
+	case "/":
+		return m.openTaskAction(d.info, "find")
+	case "e":
+		return m.openTaskAction(d.info, "export")
+	}
 	if key == "esc" || key == "p" {
 		m.leaveTaskProcess()
 		return nil
 	}
 	if key == "r" {
-		return tea.Batch(m.loadTaskHistory(d.currentCursor()), m.loadTaskAttempts())
+		return m.refreshTaskHistoryAndAttempts()
 	}
 	if key == "[" {
 		return m.stepTaskAttempt(-1)
@@ -246,13 +292,11 @@ func (m *Model) handleTaskProcessKey(key string) tea.Cmd {
 	}
 	if key == "end" {
 		p.follow = true
+		p.browsingOlder = false
 		p.seekOldest = false
 		p.unread = 0
 		m.rebuildTaskProcess()
 		return tea.Batch(m.loadTaskHistory(taskAttemptCursor(d.attempt)), m.scheduleTaskFrame())
-	}
-	if len(p.calls) == 0 {
-		return nil
 	}
 	index := 0
 	for i, c := range p.calls {
@@ -263,33 +307,61 @@ func (m *Model) handleTaskProcessKey(key string) tea.Cmd {
 	}
 	switch key {
 	case "enter":
-		return m.inspectTaskTool(p.calls[index].entry)
+		if len(p.calls) > 0 {
+			p.seekOldest = false
+			return m.inspectTaskTool(p.calls[index].entry)
+		}
 	case "up", "down", "pgup", "pgdown", "home":
+		backward := key == "up" || key == "pgup"
+		loadOlder := (key == "home" || backward && index == 0) && d.historyHasMore()
+		p.seekOldest = key == "home" && loadOlder
+		if len(p.calls) == 0 {
+			if loadOlder {
+				p.follow = false
+				if !d.loading {
+					return m.loadTaskHistory(d.page.Before)
+				}
+			}
+			return nil
+		}
 		p.follow = false
 		delta := 1
 		if key == "pgup" || key == "pgdown" {
-			delta = max(1, p.list.Height()/3)
+			delta = max(1, p.list.Height()/processRowHeight(p.list.Width()))
 		}
-		if key == "up" || key == "pgup" {
+		if backward {
 			delta = -delta
 		}
 		target := max(0, min(len(p.calls)-1, index+delta))
 		if key == "home" {
 			target = 0
-			p.seekOldest = d.historyHasMore()
 		}
 		p.selected = p.calls[target].entry.call.ID
 		m.renderTaskProcessRows()
 		top := p.list.ScrollY()
-		start := target * 3
-		end := start + 2
+		rowHeight := processRowHeight(p.list.Width())
+		start := target * rowHeight
+		end := start + rowHeight
 		if start < top {
 			p.list.RestoreViewportAnchor(target, 0)
 		} else if end > top+p.list.Height() {
 			p.list.ScrollBy(end - top - p.list.Height())
 		}
-		if target == 0 && (index == 0 || key == "home") && d.historyHasMore() && !d.loading {
+		if loadOlder && !d.loading {
 			return m.loadTaskHistory(d.page.Before)
+		}
+		selectedSeq := p.calls[index].sequence
+		missingNewer := index == len(p.calls)-1 && selectedSeq > 0 && selectedSeq < p.latestSequence
+		if (key == "down" || key == "pgdown") && missingNewer && !d.loading && len(d.cursors) > 1 {
+			// Skip visited pages already represented in the call cache.
+			before := taskAttemptCursor(d.attempt)
+			for i := len(d.cursors) - 2; i > 0; i-- {
+				if d.cursors[i]-1 > selectedSeq {
+					before = d.cursors[i]
+					break
+				}
+			}
+			return m.loadTaskHistory(before)
 		}
 	}
 	return nil

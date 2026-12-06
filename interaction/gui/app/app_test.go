@@ -15,6 +15,7 @@ import (
 
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/attachment"
 )
 
 func TestSaveClipboardImageUsesSessionTemporaryDirectory(t *testing.T) {
@@ -580,7 +581,10 @@ func TestGUIToolEventsPreserveCallerAndCallID(t *testing.T) {
 		controlruntime.EventToolCompleted: "agent:tool_done",
 	} {
 		for _, owner := range []string{"", "left", "right"} {
-			got, payload := guiToolEvent(event, controlruntime.ToolPayload{SubAgentID: owner, CallID: "repeat", ToolName: "edit"})
+			got, payload := guiToolEvent(event, controlruntime.ToolPayload{SubAgentID: owner, CallID: "repeat", ToolName: "edit", Evidence: protocol.ToolEvidence{Schema: 1, FileChanged: true}})
+			if event == controlruntime.EventToolCompleted && payload["fileChanged"] != true {
+				t.Errorf("completion omitted file change: %+v", payload)
+			}
 			if got != name || payload["id"] != "repeat" || payload["subAgentId"] != owner {
 				t.Errorf("event %s for %q: got %s %+v", event, owner, got, payload)
 			}
@@ -684,5 +688,43 @@ func TestRepeatedSessionIDCannotReturnIntermediateHistory(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestGUIToolEventUsesStructuredArguments(t *testing.T) {
+	const input = `{"path":"notes, draft.md"}`
+	for _, kind := range []controlruntime.EventType{controlruntime.EventToolStarted, controlruntime.EventToolBlocked, controlruntime.EventToolCompleted} {
+		for _, tc := range []struct {
+			input []byte
+			want  string
+		}{{[]byte(input), input}, {nil, "preview"}} {
+			_, payload := guiToolEvent(kind, controlruntime.ToolPayload{ToolName: "read", CallID: "c", Args: "preview", Input: tc.input})
+			if got := payload["args"]; got != tc.want {
+				t.Errorf("%s args=%v want %s", kind, got, tc.want)
+			}
+		}
+	}
+}
+
+func TestClipboardImageAtExactSizeLimit(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	runner := &imageSessionRunner{cwd: t.TempDir()}
+	rt := controlruntime.New(runner, controlruntime.ServiceGroups{
+		Models:   controlruntime.ModelsServices{ImageAttachmentsEnabled: func() bool { return true }},
+		Sessions: controlruntime.SessionsServices{CurrentSessionID: runner.CurrentSessionID, ListSessions: runner.ListSessions, SessionMessages: runner.SessionMessages},
+	})
+	app := &App{ctx: t.Context(), rt: rt}
+	image := make([]byte, attachment.MaxImageBytes+1)
+	copy(image, "\x89PNG\r\n\x1a\n")
+	for _, size := range []int{attachment.MaxImageBytes, attachment.MaxImageBytes + 1} {
+		path, err := app.SaveClipboardImage("data:image/png;base64," + base64.StdEncoding.EncodeToString(image[:size]))
+		if (err == nil) != (size == attachment.MaxImageBytes) {
+			t.Errorf("size %d: %v", size, err)
+		}
+		if path != "" {
+			if err := app.DeleteClipboardImage(path); err != nil {
+				t.Fatal(err)
+			}
+		}
 	}
 }

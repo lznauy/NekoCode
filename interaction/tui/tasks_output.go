@@ -3,11 +3,13 @@ package tui
 import (
 	"bytes"
 	"encoding/json"
+	"slices"
 
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/components/message"
 	"nekocode/interaction/tui/styles"
+	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 
 	tea "charm.land/bubbletea/v2"
@@ -21,6 +23,7 @@ type taskOutputWindow struct {
 	loading         bool
 	loaded          bool
 	resume          bool
+	endPending      bool
 	requestedOffset int64
 	err             string
 }
@@ -68,24 +71,28 @@ func (m *Model) handleTaskOutputMessage(msg tea.Msg) (bool, tea.Cmd) {
 		return true, nil
 	}
 	previous := out.page.Offset
-	found := -1
-	for i, offset := range out.offsets {
-		if offset == response.page.Offset {
-			found = i
-			break
-		}
+	scroll := 0
+	if out.loaded && response.page.Offset == previous {
+		scroll = d.inspector.ScrollY()
 	}
-	if found >= 0 {
-		out.offsets = out.offsets[:found+1]
-	} else {
-		out.offsets = append(out.offsets, response.page.Offset)
-	}
+	// A backward seek can land on a page we skipped with End. Keep only
+	// earlier offsets so another Page Up cannot jump forward again.
+	i, _ := slices.BinarySearch(out.offsets, response.page.Offset)
+	out.offsets = append(out.offsets[:i], response.page.Offset)
 	out.err = ""
 	out.loaded = true
 	out.page = response.page
 	m.renderTaskInspector()
 	if response.page.Offset < previous || d.inspectorFollow {
 		d.inspector.ScrollToBottom()
+	} else {
+		d.inspector.ScrollBy(scroll)
+	}
+	if out.endPending {
+		if out.page.HasMore {
+			return true, m.loadTaskOutput(max(0, out.page.Total-protocol.SubagentOutputPageBytes))
+		}
+		out.endPending = false
 	}
 	return true, nil
 }
@@ -96,30 +103,34 @@ func (m *Model) renderTaskInspector() {
 		return
 	}
 	entry := d.inspectedEntry
-	sty := styles.DefaultStyles()
-	var items []components.Item
-	if d.output == nil || d.output.page.Offset == 0 {
-		args := entry.call.Arguments
-		var pretty bytes.Buffer
-		if json.Indent(&pretty, []byte(args), "", "  ") == nil {
-			args = pretty.String()
-		}
-		parameters := message.NewAssistantMessageItem(&sty, "")
-		parameters.SetBlocks([]block.ContentBlock{{Type: block.BlockTool, ToolName: "参数", Content: args, Done: true, FullOutput: true}})
-		items = append(items, parameters)
-	}
 	content := entry.result.Content
 	if d.output != nil && d.output.loaded {
 		content = d.output.page.Content
 	}
-	tool := message.NewAssistantMessageItem(&sty, "")
-	toolBlock := block.NewTool(entry.call.Name, entry.call.ID, entry.call.Arguments)
-	toolBlock.Content, toolBlock.Done, toolBlock.IsError, toolBlock.FullOutput = content, true, entry.result.IsError, true
-	tool.SetBlocks([]block.ContentBlock{toolBlock})
-	items = append(items, tool)
-	d.inspector = components.NewList(items...)
-	d.inspector.SetGap(1)
+	d.inspector = toolInspectorList(entry.call.Name, entry.call.ID, entry.call.Arguments, content, entry.result.IsError, d.output == nil || d.output.page.Offset == 0, m.language.Text("参数", "Arguments"))
 	m.resizeTasks()
+}
+
+func toolInspectorList(name, id, args, content string, failed, showArgs bool, argsLabel string) *components.List {
+	sty := styles.DefaultStyles()
+	var items []components.Item
+	if showArgs {
+		formatted := args
+		var pretty bytes.Buffer
+		if json.Indent(&pretty, []byte(args), "", "  ") == nil {
+			formatted = pretty.String()
+		}
+		parameters := message.NewAssistantMessageItem(&sty, "")
+		parameters.SetBlocks([]block.ContentBlock{{Type: block.BlockTool, ToolName: argsLabel, Content: formatted, Done: true, FullOutput: true}})
+		items = append(items, parameters)
+	}
+	tool := message.NewAssistantMessageItem(&sty, "")
+	toolBlock := block.NewTool(name, id, args)
+	toolBlock.Content, toolBlock.Done, toolBlock.IsError, toolBlock.FullOutput = content, true, failed, true
+	tool.SetBlocks([]block.ContentBlock{toolBlock})
+	list := components.NewList(append(items, tool)...)
+	list.SetGap(1)
+	return list
 }
 
 func (m *Model) refreshTaskInspector() tea.Cmd {
@@ -129,23 +140,24 @@ func (m *Model) refreshTaskInspector() tea.Cmd {
 	}
 	old := d.inspectedEntry
 	next := *old
-	if old.call != nil {
-		call, result := taskToolSnapshot(d, *old.call)
-		next.call, next.result = &call, result
+	found := false
+	for _, entry := range d.entries {
+		if entry.key == d.inspectedKey {
+			next, found = entry, true
+			break
+		}
 	}
-	if d.process != nil {
+	if !found && d.process != nil {
 		for _, call := range d.process.calls {
 			if call.entry.key == d.inspectedKey {
-				next = call.entry
+				next, found = call.entry, true
 				break
 			}
 		}
 	}
-	for _, entry := range d.entries {
-		if entry.key == d.inspectedKey {
-			next = entry
-			break
-		}
+	if !found && old.call != nil {
+		call, result := d.findToolSnapshot(d.visibleRecords(), *old.call)
+		next.call, next.result = &call, result
 	}
 	if old.result.Content != next.result.Content || old.result.IsError != next.result.IsError || old.result.OutputPath != next.result.OutputPath || old.result.Sequence != next.result.Sequence || old.call.Arguments != next.call.Arguments {
 		follow := d.inspectorFollow && d.inspector.AtBottom()

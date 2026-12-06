@@ -45,6 +45,26 @@ func TestStagePersistsPartialThenResumesOriginalContext(t *testing.T) {
 		t.Fatal("original tool/evidence context was lost")
 	}
 }
+func TestStepLimitAllowsRejectedStageHandoffToBeCorrected(t *testing.T) {
+	inspect := &countingTool{name: "inspect"}
+	args := handoffArgs()
+	args["evidence_ids"] = []string{"3053608461"}
+	invalid, err := json.Marshal(args)
+	if err != nil {
+		t.Fatal(err)
+	}
+	llm := &scriptedLLM{scripts: [][]types.StreamToken{
+		{{ToolCallDelta: &types.ToolCallDelta{ID: "inspect", Name: "inspect", Arguments: "{}"}}},
+		{{ToolCallDelta: &types.ToolCallDelta{ID: "rejected", Name: submitResultToolName, Arguments: string(invalid)}}},
+		{{ToolCallDelta: &types.ToolCallDelta{ID: "corrected", Name: submitResultToolName, Arguments: `{"evidence_ids":[]}`}}},
+	}}
+	worker := New(Config{LLM: llm, Tools: tools.New(inspect)})
+	result, err := worker.Run(t.Context(), RunConfig{Prompt: "review", Profile: Profile{Name: "executor", Tools: []string{"inspect"}, MaxSteps: 1}})
+	if err != nil || result.Handoff == nil || result.Summary.StopReason != "step_limit" || llm.calls != 3 || inspect.calls != 1 {
+		t.Fatalf("correction after step limit: %+v calls=%d inspections=%d err=%v", result, llm.calls, inspect.calls, err)
+	}
+}
+
 func TestSharedExhaustionAllowsWorkerHandoff(t *testing.T) {
 	b, _ := modelbudget.New(20)
 	ctx := modelbudget.WithBudget(t.Context(), b)

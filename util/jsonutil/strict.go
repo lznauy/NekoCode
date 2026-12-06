@@ -13,16 +13,25 @@ const MaxDepth = 64
 // Decode rejects duplicate keys, unknown struct fields and multiple JSON values.
 // A nil keyIdentity compares keys exactly.
 func Decode(data []byte, dst any, keyIdentity func(string) string) error {
+	if err := Validate(data, keyIdentity); err != nil {
+		return err
+	}
+	decode := json.NewDecoder(bytes.NewReader(data))
+	decode.DisallowUnknownFields()
+	return decode.Decode(dst)
+}
+
+// Validate checks a single JSON value for duplicate keys and excessive nesting.
+func Validate(data []byte, keyIdentity func(string) string) error {
 	scan := json.NewDecoder(bytes.NewReader(data))
+	scan.UseNumber()
 	if err := scanJSON(scan, 0, keyIdentity); err != nil {
 		return err
 	}
 	if _, err := scan.Token(); err != io.EOF {
 		return fmt.Errorf("expected a single JSON value")
 	}
-	decode := json.NewDecoder(bytes.NewReader(data))
-	decode.DisallowUnknownFields()
-	return decode.Decode(dst)
+	return nil
 }
 
 func scanJSON(d *json.Decoder, depth int, keyIdentity func(string) string) error {

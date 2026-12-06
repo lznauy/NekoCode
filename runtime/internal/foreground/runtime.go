@@ -3,6 +3,8 @@ package foreground
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -18,6 +20,7 @@ import (
 	"nekocode/runtime/internal/recording"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/runstore"
+	"nekocode/util/i18n"
 )
 
 // Runtime coordinates the foreground lifecycle and exposes application operations.
@@ -103,19 +106,25 @@ func requireCompleteService(name string, present ...bool) {
 }
 
 func (r *Runtime) registerConnectorCommands() {
-	r.commands.Register("connect", "Configure or connect a messaging channel", func(ctx context.Context, args []string) (string, error) {
-		return r.connectors.Handle(ctx, args)
-	})
-	r.commands.Register("disconnect", "Disconnect a messaging channel", func(ctx context.Context, args []string) (string, error) {
-		connName := ""
-		if len(args) > 0 {
-			connName = args[0]
+	r.commands.Register("im", "Manage messaging channels", func(ctx context.Context, args []string) (string, error) {
+		lang := i18n.FromContext(ctx, i18n.English)
+		if len(args) == 0 {
+			return r.connectors.Devices(), nil
 		}
-		resp, err := r.connectors.Disconnect(connName)
-		if err == nil && connName != "" {
-			resp = ""
+		switch strings.ToLower(args[0]) {
+		case "connect":
+			return r.connectors.Handle(ctx, args[1:])
+		case "disconnect":
+			if len(args) > 2 {
+				break
+			}
+			if len(args) == 1 {
+				return r.connectors.Disconnect("")
+			}
+			_, err := r.connectors.Disconnect(args[1])
+			return "", err
 		}
-		return resp, err
+		return "", errors.New(lang.Text("用法：/im connect <渠道> 或 /im disconnect <渠道>", "Usage: /im connect <channel> or /im disconnect <channel>"))
 	})
 }
 

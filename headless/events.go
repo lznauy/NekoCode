@@ -122,12 +122,16 @@ func (s *server) canonical(text string) error {
 	return nil
 }
 
-func (s *server) boundary() error {
+func (s *server) boundary(subagentID string) error {
 	if err := s.flushBlock(); err != nil {
 		return err
 	}
-	s.active.committedText.Reset()
-	s.active.committedIDs = nil
+	// A child tool can interleave with an unfinished parent message. Keep
+	// its committed previews available for reconciliation or retraction.
+	if subagentID == "" {
+		s.active.committedText.Reset()
+		s.active.committedIDs = nil
+	}
 	return nil
 }
 
@@ -187,7 +191,7 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 		if !ok || p.CallID == "" {
 			return errors.New("tool event requires stable call_id")
 		}
-		if err := s.boundary(); err != nil {
+		if err := s.boundary(p.SubAgentID); err != nil {
 			return err
 		}
 		extra := map[string]any{}
@@ -219,7 +223,7 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 		if !ok {
 			return errors.New("invalid approval payload")
 		}
-		if err := s.boundary(); err != nil {
+		if err := s.boundary(p.SubAgentID); err != nil {
 			return err
 		}
 		toolID := ""
@@ -234,7 +238,7 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 		if !ok {
 			return errors.New("invalid question payload")
 		}
-		if err := s.boundary(); err != nil {
+		if err := s.boundary(p.SubAgentID); err != nil {
 			return err
 		}
 		return s.request(ctx, pendingRequest{kind: "question", id: p.ID}, map[string]any{"subtype": "nekocode_question", "questions": p.Questions})
@@ -284,7 +288,7 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 				return err
 			}
 		}
-		if err := s.boundary(); err != nil {
+		if err := s.boundary(""); err != nil {
 			return err
 		}
 		subtype := "success"

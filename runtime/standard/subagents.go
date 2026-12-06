@@ -10,6 +10,7 @@ import (
 	"time"
 
 	controlruntime "nekocode/runtime"
+	"nekocode/runtime/standard/internal/viewmodel"
 )
 
 func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
@@ -25,16 +26,23 @@ func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
 		}
 		out := taskbridge.TaskPage{SessionID: page.SessionID, Total: page.Total, NextOffset: page.NextOffset, HasMore: page.HasMore, Items: make([]taskbridge.TaskSummary, 0, len(page.Items))}
 		for _, item := range page.Items {
-			summary := taskbridge.TaskSummary{WorkspaceKind: item.WorkspaceKind, Isolation: item.Isolation, Recorded: item.Recorded, ID: item.ID, Title: item.Title, Profile: item.Profile, Status: item.Status, Prompt: item.Prompt, Result: item.Result, RunCount: item.RunCount}
-			summary.QueueReason, summary.SchedulingNote = item.QueueReason, item.SchedulingNote
-			summary.Delivery, summary.Notified = item.Delivery, item.Notified
-			if attempt := item.LatestAttempt; attempt != nil {
-				summary.LatestAttempt = &taskbridge.TaskAttemptSummary{Summary: attempt.Summary, ID: attempt.ID, Seq: attempt.Seq, Status: attempt.Status, Prompt: attempt.Prompt, Result: attempt.Result, TranscriptStart: attempt.TranscriptStart, TranscriptEnd: attempt.TranscriptEnd, TotalTokens: attempt.TotalTokens, CacheHitTokens: attempt.CacheHitTokens, CacheMissTokens: attempt.CacheMissTokens, ToolUseCount: attempt.ToolUseCount, ContextTokens: attempt.ContextTokens, ContextWindow: attempt.ContextWindow}
-			}
-			out.Items = append(out.Items, summary)
+			out.Items = append(out.Items, taskListSummary(item))
 		}
 		return out, nil
 	})
+}
+
+func taskListSummary(item controlruntime.SubagentSummary) taskbridge.TaskSummary {
+	summary := taskbridge.TaskSummary{WorkspaceKind: item.WorkspaceKind, Isolation: item.Isolation, Recorded: item.Recorded, ID: item.ID, Title: item.Title, Profile: item.Profile, Status: item.Status, Prompt: item.Prompt, BeforeAttempt: item.BeforeAttempt, RunCount: item.RunCount}
+	if !item.BeforeAttempt {
+		summary.Result = item.Result
+	}
+	summary.QueueReason, summary.SchedulingNote = item.QueueReason, item.SchedulingNote
+	summary.Delivery, summary.Notified = item.Delivery, item.Notified
+	if attempt := item.LatestAttempt; attempt != nil {
+		summary.LatestAttempt = &taskbridge.TaskAttemptSummary{Summary: attempt.Summary, ID: attempt.ID, Seq: attempt.Seq, Status: attempt.Status, Prompt: attempt.Prompt, Result: attempt.Result, TranscriptStart: attempt.TranscriptStart, TranscriptEnd: attempt.TranscriptEnd, TotalTokens: attempt.TotalTokens, CacheHitTokens: attempt.CacheHitTokens, CacheMissTokens: attempt.CacheMissTokens, ToolUseCount: attempt.ToolUseCount, ContextTokens: attempt.ContextTokens, ContextWindow: attempt.ContextWindow}
+	}
+	return summary
 }
 
 // Read with an explicit parent identity so delayed requests cannot switch
@@ -53,7 +61,7 @@ func subagentSummaries(infos []session.SubagentInfo, err error) ([]controlruntim
 	}
 	out := make([]controlruntime.SubagentSummary, 0, len(infos))
 	for _, info := range infos {
-		updated := time.Unix(info.UpdatedAt, 0)
+		updated := subagentTime(info.UpdatedAt)
 		if info.UpdatedAtNano > 0 {
 			updated = time.Unix(0, info.UpdatedAtNano)
 		}
@@ -64,19 +72,22 @@ func subagentSummaries(infos []session.SubagentInfo, err error) ([]controlruntim
 			converted := convertSubagentAttempt(*info.LatestAttempt)
 			latest = &converted
 		}
-		out = append(out, controlruntime.SubagentSummary{Owner: owner, WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: time.Unix(info.CreatedAt, 0), UpdatedAt: updated, LatestAttempt: latest})
+		out = append(out, controlruntime.SubagentSummary{Background: info.LatestAttempt != nil && info.LatestAttempt.RuntimeResult, Owner: owner, WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: subagentTime(info.CreatedAt), UpdatedAt: updated, LatestAttempt: latest})
 	}
 	return out, nil
 }
 
-func convertSubagentAttempt(attempt session.SubagentAttempt) controlruntime.SubagentAttemptSummary {
-	ended := time.Time{}
-	if attempt.EndedAt > 0 {
-		ended = time.Unix(attempt.EndedAt, 0)
+func subagentTime(seconds int64) time.Time {
+	if seconds <= 0 {
+		return time.Time{}
 	}
+	return time.Unix(seconds, 0)
+}
+
+func convertSubagentAttempt(attempt session.SubagentAttempt) controlruntime.SubagentAttemptSummary {
 	return controlruntime.SubagentAttemptSummary{
 		Summary: attempt.Summary, ID: attempt.ID, Seq: attempt.Seq, Prompt: attempt.Prompt, Status: attempt.Status, Result: attempt.Result,
-		StartedAt: time.Unix(attempt.StartedAt, 0), EndedAt: ended, TranscriptStart: attempt.TranscriptStart, TranscriptEnd: attempt.TranscriptEnd,
+		StartedAt: subagentTime(attempt.StartedAt), EndedAt: subagentTime(attempt.EndedAt), TranscriptStart: attempt.TranscriptStart, TranscriptEnd: attempt.TranscriptEnd,
 		TotalTokens: attempt.TotalTokens, CacheHitTokens: attempt.CacheHitTokens, CacheMissTokens: attempt.CacheMissTokens,
 		ToolUseCount: attempt.ToolUseCount, DurationMs: attempt.DurationMs, ContextTokens: attempt.ContextTokens, ContextWindow: attempt.ContextWindow,
 	}
@@ -103,6 +114,9 @@ func (a *adapter) SubagentHistory(parentID, id string, before, limit int) (contr
 	contextHeader := len(page.Messages) > page.End-page.Before+1
 	for i, msg := range page.Messages {
 		record := controlruntime.SubagentRecord{Role: msg.Role, RuntimeEvent: msg.Source == types.MessageSourceRuntimeEvent, Content: msg.Content, Reasoning: msg.ReasoningContent, ToolCallID: msg.ToolCallID, IsError: msg.IsError, OutputPath: msg.ToolOutput.Path, OutputIncomplete: msg.ToolOutput.Incomplete}
+		if msg.Role == "tool" {
+			record.Content = viewmodel.ToolResultBody(msg)
+		}
 		if contextHeader && i == 0 {
 			record.ContextOnly = true
 		} else {

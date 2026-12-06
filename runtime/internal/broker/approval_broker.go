@@ -65,11 +65,11 @@ func (b *ApprovalBroker) Register(req protocol.ConfirmRequest) func() protocol.C
 }
 
 func (b *ApprovalBroker) RegisterForRun(runID core.RunID, req protocol.ConfirmRequest) func() protocol.ConfirmReply {
-	return b.RegisterScoped(runID, runID, req)
+	return b.RegisterScoped(runID, runID, "", "", req)
 }
 
 // RegisterScoped separates cancellation ownership from the public event run ID.
-func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.ConfirmRequest) func() protocol.ConfirmReply {
+func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, sessionID, attemptID string, req protocol.ConfirmRequest) func() protocol.ConfirmReply {
 	select {
 	case <-req.Done:
 		return nil
@@ -84,6 +84,7 @@ func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.
 		reply:   make(chan protocol.ConfirmReply, 1),
 		runID:   runID,
 		view: core.ApprovalView{
+			SessionID: sessionID, AttemptID: attemptID,
 			ID:           id,
 			ToolName:     req.ToolName,
 			CallID:       req.CallID,
@@ -108,7 +109,7 @@ func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, req protocol.
 	viewCopy := rec.view.Clone()
 	b.mu.Unlock()
 
-	b.publish(rec.runID, core.EventApprovalRequested, viewCopy)
+	b.eventBus.Publish(rec.event(core.EventApprovalRequested, viewCopy))
 	// Resolutions during requested callbacks are published after every requested
 	// observer returns. Only one side owns terminal publication and the reply.
 	b.mu.Lock()
@@ -224,7 +225,7 @@ func (b *ApprovalBroker) rejectAll(closeBroker bool, onlyRun core.RunID) {
 func (b *ApprovalBroker) publishResolved(records []*approvalRecord) {
 	events := make([]core.Event, 0, len(records))
 	for _, rec := range records {
-		events = append(events, core.Event{RunID: rec.runID, Type: core.EventApprovalResolved, Source: b.source, Payload: rec.view.Clone()})
+		events = append(events, rec.event(core.EventApprovalResolved, rec.view.Clone()))
 	}
 	b.eventBus.PublishCommitted(events, func() {
 		for _, rec := range records {
@@ -233,16 +234,12 @@ func (b *ApprovalBroker) publishResolved(records []*approvalRecord) {
 	})
 }
 
-func (b *ApprovalBroker) publish(runID core.RunID, typ core.EventType, payload any) {
-	if b.eventBus == nil {
-		return
+func (rec *approvalRecord) event(kind core.EventType, view core.ApprovalView) core.Event {
+	event := core.Event{RunID: rec.runID, SessionID: view.SessionID, Type: kind, Source: view.Source, Payload: view}
+	if rec.ownerID != rec.runID {
+		event.RecordingRunID = &rec.ownerID
 	}
-	b.eventBus.Publish(core.Event{
-		RunID:   runID,
-		Type:    typ,
-		Source:  b.source,
-		Payload: payload,
-	})
+	return event
 }
 
 func (b *ApprovalBroker) currentRunID() core.RunID {

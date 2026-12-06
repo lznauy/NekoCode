@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -87,7 +88,7 @@ func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
 	}
 	if !view.Configured {
 		view.Status = "unconfigured"
-		view.Message = "Run /connect telegram add <bot-token> first."
+		view.Message = "Run /im connect telegram add <bot-token> first."
 	}
 	return view
 }
@@ -282,16 +283,16 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 	}
 	if nonce, ok := parseStartPayload(text); ok {
 		if profile.Valid(nonce, time.Now().Unix()) && !profile.isAllowed(msg.From.ID) {
-			_ = client.sendMessage(ctx, msg.Chat.ID, "Pairing failed: this Telegram profile is already paired. Run /connect telegram unpair in NekoCode first.")
+			_ = client.sendMessage(ctx, msg.Chat.ID, "Pairing failed: this Telegram profile is already paired. Run /im connect telegram unpair in NekoCode first.")
 			return
 		}
 		if !profile.isAllowed(msg.From.ID) {
-			_ = client.sendMessage(ctx, msg.Chat.ID, pairingFailureMessage(nonce, profile))
+			_ = client.sendMessage(ctx, msg.Chat.ID, taskview.HTMLEscape(pairingFailureMessage(nonce, profile)))
 			return
 		}
 	}
 	if !profile.isAllowed(msg.From.ID) {
-		_ = client.sendMessage(ctx, msg.Chat.ID, "This Telegram account is not connected to NekoCode. Run /connect telegram pair in NekoCode to bind this account.")
+		_ = client.sendMessage(ctx, msg.Chat.ID, "This Telegram account is not connected to NekoCode. Run /im connect telegram pair in NekoCode to bind this account.")
 		return
 	}
 	menuResult := c.menus.HandleText(ctx, c.rt, telegramMenuScope(profile, msg.Chat.ID, msg.From.ID), text)
@@ -337,8 +338,7 @@ func (c *Connector) handleUpdate(ctx context.Context, client *apiClient, profile
 		if len(msg.Photo) > 0 {
 			label := fmt.Sprintf("[Image #%d]", msg.MessageID)
 			if path, err := savePhoto(ctx, client, msg); err == nil {
-				text = connect.AppendMarker(text, label)
-				images = append(images, connect.DownloadedImage(label, path))
+				text, images = connect.AppendDownloadedImage(text, images, label, path)
 			} else {
 				c.base.PublishStatus("warning", "photo download failed: "+err.Error())
 				if text == "" {
@@ -406,12 +406,12 @@ func parseStartPayload(text string) (payload string, ok bool) {
 
 func pairingFailureMessage(nonce string, profile *BotProfile) string {
 	if strings.TrimSpace(nonce) == "" {
-		return "Pairing failed: the Telegram start message did not include a pairing code. Open the full link from /connect telegram, or manually send /start <code>."
+		return "Pairing failed: the Telegram start message did not include a pairing code. Open the full link from /im connect telegram, or manually send /start <code>."
 	}
 	if profile.Nonce == "" || time.Now().Unix() > profile.Expires {
-		return "Pairing failed: the pairing link is expired. Run /connect telegram pair in NekoCode again and open the new link."
+		return "Pairing failed: the pairing link is expired. Run /im connect telegram pair in NekoCode again and open the new link."
 	}
-	return "Pairing failed: the pairing code does not match the current NekoCode session. Run /connect telegram pair again and use the newest link."
+	return "Pairing failed: the pairing code does not match the current NekoCode session. Run /im connect telegram pair again and use the newest link."
 }
 
 func (c *Connector) handleCallbackQuery(ctx context.Context, client *apiClient, profile *BotProfile, cb *CallbackQuery) {
@@ -602,7 +602,7 @@ func (c *Connector) handleAnswerCallback(ctx context.Context, client *apiClient,
 	// Confirm submits the accumulated multi-selection.
 	if rest[0] == connect.ActionConfirm {
 		c.mu.Lock()
-		selected := c.pendingSelect[id]
+		selected := maps.Clone(c.pendingSelect[id])
 		c.mu.Unlock()
 		indices := make([]int, 0, len(selected))
 		for idx, on := range selected {
@@ -715,72 +715,58 @@ func (s *eventSink) Track(ev controlruntime.Event) {
 }
 
 func (s *eventSink) Post(ctx context.Context, in connect.Intent) error {
+	err := s.post(ctx, in)
+	if err != nil && ctx.Err() == nil {
+		s.c.base.PublishStatus("error", "Telegram message delivery failed: "+err.Error())
+	}
+	return err
+}
+
+func (s *eventSink) post(ctx context.Context, in connect.Intent) error {
 	switch in.Kind {
 	case connect.IntentPreview:
 		s.preview.addDelta(ctx, in.RunID, in.Text)
 	case connect.IntentPreviewReset:
 		s.preview.retract(ctx, in.RunID)
+	case connect.IntentPreviewEnd:
+		if s.preview.runID == in.RunID {
+			if s.preview.hasPreview() {
+				_, err := s.preview.settle(ctx, "已完成")
+				return err
+			}
+			s.preview.reset(in.RunID)
+		}
 	case connect.IntentResult:
-		// Referenced local images go out as native photos first; the text
-		// (which still cites the paths) follows as the run's done-reply.
+		var failures []error
 		for _, path := range in.Images {
 			for _, chatID := range s.c.pairedChats() {
-				_ = s.client.sendPhoto(ctx, chatID, path, "")
-			}
-		}
-		// A settled preview already shows the final text; the done-reply
-		// would duplicate it.
-		if s.preview.runID == in.RunID {
-			s.preview.buf = []rune(in.Text)
-		}
-		if handled, err := s.preview.finalize(ctx, in.RunID); handled {
-			if err != nil {
-				s.c.base.PublishStatus("error", "Telegram final reply failed: "+err.Error())
-			}
-			return err
-		}
-		// The tracker truncates result cards. Keep long canonical answers
-		// intact even when a preview could not be created or settled.
-		if len([]rune(in.Text)) > 1800 {
-			for _, chunk := range chunkText(in.Text, previewMaxChunk) {
-				if err := s.broadcast(ctx, taskview.MarkdownToHTML(chunk)); err != nil {
-					return err
+				if err := s.client.sendPhoto(ctx, chatID, path, ""); err != nil {
+					failures = append(failures, fmt.Errorf("send photo: %w", err))
 				}
 			}
-			return nil
 		}
-		text := s.c.tracker().DoneReply(in.RunID)
-		if text == "" {
-			// The tracker never saw this run (e.g. it started before the
-			// connector connected) — deliver the raw result rather than
-			// dropping the message entirely.
-			text = taskview.MarkdownToHTML(in.Text)
-		}
-		return s.broadcast(ctx, text)
+		return errors.Join(append(failures, s.postResultText(ctx, in))...)
 	case connect.IntentSystem:
 		// Command/system reply (e.g. /connect, /model): deliver directly,
 		// bypassing the run-terminalization logic of IntentResult.
-		s.broadcast(ctx, taskview.MarkdownToHTML(in.Text))
+		return s.broadcast(ctx, taskview.MarkdownToHTML(in.Text))
 	case connect.IntentFailed:
-		// Settle the preview but keep the failure card (error context).
-		s.preview.finalize(ctx, in.RunID)
-		if text := s.c.tracker().DoneReply(in.RunID); text != "" {
-			s.broadcast(ctx, text)
-		} else {
-			s.broadcast(ctx, taskview.HTMLEscape(in.Text))
+		text := s.c.tracker().DoneReply(in.RunID)
+		if text == "" {
+			text = taskview.HTMLEscape(in.Text)
 		}
+		return s.postTerminal(ctx, in.RunID, text)
 	case connect.IntentStopped:
-		s.preview.finalize(ctx, in.RunID)
-		s.broadcast(ctx, taskview.StoppedMessage())
+		return s.postTerminal(ctx, in.RunID, taskview.StoppedMessage())
 	case connect.IntentApproval:
 		if in.Approval == nil {
 			return nil
 		}
-		s.sendInteractive(ctx, in.ID, taskview.ApprovalMessage(*in.Approval), approvalKeyboard(in))
+		return s.sendInteractive(ctx, in.ID, taskview.ApprovalMessage(*in.Approval), approvalKeyboard(in))
 	case connect.IntentApprovalResolved:
 		// Resolved on another surface (TUI, HTTP): terminalize the pending
 		// message with the canonical verdict (first-answer-wins).
-		s.c.terminalize(ctx, s.client, in.ID, in.Verdict)
+		return s.c.terminalize(ctx, s.client, in.ID, in.Verdict)
 	case connect.IntentQuestion:
 		if in.Question == nil {
 			return nil
@@ -788,15 +774,48 @@ func (s *eventSink) Post(ctx context.Context, in connect.Intent) error {
 		s.c.questions.Add(*in.Question)
 		text := taskview.QuestionMessage(*in.Question)
 		if keyboard, ok := s.c.questionKeyboard(in); ok {
-			s.sendInteractive(ctx, in.ID, text, keyboard)
-		} else {
-			s.broadcast(ctx, text)
+			return s.sendInteractive(ctx, in.ID, text, keyboard)
 		}
+		return s.broadcast(ctx, text)
 	case connect.IntentQuestionResolved:
 		s.c.questions.Remove(in.ID)
-		s.c.terminalize(ctx, s.client, in.ID, in.Verdict)
+		return s.c.terminalize(ctx, s.client, in.ID, in.Verdict)
 	}
 	return nil
+}
+
+func (s *eventSink) postTerminal(ctx context.Context, runID controlruntime.RunID, text string) error {
+	if p := s.preview; p.runID == runID && p.hasPreview() && strings.TrimSpace(string(p.buf)) == "" {
+		if handled, err := p.settle(ctx, text); handled {
+			return err
+		}
+	}
+	_, err := s.preview.finalize(ctx, runID)
+	return errors.Join(err, s.broadcast(ctx, text))
+}
+
+func (s *eventSink) postResultText(ctx context.Context, in connect.Intent) error {
+	// A settled preview already shows the final text; the done-reply
+	// would duplicate it.
+	if s.preview.runID == in.RunID {
+		s.preview.buf = []rune(in.Text)
+	}
+	if handled, err := s.preview.finalize(ctx, in.RunID); handled {
+		return err
+	}
+	// The tracker truncates result cards. Keep long canonical answers
+	// intact even when a preview could not be created or settled.
+	if len([]rune(in.Text)) > taskview.ResultCardRuneLimit {
+		return s.broadcast(ctx, taskview.MarkdownToHTML(in.Text))
+	}
+	text := s.c.tracker().DoneReply(in.RunID)
+	if text == "" {
+		// The tracker never saw this run (e.g. it started before the
+		// connector connected) — deliver the raw result rather than
+		// dropping the message entirely.
+		text = taskview.MarkdownToHTML(in.Text)
+	}
+	return s.broadcast(ctx, text)
 }
 
 // broadcast 向所有配对会话投递 HTML 文本。
@@ -806,7 +825,6 @@ func (s *eventSink) broadcast(ctx context.Context, text string) error {
 	}
 	for _, chatID := range s.c.pairedChats() {
 		if err := s.client.sendMessage(ctx, chatID, text); err != nil {
-			s.c.base.PublishStatus("error", "Telegram message delivery failed: "+err.Error())
 			return err
 		}
 	}
@@ -814,16 +832,27 @@ func (s *eventSink) broadcast(ctx context.Context, text string) error {
 }
 
 // sendInteractive 发带键盘的交互消息并记录 message id,供 terminalize 原地改写。
-func (s *eventSink) sendInteractive(ctx context.Context, id, text string, keyboard inlineKeyboardMarkup) {
+func (s *eventSink) sendInteractive(ctx context.Context, id, text string, keyboard inlineKeyboardMarkup) error {
+	parts := taskview.SplitMessageHTML(text, previewMaxChunk)
+	last := parts[len(parts)-1]
 	for _, chatID := range s.c.pairedChats() {
-		msgID, err := s.client.sendMessageWithKeyboard(ctx, chatID, text, keyboard)
-		if err != nil || id == "" {
+		for _, part := range parts[:len(parts)-1] {
+			if err := s.client.sendMessage(ctx, chatID, part); err != nil {
+				return err
+			}
+		}
+		msgID, err := s.client.sendMessageWithKeyboard(ctx, chatID, last, keyboard)
+		if err != nil {
+			return err
+		}
+		if id == "" {
 			continue
 		}
 		s.c.mu.Lock()
-		s.c.pendingMsgs[id] = msgRef{chatID: chatID, messageID: msgID, text: text}
+		s.c.pendingMsgs[id] = msgRef{chatID: chatID, messageID: msgID, text: last}
 		s.c.mu.Unlock()
 	}
+	return nil
 }
 
 // approvalKeyboard 把意图携带的协议层 action 渲染成单行内联键盘;
@@ -845,7 +874,7 @@ func (c *Connector) questionKeyboard(in connect.Intent) (inlineKeyboardMarkup, b
 	}
 	multi := in.Question.Questions[0].Multiple
 	c.mu.Lock()
-	selected := c.pendingSelect[in.ID]
+	selected := maps.Clone(c.pendingSelect[in.ID])
 	c.mu.Unlock()
 	rows := make([][]inlineKeyboardButton, 0, len(in.Actions))
 	var tail []inlineKeyboardButton
@@ -889,17 +918,17 @@ func (c *Connector) pairedChats() []int64 {
 // line appended, keyboard stripped). First-answer-wins: the loser surface is
 // terminalized with the canonical verdict rather than showing an error.
 // Idempotent — unknown or already-terminalized IDs are no-ops.
-func (c *Connector) terminalize(ctx context.Context, client *apiClient, id, status string) {
+func (c *Connector) terminalize(ctx context.Context, client *apiClient, id, status string) error {
 	c.mu.Lock()
 	ref, ok := c.pendingMsgs[id]
 	delete(c.pendingMsgs, id)
 	delete(c.pendingSelect, id)
 	c.mu.Unlock()
 	if !ok {
-		return
+		return nil
 	}
 	body := ref.text + "\n\n<b>✅ " + taskview.HTMLEscape(status) + "</b>"
-	_ = client.editMessage(ctx, ref.chatID, ref.messageID, body, &emptyKeyboard)
+	return client.editMessage(ctx, ref.chatID, ref.messageID, body, &emptyKeyboard)
 }
 
 // DeliverFile implements protocol.FileDeliverer: sends a local file as a

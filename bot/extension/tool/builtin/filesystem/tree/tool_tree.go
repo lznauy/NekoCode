@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 
 	"nekocode/bot/extension/tool/runtime/core"
@@ -30,6 +29,9 @@ func (t *TreeTool) Parameters() []core.Parameter {
 }
 
 func (t *TreeTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
+	if err := ctx.Err(); err != nil {
+		return core.ToolOutput{}, err
+	}
 	path, err := toolutil.RequireStringArg(args, "path")
 	if err != nil {
 		return core.ToolOutput{}, err
@@ -51,7 +53,10 @@ func (t *TreeTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s/\n", filepath.Base(safePath))
 
-	count, truncated, err := walkTree(safePath, "", depth, limit, &b)
+	count, truncated, err := walkTree(ctx, safePath, "", depth, limit, &b)
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return core.ToolOutput{}, cancelErr
+	}
 	if err != nil {
 		return core.ToolOutput{Text: b.String() + "\n[Tree incomplete: a directory could not be read.]"}, err
 	}
@@ -64,7 +69,10 @@ func (t *TreeTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	return core.ToolOutput{Text: b.String()}, nil
 }
 
-func walkTree(dir, prefix string, depth, limit int, b *strings.Builder) (int, bool, error) {
+func walkTree(ctx context.Context, dir, prefix string, depth, limit int, b *strings.Builder) (int, bool, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, false, err
+	}
 	if depth <= 0 {
 		return 0, false, nil
 	}
@@ -73,37 +81,39 @@ func walkTree(dir, prefix string, depth, limit int, b *strings.Builder) (int, bo
 		return 0, false, fmt.Errorf("read dir %s: %w", dir, err)
 	}
 
-	type item struct {
-		name  string
-		isDir bool
-	}
-	var items []item
+	// ReadDir returns entries in filename order.
+	visible := entries[:0]
 	for _, e := range entries {
+		if err := ctx.Err(); err != nil {
+			return 0, false, err
+		}
 		if !strings.HasPrefix(e.Name(), ".") {
-			items = append(items, item{e.Name(), e.IsDir()})
+			visible = append(visible, e)
 		}
 	}
-	sort.Slice(items, func(i, j int) bool { return items[i].name < items[j].name })
 
 	count := 0
-	for i, it := range items {
+	for i, entry := range visible {
+		if err := ctx.Err(); err != nil {
+			return count, false, err
+		}
 		if count >= limit {
 			return count, true, nil
 		}
 		conn, next := "├── ", prefix+"│   "
-		if i == len(items)-1 {
+		if i == len(visible)-1 {
 			conn, next = "└── ", prefix+"    "
 		}
 
-		if it.isDir {
-			fmt.Fprintf(b, "%s%s%s/\n", prefix, conn, it.name)
-			n, truncated, err := walkTree(filepath.Join(dir, it.name), next, depth-1, limit-count-1, b)
+		if entry.IsDir() {
+			fmt.Fprintf(b, "%s%s%s/\n", prefix, conn, entry.Name())
+			n, truncated, err := walkTree(ctx, filepath.Join(dir, entry.Name()), next, depth-1, limit-count-1, b)
 			count += n
 			if err != nil || truncated {
 				return count + 1, truncated, err
 			}
 		} else {
-			fmt.Fprintf(b, "%s%s%s\n", prefix, conn, it.name)
+			fmt.Fprintf(b, "%s%s%s\n", prefix, conn, entry.Name())
 		}
 		count++
 	}

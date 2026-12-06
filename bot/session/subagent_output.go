@@ -7,9 +7,12 @@ import (
 	"path/filepath"
 	"strings"
 	"unicode/utf8"
+
+	"nekocode/protocol"
+	utilfs "nekocode/util/fs"
 )
 
-const SubagentOutputBytes = 64 << 10
+const SubagentOutputBytes = protocol.SubagentOutputPageBytes
 
 type SubagentOutputPage struct {
 	Content                   string
@@ -34,66 +37,103 @@ func SubagentToolOutput(parentID, id string, sequence int, offset int64) (Subage
 	if msg.Role != "tool" || msg.ToolOutput.Path == "" {
 		return SubagentOutputPage{}, fmt.Errorf("tool result has no stored output")
 	}
-	meta, err := readTaskAttempts(filepath.Join(dir(), parentID, "subagents"), parentID, id)
+	f, size, err := openSubagentOutput(parentID, id, sequence, msg.ToolOutput.Path)
 	if err != nil {
 		return SubagentOutputPage{}, err
+	}
+	defer f.Close()
+	return readSubagentOutputPage(f, offset, size, msg.ToolOutput.Incomplete)
+}
+
+// The path comes from the committed tool message at sequence.
+func openSubagentOutput(parentID, id string, sequence int, path string) (*os.File, int64, error) {
+	meta, err := readTaskAttempts(filepath.Join(dir(), parentID, "subagents"), parentID, id)
+	if err != nil {
+		return nil, 0, err
 	}
 	var expected string
 	for _, attempt := range meta.Attempts {
 		if sequence >= attempt.TranscriptStart && sequence <= attempt.TranscriptEnd {
 			base, err := RoleOutputDir(parentID, attempt.Delegator.RoleIdentity)
 			if err != nil {
-				return SubagentOutputPage{}, err
+				return nil, 0, err
 			}
 			expected = filepath.Join(base, "subagents", id)
 			break
 		}
 	}
-	if expected == "" || filepath.Dir(msg.ToolOutput.Path) != expected {
-		return SubagentOutputPage{}, fmt.Errorf("tool output does not belong to this subagent")
+	if expected == "" || filepath.Dir(path) != expected {
+		return nil, 0, fmt.Errorf("tool output does not belong to this subagent")
 	}
 	root, err := os.OpenRoot(filepath.Join(dir(), parentID))
 	if err != nil {
-		return SubagentOutputPage{}, err
+		return nil, 0, err
 	}
 	defer root.Close()
-	relative, err := filepath.Rel(root.Name(), msg.ToolOutput.Path)
+	relative, err := filepath.Rel(root.Name(), path)
 	if err != nil {
-		return SubagentOutputPage{}, err
+		return nil, 0, err
 	}
 	if err := taskManagementDirectory(root, filepath.Dir(relative), false); err != nil {
-		return SubagentOutputPage{}, err
+		return nil, 0, err
 	}
 	info, err := root.Lstat(relative)
 	if err != nil {
-		return SubagentOutputPage{}, err
+		return nil, 0, err
 	}
 	if !info.Mode().IsRegular() {
-		return SubagentOutputPage{}, fmt.Errorf("tool output is not a regular file")
+		return nil, 0, fmt.Errorf("tool output is not a regular file")
 	}
-	f, err := root.Open(relative)
+	f, err := utilfs.OpenRegularFileAt(root, relative)
 	if err != nil {
-		return SubagentOutputPage{}, err
+		return nil, 0, err
 	}
-	defer f.Close()
 	opened, err := f.Stat()
 	if err != nil {
-		return SubagentOutputPage{}, err
+		f.Close()
+		return nil, 0, err
 	}
 	if !os.SameFile(info, opened) {
-		return SubagentOutputPage{}, fmt.Errorf("tool output changed while opening")
+		f.Close()
+		return nil, 0, fmt.Errorf("tool output changed while opening")
 	}
-	if offset > opened.Size() {
-		return SubagentOutputPage{}, fmt.Errorf("tool output cursor exceeds file size")
+	return f, opened.Size(), nil
+}
+
+// A byte offset may bisect a valid rune. Return its full bounds, or the
+// original offset if it is a boundary or lies in malformed data.
+func outputRuneBounds(data []byte, at int) (int, int) {
+	if at < len(data) && !utf8.RuneStart(data[at]) {
+		for i := at - 1; i >= max(0, at-utf8.UTFMax+1); i-- {
+			if utf8.RuneStart(data[i]) {
+				_, width := utf8.DecodeRune(data[i:])
+				if i+width > at {
+					return i, i + width
+				}
+				break
+			}
+		}
 	}
-	buffer := make([]byte, SubagentOutputBytes+utf8.UTFMax)
-	n, err := f.ReadAt(buffer, offset)
+	return at, at
+}
+
+func readSubagentOutputPage(f io.ReaderAt, offset, total int64, incomplete bool) (SubagentOutputPage, error) {
+	if offset < 0 || offset > total {
+		return SubagentOutputPage{}, fmt.Errorf("invalid tool output offset %d for file size %d", offset, total)
+	}
+	// Look behind the requested start and ahead of the nominal end so
+	// arbitrary seeks and consecutive pages both return whole characters.
+	base := max(0, offset-(utf8.UTFMax-1))
+	buffer := make([]byte, min(total-base, SubagentOutputBytes+3*(utf8.UTFMax-1)))
+	n, err := f.ReadAt(buffer, base)
 	if err != nil && err != io.EOF {
 		return SubagentOutputPage{}, err
 	}
-	end := min(n, SubagentOutputBytes)
-	for back := 0; end > 0 && end < n && !utf8.RuneStart(buffer[end]) && back < utf8.UTFMax-1; back++ {
-		end--
+	if n != len(buffer) {
+		return SubagentOutputPage{}, io.ErrUnexpectedEOF
 	}
-	return SubagentOutputPage{Content: strings.ToValidUTF8(string(buffer[:end]), "�"), Offset: offset, NextOffset: offset + int64(end), Total: opened.Size(), HasMore: offset+int64(end) < opened.Size(), Incomplete: msg.ToolOutput.Incomplete}, nil
+	_, start := outputRuneBounds(buffer, int(offset-base))
+	end, _ := outputRuneBounds(buffer, min(n, start+SubagentOutputBytes))
+	next := base + int64(end)
+	return SubagentOutputPage{Content: strings.ToValidUTF8(string(buffer[start:end]), "�"), Offset: base + int64(start), NextOffset: next, Total: total, HasMore: next < total, Incomplete: incomplete}, nil
 }

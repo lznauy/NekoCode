@@ -6,7 +6,8 @@ import (
 )
 
 func TestSchedulingUnknownValuesRemainVisible(t *testing.T) {
-	for _, format := range []func(string) string{taskQueueReason, taskSchedulingNote} {
+	m := &Model{}
+	for _, format := range []func(string) string{m.taskQueueReason, m.taskSchedulingNote} {
 		if format("") != "" {
 			t.Fatal("empty reason should stay empty")
 		}

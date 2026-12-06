@@ -54,6 +54,7 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 		return core.ToolOutput{}, fmt.Errorf("glob pattern must be relative to path")
 	}
 	pattern = filepath.ToSlash(pattern)
+	directoriesOnly := strings.HasSuffix(pattern, "/") || strings.HasSuffix(pattern, "/.")
 	for _, segment := range strings.Split(pattern, "/") {
 		if segment == ".." {
 			return core.ToolOutput{}, fmt.Errorf("glob pattern must not contain parent traversal")
@@ -68,16 +69,19 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	}
 	// Root's filesystem rejects escaping symlinks while opening directories,
 	// including replacements during traversal, before their names can be read.
-	root, err := os.OpenRoot(safeBasePath)
+	// The trailing separator requires a directory even when the path names a FIFO.
+	root, err := os.OpenRoot(safeBasePath + string(filepath.Separator))
 	if err != nil {
 		return core.ToolOutput{}, fmt.Errorf("glob failed: %w", err)
 	}
 	defer root.Close()
+	filesystem := globDirectoryFS{FS: root.FS(), root: root}
 	var matches []string
-	if strings.Contains(pattern, "**") {
-		matches, err = globRecursive(ctx, root.FS(), strings.Split(pattern, "/"))
+	parts := strings.Split(pattern, "/")
+	if slices.Contains(parts, "**") {
+		matches, err = globRecursive(ctx, filesystem, parts)
 	} else {
-		matches, err = globNonRecursive(ctx, root.FS(), pattern)
+		matches, err = globNonRecursive(ctx, filesystem, pattern)
 	}
 	if err != nil {
 		return core.ToolOutput{}, fmt.Errorf("glob failed: %w", err)
@@ -86,16 +90,54 @@ func (t *GlobTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 		return core.ToolOutput{}, err
 	}
 
-	if len(matches) == 0 {
-		return core.ToolOutput{Text: "No matching files found"}, nil
-	}
-
 	var sb strings.Builder
 	for _, m := range matches {
+		if directoriesOnly {
+			if err := ctx.Err(); err != nil {
+				return core.ToolOutput{}, err
+			}
+			info, err := fs.Stat(root.FS(), m)
+			if errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR) {
+				continue
+			}
+			if err != nil {
+				return core.ToolOutput{}, fmt.Errorf("glob search incomplete at %s: %w", m, err)
+			}
+			if !info.IsDir() {
+				continue
+			}
+		}
 		sb.WriteString(filepath.Join(safeBasePath, filepath.FromSlash(m)))
 		sb.WriteByte('\n')
 	}
+	if sb.Len() == 0 {
+		return core.ToolOutput{Text: "No matching files found"}, nil
+	}
 	return core.ToolOutput{Text: sb.String()}, nil
+}
+
+// Keep metadata lookups and directory reads rooted. Directory components
+// must be opened as directories: opening a FIFO for reading can block.
+type globDirectoryFS struct {
+	fs.FS
+	root *os.Root
+}
+
+func (f globDirectoryFS) Stat(name string) (fs.FileInfo, error) {
+	return fs.Stat(f.FS, name)
+}
+
+func (f globDirectoryFS) ReadDir(name string) ([]fs.DirEntry, error) {
+	path, err := filepath.Localize(name)
+	if err != nil {
+		return nil, err
+	}
+	dir, err := f.root.OpenRoot(path + string(filepath.Separator) + ".")
+	if err != nil {
+		return nil, err
+	}
+	defer dir.Close()
+	return fs.ReadDir(dir.FS(), ".")
 }
 
 // fs.Glob deliberately ignores I/O errors. Capture them at its FS boundary so
@@ -144,62 +186,60 @@ func (f *checkedGlobFS) ReadDir(name string) ([]fs.DirEntry, error) {
 }
 
 func globRecursive(ctx context.Context, filesystem fs.FS, pattern []string) ([]string, error) {
-	// Directories that cannot satisfy the fixed segments before the first **
-	// are pruned without being read, so read failures in unrelated subtrees
-	// cannot abort a scoped search.
-	prefix := pattern
-	if i := slices.Index(pattern, "**"); i >= 0 {
-		prefix = pattern[:i]
+	// Resolve the part preceding ** with the same rooted FS as ordinary
+	// globs. WalkDir follows a link at its starting directory but never
+	// follows links encountered during recursive descent.
+	roots := []string{"."}
+	if i := slices.Index(pattern, "**"); i > 0 {
+		var err error
+		roots, err = globNonRecursive(ctx, filesystem, strings.Join(pattern[:i], "/"))
+		if err != nil {
+			return nil, err
+		}
 	}
 	var matches []string
-	err := fs.WalkDir(filesystem, ".", func(name string, entry fs.DirEntry, err error) error {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
+	for _, root := range roots {
+		err := fs.WalkDir(filesystem, root, func(name string, entry fs.DirEntry, err error) error {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if err != nil {
+				if name == root && (errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)) {
+					return nil
+				}
+				return fmt.Errorf("glob search incomplete at %s: %w", name, err)
+			}
+			if name == root && !entry.IsDir() {
+				return nil // A file in the prefix cannot be traversed by /**.
+			}
+			if name != "." && matchGlobParts(name, pattern, entry.IsDir()) {
+				matches = append(matches, name)
+			}
+			return nil
+		})
 		if err != nil {
-			return fmt.Errorf("glob search incomplete at %s: %w", name, err)
-		}
-		if name != "." && entry.IsDir() && !dirWithinPatternPrefix(name, prefix) {
-			return fs.SkipDir
-		}
-		if name != "." && matchGlobParts(name, pattern) {
-			matches = append(matches, name)
-		}
-		return nil
-	})
-	return matches, err
-}
-
-// dirWithinPatternPrefix reports whether the directory name is compatible with
-// the fixed pattern segments that precede the first **; deeper segments may
-// still complete the prefix, so only a mismatch among the segments present
-// disqualifies the subtree.
-func dirWithinPatternPrefix(name string, prefix []string) bool {
-	if len(prefix) == 0 {
-		return true
-	}
-	parts := strings.Split(name, "/")
-	for j := 0; j < len(parts) && j < len(prefix); j++ {
-		ok, _ := path.Match(prefix[j], parts[j])
-		if !ok {
-			return false
+			return nil, err
 		}
 	}
-	return true
+	return matches, nil
 }
 
 // matchGlobParts matches whole path components; ** consumes zero or more levels.
-func matchGlobParts(name string, pattern []string) bool {
+func matchGlobParts(name string, pattern []string, isDir bool) bool {
 	names := strings.Split(name, "/")
 	// Dynamic programming avoids exponential backtracking with repeated **.
 	matched := make([]bool, len(names)+1)
 	matched[0] = true
-	for _, segment := range pattern {
+	for i, segment := range pattern {
 		next := make([]bool, len(names)+1)
 		if segment == "**" {
 			next[0] = matched[0]
 			for j := 1; j <= len(names); j++ {
 				next[j] = matched[j] || next[j-1]
+			}
+			// A trailing /** may match its prefix itself only if it is a directory.
+			if i == len(pattern)-1 && !isDir {
+				next[len(names)] = next[len(names)-1]
 			}
 		} else {
 			for j := 1; j <= len(names); j++ {

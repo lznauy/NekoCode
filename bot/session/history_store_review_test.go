@@ -68,3 +68,75 @@ func TestHistoryReviewConfirmedCorruptionIsNotRepaired(t *testing.T) {
 		t.Fatal("repair truncated confirmed source")
 	}
 }
+
+func TestIncompleteConfirmedHistoryLeavesSourceUntouched(t *testing.T) {
+	for _, lazy := range []bool{false, true} {
+		s := seedIndexedHistory(t, 2)
+		path := filepath.Join(s.dir, transcriptFileName)
+		data, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		data = bytes.TrimSuffix(data, []byte("\n"))
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
+		if lazy {
+			_, err = s.Count(3, true)
+		} else {
+			_, err = loadTranscript(s.dir, 3)
+		}
+		if err == nil {
+			t.Errorf("lazy=%v: missing confirmed record accepted", lazy)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, data) {
+			t.Errorf("lazy=%v: incomplete confirmed transcript modified, err=%v", lazy, err)
+		}
+	}
+}
+
+func TestHistoryPageFollowsRestoredTranscript(t *testing.T) {
+	for _, restore := range []string{"replace", "overwrite", "replace and append"} {
+		t.Run(restore, func(t *testing.T) {
+			s := seedIndexedHistory(t, 2)
+			if _, err := s.Count(2, false); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(s.dir, transcriptFileName)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			data = bytes.Replace(data, []byte(`"content":"1"`), []byte(`"content":"X"`), 1)
+			wantCount := 2
+			if restore == "replace and append" {
+				data = append(data, `{"seq":3,"message":{"role":"user","content":"3"}}`+"\n"...)
+				wantCount++
+			}
+			dest := path
+			if restore != "overwrite" {
+				dest += ".restored"
+			}
+			if err := os.WriteFile(dest, data, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(dest, info.ModTime(), info.ModTime()); err != nil {
+				t.Fatal(err)
+			}
+			if dest != path {
+				if err := os.Rename(dest, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			page, err := newHistoryStore(s.dir).Page(0, 3, HistoryPageBytes, -1)
+			if err != nil || len(page.Messages) != wantCount || page.Messages[0].Content != "X" {
+				t.Fatalf("restored page=%+v, err=%v", page, err)
+			}
+		})
+	}
+}

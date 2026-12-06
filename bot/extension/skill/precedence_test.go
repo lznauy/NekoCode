@@ -17,7 +17,8 @@ func TestDiscoveryPrecedenceAndPinnedReload(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	m := NewWithDirs(nil, nil, 32000, []string{projectDir, userDir})
+	t.Chdir(root)
+	m := NewWithDirs(nil, nil, 32000, []string{filepath.Base(projectDir), filepath.Base(userDir)})
 	m.Load()
 	assertSource := func(want string) {
 		t.Helper()

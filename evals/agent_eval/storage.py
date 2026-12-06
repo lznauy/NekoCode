@@ -1,4 +1,3 @@
-import hashlib
 import json
 import os
 from pathlib import Path
@@ -7,46 +6,36 @@ import subprocess
 from datetime import datetime, timezone
 import uuid
 
+from .workspace_hash import EXCLUDED_TREE_NAMES, digest, json_hash, tree_hash
+
 # Bump when execution, delivery scoring or cost accounting semantics change.
 # Source fingerprints remain provenance, including presentation-only edits.
-EVALUATION_CONTRACT_VERSION = 6
-
-
-def digest(value):
-    return hashlib.sha256(value).hexdigest()
-
-
-def json_hash(value):
-    return digest(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode())
+EVALUATION_CONTRACT_VERSION = 9
 
 
 def write_json(path, value):
+    write_text_atomic(path, json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+
+
+def write_text_atomic(path, text):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_name(path.name + ".tmp")
-    temp.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
-    os.replace(temp, path)
+    temp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+    stream = temp.open("x", encoding="utf-8")
+    try:
+        with stream:
+            stream.write(text)
+        os.replace(temp, path)
+    finally:
+        temp.unlink(missing_ok=True)
 
 
 def read_json(path):
-    return json.loads(Path(path).read_text())
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
 def new_id(prefix):
     return f"{prefix}-{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:10]}"
-
-
-def tree_hash(root):
-    root = Path(root)
-    files = {}
-    for path in sorted(root.rglob("*")):
-        if any(p in {".git", "__pycache__"} for p in path.relative_to(root).parts):
-            continue
-        if path.is_symlink():
-            files[path.relative_to(root).as_posix()] = {"symlink": os.readlink(path)}
-        elif path.is_file():
-            files[path.relative_to(root).as_posix()] = {"sha256": digest(path.read_bytes()), "executable": bool(path.stat().st_mode & 0o111)}
-    return json_hash(files)
 
 
 def workspace_change_ns(root):
@@ -56,7 +45,7 @@ def workspace_change_ns(root):
         if path.is_symlink() or not path.is_dir():
             return timestamp
         for entry in path.iterdir():
-            if entry.name not in (".git", "__pycache__") and not entry.name.endswith(".pyc"):
+            if entry.name not in EXCLUDED_TREE_NAMES:
                 timestamp = max(timestamp, latest(entry))
         return timestamp
 
@@ -68,7 +57,7 @@ def workspace_change_ns(root):
 
 def copy_tree(source, target):
     # Preserve symlinks as links, never follow agent-created links into host data.
-    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc"))
+    shutil.copytree(source, target, symlinks=True, ignore=shutil.ignore_patterns(*EXCLUDED_TREE_NAMES))
 
 
 def validate_output_directory(repo, output):

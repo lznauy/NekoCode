@@ -7,12 +7,14 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"nekocode/util/fs"
 )
 
 // Rename changes only display metadata; IDs, timestamps and history stay intact.
 // An empty name clears the custom label.
 func (m *Manager) Rename(id, name string) error {
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return err
 	}
 	name = strings.TrimSpace(name)
@@ -52,7 +54,7 @@ func (m *Manager) Rename(id, name string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("invalid session manifest: %s", id)
 	}
-	data, err := root.ReadFile(manifest)
+	data, err := readSessionFile(root, manifest)
 	if err != nil {
 		return err
 	}
@@ -60,7 +62,7 @@ func (m *Manager) Rename(id, name string) error {
 	if err != nil {
 		return err
 	}
-	if _, _, err := readMessageSlot(root.FS(), stored.Messages); err != nil {
+	if _, _, err := readMessageSlot(root, "", stored.Messages); err != nil {
 		return err
 	}
 	previous := stored.header()

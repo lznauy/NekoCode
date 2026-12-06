@@ -2,12 +2,13 @@ package edit
 
 import (
 	"context"
+	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 
 	"nekocode/bot/extension/tool/builtin/diff"
+	"nekocode/bot/extension/tool/builtin/filesystem/internal/atomicfile"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/toolutil"
@@ -22,15 +23,13 @@ type editRequest struct {
 }
 
 type editPlan struct {
-	RawBefore        []byte
+	Before           atomicfile.Snapshot
 	SafePath         string
 	NormalizedBefore string
 	NormalizedAfter  string
-	LineEnding       string
-	OrigMode         os.FileMode
+	RawAfter         string
 	Hunks            []editHunk
 	MatchKind        string
-	ReplaceAll       bool
 }
 
 type editHunk struct {
@@ -38,8 +37,6 @@ type editHunk struct {
 	OldEnd   int
 	NewStart int
 	NewEnd   int
-	OldLines []string
-	NewLines []string
 }
 
 type textMatch struct {
@@ -48,27 +45,36 @@ type textMatch struct {
 	Kind  string
 }
 
+const maxMatchExamples = 3
+
 type lineSpan struct {
 	StartByte int
 	EndByte   int
-	Lines     []string
+	Text      string
 }
 
-func (t *EditTool) previewEdit(ctx context.Context, args map[string]any) string {
-	plan, err := buildEditPlan(ctx, args)
+func (t *EditTool) PreviewContext(ctx context.Context, args map[string]any) string {
+	path, _ := args["path"].(string)
+	if path == "" {
+		return ""
+	}
+	req, err := parseEditRequest(args)
+	var plan editPlan
+	if err == nil {
+		plan, err = buildEditPlan(ctx, req)
+	}
 	if err != nil {
-		path, _ := args["path"].(string)
 		return secrets.Redact(fmt.Sprintf("(%s: %v)", filepath.Base(path), err))
 	}
 	replacements := 0
-	if plan.ReplaceAll {
+	if req.ReplaceAll {
 		replacements = len(plan.Hunks)
 	}
 	hunks := diff.PreviewHunks(plan.NormalizedBefore, plan.NormalizedAfter, editTextChangeOptions.Context)
 	return renderEditPreview(secrets.Redact(plan.SafePath), hunks, replacements)
 }
 
-func (t *EditTool) executeEdit(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
+func (t *EditTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
 	req, err := parseEditRequest(args)
 	if err != nil {
 		return core.ToolOutput{}, err
@@ -90,27 +96,36 @@ func (t *EditTool) executeEdit(ctx context.Context, args map[string]any) (core.T
 		return core.ToolOutput{}, fmt.Errorf("edit target changed while waiting; retry after reading it")
 	}
 
-	args["path"] = safePath
-	plan, err := buildEditPlan(ctx, args)
+	req.Path = checked
+	plan, err := buildEditPlan(ctx, req)
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
+	if plan.SafePath != safePath {
+		return core.ToolOutput{}, fmt.Errorf("edit target changed before reading; retry after reading it")
+	}
 	reads := execution.FileReadsFromContext(ctx)
-	if err := reads.Check(plan.SafePath, plan.RawBefore); err != nil {
+	if err := reads.Check(plan.SafePath, plan.Before.Data); err != nil {
 		first := plan.Hunks[0]
 		return core.ToolOutput{}, fmt.Errorf("%w; read the first match with startLine=%d, endLine=%d", err, first.OldStart, min(first.OldEnd, first.OldStart+7))
 	}
-	finalText := toolutil.RestoreLineEndings(plan.NormalizedAfter, plan.LineEnding)
-	if err := writeEditFile(plan.SafePath, []byte(finalText), plan.OrigMode); err != nil {
-		return core.ToolOutput{}, fmt.Errorf("failed to write file: %w", err)
-	}
-	reads.Invalidate(plan.SafePath)
-	if cache := execution.FileCacheFromContext(ctx); cache != nil {
-		cache.Invalidate(plan.SafePath)
+	changed := string(plan.Before.Data) != plan.RawAfter
+	if changed {
+		publishErr := atomicfile.Replace(plan.SafePath, []byte(plan.RawAfter), plan.Before)
+		if publishErr != nil && !errors.Is(publishErr, atomicfile.ErrPublished) {
+			return core.ToolOutput{}, fmt.Errorf("failed to write file: %w", publishErr)
+		}
+		reads.Invalidate(plan.SafePath)
+		if cache := execution.FileCacheFromContext(ctx); cache != nil {
+			cache.Invalidate(plan.SafePath)
+		}
+		if publishErr != nil {
+			return core.ToolOutput{ChangedPath: plan.SafePath}, publishErr
+		}
 	}
 	newTag := execution.RecordSnapshotInContext(ctx, plan.SafePath, plan.NormalizedAfter)
 	msg := formatEditResult(plan.SafePath, plan.NormalizedBefore, plan.NormalizedAfter, plan.Hunks, newTag)
-	if plan.ReplaceAll {
+	if req.ReplaceAll {
 		msg += fmt.Sprintf("\n(%d replacements)", len(plan.Hunks))
 	}
 	if plan.MatchKind != "exact" {
@@ -120,29 +135,24 @@ func (t *EditTool) executeEdit(ctx context.Context, args map[string]any) (core.T
 		msg += "\n" + lint
 	}
 	output := core.ToolOutput{Text: msg}
-	if string(plan.RawBefore) != finalText {
+	if changed {
 		output.ChangedPath = plan.SafePath
 	}
-	return execution.MutationOutput(ctx, plan.SafePath, []byte(finalText), output), nil
+	return execution.MutationOutput(ctx, plan.SafePath, []byte(plan.RawAfter), output), nil
 }
 
-func buildEditPlan(ctx context.Context, args map[string]any) (editPlan, error) {
-	req, err := parseEditRequest(args)
-	if err != nil {
-		return editPlan{}, err
-	}
+func buildEditPlan(ctx context.Context, req editRequest) (editPlan, error) {
 	safePath, err := toolutil.ValidatePathReadableContext(ctx, req.Path)
 	if err != nil {
 		return editPlan{}, err
 	}
-	data, err := toolutil.ReadSafeFileContext(ctx, safePath)
+	beforeFile, err := atomicfile.Read(ctx, safePath)
 	if err != nil {
 		return editPlan{}, fmt.Errorf("failed to read file: %w", err)
 	}
 	// Previews do not grant or consume evidence. Execution reuses this plan
 	// builder under the target lock and checks the raw bytes before mutation.
-	rawText := string(data)
-	lineEnding := toolutil.DetectLineEnding(rawText)
+	rawText := string(beforeFile.Data)
 	before := toolutil.NormalizeToLF(rawText)
 	oldString := toolutil.NormalizeToLF(req.OldString)
 	newString := toolutil.NormalizeToLF(req.NewString)
@@ -151,17 +161,15 @@ func buildEditPlan(ctx context.Context, args map[string]any) (editPlan, error) {
 	if err != nil {
 		return editPlan{}, err
 	}
-	after, hunks := applyMatches(before, newString, matches)
+	after, rawAfter, hunks := applyMatches(rawText, before, newString, matches)
 	return editPlan{
-		RawBefore:        data,
+		Before:           beforeFile,
 		SafePath:         safePath,
 		NormalizedBefore: before,
 		NormalizedAfter:  after,
-		LineEnding:       lineEnding,
-		OrigMode:         toolutil.GetFileMode(safePath),
+		RawAfter:         rawAfter,
 		Hunks:            hunks,
 		MatchKind:        matches[0].Kind,
-		ReplaceAll:       req.ReplaceAll,
 	}, nil
 }
 
@@ -193,7 +201,7 @@ func findMatches(text, oldString string, replaceAll bool) ([]textMatch, error) {
 	if oldString == "" {
 		return nil, fmt.Errorf("oldString parameter is required")
 	}
-	exact := exactMatches(text, oldString)
+	exact := exactMatches(text, oldString, replaceAll)
 	if replaceAll {
 		if len(exact) == 0 {
 			return nil, fmt.Errorf("oldString was not found")
@@ -210,7 +218,7 @@ func findMatches(text, oldString string, replaceAll bool) ([]textMatch, error) {
 	}
 }
 
-func exactMatches(text, needle string) []textMatch {
+func exactMatches(text, needle string, replaceAll bool) []textMatch {
 	var matches []textMatch
 	offset := 0
 	for {
@@ -220,7 +228,15 @@ func exactMatches(text, needle string) []textMatch {
 		}
 		start := offset + idx
 		matches = append(matches, textMatch{Start: start, End: start + len(needle), Kind: "exact"})
-		offset = start + len(needle)
+		// A single edit must also detect anchors sharing part of the text.
+		// Four candidates suffice to display the first three and flag more.
+		if replaceAll {
+			offset = start + len(needle)
+		} else if len(matches) > maxMatchExamples {
+			break
+		} else {
+			offset = start + 1
+		}
 	}
 	return matches
 }
@@ -236,7 +252,7 @@ func fallbackMatches(text, oldString string) ([]textMatch, error) {
 			continue
 		}
 		seen[candidate] = true
-		matches := exactMatches(text, candidate)
+		matches := exactMatches(text, candidate, false)
 		if len(matches) == 1 {
 			matches[0].Kind = "trimmed-exact"
 			return matches, nil
@@ -258,14 +274,18 @@ func fallbackMatches(text, oldString string) ([]textMatch, error) {
 
 func ambiguousMatchError(text string, matches []textMatch, label string, mentionReplaceAll bool) error {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, "%s matched %d times:", label, len(matches))
-	limit := min(len(matches), 3)
+	qualifier := ""
+	if matches[0].Kind == "exact" && len(matches) > maxMatchExamples {
+		qualifier = "at least "
+	}
+	fmt.Fprintf(&sb, "%s matched %s%d times:", label, qualifier, len(matches))
+	limit := min(len(matches), maxMatchExamples)
 	for i := 0; i < limit; i++ {
 		lineNo := lineNumberAtOffset(text, matches[i].Start)
 		fmt.Fprintf(&sb, "\n- line %d: %s", lineNo, truncateMatchContext(lineAtOffset(text, matches[i].Start), 120))
 	}
 	if len(matches) > limit {
-		fmt.Fprintf(&sb, "\n- ... %d more matches", len(matches)-limit)
+		fmt.Fprintf(&sb, "\n- ... %s%d more matches", qualifier, len(matches)-limit)
 	}
 	sb.WriteString("\nInclude more surrounding context to make oldString unique")
 	if mentionReplaceAll {
@@ -288,7 +308,7 @@ func trimLineMatches(text, oldString string) []textMatch {
 	for start := 0; start+len(needleLines) <= len(spans); start++ {
 		ok := true
 		for i := range needleLines {
-			if strings.TrimSpace(spans[start+i].Lines[0]) != needleLines[i] {
+			if strings.TrimSpace(spans[start+i].Text) != needleLines[i] {
 				ok = false
 				break
 			}
@@ -305,33 +325,148 @@ func trimLineMatches(text, oldString string) []textMatch {
 	return matches
 }
 
-func applyMatches(text, replacement string, matches []textMatch) (string, []editHunk) {
-	var out strings.Builder
+func applyMatches(raw, text, replacement string, matches []textMatch) (string, string, []editHunk) {
+	var out, rawOut strings.Builder
+	rawCursor := 0
+	preserveEndings := raw != text
 	hunks := make([]editHunk, 0, len(matches))
 	cursor := 0
-	lineDelta := 0
+	oldLine, newLine := 1, 1
 	for _, m := range matches {
-		out.WriteString(text[cursor:m.Start])
+		gap := text[cursor:m.Start]
+		out.WriteString(gap)
+		gapBreaks := strings.Count(gap, "\n")
+		oldLine += gapBreaks
+		newLine += gapBreaks
 		oldSegment := text[m.Start:m.End]
 		effectiveReplacement := replacementForMatch(replacement, oldSegment, m)
-		oldStart := lineNumberAtOffset(text, m.Start)
-		oldLines := diff.SplitLines(oldSegment)
-		newLines := diff.SplitLines(effectiveReplacement)
-		newStart := oldStart + lineDelta
+		oldBreaks := strings.Count(oldSegment, "\n")
+		newBreaks := strings.Count(effectiveReplacement, "\n")
+		newEnd := lastEditedLine(newLine, newBreaks, effectiveReplacement)
+		if effectiveReplacement == "" && deletionChangesLine(text, m) {
+			newEnd = newLine
+		}
 		hunks = append(hunks, editHunk{
-			OldStart: oldStart,
-			OldEnd:   oldStart + max(len(oldLines), 1) - 1,
-			NewStart: newStart,
-			NewEnd:   newStart + max(len(newLines), 1) - 1,
-			OldLines: oldLines,
-			NewLines: newLines,
+			OldStart: oldLine, OldEnd: lastEditedLine(oldLine, oldBreaks, oldSegment),
+			NewStart: newLine, NewEnd: newEnd,
 		})
+		if preserveEndings {
+			start := rawCursor + rawPrefixLen(raw[rawCursor:], m.Start-cursor)
+			end := start + rawPrefixLen(raw[start:], m.End-m.Start)
+			appendRawFragment(&rawOut, raw[rawCursor:start])
+			writeRawReplacement(&rawOut, raw, start, end, oldSegment, effectiveReplacement)
+			rawCursor = end
+		}
 		out.WriteString(effectiveReplacement)
 		cursor = m.End
-		lineDelta += len(newLines) - len(oldLines)
+		oldLine += oldBreaks
+		newLine += newBreaks
 	}
 	out.WriteString(text[cursor:])
-	return out.String(), hunks
+	if preserveEndings {
+		appendRawFragment(&rawOut, raw[rawCursor:])
+		return out.String(), rawOut.String(), hunks
+	}
+	return out.String(), out.String(), hunks
+}
+
+func deletionChangesLine(text string, m textMatch) bool {
+	if m.Start == m.End {
+		return false
+	}
+	// Removing complete lines can consume either their leading or trailing newline.
+	if text[m.Start] == '\n' && m.End < len(text) && text[m.End] == '\n' {
+		return false
+	}
+	prefixSurvives := m.Start > 0 && text[m.Start-1] != '\n'
+	suffixSurvives := m.End < len(text) && text[m.End-1] != '\n'
+	return prefixSurvives || suffixSurvives
+}
+
+// A trailing newline ends the current line. Empty text spans no lines.
+func lastEditedLine(start, breaks int, segment string) int {
+	if segment == "" || strings.HasSuffix(segment, "\n") {
+		return start + breaks - 1
+	}
+	return start + breaks
+}
+
+// rawPrefixLen maps a byte offset in LF-normalized text back to file bytes.
+func rawPrefixLen(raw string, normalizedBytes int) int {
+	end := normalizedBytes
+	for i := 0; i < end; i++ {
+		if raw[i] == '\r' && i+1 < len(raw) && raw[i+1] == '\n' {
+			i++
+			end++
+		}
+	}
+	return end
+}
+
+func firstEnding(raw string) string {
+	i := strings.IndexAny(raw, "\r\n")
+	if i < 0 {
+		return ""
+	}
+	if strings.HasPrefix(raw[i:], "\r\n") {
+		return "\r\n"
+	}
+	return raw[i : i+1]
+}
+
+// Each fragment starts and ends at a logical character boundary. If a bare
+// CR now precedes a separate LF, finish the CR line before appending the LF.
+func appendRawFragment(out *strings.Builder, fragment string) {
+	if strings.HasPrefix(fragment, "\n") && strings.HasSuffix(out.String(), "\r") {
+		out.WriteByte('\n')
+	}
+	out.WriteString(fragment)
+}
+
+func writeRawReplacement(out *strings.Builder, raw string, start, end int, old, replacement string) {
+	// Keep common context, including its original line endings, byte-for-byte.
+	prefix := 0
+	for prefix < len(old) && prefix < len(replacement) && old[prefix] == replacement[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(old)-prefix && suffix < len(replacement)-prefix && old[len(old)-1-suffix] == replacement[len(replacement)-1-suffix] {
+		suffix++
+	}
+	left := start + rawPrefixLen(raw[start:end], prefix)
+	right := left + rawPrefixLen(raw[left:end], len(old)-prefix-suffix)
+	appendRawFragment(out, raw[start:left])
+	middle := replacement[prefix : len(replacement)-suffix]
+	replaced := raw[left:right]
+	ending := ""
+	for {
+		line, rest, newline := strings.Cut(middle, "\n")
+		appendRawFragment(out, line)
+		if !newline {
+			break
+		}
+		if i := strings.IndexAny(replaced, "\r\n"); i >= 0 {
+			ending = firstEnding(replaced[i:])
+			replaced = replaced[i+len(ending):]
+		} else if ending == "" {
+			ending = firstEnding(raw[right:])
+			if ending == "" {
+				// At EOF inherit the preceding line's terminator.
+				i := strings.LastIndexAny(raw[:left], "\r\n")
+				switch {
+				case i < 0:
+					ending = "\n"
+				case i > 0 && raw[i-1:i+1] == "\r\n":
+					ending = "\r\n"
+				default:
+					ending = raw[i : i+1]
+				}
+			}
+		}
+		appendRawFragment(out, ending)
+		middle = rest
+	}
+	appendRawFragment(out, raw[right:end])
 }
 
 func replacementForMatch(replacement, oldSegment string, match textMatch) string {
@@ -343,7 +478,7 @@ func replacementForMatch(replacement, oldSegment string, match textMatch) string
 
 func splitLineSpans(text string) []lineSpan {
 	if text == "" {
-		return []lineSpan{{StartByte: 0, EndByte: 0, Lines: []string{""}}}
+		return []lineSpan{{}}
 	}
 	parts := strings.SplitAfter(text, "\n")
 	spans := make([]lineSpan, 0, len(parts))
@@ -356,7 +491,7 @@ func splitLineSpans(text string) []lineSpan {
 		spans = append(spans, lineSpan{
 			StartByte: offset,
 			EndByte:   offset + len(part),
-			Lines:     []string{line},
+			Text:      line,
 		})
 		offset += len(part)
 	}

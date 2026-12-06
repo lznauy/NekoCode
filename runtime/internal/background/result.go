@@ -67,7 +67,9 @@ func (b *Service) readBackgroundResult(ctx context.Context, session string, q pr
 		return protocol.ResultPage{}, fmt.Errorf("invalid result pagination")
 	}
 	caller := protocol.TaskRoleFromContext(ctx)
-	allows := func(owner protocol.RoleIdentity) bool { return admission.Allows(owner) && caller.Allows(owner) }
+	allows := func(owner protocol.RoleIdentity) bool {
+		return admission.AllowsReport(owner) && caller.AllowsReport(owner)
+	}
 	view, doneReading, err := b.observation(session)
 	if err != nil {
 		return protocol.ResultPage{}, err
@@ -187,14 +189,14 @@ func (b *Service) reviewLocked(sessionID, group string, ids []string, scope prot
 	notice := backgroundresult.NewNotice(group)
 	for _, id := range ids {
 		task := b.entries[id]
-		if task == nil || task.SessionID != sessionID || task.GroupID != group || !scope.Allows(task.Owner) {
+		if task == nil || task.SessionID != sessionID || task.GroupID != group || !scope.AllowsReport(task.Owner) {
 			continue
 		}
 		notice.AddResult(&task.Task)
 	}
 	for _, id := range b.order {
 		task := b.entries[id]
-		if task == nil || task.SessionID != sessionID || task.GroupID != group || !scope.Allows(task.Owner) {
+		if task == nil || task.SessionID != sessionID || task.GroupID != group || !scope.AllowsReport(task.Owner) {
 			continue
 		}
 		notice.AddTask(&task.Task)

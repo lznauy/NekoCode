@@ -122,6 +122,9 @@ func TestMarkdownToHTMLHorizontalRule(t *testing.T) {
 	if strings.Contains(got, "•") {
 		t.Fatalf("spaced rule became a bullet: %q", got)
 	}
+	if got := MarkdownToHTML("- -"); got != "• -" {
+		t.Fatalf("single-item list became a horizontal rule: %q", got)
+	}
 }
 
 func TestMarkdownToHTMLImage(t *testing.T) {
@@ -136,5 +139,53 @@ func TestMarkdownToHTMLBoldItalic(t *testing.T) {
 	got := MarkdownToHTML("这是 ***重点*** 内容")
 	if !strings.Contains(got, "<b><i>重点</i></b>") {
 		t.Fatalf("bold-italic: %q", got)
+	}
+}
+
+func TestMarkdownToHTMLKeepsShorterFenceInsideCode(t *testing.T) {
+	input := "````markdown\n```go\nfmt.Println(1)\n```\n````\nAfter"
+	want := "<pre><code class=\"language-markdown\">```go\nfmt.Println(1)\n```</code></pre>\nAfter"
+	if got := MarkdownToHTML(input); got != want {
+		t.Fatalf("nested code example = %q, want %q", got, want)
+	}
+}
+
+func TestMarkdownLinkBoundaries(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"[状态] 查看 [文档](https://x.test/a_(b))。", `[状态] 查看 <a href="https://x.test/a_(b)">文档</a>。`},
+		{"![草图] 与 ![成品](https://x.test/a_(b).png)", `![草图] 与 <a href="https://x.test/a_(b).png">🖼 成品</a>`},
+		{"[ref](url_(missing)", "[ref](url_(missing)"},
+		{"[Use `items[0`](https://example.test)", `<a href="https://example.test">Use items[0</a>`},
+		{"[Use `]` here](https://example.test/a_(b))", `<a href="https://example.test/a_(b)">Use ] here</a>`},
+	} {
+		if got := MarkdownToHTML(tc.input); got != tc.want {
+			t.Errorf("%q rendered as %q", tc.input, got)
+		}
+	}
+}
+
+func TestMarkdownInlineCodeDelimiters(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"Use ``a`b<c``.", "Use <code>a`b&lt;c</code>."},
+		{"**Run `a**b` now**", "<b>Run a**b now</b>"},
+		{"~~Remove ``a~~b``~~", "<s>Remove a~~b</s>"},
+		{"[Read `x<y`](https://x.test)", `<a href="https://x.test">Read x&lt;y</a>`},
+		{"Use `` `a` `` here.", "Use <code>`a`</code> here."},
+		{"Unclosed `` and `ok`", "Unclosed `` and <code>ok</code>"},
+	} {
+		if got := MarkdownToHTML(tc.input); got != tc.want {
+			t.Errorf("%q: got %q, want %q", tc.input, got, tc.want)
+		}
+	}
+}
+
+func TestTildeFenceKeepsCodeLiteral(t *testing.T) {
+	input := "~~~~go example\n**literal**\n```\n~~~\n<end>\n~~~~\nAfter"
+	want := "<pre><code class=\"language-go\">**literal**\n```\n~~~\n&lt;end&gt;</code></pre>\nAfter"
+	if got := MarkdownToHTML(input); got != want {
+		t.Errorf("tilde fence rendered as %q", got)
+	}
+	if got := MarkdownToHTML("~~gone~~"); got != "<s>gone</s>" {
+		t.Errorf("strikethrough rendered as %q", got)
 	}
 }

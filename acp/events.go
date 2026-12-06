@@ -89,9 +89,9 @@ func (t *turnUpdates) update(event controlruntime.Event) ([]map[string]any, bool
 		}
 		t.lastMessage = payload.Content
 		return assistantText(payload.Content)
-	case controlruntime.EventRunDone:
+	case controlruntime.EventRunDone, controlruntime.EventRunFailed:
 		result, ok := event.Payload.(controlruntime.RunResult)
-		if !ok || result.Output == t.lastMessage {
+		if !ok || (event.Type == controlruntime.EventRunFailed && result.StopReason != "call_budget") || result.Output == t.lastMessage {
 			return nil, false
 		}
 		return assistantText(result.Output)
@@ -131,7 +131,7 @@ func eventUpdate(event controlruntime.Event) ([]map[string]any, bool) {
 			return nil, false
 		}
 		if event.Type == controlruntime.EventToolStarted {
-			return []map[string]any{toolCall(p.CallID, p.ToolName, p.Args, "pending")}, true
+			return []map[string]any{toolCall(p.CallID, p.ToolName, p.DisplayArguments(), "pending")}, true
 		}
 		status, output := "completed", p.Output
 		if event.Type == controlruntime.EventToolPreview {
@@ -147,7 +147,7 @@ func eventUpdate(event controlruntime.Event) ([]map[string]any, bool) {
 			update["_meta"] = map[string]any{"nekocode/non_execution": p.NonExecution}
 		}
 		if event.Type == controlruntime.EventToolBlocked {
-			return []map[string]any{toolCall(p.CallID, p.ToolName, p.Args, "pending"), update}, true
+			return []map[string]any{toolCall(p.CallID, p.ToolName, p.DisplayArguments(), "pending"), update}, true
 		}
 		return []map[string]any{update}, true
 	case controlruntime.EventTodosUpdated:
@@ -238,9 +238,9 @@ func rawValue(value string) any {
 	if value == "" {
 		return nil
 	}
-	var decoded any
-	if json.Unmarshal([]byte(value), &decoded) == nil {
-		return decoded
+	raw := json.RawMessage(value)
+	if json.Valid(raw) {
+		return raw
 	}
 	return value
 }

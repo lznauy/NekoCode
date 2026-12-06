@@ -6,6 +6,33 @@ import (
 	"testing"
 )
 
+func TestLegacyTodoRulesCoverBothOperations(t *testing.T) {
+	for _, tc := range []struct {
+		decl PermissionsDecl
+		want Effect
+	}{
+		{PermissionsDecl{Deny: []string{"Todo_Write"}, Allow: []string{"todo_update"}}, EffectDeny},
+		{PermissionsDecl{Ask: []string{"todo_w*"}}, EffectAsk},
+		{PermissionsDecl{Allow: []string{"todo_write"}}, EffectAllow},
+	} {
+		rules, err := LoadRules(RuleSources{Declared: tc.decl})
+		if err != nil {
+			t.Fatal(err)
+		}
+		engine := NewEngine(DefaultMatchers())
+		engine.SetRules(rules)
+		for _, tool := range []string{"todo_create", "todo_update"} {
+			d := engine.EvaluateContext(t.Context(), tool, nil, EffectAsk)
+			if d.Effect != tc.want || d.Rule.Source != "declared" {
+				t.Errorf("legacy %s for %s: %+v", tc.want, tool, d)
+			}
+		}
+		if d := engine.EvaluateContext(t.Context(), "write", nil, EffectAsk); d.Rule.Source == "declared" {
+			t.Fatalf("todo rule matched write: %+v", d)
+		}
+	}
+}
+
 func TestExactCompoundGuardRules(t *testing.T) {
 	for _, command := range []string{`echo hello && date`, `echo hello | cat`, `echo hello > /tmp/target`} {
 		for _, effect := range []Effect{EffectDeny, EffectAsk} {

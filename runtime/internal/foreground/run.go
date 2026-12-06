@@ -101,7 +101,7 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 		releaseWriter()
 		r.finishRun(runID, output, err, metrics)
 	}
-	if writer, ok := r.runner.(submissionWriter); ok && releaseWrite == nil {
+	if writer, ok := r.runner.(submissionWriter); ok && releaseWrite == nil && !r.commands.Contains(input.Text) {
 		admitted, release, err := writer.BeginSubmission(ctx, input.Text)
 		if err != nil {
 			finish("", err, false)
@@ -193,6 +193,7 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 
 	withMetrics = true
 	stopMetricsUpdates = r.startMetricsUpdates(runID, lease)
+	agentInput += input.ModelPromptSuffix
 	agentInput = protocol.InputWithImageAttachments(agentInput, input.Images, r.VisionEnabled())
 	if modelbudget.FromContext(ctx) != nil {
 		ctx = modelbudget.WithHandoffSettlement(ctx, r.background.ReleaseIdleHandoffs)
@@ -226,8 +227,24 @@ func (r *Runtime) publishAcceptedInput(ctx context.Context, runID core.RunID, in
 	})
 }
 
+// IsSlashCommand checks both registries without executing a command or opening a picker.
+func (r *Runtime) IsSlashCommand(input string) bool {
+	if !protocol.IsSlashCommandInput(input) {
+		return false
+	}
+	if r.commands.Contains(input) {
+		return true
+	}
+	if lookup := r.services.Commands.IsSlashCommand; lookup != nil {
+		return lookup(input)
+	}
+	// Custom command handlers without a lookup keep their existing control
+	// admission rules, including hidden commands that a menu cannot list.
+	return r.services.Commands.ExecuteCommand != nil
+}
+
 func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input string, host runHost) (string, bool, error) {
-	if protocol.IsSlashCommandInput(input) {
+	if r.IsSlashCommand(input) {
 		fields := strings.Fields(input)
 		var busy bool
 		switch strings.ToLower(fields[0]) {
@@ -325,6 +342,9 @@ func (r *Runtime) publishStepForSession(runID core.RunID, step protocol.StepEven
 	event, refresh := runhost.StepEvent(runID, step, sessionID)
 	if event.Type == "" {
 		return
+	}
+	if step.SubAgentID != "" {
+		event.SessionID = sessionID
 	}
 	r.events.Publish(event)
 	if refresh && !strings.HasPrefix(string(runID), "task_") {

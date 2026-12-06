@@ -89,20 +89,19 @@ func TestBusyEnterOpensCommandSubMenu(t *testing.T) {
 			},
 		},
 	}}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
 	m.transitionTo(stateProcessing)
 
-	input, _ := m.Input.Update(tea.KeyPressMsg(tea.Key{Text: "/", Code: '/'}))
-	m.Input = input
+	m.Input.SetValue("/per")
 	m.refreshSuggestions()
 
 	// Enter on the /permission suggestion must expand its submenu, mirroring
 	// the idle path, instead of completing and executing it as text.
 	m.handleProcessingKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "Permission mode") {
+	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "权限模式") {
 		t.Fatalf("permission submenu did not open:\n%s", m.Suggestions.View(80))
 	}
 	if len(bot.executed) != 0 {
@@ -131,7 +130,7 @@ func TestBusyTypedCommandOpensSubMenu(t *testing.T) {
 			},
 		},
 	}}
-	m, err := NewModel(bot)
+	m, err := newChineseTestModel(bot)
 	if err != nil {
 		t.Fatalf("NewModel: %v", err)
 	}
@@ -143,7 +142,7 @@ func TestBusyTypedCommandOpensSubMenu(t *testing.T) {
 		t.Fatal("fully typed /permission lost its suggestion during a run")
 	}
 	m.handleProcessingKey(tea.KeyPressMsg(tea.Key{Code: tea.KeyEnter}))
-	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "Permission mode") {
+	if !m.Suggestions.IsMenu() || !strings.Contains(m.Suggestions.View(80), "权限模式") {
 		t.Fatalf("typed /permission did not open its submenu:\n%s", m.Suggestions.View(80))
 	}
 	if len(bot.executed) != 0 {
@@ -179,8 +178,7 @@ func TestBusyEnterAcceptsSuggestionAndRunsLocal(t *testing.T) {
 	}
 	m.transitionTo(stateProcessing)
 
-	input, _ := m.Input.Update(tea.KeyPressMsg(tea.Key{Text: "/", Code: '/'}))
-	m.Input = input
+	m.Input.SetValue("/per")
 	m.refreshSuggestions()
 	if !m.Suggestions.Visible() {
 		t.Fatal("suggestions should be visible")
@@ -213,7 +211,7 @@ func TestHooksBrowserKeepsDetailsOutOfChat(t *testing.T) {
 					"/hooks RunEnd":     {BrowseRoot: "/hooks", Title: "RunEnd", Empty: "此事件尚未注册 Hook。"},
 				},
 			}}
-			m, err := NewModel(bot)
+			m, err := newChineseTestModel(bot)
 			if err != nil {
 				t.Fatal(err)
 			}

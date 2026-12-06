@@ -144,3 +144,20 @@ func TestTaskListOversizedMetadataDoesNotReturnEmptyContinuation(t *testing.T) {
 		t.Fatal("oversized metadata returned an empty page that cannot advance")
 	}
 }
+
+func TestTaskListPreviewPreservesSourcePage(t *testing.T) {
+	full := strings.Repeat("任务", 200)
+	attempt := &taskbridge.TaskAttemptSummary{Prompt: full}
+	items := []taskbridge.TaskSummary{{Prompt: full, LatestAttempt: attempt}}
+	tool := NewTaskListTool()
+	tool.Wire(func(context.Context, taskbridge.TaskListFilter) (taskbridge.TaskPage, error) {
+		return taskbridge.TaskPage{Items: items}, nil
+	})
+	out, err := tool.Execute(t.Context(), nil)
+	if err != nil || !strings.Contains(out.Text, "[truncated]") {
+		t.Fatalf("preview = %s, err = %v", out.Text, err)
+	}
+	if items[0].Prompt != full || items[0].LatestAttempt != attempt || attempt.Prompt != full {
+		t.Fatal("generating a preview modified the lister's source page")
+	}
+}

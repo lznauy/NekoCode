@@ -20,6 +20,29 @@ class IncrementalTelemetryTests(unittest.TestCase):
     def row(self, name, session='session'):
         return json.dumps({'call_id':name,'session':session,'total':10})+'\n'
 
+    def test_invalid_call_id_cannot_overwrite_valid_id_with_same_spelling(self):
+        self.log.write_text(self.row("123") + self.row(123))
+        self.telemetry.refresh()
+        self.assertEqual(self.telemetry.cost()['model_calls'], 2)
+        self.assertEqual(self.telemetry.cost()['observed_total_tokens'], 20)
+        self.assertFalse(self.telemetry.all_call_ids_present)
+        self.assertEqual(self.telemetry.read_errors, {'logs/llm-calls.jsonl': 'InvalidJournalRecord'})
+
+    def test_invalid_token_counts_do_not_reduce_observed_budget(self):
+        self.telemetry.calls = {
+            'ok': {'total': 120, 'in': 100, 'out': 20},
+            'bad': {'total': -100, 'in': 5, 'out': -105, 'usage_reported': True},
+        }
+        cost = self.telemetry.cost()
+        self.assertEqual(cost['observed_total_tokens'], 120)
+        self.assertIsNone(cost['total_tokens'])
+        self.assertIsNone(cost['output_tokens'])
+        self.assertEqual(cost['input_tokens'], 105)
+
+    def test_cache_counters_require_an_explicit_boolean_report(self):
+        self.telemetry.calls = {'call': {'total': 8, 'new': 0, 'cached': 8, 'cache_usage_reported': 'false'}}
+        self.assertIsNone(self.telemetry.cost()['cached_tokens'])
+
     def test_unchanged_history_is_not_reparsed_and_partial_lines_are_retained(self):
         self.log.write_text(self.row('a'))
         with patch('agent_eval.telemetry.json.loads', wraps=json.loads) as parse:
@@ -38,6 +61,21 @@ class IncrementalTelemetryTests(unittest.TestCase):
             self.telemetry.refresh()
             self.assertEqual(parse.call_count,1)
         self.assertEqual(set(self.telemetry.calls),{'a','unicode-中文'})
+
+    def test_partial_final_record_excludes_cost_until_the_record_is_complete(self):
+        second = self.row('second')
+        self.log.write_text(self.row('first') + second[:-3])
+        self.telemetry.refresh(live=True)
+        self.assertFalse(self.telemetry.read_errors)
+        self.telemetry.refresh()
+        cost = comparable_cost({'cost': self.telemetry.cost(),
+                                'integrity': {'telemetry_read_errors': self.telemetry.read_errors}})
+        self.assertIsNone(cost['model_calls'])
+        with self.log.open('a') as stream:
+            stream.write(second[-3:])
+        self.telemetry.refresh()
+        self.assertEqual(self.telemetry.cost()['model_calls'], 2)
+        self.assertFalse(self.telemetry.read_errors)
 
     def test_permission_error_is_reported_and_retried(self):
         self.log.write_text(self.row("a"))

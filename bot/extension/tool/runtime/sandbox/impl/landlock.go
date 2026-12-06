@@ -161,7 +161,7 @@ func runLandlockBash(ctx context.Context, command string, profile Profile, timeo
 		"__SANDBOX_HELPER=1",
 		"__SANDBOX_CONFIG="+string(cfgJSON),
 	)
-	sysproc := &syscall.SysProcAttr{Setpgid: true}
+	sysproc := hostProcessAttributes()
 
 	// tbsb's init() prints "sandbox: landlock setup failed: ..." (with
 	// restrict_self EPERM) when Landlock cannot be enforced. Match that
@@ -227,7 +227,7 @@ func startLandlockBash(ctx context.Context, command string, profile Profile) (*P
 	var p *Process
 	spawnErr := withNoNewPrivs(func() error {
 		var err error
-		p, err = startCommand(ctx, self, args, env, ws, &syscall.SysProcAttr{Setpgid: true}, nil, files)
+		p, err = startCommand(ctx, self, args, env, ws, hostProcessAttributes(), nil, files)
 		return err
 	})
 	return p, spawnErr

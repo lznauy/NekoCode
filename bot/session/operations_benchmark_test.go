@@ -1,10 +1,7 @@
 package session
 
 import (
-	"encoding/json"
 	"fmt"
-	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 
@@ -24,35 +21,17 @@ func BenchmarkListSubagents(b *testing.B) {
 				s := newSnapshot("/workspace")
 				s.ID = fmt.Sprintf("task-%04d", i)
 				s.Subagent = &SubagentMetadata{ParentSessionID: "parent", Profile: "explore", Status: "completed", Prompt: "inspect", Result: "done"}
-				d := filepath.Join(root, s.ID)
-				if err := os.MkdirAll(d, 0700); err != nil {
+				if err := s.saveAt(root); err != nil {
 					b.Fatal(err)
 				}
-				data, err := json.Marshal(s)
-				if err != nil {
-					b.Fatal(err)
-				}
-				path := filepath.Join(d, "session.json")
-				if err := os.WriteFile(path, data, 0600); err != nil {
-					b.Fatal(err)
-				}
-				stat, err := os.Stat(path)
-				if err != nil {
-					b.Fatal(err)
-				}
-				data, err = json.Marshal(subagentProjection{FormatVersion: currentSnapshotVersion, SourceSize: stat.Size(), SourceTime: stat.ModTime().UnixNano(), Info: infoFromSnapshot(s)})
-				if err != nil {
-					b.Fatal(err)
-				}
-				if err := os.WriteFile(filepath.Join(d, "observation.json"), data, 0600); err != nil {
-					b.Fatal(err)
-				}
+				task := SubagentSession{root: root, snapshot: s}
+				task.writeProjection()
 			}
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
 				items, err := ListSubagents("parent")
-				if err != nil || len(items) != count {
+				if err != nil || len(items) != count || items[0].Result != "done" {
 					b.Fatalf("items=%d err=%v", len(items), err)
 				}
 			}

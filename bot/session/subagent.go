@@ -4,9 +4,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/google/uuid"
@@ -14,6 +16,7 @@ import (
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
 	"nekocode/util/filelock"
+	utilfs "nekocode/util/fs"
 )
 
 type SubagentAttemptUsage struct {
@@ -92,10 +95,22 @@ type SubagentSession struct {
 }
 
 func subagentRoot(parentID string) (string, error) {
-	if err := validateID(parentID); err != nil {
+	if err := utilfs.ValidateSessionID(parentID); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir(), parentID, "subagents"), nil
+}
+
+// Task directories share their parent with the scheduler's management files.
+func validateSubagentID(id string) error {
+	if err := utilfs.ValidateSessionComponent(id); err != nil {
+		return err
+	}
+	name := strings.TrimRight(id, " .")
+	if name == "" || strings.EqualFold(name, ".deleted") || strings.EqualFold(name, ".management.lock") {
+		return fmt.Errorf("reserved subagent id %q", id)
+	}
+	return nil
 }
 
 // OpenSubagent acquires the task before loading or repairing its transcript.
@@ -105,7 +120,7 @@ func OpenSubagent(parentID, id, cwd string, resume bool) (*SubagentSession, erro
 	if err != nil {
 		return nil, err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return nil, err
 	}
 	activity, err := filelock.SessionActivity(filepath.Dir(root), false)
@@ -123,8 +138,8 @@ func OpenSubagent(parentID, id, cwd string, resume bool) (*SubagentSession, erro
 		return nil, err
 	}
 	defer guard.Close()
-	if SubagentDeleted(parentID, id) {
-		return nil, fmt.Errorf("task was deleted; create a new task")
+	if err := checkSubagentVisible(root, id); err != nil {
+		return nil, err
 	}
 	sessionRoot, err := openTaskManagementRoot(root)
 	if err != nil {
@@ -209,6 +224,9 @@ func OpenSubagent(parentID, id, cwd string, resume bool) (*SubagentSession, erro
 
 // SetIsolation is immutable once the first attempt is recorded.
 func (s *SubagentSession) SetIsolation(mode string) error {
+	if s.lock == nil || s.snapshot == nil || s.snapshot.Subagent == nil {
+		return fmt.Errorf("subagent is not open")
+	}
 	if mode != "shared" && mode != "worktree" {
 		return fmt.Errorf("invalid isolation mode")
 	}
@@ -242,14 +260,9 @@ func (s *SubagentSession) SetWorkspaceKind(kind string) error {
 	if err := s.validateWorkspaceKind(kind); err != nil {
 		return err
 	}
-	meta := s.snapshot.Subagent
-	previous := meta.WorkspaceKind
-	meta.WorkspaceKind = kind
-	if err := s.snapshot.saveAt(s.root); err != nil {
-		meta.WorkspaceKind = previous
-		return err
-	}
-	return nil
+	next := *s.snapshot.Subagent
+	next.WorkspaceKind = kind
+	return s.saveMetadata(&next)
 }
 
 // SetWorkspaceBaseline records immutable Git content identities, never file times.
@@ -262,13 +275,9 @@ func (s *SubagentSession) SetWorkspaceBaseline(base, head string) error {
 	if err := s.validateWorkspaceBaseline(meta.WorkspaceKind, base, head); err != nil {
 		return err
 	}
-	oldBase, oldHead := meta.WorkspaceBase, meta.SourceHead
-	meta.WorkspaceBase, meta.SourceHead = base, head
-	if err := s.snapshot.saveAt(s.root); err != nil {
-		meta.WorkspaceBase, meta.SourceHead = oldBase, oldHead
-		return err
-	}
-	return nil
+	next := *meta
+	next.WorkspaceBase, next.SourceHead = base, head
+	return s.saveMetadata(&next)
 }
 
 func (s *SubagentSession) validateWorkspaceKind(kind string) error {
@@ -318,6 +327,16 @@ func (s *SubagentSession) Snapshot() *Snapshot { return s.snapshot.Clone() }
 // BindExecution checks private history while holding the task's execution lock.
 // A missing historical binding cannot be inferred from the current role file.
 func (s *SubagentSession) BindExecution(binding string, scope protocol.TaskRoleScope, refs []string) error {
+	return s.bindExecution(binding, scope.Allows, refs, nil)
+}
+
+// BindBackgroundExecution rechecks every prior delegator and the actual worker
+// scope under the task lock, before restoring private history.
+func (s *SubagentSession) BindBackgroundExecution(binding string, scope protocol.TaskRoleScope, refs, lowerBindings []string) error {
+	return s.bindExecution(binding, scope.AllowsApprovalUpgrade, refs, lowerBindings)
+}
+
+func (s *SubagentSession) bindExecution(binding string, allowed func(protocol.RoleIdentity) bool, refs, lowerBindings []string) error {
 	if s.lock == nil {
 		return fmt.Errorf("subagent session is closed")
 	}
@@ -327,18 +346,27 @@ func (s *SubagentSession) BindExecution(binding string, scope protocol.TaskRoleS
 		return nil
 	}
 	info := infoFromSnapshot(s.snapshot)
-	if !info.AllowsRole(scope) {
+	if !info.allHistoryOwners(allowed) {
 		return fmt.Errorf("task unavailable in the current role")
 	}
-	return info.CheckExecutionBinding(binding, refs)
+	if err := info.CheckExecutionBinding(binding, refs, lowerBindings...); err != nil {
+		return err
+	}
+	// BeginBackground persists this binding with the new attempt before any
+	// model request. A subsequent downgrade must not reopen its history.
+	m.ExecutionBinding = binding
+	return nil
 }
 
 // ExpandExecutionBinding records newly approved file access before the tool
 // obtains that access. Its output can then survive a crash only under the
 // expanded authority. The task writer serializes this with normal checkpoints.
 func (s *SubagentSession) ExpandExecutionBinding(binding string) error {
+	if s.lock == nil || s.snapshot == nil || s.snapshot.Subagent == nil {
+		return fmt.Errorf("subagent is not open")
+	}
 	meta := s.snapshot.Subagent
-	if s.lock == nil || meta.Status != "running" {
+	if meta.Status != "running" {
 		return fmt.Errorf("worker is not running")
 	}
 	if meta.ExecutionBinding == binding {
@@ -352,11 +380,15 @@ func (s *SubagentSession) ExpandExecutionBinding(binding string) error {
 func (s *SubagentSession) saveMetadata(meta *SubagentMetadata) error {
 	candidate := *s.snapshot
 	candidate.Subagent = meta
+	return s.saveSnapshot(&candidate)
+}
+
+func (s *SubagentSession) saveSnapshot(candidate *Snapshot) error {
 	err := candidate.saveAt(s.root)
 	// A directory sync can fail after the manifest was replaced. In that
 	// case the new revision is already visible to every other reader.
 	if err == nil || candidate.revision != s.snapshot.revision {
-		*s.snapshot = candidate
+		*s.snapshot = *candidate
 	}
 	return err
 }
@@ -371,7 +403,7 @@ func (s *SubagentSession) Begin(profile, prompt string, skills []string, title .
 // BeginBackground uses the Runtime-admitted attempt identity and persists its
 // result ownership before model execution. Recovery can correlate both stores.
 func (s *SubagentSession) BeginBackground(attemptID, profile, prompt string, skills []string, title ...string) error {
-	if err := validateID(attemptID); err != nil {
+	if err := utilfs.ValidateSessionComponent(attemptID); err != nil {
 		return err
 	}
 	if len(attemptID) > 255 {
@@ -423,13 +455,16 @@ func (s *SubagentSession) Checkpoint(context ctxmgr.ManagerSnapshot, status, res
 	if s.lock == nil || s.snapshot.Subagent == nil {
 		return fmt.Errorf("subagent session is closed")
 	}
-	meta := s.snapshot.Subagent
+	candidate := *s.snapshot
+	meta := *candidate.Subagent
+	meta.Attempts = slices.Clone(meta.Attempts)
+	candidate.Subagent = &meta
 	attempt := meta.CurrentAttempt()
 	if attempt == nil {
 		return fmt.Errorf("subagent attempt was not initialized")
 	}
-	s.snapshot.CaptureContext(context, 0, 0, nil)
-	s.snapshot.TranscriptLazy = true
+	candidate.CaptureContext(context, 0, 0, nil)
+	candidate.TranscriptLazy = true
 	meta.Status, meta.Result = status, result
 	attempt.Status, attempt.Result = status, result
 	if status == "running" {
@@ -440,8 +475,8 @@ func (s *SubagentSession) Checkpoint(context ctxmgr.ManagerSnapshot, status, res
 	if len(usage) > 0 {
 		attempt.SubagentAttemptUsage = usage[0]
 	}
-	attempt.TranscriptEnd = s.snapshot.TranscriptBase + len(s.snapshot.Transcript)
-	if err := s.snapshot.saveAt(s.root); err != nil {
+	attempt.TranscriptEnd = candidate.TranscriptBase + len(candidate.Transcript)
+	if err := s.saveSnapshot(&candidate); err != nil {
 		return err
 	}
 	s.writeProjection()
@@ -464,7 +499,7 @@ func ReadSubagentMetadata(parentID, id string) (SubagentInfo, error) {
 	if err != nil {
 		return SubagentInfo{}, err
 	}
-	if err := validateID(id); err != nil {
+	if err := validateSubagentID(id); err != nil {
 		return SubagentInfo{}, err
 	}
 	// Resume authorization must read the canonical manifest, never the bounded
@@ -486,13 +521,25 @@ type subagentHeader struct {
 
 func readSubagentHeader(path, parentID, id string) (subagentHeader, error) {
 	var h subagentHeader
-	f, err := os.Open(path)
+	if err := checkSubagentVisible(filepath.Dir(filepath.Dir(path)), id); err != nil {
+		return h, err
+	}
+	f, err := utilfs.OpenRegularFile(path)
 	if err != nil {
 		return h, err
 	}
 	defer f.Close()
-	if err := json.NewDecoder(f).Decode(&h); err != nil {
+	return decodeSubagentHeader(f, parentID, id)
+}
+
+func decodeSubagentHeader(f io.Reader, parentID, id string) (subagentHeader, error) {
+	var h subagentHeader
+	decoder := json.NewDecoder(f)
+	if err := decoder.Decode(&h); err != nil {
 		return h, err
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return h, fmt.Errorf("unexpected data after subagent manifest")
 	}
 	if err := checkSnapshotVersion(h.FormatVersion); err != nil {
 		return h, err
@@ -501,8 +548,24 @@ func readSubagentHeader(path, parentID, id string) (subagentHeader, error) {
 		return h, fmt.Errorf("invalid subagent snapshot identity or revision")
 	}
 	meta := h.Subagent
-	if meta.RunCount != len(meta.Attempts) || (meta.RunCount > 0 && meta.CurrentAttempt() == nil) {
+	latestID := ""
+	if len(meta.Attempts) > 0 {
+		latestID = meta.Attempts[len(meta.Attempts)-1].ID
+	}
+	if meta.RunCount != len(meta.Attempts) || meta.CurrentAttemptID != latestID {
 		return h, fmt.Errorf("task has no complete execution attempt history; create a new task")
+	}
+	seen := make(map[string]struct{}, len(meta.Attempts))
+	for i := range meta.Attempts {
+		attempt := &meta.Attempts[i]
+		// Both normal and recovered attempts use their one-based position as the cursor.
+		if attempt.Seq != i+1 || attempt.ID == "" {
+			return h, fmt.Errorf("invalid attempt sequence or identity at position %d", i+1)
+		}
+		if _, duplicate := seen[attempt.ID]; duplicate {
+			return h, fmt.Errorf("ambiguous attempt %q", attempt.ID)
+		}
+		seen[attempt.ID] = struct{}{}
 	}
 	return h, nil
 }
@@ -531,12 +594,9 @@ func (s *SubagentSession) SetGroupID(group string) error {
 	if previous != "" {
 		return fmt.Errorf("cannot change task demand ownership")
 	}
-	s.snapshot.Subagent.GroupID = group
-	if err := s.snapshot.saveAt(s.root); err != nil {
-		s.snapshot.Subagent.GroupID = previous
-		return err
-	}
-	return nil
+	next := *s.snapshot.Subagent
+	next.GroupID = group
+	return s.saveMetadata(&next)
 }
 
 // SetToolCeiling persists the resolved executor scope; later attempts may only
@@ -557,13 +617,9 @@ func (s *SubagentSession) SetToolCeiling(names []string) error {
 			}
 		}
 	}
-	previous := meta.ToolCeiling
-	meta.ToolCeiling = append([]string{}, names...)
-	if err := s.snapshot.saveAt(s.root); err != nil {
-		meta.ToolCeiling = previous
-		return err
-	}
-	return nil
+	next := *meta
+	next.ToolCeiling = append([]string{}, names...)
+	return s.saveMetadata(&next)
 }
 
 // SetResultInputs records the explicit evidence scope. Restoring an execution
@@ -582,10 +638,7 @@ func (s *SubagentSession) SetResultInputs(refs []string) error {
 	} else if s.snapshot.Subagent.RunCount > 0 && len(refs) > 0 {
 		return fmt.Errorf("cannot add previously unshared result inputs on resume; create a new task")
 	}
-	s.snapshot.Subagent.ResultInputs = slices.Clone(refs)
-	if err := s.snapshot.saveAt(s.root); err != nil {
-		s.snapshot.Subagent.ResultInputs = previous
-		return err
-	}
-	return nil
+	next := *s.snapshot.Subagent
+	next.ResultInputs = slices.Clone(refs)
+	return s.saveMetadata(&next)
 }

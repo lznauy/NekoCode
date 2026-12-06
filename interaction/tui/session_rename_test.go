@@ -41,7 +41,7 @@ func newRenameModel(t *testing.T, input string) (*Model, *renameFakeRuntime) {
 		{Key: "first", Label: "first", Value: "/sessions first", Submit: true},
 		{Key: "second", Label: "second", Tag: "已有名称", Value: "/sessions second", Submit: true},
 	}}}}}
-	m, err := NewModel(r)
+	m, err := newChineseTestModel(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -68,10 +68,10 @@ func TestSessionMenuRenameSelectedItemAndPreserveDraft(t *testing.T) {
 				t.Fatal("editor did not open with existing name")
 			}
 			view := ansi.Strip(m.View().Content)
-			if !m.Suggestions.IsMenu() || !strings.Contains(view, "已有名称") || strings.Index(view, "second") > strings.Index(view, "tag ›") {
+			if !m.Suggestions.IsMenu() || !strings.Contains(view, "已有名称") || strings.Index(view, "second") > strings.Index(view, "标签 ›") {
 				t.Fatalf("editor replaced list or appeared before selected session:\n%s", view)
 			}
-			if strings.Contains(view, "enter select") || strings.Contains(view, "会话名称") {
+			if strings.Contains(view, "Enter 选择") || strings.Contains(view, "会话名称") {
 				t.Fatal("inline editor kept misleading navigation hints or dialog chrome")
 			}
 			if !strings.Contains(m.View().Content, "Enter 保存") {

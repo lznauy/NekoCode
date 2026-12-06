@@ -1,6 +1,14 @@
 package graph
 
-import "strings"
+import (
+	"iter"
+	"maps"
+	"path/filepath"
+	"strings"
+)
+
+// Files iterates over indexed file metadata.
+func (g *Graph) Files() iter.Seq[*FileInfo] { return maps.Values(g.files) }
 
 // FileCount returns the number of indexed file metadata entries.
 func (g *Graph) FileCount() int {
@@ -21,6 +29,12 @@ func (g *Graph) EdgeToCount(nodeID int64) int {
 func (g *Graph) HasFileInfo(path string) bool {
 	_, ok := g.files[path]
 	return ok
+}
+
+// HasFileNodes distinguishes a parsed file (even an empty one has a file
+// node) from a metadata-only entry waiting for parsing.
+func (g *Graph) HasFileNodes(path string) bool {
+	return len(g.nodesByFile[path]) != 0
 }
 
 // FindNodesByName finds nodes matching a name.
@@ -128,12 +142,10 @@ func (g *Graph) QueryDeps(pkgPath string) []string {
 // QueryFile finds files matching a path fragment.
 func (g *Graph) QueryFile(name string) []FileInfo {
 	var result []FileInfo
-	seen := make(map[string]bool)
 	lower := strings.ToLower(name)
-	for _, n := range g.Nodes {
-		if !seen[n.File] && strings.Contains(strings.ToLower(n.File), lower) {
-			seen[n.File] = true
-			result = append(result, FileInfo{Path: n.File})
+	for path, nodes := range g.nodesByFile {
+		if len(nodes) != 0 && strings.Contains(strings.ToLower(filepath.ToSlash(path)), lower) {
+			result = append(result, FileInfo{Path: path})
 		}
 	}
 	return result

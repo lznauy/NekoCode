@@ -53,7 +53,7 @@ func (c *Connector) pairProfile(ctx context.Context, args []string) (string, err
 		return setupInstructions(), nil
 	}
 	if profile.Owner != nil {
-		return fmt.Sprintf("%s is already paired with %s.\nRun /connect telegram unpair %s before pairing another account.", profileLabel(*profile), ownerLabel(profile.Owner), profile.Name), nil
+		return fmt.Sprintf("%s is already paired with %s.\nRun /im connect telegram unpair %s before pairing another account.", profileLabel(*profile), ownerLabel(profile.Owner), profile.Name), nil
 	}
 	client := newAPIClient(profile.BotToken)
 	if profile.BotUsername == "" {
@@ -120,21 +120,49 @@ func (c *Connector) addProfile(ctx context.Context, args []string) (string, erro
 	if name == "" {
 		name = profileNameFromBotUsername(me.Username)
 	}
+	profile, err := saveVerifiedProfile(cfg, name, token, me)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("Telegram bot saved: %s\nRun /im connect telegram to connect.", profileLabel(profile)), nil
+}
+
+func saveVerifiedProfile(before Config, name, token string, me User) (BotProfile, error) {
+	configMu.Lock()
+	defer configMu.Unlock()
+	cfg, err := loadConfigLocked()
+	if err != nil {
+		return BotProfile{}, err
+	}
+	previous := before.profileIndex(name)
 	idx := cfg.profileIndex(name)
+	if (previous < 0) != (idx < 0) || (idx >= 0 && before.Profiles[previous].BotToken != cfg.Profiles[idx].BotToken) {
+		return BotProfile{}, errConfigChanged
+	}
 	if idx < 0 {
 		cfg.Profiles = append(cfg.Profiles, BotProfile{Name: name})
 		idx = len(cfg.Profiles) - 1
 	}
-	cfg.Profiles[idx].Name = name
-	cfg.Profiles[idx].BotToken = token
-	cfg.Profiles[idx].BotUsername = me.Username
+	cfg.Profiles[idx].setCredentials(token, me)
 	if cfg.ActiveProfile == "" || len(cfg.Profiles) == 1 {
 		cfg.ActiveProfile = name
 	}
-	if err := saveConfig(cfg); err != nil {
-		return "", err
+	if err := saveConfigLocked(cfg); err != nil {
+		return BotProfile{}, err
 	}
-	return fmt.Sprintf("Telegram bot saved: %s\nRun /connect telegram to connect.", profileLabel(cfg.Profiles[idx])), nil
+	return cfg.Profiles[idx], nil
+}
+
+// Telegram tokens start with the bot's numeric ID. Comparing the previous
+// token to getMe's verified identity also works for existing profile files.
+func (p *BotProfile) setCredentials(token string, me User) {
+	oldID, _, hasID := strings.Cut(p.BotToken, ":")
+	sameBot := hasID && me.ID > 0 && oldID == strconv.FormatInt(me.ID, 10)
+	if p.BotToken != token && !sameBot {
+		*p = BotProfile{Name: p.Name}
+	}
+	p.BotToken = token
+	p.BotUsername = me.Username
 }
 
 // botMe calls getMe with a fixed timeout so a hung Telegram API cannot block
@@ -199,7 +227,7 @@ func (c *Connector) useProfile(ctx context.Context, args []string) (string, erro
 	}
 	profile := cfg.Profiles[idx]
 	if profile.Owner == nil {
-		return fmt.Sprintf("Active Telegram profile set to %s.\nRun /connect telegram pair to bind your Telegram account.", profileLabel(profile)), nil
+		return fmt.Sprintf("Active Telegram profile set to %s.\nRun /im connect telegram pair to bind your Telegram account.", profileLabel(profile)), nil
 	}
 	if err := c.Start(ctx); err != nil {
 		return "", err

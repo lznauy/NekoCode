@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -153,6 +155,51 @@ func TestExportV3CommittedSlotWithoutJournalWatermark(t *testing.T) {
 		}
 		if count == 0 && (err != nil || out.String() != "[]\n") {
 			t.Fatalf("empty committed slot exported %q, %v", out.String(), err)
+		}
+	}
+	slot = []byte(`[{"content":"missing role"}]`)
+	manifest = fmt.Sprintf(`{"id":"old","format_version":3,"messages":{"slot":1,"count":1,"sha256":"%x"}}`, sha256.Sum256(slot))
+	for name, data := range map[string]string{"session.json": manifest, "messages.1.json": string(slot)} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := Run(t.Context(), []string{"session", "export", "old"}, &out); err == nil {
+		t.Fatal("export silently omitted a malformed committed message")
+	}
+}
+
+type shortExportWriter struct{ remaining int }
+
+func (w *shortExportWriter) Write(p []byte) (int, error) {
+	n := min(w.remaining, len(p))
+	w.remaining -= n
+	return n, nil
+}
+
+func TestSessionExportReportsTruncatedJSON(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".nekocode", "sessions", "old")
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	for name, content := range map[string]string{
+		"session.json":     `{"format_version":4,"id":"old","transcript_seq":1}`,
+		"transcript.jsonl": `{"seq":1,"message":{"role":"assistant","content":"answer"}}`,
+	} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	args := []string{"session", "export", "old"}
+	var full bytes.Buffer
+	if _, err := Run(t.Context(), args, &full); err != nil {
+		t.Fatal(err)
+	}
+	for _, budget := range []int{0, 4, full.Len() - 1} {
+		if _, err := Run(t.Context(), args, &shortExportWriter{budget}); !errors.Is(err, io.ErrShortWrite) {
+			t.Errorf("byte budget %d: got %v, want a short-write error", budget, err)
 		}
 	}
 }

@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"encoding/json"
 	"nekocode/protocol"
 	"reflect"
 	"testing"
@@ -120,5 +121,30 @@ func TestApprovalsAndUpdatesShareTheirInvocationID(t *testing.T) {
 			}
 		}
 		prior = id
+	}
+}
+
+func TestToolCallRawInputPreservesTypes(t *testing.T) {
+	const args = `{"path":"main.go","id":9007199254740993}`
+	for _, kind := range []controlruntime.EventType{controlruntime.EventToolStarted, controlruntime.EventToolBlocked} {
+		for _, tc := range []struct {
+			input         json.RawMessage
+			summary, want string
+		}{
+			{json.RawMessage(args), "path=main.go", args},
+			{nil, args, args},
+			{nil, "path=main.go", `"path=main.go"`},
+			{nil, "", "null"},
+		} {
+			p := controlruntime.ToolPayload{ToolName: "read", CallID: "call", Input: tc.input, Args: tc.summary}
+			updates, ok := eventUpdate(controlruntime.Event{Type: kind, Payload: p})
+			if !ok || len(updates) == 0 {
+				t.Fatal("missing tool call")
+			}
+			raw, err := json.Marshal(updates[0]["rawInput"])
+			if err != nil || string(raw) != tc.want {
+				t.Errorf("%s: rawInput = %s, want %s, error %v", kind, raw, tc.want, err)
+			}
+		}
 	}
 }

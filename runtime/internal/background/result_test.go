@@ -9,12 +9,85 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"nekocode/mode"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/testsupport"
 )
+
+func TestSubmitRejectsUnpersistableIdentityBeforeAcquiringSession(t *testing.T) {
+	var service Service
+	for _, work := range []protocol.BackgroundWork{
+		{SessionID: "session"},
+		{ID: string([]byte{0xff}), SessionID: "session"},
+		{ID: "task", SessionID: string([]byte{0xff})},
+	} {
+		if _, err := service.Submit(t.Context(), work); err == nil {
+			t.Errorf("accepted invalid identity %q/%q", work.SessionID, work.ID)
+		}
+	}
+}
+
+func TestSavedCompletionDeliveredAfterApprovalModeUpgrade(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	owner := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "writer", Revision: "manual"}}
+	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return owner }
+	services.Modes.Current = func() mode.ID { return mode.Standard }
+	seed := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+		t.Error("completion delivered while outside Super Agent mode")
+		return "", nil
+	}), services)
+	_, err := seed.background.Submit(protocol.WithTaskRole(t.Context(), owner), protocol.BackgroundWork{
+		ID: "worker", SessionID: "session", GroupID: "plan", ReviewPolicy: "batch", ReadOnly: true,
+		Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+			return protocol.BackgroundResult{Text: "saved evidence"}, nil
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := waitBackgroundStatus(t, seed, "worker", "completed")
+	if err := seed.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	full := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "writer", Revision: "full"}, Mixed: true, ReportRevisions: [2]string{"manual", "auto"}}
+	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return full }
+	services.Modes.Current = func() mode.ID { return mode.SuperAgent }
+	received := make(chan struct{}, 1)
+	rt := newTestRuntime(api.RunnerFunc(func(ctx context.Context, input string, host api.RunHost) (string, error) {
+		if !protocol.CoordinationFromContext(ctx).Notification || !strings.Contains(input, "saved evidence") || protocol.TaskRoleFromContext(ctx) != full {
+			t.Error("coordinator did not receive the original report under its current role")
+		}
+		page, err := host.(protocol.BackgroundResultReader).ReadBackgroundResult(ctx, "session", protocol.ResultQuery{Ref: task.ResultRef, Limit: 100})
+		if err != nil || page.Content != "saved evidence" {
+			t.Errorf("read delivered report: %q, %v", page.Content, err)
+		}
+		select {
+		case received <- struct{}{}:
+		default:
+			t.Error("duplicate completion turn")
+		}
+		return "reviewed", nil
+	}), services)
+	defer rt.Close()
+	rt.background.Signal()
+	testsupport.Await(t, received)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		tasks, err := rt.BackgroundTasks("session")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(tasks) == 1 && tasks[0].Notified && tasks[0].Delivery == "delivered" && tasks[0].DeliveryAttempts == 1 {
+			return
+		}
+		time.Sleep(time.Millisecond)
+	}
+	t.Fatal("completion was not acknowledged")
+}
 
 func TestBackgroundCanonicalReportSurvivesPreviewRestartAndResume(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
@@ -24,7 +97,8 @@ func TestBackgroundCanonicalReportSurvivesPreviewRestartAndResume(t *testing.T) 
 	report := cleanReviewFixture()
 	report.Evidence = []string{strings.Repeat("完整证据;", 12000)}
 	report.Risks = []string{"preserve this risk"}
-	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+	owner := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "writer", Revision: "manual"}}
+	_, err := rt.background.Submit(protocol.WithTaskRole(t.Context(), owner), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		// Deliberately supply no formatted copy of the structured evidence.
 		return protocol.BackgroundResult{Text: "unrelated display text", Review: &report}, nil
 	}})
@@ -83,7 +157,8 @@ func TestBackgroundCanonicalReportSurvivesPreviewRestartAndResume(t *testing.T) 
 	recovered.background.entries["task"].Delivery = "delivered"
 	recovered.background.mu.Unlock()
 	// A new attempt never overwrites a previously issued evidence reference.
-	_, err = recovered.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+	upgraded := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "writer", Revision: "full"}, ReportRevisions: [2]string{"manual"}}
+	_, err = recovered.background.Submit(protocol.WithTaskRole(t.Context(), upgraded), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: "new attempt"}, nil
 	}})
 	if err != nil {

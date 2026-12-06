@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen } from '@testing-library/react'
 import { describe, expect, it, vi } from 'vitest'
 import { MessageItem } from './MessageItem'
 import { mapDisplayMessage } from '../../hooks/useSessions'
@@ -27,6 +27,24 @@ describe('MessageItem', () => {
     expect(screen.getByText('persistent execution output')).toBeInTheDocument()
   })
 
+  it('counts only confirmed file changes in restored history', () => {
+    const restored = api.DisplayMessage.createFrom({ role: 'assistant', blocks: [
+      { callId: 'pwd', toolName: 'shell', args: 'pwd' },
+      { callId: 'inspect', toolName: 'diff' },
+      { callId: 'denied', toolName: 'write', isError: true },
+      { callId: 'same', toolName: 'write', fileChanged: false },
+      { callId: 'changed', toolName: 'edit', fileChanged: true },
+    ] })
+    render(<MessageItem msg={mapDisplayMessage(restored)} toggleStep={toggleStep} />)
+    expect(screen.getByText('改动 1')).toBeInTheDocument()
+  })
+
+  it('labels a failed run in its header', () => {
+    render(<MessageItem msg={{...assistantMsg, phase: 'ready', runFailed: true}} toggleStep={toggleStep} />)
+    expect(screen.getByText('失败')).toBeInTheDocument()
+    expect(screen.queryByText('完成')).toBeNull()
+  })
+
   it('renders user message text in a bubble', () => {
     render(<MessageItem msg={userMsg} toggleStep={toggleStep} />)
     expect(screen.getByText('Hello world')).toBeInTheDocument()
@@ -52,6 +70,18 @@ describe('MessageItem', () => {
   it('does not show streaming glyph when not streaming', () => {
     render(<MessageItem msg={assistantMsg} toggleStep={toggleStep} />)
     expect(screen.queryByText('●')).toBeNull()
+  })
+
+  it.each(['', 'ts'])('copies fenced code exactly with language %j and keeps inline code separate', async lang => {
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+    const text = ['Inline `value`', '', '```' + lang, '  first', '', 'last', '', '```'].join('\n')
+    const { container } = render(<MessageItem msg={{...assistantMsg, text}} toggleStep={toggleStep} />)
+    fireEvent.click(screen.getByRole('button', {name: '复制'}))
+    await screen.findByText('已复制')
+    expect(writeText).toHaveBeenCalledWith('  first\n\nlast\n')
+    expect(screen.getByText('value').closest('pre')).toBeNull()
+    expect(container.querySelector('pre pre')).toBeNull()
   })
 
   it('renders markdown content', () => {

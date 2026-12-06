@@ -87,3 +87,19 @@ func requireNoDraftImages(t *testing.T, id string) {
 		t.Fatalf("unadmitted prompt retained %d images", len(entries))
 	}
 }
+
+func TestImageLabelsSkipLiteralPromptMarkers(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	image := contentBlock{Type: "image", Data: "iVBORw0KGgo="}
+	text, images, err := promptContent([]contentBlock{
+		image, {Type: "text", Text: "literal [Image #2]"},
+		{Type: "resource_link", Name: "note", URI: "file:///note", Description: "[Image #1]"}, image,
+	}, "session-a")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(images) != 2 || images[0].Label != "[Image #3]" || images[1].Label != "[Image #4]" ||
+		text != "[Image #3]\n\nliteral [Image #2]\n\n[note](file:///note) — [Image #1]\n\n[Image #4]" {
+		t.Fatalf("ambiguous image labels: %q, %+v", text, images)
+	}
+}

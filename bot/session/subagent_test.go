@@ -3,9 +3,11 @@ package session
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"nekocode/bot/extension/tool/runtime/taskbridge"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -722,5 +724,155 @@ func TestUnsupportedTaskFormatIsUnavailableAtAllReaders(t *testing.T) {
 	}
 	if saved, err := os.ReadFile(path); err != nil || !bytes.Equal(raw, saved) {
 		t.Fatal("readers changed obsolete task", err)
+	}
+}
+
+func TestSubagentMetadataRejectsTrailingManifestData(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	child := seedObservedSubagent(t, []types.Message{{Role: "user", Content: "check"}})
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	root, err := subagentRoot("parent")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(root, "child", "session.json")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{" \r\n", "{}", "broken"} {
+		if err := os.WriteFile(path, append(raw, suffix...), 0600); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ReadSubagentMetadata("parent", "child")
+		if (err == nil) != (strings.TrimSpace(suffix) == "") {
+			t.Errorf("suffix %q: err=%v", suffix, err)
+		}
+	}
+}
+
+func TestFailedCheckpointKeepsLastSavedTaskState(t *testing.T) {
+	isolateSaveTestHome(t)
+	child, err := OpenSubagent("parent", "worker", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if err := child.BeginBackground("first", "reader", "review", nil); err != nil {
+		t.Fatal(err)
+	}
+	initial := ctxmgr.ManagerSnapshot{Messages: []types.Message{{Role: "user", Content: "initial"}}}
+	if err := child.Checkpoint(initial, "running", ""); err != nil {
+		t.Fatal(err)
+	}
+
+	folder := filepath.Join(child.root, "worker")
+	before := child.Snapshot()
+	data, err := os.ReadFile(filepath.Join(folder, "session.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stored, err := decodeManifest(data, "worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slot := messagesPath(folder, stored.Messages.Slot)
+	if err := os.Rename(slot, slot+".saved"); err != nil {
+		t.Fatal(err)
+	}
+	next := ctxmgr.ManagerSnapshot{
+		Messages:   []types.Message{{Role: "assistant", Content: "final"}},
+		Transcript: []types.Message{{Role: "assistant", Content: "final"}},
+	}
+	if err := child.Checkpoint(next, "completed", "final"); err == nil {
+		t.Fatal("checkpoint succeeded with missing active slot")
+	}
+	if got := child.Snapshot(); !reflect.DeepEqual(got, before) {
+		t.Errorf("failed checkpoint changed in-memory task: status %q, result %q", got.Subagent.Status, got.Subagent.Result)
+	}
+	if err := os.Rename(slot+".saved", slot); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.SetGroupID("review"); err != nil {
+		t.Fatal(err)
+	}
+	info, err := ReadSubagentMetadata("parent", "worker")
+	if err != nil || info.Status != "running" || info.TranscriptSeq != 0 {
+		t.Fatalf("metadata update published failed checkpoint: %+v, %v", info, err)
+	}
+	if err := child.Checkpoint(next, "completed", "final"); err != nil {
+		t.Fatal(err)
+	}
+	info, err = ReadSubagentMetadata("parent", "worker")
+	if err != nil || info.Status != "completed" || info.TranscriptSeq != 1 || info.Result != "final" {
+		t.Fatalf("retry did not publish the completed task: %+v, %v", info, err)
+	}
+}
+
+func TestMetadataMatchesPublishedManifestAfterSyncError(t *testing.T) {
+	isolateSaveTestHome(t)
+	child, err := OpenSubagent("parent", "worker", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if err := child.SetIsolation("worktree"); err != nil {
+		t.Fatal(err)
+	}
+	original := replaceSessionManifest
+	t.Cleanup(func() { replaceSessionManifest = original })
+	syncErr := errors.New("directory sync failed after rename")
+	replaceSessionManifest = func(root *os.Root, name string, data []byte, perm os.FileMode) (bool, error) {
+		committed, err := original(root, name, data, perm)
+		if err == nil {
+			return committed, syncErr
+		}
+		return committed, err
+	}
+	for _, change := range []struct {
+		name string
+		set  func() error
+	}{
+		{"group", func() error { return child.SetGroupID("plan") }},
+		{"workspace", func() error { return child.SetWorkspaceKind("snapshot") }},
+		{"baseline", func() error { return child.SetWorkspaceBaseline(strings.Repeat("a", 40), strings.Repeat("b", 40)) }},
+		{"tools", func() error { return child.SetToolCeiling([]string{"read"}) }},
+		{"inputs", func() error { return child.SetResultInputs([]string{"report"}) }},
+	} {
+		if err := change.set(); !errors.Is(err, syncErr) {
+			t.Fatalf("%s: %v", change.name, err)
+		}
+		stored, err := readSubagentHeader(filepath.Join(child.root, "worker", "session.json"), "parent", "worker")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(child.Snapshot().Subagent, stored.Subagent) {
+			t.Errorf("%s: writer state differs from the published manifest", change.name)
+		}
+	}
+}
+
+func TestInactiveSubagentRejectsConfigurationChanges(t *testing.T) {
+	isolateSaveTestHome(t)
+	child, err := OpenSubagent("parent", "worker", "/project", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for name, worker := range map[string]*SubagentSession{"closed": child, "unopened": {}} {
+		t.Run(name+"/isolation", func(t *testing.T) {
+			if err := worker.SetIsolation("worktree"); err == nil {
+				t.Fatal("changed isolation without an open task")
+			}
+		})
+		t.Run(name+"/binding", func(t *testing.T) {
+			if err := worker.ExpandExecutionBinding("updated"); err == nil {
+				t.Fatal("changed binding without an open task")
+			}
+		})
 	}
 }

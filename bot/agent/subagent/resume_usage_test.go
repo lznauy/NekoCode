@@ -12,13 +12,14 @@ import (
 )
 
 func TestResultUsesPerCallUsageWithEstimateFallback(t *testing.T) {
+	call := completionScript()[0].ToolCallDelta
 	for _, tc := range []struct {
 		name                       string
 		scripts                    [][]types.StreamToken
 		wantPrompt, wantCompletion int
 	}{
 		{"reported", [][]types.StreamToken{append(completionScript(), types.StreamToken{Usage: &types.StreamUsage{PromptTokens: 100, CompletionTokens: 10}})}, 100, 10},
-		{"estimate", [][]types.StreamToken{completionScript()}, 0, 1},
+		{"estimate", [][]types.StreamToken{completionScript()}, 0, token.EstimateString(call.Name + call.Arguments)},
 		{"reported_less_than_estimate", [][]types.StreamToken{append(append([]types.StreamToken{{ReasoningContent: "inspect"}, {Content: "ready"}}, completionScript()...), types.StreamToken{Usage: &types.StreamUsage{PromptTokens: 10, CompletionTokens: 1}})}, 10, 1},
 		{"multiple_calls", [][]types.StreamToken{
 			{{Content: "inspecting"}, {Usage: &types.StreamUsage{PromptTokens: 20, CompletionTokens: 5}}},
@@ -27,7 +28,7 @@ func TestResultUsesPerCallUsageWithEstimateFallback(t *testing.T) {
 		{"mixed_calls", [][]types.StreamToken{
 			{{Content: "inspecting"}},
 			append(completionScript(), types.StreamToken{Usage: &types.StreamUsage{PromptTokens: 30, CompletionTokens: 6}}),
-		}, 30, 7},
+		}, 30, 6 + token.EstimateString("inspecting")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			llm := &scriptedLLM{scripts: tc.scripts}

@@ -78,6 +78,17 @@ func TestMCPRejectsConflictingNormalizedSettings(t *testing.T) {
 	}
 }
 
+func TestMCPRejectsUnsendableHeaderValues(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, value := range []string{`first\u000bsecond`, `first\u007fsecond`} {
+		writeSettingsFixture(t, MCPPath(), `{"mcpServers":{"peer":{"url":"https://example.org","headers":{"X-Team":"`+value+`"}}}}`)
+		_, err := LoadUserMCP()
+		if err == nil || !strings.Contains(err.Error(), "X-Team") || strings.Contains(err.Error(), "first") {
+			t.Fatalf("expected error identifying the header: %v", err)
+		}
+	}
+}
+
 func TestMainConfigRejectsInlineMCP(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	writeSettingsFixture(t, Path(), `{"mcp_servers":{"old":{"command":"old"}}}`)

@@ -15,6 +15,9 @@ func TestNewBuildsStandardRuntime(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if id, _ := runtime.CurrentAssistantRole(); id != "builtin/default" {
+		t.Errorf("live assistant role = %q, want builtin/default", id)
+	}
 	if err := runtime.Close(); err != nil {
 		t.Fatal(err)
 	}

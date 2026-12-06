@@ -230,6 +230,9 @@ func TestReconcileSessionImagesRollsBackPreparedStaging(t *testing.T) {
 		t.Fatal(err)
 	}
 	staged := deletion.staged
+	if err := ReconcileSessionImages(nil); err != nil {
+		t.Fatal(err)
+	}
 	if err := ReconcileSessionImages(func(id string) (bool, error) { return id == "session_1", nil }); err != nil {
 		t.Fatal(err)
 	}
@@ -257,5 +260,53 @@ func TestReconcileSessionImagesPreservesStagingWhenSessionStateIsUnknown(t *test
 	}
 	if _, err := os.Stat(deletion.staged); err != nil {
 		t.Fatalf("unknown session state removed staged attachments: %v", err)
+	}
+}
+
+func TestAttachmentRecoveryForAllSessionNames(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	for _, id := range []string{".notes", ".deleting-a-1234567890abcdef", "项目 A", strings.Repeat("a", 244)} {
+		t.Run(id, func(t *testing.T) {
+			path, err := SaveImage(id, tinyPNG)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ReadSessionFile(t.Context(), id, path, MaxImageBytes); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := BeginSessionDelete(id); err != nil {
+				t.Fatal(err)
+			}
+			if err := ReconcileSessionImages(func(owner string) (bool, error) { return owner == id, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatal(err)
+			}
+			if err := ReconcileSessionImages(func(string) (bool, error) { return false, nil }); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Stat(path); !os.IsNotExist(err) {
+				t.Fatalf("orphan still present: %v", err)
+			}
+		})
+	}
+}
+
+func TestRecoverLegacyAttachmentDeletion(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	path, err := SaveImage("old", tinyPNG)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Dir(path)
+	if err := os.Rename(dir, filepath.Join(filepath.Dir(dir), ".deleting-old-1234567890abcdef")); err != nil {
+		t.Fatal(err)
+	}
+	if err := ReconcileSessionImages(func(id string) (bool, error) { return id == "old", nil }); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatal(err)
 	}
 }

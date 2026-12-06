@@ -3,6 +3,7 @@ package extension
 import (
 	"nekocode/bot/command"
 	ctxmgr "nekocode/bot/contextmgr"
+	"nekocode/util/i18n"
 	"os"
 	"path/filepath"
 	"strings"
@@ -54,6 +55,16 @@ func TestManualSkillsAndVisibleLoadErrors(t *testing.T) {
 	if registered, duringTask := handler.Parser().CommandAvailability("/skills"); !registered || !duringTask {
 		t.Fatal("read-only /skills command unavailable")
 	}
+	for _, tc := range []struct {
+		lang  i18n.Language
+		label string
+	}{{i18n.English, "Load errors · 2"}, {i18n.Chinese, "加载错误 · 2"}} {
+		menu, ok := handler.Parser().Menu(i18n.WithLanguage(t.Context(), tc.lang), "/skills")
+		if !ok || len(menu.Items) == 0 || menu.Items[len(menu.Items)-1].Label != tc.label {
+			t.Fatalf("%s skill menu: %+v", tc.lang, menu)
+		}
+	}
+
 	report, handled := handler.Execute(t.Context(), "/skills", contextManager)
 	if !handled {
 		t.Fatal("/skills not handled")

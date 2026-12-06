@@ -42,3 +42,15 @@ it('keeps the sidebar controls named when collapsed', async () => {
   await user.click(screen.getByRole('button', { name: '展开会话列表' }))
   expect(screen.getByRole('button', { name: /notes.*project/ })).toBeInTheDocument()
 })
+
+it('shows when a session was created even after recent activity', () => {
+  const now = Math.floor(Date.now() / 1000)
+  const sessions = [{ ...session, createdAt: now - 2 * 86400, updatedAt: now }]
+  render(<SessionSidebar {...props()} sessions={sessions} />)
+  expect(screen.getByText('2 天前')).toBeInTheDocument()
+})
+
+it('marks an unavailable session creation time as unknown', () => {
+  render(<SessionSidebar {...props()} sessions={[{ ...session, createdAt: 0 }]} />)
+  expect(screen.getByText('创建时间未知')).toBeInTheDocument()
+})

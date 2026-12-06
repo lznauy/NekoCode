@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 
+	"nekocode/interaction"
 	"nekocode/interaction/tui/components"
 	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/components/message"
@@ -15,6 +17,7 @@ import (
 	"nekocode/mode"
 	controlruntime "nekocode/runtime"
 	"nekocode/util/attachment"
+	"nekocode/util/i18n"
 
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
@@ -68,13 +71,8 @@ func (m *Model) handleDone(msg doneMsg) tea.Cmd {
 		}
 	}
 	finalBlocks := block.FilterFinalBlocks(m.Messages.ProcessingBlocks())
-	for _, b := range m.Messages.ProcessingBlocks() {
-		if b.ToolName == "子任务失败" || b.ToolName == "子任务未完成" {
-			finalBlocks = append(finalBlocks, b)
-		}
-	}
-	if summary := m.taskSummary(); summary != "" {
-		finalBlocks = append(finalBlocks, block.ContentBlock{Type: block.BlockTool, ToolName: "子任务", ToolArgs: strings.TrimPrefix(summary, "子任务 · "), Content: "Ctrl+G 查看任务记录", Done: true})
+	if counts := m.taskCountText(); counts != "" {
+		finalBlocks = append(finalBlocks, block.ContentBlock{Type: block.BlockSubtaskSummary, Content: counts, Done: true})
 	}
 
 	// Use msg.content (the final chat output) as primary rendered content.
@@ -92,40 +90,32 @@ func (m *Model) handleDone(msg doneMsg) tea.Cmd {
 		telemetry = &msg.metrics
 	}
 
-	if msg.err != nil {
-		// Preserve partial output as well as tools when a run fails or is
-		// cancelled; leaving processing mode has removed the live stream.
-		if accumulated != "" || len(finalBlocks) > 0 {
-			m.Messages.AddMessage(message.ChatMessage{
-				Role:            "assistant",
-				Content:         msg.content,
-				RenderedContent: accumulated,
-				Blocks:          finalBlocks,
-			})
-		}
-		m.Messages.AddMessage(message.ChatMessage{
-			Role:    "error",
-			Content: fmt.Sprintf("Error: %v", msg.err),
-		})
-		if telemetry != nil {
-			m.Messages.AddMessage(message.ChatMessage{Role: "telemetry", Telemetry: telemetry})
-		}
-	} else if accumulated != "" || len(finalBlocks) > 0 {
-		footer := ""
-		if telemetry == nil && msg.metrics.Duration != "" {
-			footer = "Duration: " + msg.metrics.Duration
+	hasReply := accumulated != "" || len(finalBlocks) > 0
+	if hasReply {
+		role := controlruntime.DisplayMessage{Role: "assistant"}
+		if source, ok := m.Runtime.(interface{ CurrentAssistantRole() (string, string) }); ok {
+			role.RoleID, role.RoleDisplayName = source.CurrentAssistantRole()
 		}
 		assistant := message.ChatMessage{
 			Role:            "assistant",
+			Title:           historyRoleLabel(role),
 			Content:         msg.content,
 			RenderedContent: accumulated,
-			Footer:          footer,
-			Telemetry:       telemetry,
 			Blocks:          finalBlocks,
 		}
+		if msg.err == nil {
+			assistant.Telemetry = telemetry
+			if telemetry == nil && msg.metrics.Duration != "" {
+				assistant.Footer = "Duration: " + msg.metrics.Duration
+			}
+			m.retainCompletedTurn(assistant)
+		}
 		m.Messages.AddMessage(assistant)
-		m.retainCompletedTurn(assistant)
-	} else if telemetry != nil {
+	}
+	if msg.err != nil {
+		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: fmt.Sprintf("Error: %v", msg.err)})
+	}
+	if telemetry != nil && (!hasReply || msg.err != nil) {
 		m.Messages.AddMessage(message.ChatMessage{Role: "telemetry", Telemetry: telemetry})
 	}
 	if msg.evidenceIncomplete {
@@ -166,6 +156,18 @@ func (m *Model) handleConfirmKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 		} else {
 			submitted = m.ConfirmBar.Submit()
 		}
+	case "tab":
+		m.ConfirmBar.NextDetails()
+		return m, nil
+	case "left", "right":
+		if m.ConfirmBar.IsDestructive() {
+			delta := 1
+			if msg.String() == "left" {
+				delta = -1
+			}
+			m.ConfirmBar.Move(delta)
+		}
+		return m, nil
 	case "up":
 		m.ConfirmBar.Move(-1)
 		return m, nil
@@ -191,56 +193,56 @@ func (m *Model) handleQuestionKey(msg tea.KeyPressMsg) (tea.Model, tea.Cmd) {
 	key := tea.Key(msg)
 	if key.Text != "" && key.Text != " " {
 		m.QuestionBar.Type(key.Text)
+		m.resizeMessages()
 		return m, nil
 	}
 	switch msg.String() {
+	case "pgup":
+		m.QuestionBar.Scroll(-1, m.Width, m.Height)
+		return m, nil
+	case "pgdown":
+		m.QuestionBar.Scroll(1, m.Width, m.Height)
+		return m, nil
 	case "up":
 		m.QuestionBar.Move(-1)
-		return m, nil
 	case "down", "tab":
 		m.QuestionBar.Move(1)
-		return m, nil
 	case "backspace":
 		m.QuestionBar.Backspace()
-		return m, nil
 	case "delete":
 		m.QuestionBar.DeleteForward()
-		return m, nil
 	case "left":
 		m.QuestionBar.MoveCustomCursor(-1)
-		return m, nil
 	case "right":
 		m.QuestionBar.MoveCustomCursor(1)
-		return m, nil
 	case "home", "ctrl+a":
 		m.QuestionBar.CustomCursorHome()
-		return m, nil
 	case "end", "ctrl+e":
 		m.QuestionBar.CustomCursorEnd()
-		return m, nil
 	case "space":
 		if m.QuestionBar.CustomActive() {
 			m.QuestionBar.Type(" ")
+		} else {
+			m.QuestionBar.Toggle()
+		}
+	case "enter", "esc", "ctrl+c":
+		if key.Code == tea.KeyEnter {
+			if !m.QuestionBar.Submit() {
+				m.resizeMessages()
+				return m, nil
+			}
+		} else if !m.QuestionBar.Reject() {
 			return m, nil
 		}
-		m.QuestionBar.Toggle()
+		m.finishPromptInput()
+		if m.state == stateProcessing {
+			return m, spinnerTick()
+		}
 		return m, nil
-	case "enter":
-		if !m.QuestionBar.Submit() {
-			m.resizeMessages()
-			return m, nil
-		}
-	case "esc", "ctrl+c":
-		if !m.QuestionBar.Reject() {
-			return m, nil
-		}
 	default:
 		return m, nil
 	}
-	m.finishPromptInput()
-	if m.state == stateProcessing {
-		return m, spinnerTick()
-	}
+	m.resizeMessages()
 	return m, nil
 }
 
@@ -261,13 +263,18 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 	if msg.String() != "ctrl+y" {
 		m.commandNotice, m.noticeCopy = "", ""
 	}
-	if m.manageTaskDraft != nil && ((msg.String() == "esc" && len(m.commandMenuBack) == 0) || msg.String() == "ctrl+g") {
-		m.closeSessionPickers()
-		m.Input.RestoreDraft(m.manageTaskDraft)
-		m.manageTaskDraft = nil
-		return m.toggleTasks()
-	}
+
 	switch msg.String() {
+	case "alt+t":
+		return m.openActivity()
+	case "alt+p":
+		out, status, err := m.executeInteractiveCommand("/todos", m.displayedSessionID())
+		if err != nil {
+			m.showCommandResult("/todos", err.Error())
+			return nil
+		}
+		_, cmd := m.showLocalCommandResult("/todos", out, status)
+		return cmd
 	case "ctrl+o":
 		return m.openModePicker()
 	case "ctrl+g":
@@ -319,7 +326,6 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 
 	case "pgup", "pgdown":
 		_, cmd := m.Messages.Update(msg)
-		m.Input.SetFollow(m.Messages.Follow)
 		return cmd
 	case "left":
 		if m.Suggestions.CycleAction(-1) {
@@ -356,6 +362,17 @@ func (m *Model) dismissCommandMenu() bool {
 		m.Input.SetCursorEnd()
 		m.openCommandMenu(parent)
 		return true
+	}
+	// Directly typed subcommands and reopened result panels have no navigation stack.
+	if m.Suggestions.IsMenu() && len(m.Input.ImageAttachments()) == 0 {
+		if strings.HasPrefix(m.browsePage, "/im ") {
+			parent := strings.TrimSpace(m.browsePage[:strings.LastIndexFunc(m.browsePage, unicode.IsSpace)])
+			if m.openCommandMenu(parent) {
+				m.Input.SetValue(parent)
+				m.Input.SetCursorEnd()
+				return true
+			}
+		}
 	}
 	if m.Suggestions.IsMenu() && m.canOpenResultMenu(m.browsePage) {
 		m.Input.Clear()
@@ -422,7 +439,7 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 				if m.state == stateReady {
 					return m.submitForSession(value, nil, owner)
 				}
-				m.showCommandResult(value, "请在当前任务结束后执行")
+				m.showCommandResult(value, m.language.Text("请在当前任务结束后执行", "Wait for the current task to finish before running this command."))
 				return nil
 			}) {
 				return nil
@@ -430,12 +447,11 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 			if handled, cmd := m.tryLocalCommand(value); handled {
 				return cmd
 			}
-			if f := strings.Fields(value); len(f) > 0 && (strings.EqualFold(f[0], "/connect") || strings.EqualFold(f[0], "/disconnect")) {
-				m.showCommandResult(value, "请在当前任务结束后执行渠道操作")
+			if f := strings.Fields(value); len(f) > 0 && (strings.EqualFold(f[0], "/im") || strings.EqualFold(f[0], "/connect") || strings.EqualFold(f[0], "/disconnect")) {
+				m.showCommandResult(value, m.language.Text("请在当前任务结束后执行渠道操作", "Wait for the current task to finish before changing channels."))
 				return nil
 			}
 			m.Messages.GotoBottom()
-			m.Input.SetFollow(true)
 			m.processingStart = time.Now()
 			previousPhase := m.processingPhase
 			m.processingPhase = phaseSteer
@@ -462,7 +478,7 @@ func (m *Model) handleProcessingKey(msg tea.KeyPressMsg) tea.Cmd {
 				m.Messages.SetProcessingStatus(previousPhase)
 				m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: err.Error()})
 			} else if preserveImageDraft {
-				m.commandNotice = "命令已提交，图片草稿已保留。"
+				m.commandNotice = m.language.Text("命令已提交，图片草稿已保留。", "Command submitted. Images are still in the draft.")
 			} else {
 				m.Input.Reset()
 				m.Input.SetSending(m.state == stateProcessing)
@@ -493,7 +509,6 @@ func (m *Model) handleIdleKey(msg tea.KeyPressMsg) tea.Cmd {
 	switch msg.String() {
 	case "end":
 		m.Messages.GotoBottom()
-		m.Input.SetFollow(true)
 	case "tab":
 		m.cycleSuggestion(1)
 		return nil
@@ -538,7 +553,6 @@ func (m *Model) handleIdleKey(msg tea.KeyPressMsg) tea.Cmd {
 		}
 		if value == "" {
 			m.Messages.GotoBottom()
-			m.Input.SetFollow(true)
 			return nil
 		}
 		if m.openCommandMenu(value) {
@@ -571,6 +585,17 @@ type attachmentSessionRuntime interface {
 func (m *Model) handleClipboardImage(msg clipboardImageMsg) tea.Cmd {
 	if msg.scope != m.clipboardScope() {
 		return nil
+	}
+	if msg.scope.instructions != nil {
+		if msg.err != nil {
+			m.panel.actions.err = msg.err.Error()
+			return nil
+		}
+		if msg.text == "" {
+			m.panel.actions.err = m.language.Text("请复制文字后重试", "Copy text and try again")
+			return nil
+		}
+		return m.updateTaskInput(tea.PasteMsg{Content: msg.text})
 	}
 	if msg.err != nil {
 		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "读取剪贴板图片失败：" + msg.err.Error()})
@@ -651,41 +676,22 @@ func (m *Model) refreshSuggestions() {
 		m.resizeMessages()
 		return
 	}
-	menu, ok := m.Runtime.CommandMenu(context.Background(), prefix)
+	if strings.HasPrefix(value, "/im ") {
+		prefix = "/im"
+	}
+	menu, ok := m.Runtime.CommandMenu(i18n.WithLanguage(context.Background(), m.language), prefix)
 	if prefix == "/" {
-		ok = m.addTaskCommands(&menu) || ok
+		menu = m.commandDirectory(menu, value)
+		ok = true
 	}
 	if !ok {
 		m.Suggestions.Hide()
 		m.resizeMessages()
 		return
 	}
+	menu = m.localizeMenu(prefix, menu)
 	m.Suggestions.Refresh(value, menu.Items)
 	m.resizeMessages()
-}
-
-func (m *Model) addTaskCommands(menu *controlruntime.CommandMenu) bool {
-	ok := false
-	if _, supported := m.Runtime.(backgroundController); supported {
-		menu.Items = append(menu.Items,
-			controlruntime.CommandMenuItem{Value: "/inbox", Label: "/inbox", Description: "查看需求收件箱与重启恢复状态"},
-			controlruntime.CommandMenuItem{Value: "/demand-resume ", Label: "/demand-resume", Description: "继续尚未开始的恢复需求"},
-			controlruntime.CommandMenuItem{Value: "/demand-discard ", Label: "/demand-discard", Description: "忽略恢复需求记录"},
-			controlruntime.CommandMenuItem{Value: "/background", Label: "/background", Description: "查看后台任务状态与任务 ID"},
-			controlruntime.CommandMenuItem{Value: "/task-add ", Label: "/task-add", Description: "向指定任务追加指示"},
-			controlruntime.CommandMenuItem{Value: "/task-stop ", Label: "/task-stop", Description: "停止指定后台任务"},
-			controlruntime.CommandMenuItem{Value: "/task-find ", Label: "/task-find", Description: "搜索指定任务的输出"},
-			controlruntime.CommandMenuItem{Value: "/task-export ", Label: "/task-export", Description: "将指定任务的输出导出到文件"},
-			controlruntime.CommandMenuItem{Value: "/task-review ", Label: "/task-review", Description: "重新排队验收"},
-			controlruntime.CommandMenuItem{Value: "/tasks-stop", Label: "/tasks-stop", Description: "停止协调轮次、后台任务和排队需求", Submit: true},
-		)
-		ok = true
-	}
-	if canObserveTasks(m.Runtime) {
-		menu.Items = append(menu.Items, controlruntime.CommandMenuItem{Value: "/tasks", Label: "/tasks", Description: "查看子任务执行记录 · Ctrl+G", Submit: true})
-		ok = true
-	}
-	return ok
 }
 
 func (m *Model) closeSessionPickers() {
@@ -713,7 +719,10 @@ func (m *Model) openCommandMenu(input string) bool {
 // A refresh keeps the selection and scroll position of the open picker.
 func (m *Model) loadCommandMenu(input string, refresh bool) bool {
 	input = strings.TrimSpace(input)
-	if input == "/tasks" || (!strings.HasPrefix(input, "/") && !strings.HasPrefix(input, "$")) {
+	if strings.HasPrefix(input, "/background") && strings.Fields(input)[0] == "/background" {
+		return false
+	}
+	if input == "/inbox" || input == "/tasks" || input == "/turns" || (!strings.HasPrefix(input, "/") && !strings.HasPrefix(input, "$")) {
 		return false
 	}
 	owner := m.displayedSessionID()
@@ -731,20 +740,27 @@ func (m *Model) loadCommandMenu(input string, refresh bool) bool {
 	if strings.EqualFold(input, "/help") {
 		lookup = "/"
 	}
-	menu, ok := m.taskManagementMenu(input, owner)
-	if !ok {
-		menu, ok = readMenu(context.Background(), lookup)
+	var menu controlruntime.CommandMenu
+	var ok bool
+	if strings.EqualFold(lookup, "/language") {
+		menu, ok = m.languageMenu(), true
 	}
+	ctx := i18n.WithLanguage(context.Background(), m.language)
 	if lookup == "/" {
-		ok = m.addTaskCommands(&menu) || ok
-		menu.Title = "命令目录"
+		if !refresh {
+			m.stopMenu = nil
+		}
+		root, _ := readMenu(ctx, "/")
+		menu, ok = m.commandDirectory(root, "/"), true
+	} else if !ok {
+		menu, ok = readMenu(ctx, lookup)
 	}
 	if owner != nil && *owner != m.Runtime.(sessionRunRuntime).CurrentSessionID() {
 		m.closeSessionPickers()
 		if refresh {
 			return false
 		}
-		m.commandNotice = "会话已切换，命令已保留在输入框中。"
+		m.commandNotice = m.language.Text("会话已切换，命令已保留在输入框中。", "Session changed. The command is still in the input box.")
 		return true
 	}
 	if !ok {
@@ -754,13 +770,31 @@ func (m *Model) loadCommandMenu(input string, refresh bool) bool {
 	if menu.Pending {
 		m.pendingMenuRefresh = input
 	}
+	menu = m.localizeMenu(lookup, menu)
 	m.commandMenuSession = owner
 	if refresh {
 		m.Suggestions.RefreshMenu(menu.Title, menu.Empty, menu.Items)
+	} else {
+		m.Suggestions.OpenMenu(menu.Title, menu.Empty, menu.Items)
+	}
+	m.sessionMenu = ""
+	if sessionMenuInput(input) {
+		m.sessionMenu = input
+		var hints []string
+		if _, ok := m.Runtime.(sessionRenamer); ok {
+			hints = append(hints, m.language.Text("r 命名", "r tag"))
+		}
+		if _, ok := m.Runtime.(sessionDeleter); ok {
+			hints = append(hints, m.language.Text("d 删除", "d delete"))
+		}
+		m.Suggestions.SetActionHint(strings.Join(hints, "  "))
+	}
+
+	if refresh {
+		m.resizeMessages()
 		return true
 	}
-	m.Suggestions.OpenMenu(menu.Title, menu.Empty, menu.Items)
-	if input == "/a2a" && m.checkedAgent != nil {
+	if lookup == "/a2a" && m.checkedAgent != nil {
 		m.Suggestions.SelectValue(m.checkedAgent.selection)
 		m.Suggestions.SetSelectedDetail(m.checkedAgent.selection, m.checkedAgent.content)
 	} else {
@@ -768,18 +802,6 @@ func (m *Model) loadCommandMenu(input string, refresh bool) bool {
 	}
 	m.Suggestions.SetBrowser(menu.BrowseRoot, menu.BrowseRoot != "" && !strings.EqualFold(input, menu.BrowseRoot))
 	m.browsePage = input
-	m.sessionMenu = ""
-	if sessionMenuInput(input) {
-		m.sessionMenu = input
-		var hints []string
-		if _, ok := m.Runtime.(sessionRenamer); ok {
-			hints = append(hints, "r tag")
-		}
-		if _, ok := m.Runtime.(sessionDeleter); ok {
-			hints = append(hints, "d delete")
-		}
-		m.Suggestions.SetActionHint(strings.Join(hints, "  "))
-	}
 
 	m.resizeMessages()
 	return true
@@ -805,6 +827,9 @@ func (m *Model) handleBrowseKey(key string) {
 				return
 			}
 		}
+		if len(m.commandMenuBack) > 0 && key != "ctrl+c" && m.dismissCommandMenu() {
+			return
+		}
 		m.closeSessionPickers()
 		if len(m.Input.ImageAttachments()) == 0 {
 			m.Input.Clear()
@@ -821,7 +846,7 @@ func (m *Model) applyMenuAction(item controlruntime.CommandMenuItem) tea.Cmd {
 		return nil
 	}
 	if status != controlruntime.LocalCommandExecuted {
-		m.Suggestions.SetStatusHint("当前无法执行，请稍后重试")
+		m.Suggestions.SetStatusHint(m.language.Text("当前无法执行，请稍后重试", "Action unavailable. Try again shortly."))
 		return nil
 	}
 	if item.RefreshMenu == "/a2a" {
@@ -853,9 +878,9 @@ func (m *Model) requestSessionDelete() bool {
 	m.preConfirmState = m.state
 	m.state = stateConfirming
 	m.ConfirmBar.SetDestructive(
-		"删除会话",
-		fmt.Sprintf("确定删除会话 %s？会话记录和检查点将被永久删除。", sessionID),
-		"删除",
+		m.language.Text("删除会话", "Delete session"),
+		fmt.Sprintf(m.language.Text("确定删除会话 %s？会话记录和检查点将被永久删除。", "Permanently delete session %s, its history and checkpoints?"), sessionID),
+		m.language.Text("删除", "Delete"),
 		func(confirmed bool) {
 			if !confirmed {
 				m.openCommandMenu(menuInput)
@@ -864,9 +889,9 @@ func (m *Model) requestSessionDelete() bool {
 			err := deleter.DeleteSession(sessionID)
 			m.openCommandMenu(menuInput)
 			if err != nil {
-				text := fmt.Sprintf("删除会话 %s 失败：%v", sessionID, err)
+				text := fmt.Sprintf(m.language.Text("删除会话 %s 失败：%v", "Could not delete session %s: %v"), sessionID, err)
 				if sessionDeleteCommitted(err) {
-					text = fmt.Sprintf("会话 %s 已删除，但关联数据清理未完成：%v", sessionID, err)
+					text = fmt.Sprintf(m.language.Text("会话 %s 已删除，但关联数据清理未完成：%v", "Session %s was deleted, but cleanup is incomplete: %v"), sessionID, err)
 				}
 				m.showCommandResult("/sessions", text)
 			}
@@ -917,9 +942,7 @@ func (m *Model) handleSpinnerTick(msg spinner.TickMsg) tea.Cmd {
 			p.SetSpinnerView(spinnerView)
 			p.SetStatusText(statusText)
 			if m.processingPhase != phaseCompacting {
-				st := m.metrics
-				p.SetTokens(st.TurnPrompt, st.TurnCompletion)
-				p.SetCompactCount(st.CompactCount)
+				p.SetCompactCount(m.metrics.CompactCount)
 			}
 		})
 		return spinnerTick()
@@ -1030,10 +1053,12 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 				m.turnInput = ""
 			}
 			m.Messages.AddMessage(message.ChatMessage{Role: role, Title: title, Content: p.Content})
-			m.Messages.ClearProcessing()
-			m.Messages.SetBlocks(nil)
+			if p.Steering {
+				m.Messages.UpdateProcessing((*processing.ProcessingItem).ClearStreams)
+			} else {
+				m.Messages.ClearProcessing()
+			}
 			m.Messages.GotoBottom()
-			m.Input.SetFollow(true)
 		}
 	case controlruntime.EventSystemMessage:
 		if ev.Source.Kind == "mcp" {
@@ -1116,7 +1141,10 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 				m.resizeMessages()
 			}
 		}
-		m.Messages.UpdateProcessing(func(item *processing.ProcessingItem) { item.SetSubagentSummary("") })
+		m.Messages.UpdateProcessing(func(item *processing.ProcessingItem) {
+			item.SetSubagentSummary("")
+			item.SetLiveOutputTokens(0)
+		})
 		m.metrics = controlruntime.MetricsSnapshot{}
 		// A retained footer belongs to the previous run. In-flight history can
 		// already contain the new assistant, even if this run later fails.
@@ -1145,10 +1173,20 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 	case controlruntime.EventMetricsUpdated:
 		if metrics, ok := ev.Payload.(controlruntime.MetricsSnapshot); ok {
 			m.metrics = metrics
+			m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
+				p.SetLiveOutputTokens(metrics.TurnCompletion)
+			})
 		}
 	case controlruntime.EventTodosUpdated:
 		if items, ok := ev.Payload.([]controlruntime.TodoItem); ok {
 			m.Messages.SetTodos(todoItemsText(items))
+			if p := m.panel; p != nil && p.title == "/todos" {
+				if out, status, err := m.executeInteractiveCommand("/todos", m.displayedSessionID()); err == nil && status == controlruntime.LocalCommandExecuted {
+					offset := p.body.YOffset()
+					p.setContent(out)
+					p.body.SetYOffset(offset)
+				}
+			}
 		}
 	case controlruntime.EventToolStarted:
 		m.applyRuntimeToolEvent(ev)
@@ -1234,9 +1272,9 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 			return nil
 		}
 		m.sessionName = nil
-		if m.manageTaskDraft != nil {
-			releaseQueueImages(m.manageTaskDraft, nil)
-			m.manageTaskDraft = nil
+
+		if p := m.panel; p != nil && p.activity != nil {
+			p.activity.stopLoad()
 		}
 		m.panel, m.checkedAgent, m.commandNotice, m.noticeCopy = nil, nil, "", ""
 		if m.commandRun != ev.RunID {
@@ -1272,6 +1310,14 @@ func (m *Model) handleRuntimeEvent(ev controlruntime.Event) (cmd tea.Cmd) {
 	return nil
 }
 
+func (m *Model) liveToolBlock(name, id, args string) block.ContentBlock {
+	tool := block.NewTool(name, id, args)
+	if !interaction.EmptyToolArguments(args) {
+		tool.ActivityBrief = interaction.ToolActivityBrief(name, args, m.language)
+	}
+	return tool
+}
+
 func (m *Model) applyRuntimeToolEvent(ev controlruntime.Event) {
 	p, ok := ev.Payload.(controlruntime.ToolPayload)
 	if !ok || interactiveTool(p.ToolName) {
@@ -1280,43 +1326,30 @@ func (m *Model) applyRuntimeToolEvent(ev controlruntime.Event) {
 	if p.SubAgentID == "" && p.ToolName == "task" && canObserveTasks(m.Runtime) {
 		// Keep delegation visible in activity; full results belong in task details.
 		if ev.Type == controlruntime.EventToolStarted {
-			m.Messages.ProcessToolBlock(block.NewTool(p.ToolName, p.CallID, p.DisplayArguments()))
+			m.Messages.ProcessToolBlock(m.liveToolBlock(p.ToolName, p.CallID, p.DisplayArguments()))
 		} else if ev.Type == controlruntime.EventToolCompleted || ev.Type == controlruntime.EventToolBlocked {
 			m.Messages.FinishToolCall(p.CallID, "", "", p.IsError || ev.Type == controlruntime.EventToolBlocked)
 		}
 		// Actionable failures also remain available after the parent run settles.
-		if ev.Type == controlruntime.EventToolBlocked || (ev.Type == controlruntime.EventToolCompleted && p.IsError) {
-			m.Messages.ProcessToolBlock(block.ContentBlock{Type: block.BlockTool, ToolName: "子任务失败", CallID: p.CallID, Content: p.Output, Done: true, IsError: true})
-		} else if ev.Type == controlruntime.EventToolCompleted && strings.HasPrefix(p.Output, "[Subagent returned a partial result]") {
+		if ev.Type == controlruntime.EventToolCompleted && strings.HasPrefix(p.Output, "[Subagent returned a partial result]") {
 			m.Messages.ProcessToolBlock(block.ContentBlock{Type: block.BlockTool, ToolName: "子任务未完成", CallID: p.CallID, Content: p.Output, Done: true, IsError: true})
-		}
-		return
-	}
-	if p.SubAgentID != "" {
-		switch ev.Type {
-		case controlruntime.EventToolStarted:
-			tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
-			tool.SubID, tool.SubColor = p.SubAgentID, p.SubAgentColor
-			m.Messages.ProcessToolBlock(tool)
-		case controlruntime.EventToolPreview:
-			m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.Preview, p.Decision)
-		case controlruntime.EventToolCompleted:
-			m.Messages.FinishToolCall(p.CallID, p.SubAgentID, p.Output, p.IsError)
+		} else if ev.Type == controlruntime.EventToolBlocked || (ev.Type == controlruntime.EventToolCompleted && p.IsError) {
+			m.Messages.ProcessToolBlock(block.ContentBlock{Type: block.BlockTool, ToolName: "子任务失败", CallID: p.CallID, Content: p.Output, Done: true, IsError: true})
 		}
 		return
 	}
 	switch ev.Type {
-	case controlruntime.EventToolStarted:
-		tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
+	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked:
+		tool := m.liveToolBlock(p.ToolName, p.CallID, p.DisplayArguments())
+		tool.SubID, tool.SubColor = p.SubAgentID, p.SubAgentColor
 		tool.Content = p.Preview
-		m.Messages.ProcessToolBlock(tool)
-	case controlruntime.EventToolBlocked:
-		tool := block.NewTool(p.ToolName, p.CallID, p.DisplayArguments())
-		tool.Content, tool.Done, tool.IsError = p.Output, true, true
+		if ev.Type == controlruntime.EventToolBlocked {
+			tool.Content, tool.Done, tool.IsError = p.Output, true, true
+		}
 		m.Messages.ProcessToolBlock(tool)
 	case controlruntime.EventToolPreview:
 		m.Messages.UpdateToolPreviewForCall(p.CallID, p.SubAgentID, p.Preview, p.Decision)
 	case controlruntime.EventToolCompleted:
-		m.Messages.FinishToolCall(p.CallID, "", p.Output, p.IsError)
+		m.Messages.FinishToolCall(p.CallID, p.SubAgentID, p.Output, p.IsError)
 	}
 }

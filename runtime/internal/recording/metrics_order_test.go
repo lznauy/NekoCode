@@ -43,3 +43,35 @@ func TestMetricsCoalescingRetainsNewestTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestFlushedMetricsCannotRegressOnLateDelivery(t *testing.T) {
+	for _, equalTimes := range []bool{false, true} {
+		t.Run(fmt.Sprint("equal_times_", equalTimes), func(t *testing.T) {
+			r, err := NewEventRecorder(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer r.Close()
+			for _, seq := range []uint64{3, 2} {
+				at := time.Unix(int64(seq), 0)
+				if equalTimes {
+					at = time.Unix(10, 0)
+				}
+				if err := r.RecordError(core.Event{RunID: "run_1", Sequence: seq, Time: at, Type: core.EventMetricsUpdated, Payload: protocol.Metrics{CompletionTokens: int(seq)}}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			path := filepath.Join(r.RunDir("run_1"), "events.jsonl")
+			if err := r.Close(); err != nil {
+				t.Fatal(err)
+			}
+			events, err := loadRecordedEventFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(events) != 1 || events[0].Sequence != 3 {
+				t.Fatalf("persisted metric sequence = %v", events)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"strings"
 	"time"
 
+	"nekocode/interaction/tui/components/block"
 	"nekocode/interaction/tui/components/processing"
 	controlruntime "nekocode/runtime"
 )
@@ -80,6 +81,15 @@ func (m *Model) observeTaskLifecycle(ev controlruntime.Event) {
 }
 
 func (m *Model) taskSummary() string {
+	counts := m.taskCountText()
+	if counts == "" {
+		return ""
+	}
+	return m.language.Text("子任务", "Subtasks") + " · " + block.LocalizeTaskCounts(counts, m.language)
+}
+
+// Use the same count labels as the runtime's saved subtask summaries.
+func (m *Model) taskCountText() string {
 	if len(m.taskStates) == 0 {
 		return ""
 	}
@@ -101,7 +111,7 @@ func (m *Model) taskSummary() string {
 			unfinished++
 		}
 	}
-	parts := []string{"子任务"}
+	var parts []string
 	counts := []struct {
 		name  string
 		count int

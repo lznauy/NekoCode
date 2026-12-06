@@ -56,6 +56,20 @@ type Demand struct {
 	Error     string                `json:"error,omitempty"`
 }
 
+// AwaitingNotification reports a terminal attempt whose completion has yet to be claimed.
+func (t *Task) AwaitingNotification() bool {
+	return !Pending(t.Status) && !t.Notified && t.Delivery == ""
+}
+
+// DeliveryStatus makes the unclaimed terminal state explicit to readers while
+// keeping the durable receipt format unchanged.
+func (t *Task) DeliveryStatus() string {
+	if t.AwaitingNotification() {
+		return "pending"
+	}
+	return t.Delivery
+}
+
 func Pending(status string) bool {
 	switch status {
 	case "queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question":
@@ -65,7 +79,7 @@ func Pending(status string) bool {
 }
 
 func (d Demand) valid(sessionID string) bool {
-	if !strings.HasPrefix(string(d.ID), "queued_") || protocol.IsSlashCommandInput(d.Input.Text) || d.SessionID != sessionID || strings.TrimSpace(d.Input.Text) == "" || len(d.Input.Text) > DemandTextLimit || len(d.Input.Images) > 0 {
+	if !strings.HasPrefix(string(d.ID), "queued_") || d.SessionID != sessionID || strings.TrimSpace(d.Input.Text) == "" || len(d.Input.ModelPromptSuffix) > DemandTextLimit-len(d.Input.Text) || len(d.Input.Images) > 0 {
 		return false
 	}
 	switch d.Status {

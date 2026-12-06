@@ -43,24 +43,28 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	}
 	q := r.URL.Query()
 	parent, id := q.Get("session_id"), r.PathValue("taskID")
-	if r.Method == "GET" && id == "" && parent == "" {
+	read := r.Method == http.MethodGet || r.Method == http.MethodHead
+	if read && id == "" && parent == "" {
 		parent = rt.CurrentSessionID()
 	}
 	// Task details and mutations bind an explicit session rather than the selected UI.
-	if (r.Method != "GET" || id != "") && parent == "" {
+	if (!read || id != "") && parent == "" {
 		writeError(w, 400, "session_id is required")
 		return
 	}
-	number := func(name string, defaultValue int) int {
+	parseNumber := func(name string, defaultValue int64, bits int) int64 {
 		raw := q.Get(name)
 		if raw == "" {
 			return defaultValue
 		}
-		v, err := strconv.Atoi(raw)
+		v, err := strconv.ParseInt(raw, 10, bits)
 		if err != nil {
 			return -1
 		}
 		return v
+	}
+	number := func(name string, defaultValue int) int {
+		return int(parseNumber(name, int64(defaultValue), strconv.IntSize))
 	}
 	var value any
 	var err error
@@ -102,7 +106,7 @@ func (s *Server) handleTasks(w http.ResponseWriter, r *http.Request) {
 	case r.Pattern == "GET /tasks/{taskID}/attempts":
 		value, err = rt.SubagentAttempts(parent, id, number("before", 0), number("limit", 50))
 	case r.Pattern == "GET /tasks/{taskID}/output":
-		value, err = rt.SubagentToolOutput(parent, id, number("sequence", 0), int64(number("offset", 0)))
+		value, err = rt.SubagentToolOutput(parent, id, number("sequence", 0), parseNumber("offset", 0, 64))
 	case r.Pattern == "GET /tasks/{taskID}/search":
 		value, err = rt.SearchSubagentOutputs(r.Context(), parent, id, q.Get("query"), number("after", 0), number("limit", 20))
 	case r.Pattern == "GET /tasks/{taskID}/export":

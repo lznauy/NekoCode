@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"nekocode/util/filelock"
+	"nekocode/util/fs"
 )
 
 func TestObserverReleasesProbeBeforeSnapshotIsConsumed(t *testing.T) {
@@ -38,4 +39,18 @@ func TestObserverReleasesProbeBeforeSnapshotIsConsumed(t *testing.T) {
 		t.Fatalf("owned snapshot: orphan=%v err=%v", orphan, err)
 	}
 	live.Close()
+}
+
+func TestObserverRejectsSpecialSnapshot(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "background.json")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	file, _, err := OpenSnapshot(path)
+	if file != nil {
+		file.Close()
+	}
+	if !errors.Is(err, fs.ErrNotRegular) {
+		t.Fatalf("open directory as scheduler revision: %v", err)
+	}
 }

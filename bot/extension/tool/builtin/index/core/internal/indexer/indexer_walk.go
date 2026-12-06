@@ -1,89 +1,107 @@
 package indexer
 
 import (
+	"context"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
-	dbpkg "nekocode/bot/extension/tool/builtin/index/core/internal/db"
 	graphpkg "nekocode/bot/extension/tool/builtin/index/core/internal/graph"
-	parserpkg "nekocode/bot/extension/tool/builtin/index/core/internal/parser"
+	"nekocode/util/fs"
 )
 
 // IndexAll indexes all supported files in the given directory.
 func (i *Indexer) IndexAll(cwd string) (*graphpkg.Graph, error) {
-	i.mu.Lock()
-	defer i.mu.Unlock()
-	return i.indexAllLocked(cwd)
-}
-
-func (i *Indexer) indexAllLocked(cwd string) (*graphpkg.Graph, error) {
-	// Invalidate before clearing/building; a failed build must never leave a
-	// partial graph marked as compatible on the next startup.
-	if err := i.db.SetIndexVersion(""); err != nil {
-		return nil, fmt.Errorf("invalidate index version: %w", err)
-	}
-	if err := i.db.Clear(); err != nil {
-		return nil, fmt.Errorf("clear db: %w", err)
-	}
-
-	g, err := buildGraphFromWalk(cwd, i.parser, i.db)
+	ctx := context.Background()
+	unlock, err := i.AcquireWriter(ctx)
 	if err != nil {
 		return nil, err
 	}
-	resolveReferences(g)
-	if err := i.db.SetIndexVersion(indexFormatVersion); err != nil {
-		return nil, fmt.Errorf("save index version: %w", err)
+	defer unlock()
+	return i.IndexAllWithWriter(ctx, cwd)
+}
+
+// IndexAllWithWriter lets a live manager publish the replacement graph before
+// the next watcher batch can update it. The caller owns the process writer lease.
+func (i *Indexer) IndexAllWithWriter(ctx context.Context, cwd string) (*graphpkg.Graph, error) {
+	i.mu.Lock()
+	defer i.mu.Unlock()
+	if err := i.prepareGraphWriter(nil, cwd); err != nil {
+		return nil, err
 	}
+	g, err := i.indexAllLocked(ctx, cwd)
+	i.currentGraph = g
+	return g, err
+}
+
+func (i *Indexer) indexAllLocked(ctx context.Context, cwd string) (*graphpkg.Graph, error) {
+	indexed, err := i.db.LoadFileHashes()
+	if err != nil {
+		return nil, err
+	}
+	g := graphpkg.NewGraph()
+	err = walkIndexFiles(ctx, cwd, indexed, func(path, hash string, content []byte) {
+		nodes, edges := i.parser.ParseFile(path, content)
+		nodes, edges, lang := prepareFile(g, path, cwd, nodes, edges)
+		publishFile(g, path, hash, lang, nodes, edges)
+	})
+	if err != nil {
+		return nil, err
+	}
+	if err := i.db.ReplaceGraph(g, indexFormatVersion); err != nil {
+		return nil, fmt.Errorf("save index: %w", err)
+	}
+	resolveReferences(g, cwd)
 	return g, nil
 }
 
-func buildGraphFromWalk(cwd string, parser *parserpkg.Parser, db *dbpkg.DB) (*graphpkg.Graph, error) {
-	g := graphpkg.NewGraph()
-	filesIndexed := 0
-
-	err := filepath.Walk(cwd, func(path string, info os.FileInfo, err error) error {
+func walkIndexFiles(ctx context.Context, cwd string, indexed map[string]string, visit func(path, hash string, content []byte)) error {
+	filesSeen := 0
+	err := filepath.WalkDir(cwd, func(path string, entry os.DirEntry, err error) error {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if err != nil {
-			return nil
+			return err
 		}
-		if info.IsDir() {
-			if ShouldSkipDir(info.Name()) {
+		if path == cwd && !entry.IsDir() {
+			return fmt.Errorf("index root %s is not a directory", path)
+		}
+		if entry.IsDir() {
+			if ShouldSkipDir(cwd, path) {
 				return filepath.SkipDir
 			}
-			rel, _ := filepath.Rel(cwd, path)
-			if rel != "." && strings.Count(rel, string(filepath.Separator)) >= indexMaxDepth {
-				return filepath.SkipDir
-			}
 			return nil
 		}
-		if filesIndexed >= indexMaxFiles {
+		if filesSeen >= indexMaxFiles {
 			return filepath.SkipAll
 		}
 		if !SupportsFile(path) {
 			return nil
 		}
-
-		content, err := os.ReadFile(path)
-		if err != nil {
+		content, err := ReadIndexFile(path)
+		if errors.Is(err, fs.ErrNotRegular) {
 			return nil
 		}
-
-		hash := fmt.Sprintf("%x", sha256.Sum256(content))
-		nodes, edges := parser.ParseFile(path, content)
-		nodes, edges, lang := prepareFile(g, path, cwd, nodes, edges)
-		if db != nil {
-			if err := db.ReplaceFile(path, hash, lang, nodes, edges); err != nil {
-				return fmt.Errorf("index %s: %w", path, err)
+		// A dangling link never included in the index is also skipped on
+		// first build. Keep reporting incomplete reads of previously indexed
+		// sources so a partial scan cannot erase committed records.
+		if os.IsNotExist(err) && entry.Type()&os.ModeSymlink != 0 {
+			if _, known := indexed[path]; !known {
+				return nil
 			}
 		}
-		publishFile(g, path, hash, lang, nodes, edges)
-		filesIndexed++
+		if err != nil {
+			return err
+		}
+		visit(path, fmt.Sprintf("%x", sha256.Sum256(content)), content)
+		filesSeen++
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("walk: %w", err)
+		return fmt.Errorf("walk: %w", err)
 	}
-	return g, nil
+	return nil
 }

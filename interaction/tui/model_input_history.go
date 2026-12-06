@@ -55,14 +55,14 @@ func persistInputs(entries []string) ([]string, error) {
 }
 
 func appendInputHistory(entries []string, entry string) []string {
-	return normalizeInputHistory(append(slices.Clip(entries), controlruntime.RedactInputText(entry)))
+	return normalizeInputHistory(append(slices.Clip(entries), entry))
 }
 
 func normalizeInputHistory(entries []string) []string {
 	out := make([]string, 0, len(entries))
 	for _, entry := range entries {
-		entry = strings.TrimSpace(entry)
-		if entry == "" {
+		entry = controlruntime.RedactInputText(entry)
+		if strings.TrimSpace(entry) == "" {
 			continue
 		}
 		if len(out) > 0 && out[len(out)-1] == entry {

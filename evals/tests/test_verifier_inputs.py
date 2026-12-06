@@ -5,6 +5,7 @@ import tempfile
 import unittest
 
 from agent_eval.catalog import load_case
+from agent_eval.storage import tree_hash
 from agent_eval.verification import verify
 
 
@@ -20,13 +21,45 @@ class VerifierInputTests(unittest.TestCase):
         shutil.copytree(case['paths']['fixture'], workspace)
         alias = self.root / 'alias'
         alias.symlink_to(workspace, target_is_directory=True)
-        from agent_eval.storage import tree_hash
         baseline = tree_hash(workspace)
         for output in [workspace/'results', alias/'results', self.root]:
             with self.subTest(output=output), self.assertRaisesRegex(ValueError, 'overlap'):
                 verify(case, workspace, output)
             self.assertEqual(tree_hash(workspace), baseline)
         self.assertFalse((workspace/'results').exists())
+
+    def test_read_only_repository_checks_include_empty_directories(self):
+        workspace = self.root / 'workspace'
+        (workspace / 'repo').mkdir(parents=True)
+        (workspace / 'repo/go.mod').write_text('module example\n')
+        (workspace / 'review.patch').touch()
+        baseline = tree_hash(workspace)
+        for case_id, check_id in [('go-embed-path', 'unchanged'), ('grafana-anonymous-review', 'source_unchanged')]:
+            case = load_case(case_id)
+            empty = workspace / 'repo' / 'generated'
+            for changed, expected in [(False, 'passed'), (True, 'failed')]:
+                if changed:
+                    empty.mkdir()
+                result = verify(case, workspace, self.root / f'{case_id}-{changed}', '{}', input_sha256=baseline)
+                self.assertIsNone(result['error'], result)
+                self.assertEqual(next(c['status'] for c in result['checks'] if c['id'] == check_id), expected)
+            empty.rmdir()
+
+    def test_read_only_local_cases_detect_changed_tree(self):
+        for case_id, file in [('review-clean', 'cache.py'), ('unittest-triage', 'totals.py')]:
+            case = load_case(case_id)
+            workspace = self.root / case_id
+            shutil.copytree(case['paths']['fixture'], workspace)
+            script = workspace / file
+            script.chmod(script.stat().st_mode | 0o100)
+            for change in ['executable', 'empty-directory']:
+                with self.subTest(case=case_id, change=change):
+                    if change == 'empty-directory':
+                        shutil.copymode(case['paths']['fixture'] / file, script)
+                        (workspace / 'generated').mkdir()
+                    result = verify(case, workspace, self.root / f'{case_id}-{change}', '{}')
+                    self.assertIsNone(result['error'], result)
+                    self.assertEqual(next(c['status'] for c in result['checks'] if c['id'] == 'unchanged'), 'failed')
 
     def test_review_clean_non_object_answers_are_scored_failures(self):
         case = load_case('review-clean')
@@ -82,3 +115,22 @@ class VerifierInputTests(unittest.TestCase):
         self.assertIsNotNone(result['error'])
         self.assertEqual({c['status'] for c in result['checks']}, {'not_run'})
         self.assertFalse(result['product_passed'])
+
+    def test_verification_requires_integer_schema_version(self):
+        case = load_case('review-clean')
+        verifier = self.root / 'case' / 'verify.py'
+        verifier.parent.mkdir()
+        case['paths']['verifier'] = verifier
+        checks = [dict(id=req['id'], status='passed', evidence='checked')
+                  for req in case['manifest']['requirements']]
+        for index, version in enumerate([True, 1.0, 1]):
+            payload = json.dumps(dict(schema_version=version, checks=checks))
+            verifier.write_text('from pathlib import Path\nimport sys\n'
+                                f'(Path(sys.argv[2]) / "result.json").write_text({payload!r})\n')
+            with self.subTest(version=version):
+                result = verify(case, case['paths']['fixture'], self.root / f'output-{index}')
+                if type(version) is int:
+                    self.assertTrue(result['product_passed'], result)
+                else:
+                    self.assertIn('schema', result['error'] or '')
+                    self.assertFalse(result['product_passed'])

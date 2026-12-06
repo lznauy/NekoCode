@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"sync"
 )
 
@@ -144,6 +145,9 @@ func Admit(ctx context.Context) error {
 	s.settleIfNeeded()
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	switch {
 	case b.snapshot.WorkRemaining > 0:
 		b.snapshot.WorkRemaining--
@@ -167,7 +171,7 @@ func (b *Budget) ObserveTokens(total int, reported bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.snapshot.ExternalTokenLimit > 0 {
-		b.snapshot.ObservedTokens += int64(total)
+		b.snapshot.ObservedTokens += min(int64(total), math.MaxInt64-b.snapshot.ObservedTokens)
 	}
 }
 

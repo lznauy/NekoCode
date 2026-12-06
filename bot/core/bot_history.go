@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 
@@ -49,40 +50,89 @@ func (b *Bot) historyPageLocked(before, limit, maxBytes int) (session.HistoryPag
 	}
 	out := session.HistoryPage{End: end, Before: first, HasMore: first > 1, Total: total, Messages: append([]types.Message(nil), tail[first-base-1:end-base]...)}
 	if first == base+1 && len(out.Messages) < limit && base > 0 && bytes < maxBytes {
-		older, err := b.sess.HistoryPage(base+1, limit-len(out.Messages), maxBytes-bytes, base)
+		older, err := b.sess.HistoryPageWithinBudget(base+1, limit-len(out.Messages), maxBytes-bytes, base)
 		if err != nil {
 			return out, err
 		}
-		out.Messages = append(older.Messages, out.Messages...)
-		out.Before = older.Before
-		out.HasMore = older.HasMore
-	}
-	// A newly appended tool batch may straddle the durable/pending boundary.
-	if len(out.Messages) > 0 && out.Messages[0].Role == "tool" {
-		for i := first - base - 2; i >= 0; i-- {
-			if tail[i].Role == "assistant" {
-				header := tail[i]
-				header.Content = ""
-				out.Messages = append([]types.Message{header}, out.Messages...)
-				break
-			}
-			if tail[i].Role != "tool" {
-				break
-			}
+		if len(older.Messages) > 0 {
+			out.Messages = append(older.Messages, out.Messages...)
+			out.Before = older.Before
+			out.HasMore = older.HasMore
 		}
-		if out.Messages[0].Role == "tool" && base > 0 {
-			older, err := b.sess.HistoryPage(base+1, 1, maxBytes, base)
-			if err != nil {
-				return out, err
-			}
-			for _, m := range older.Messages {
-				if m.Role == "assistant" {
-					m.Content = ""
-					out.Messages = append([]types.Message{m}, out.Messages...)
-					break
-				}
+	}
+	// A page starting in the pending tail may need its batch header from
+	// either side of the durable watermark. A joined durable page already
+	// carries its header, if one belongs to its first record.
+	if out.Before <= base || len(out.Messages) == 0 || !out.Messages[0].ContinuesToolBatch() {
+		return out, nil
+	}
+	for i := first - base - 2; i >= 0; i-- {
+		if tail[i].ContinuesToolBatch() {
+			continue
+		}
+		if tail[i].Role == "assistant" && len(tail[i].ToolCalls) != 0 {
+			header := tail[i].ToolCallHeader()
+			out.Messages = append([]types.Message{header}, out.Messages...)
+		}
+		return out, nil
+	}
+	if base > 0 {
+		older, err := b.sess.HistoryPage(base+1, 1, maxBytes, base)
+		if err != nil {
+			return out, err
+		}
+		if len(older.Messages) > 0 {
+			header := older.Messages[0]
+			if header.Role == "assistant" && len(header.ToolCalls) != 0 {
+				out.Messages = append([]types.Message{header.ToolCallHeader()}, out.Messages...)
 			}
 		}
 	}
 	return out, nil
+}
+
+// HistoryRecords reads selected raw messages from the same session without page headers.
+func (b *Bot) HistoryRecords(id string, sequences []int) (map[int]types.Message, error) {
+	b.historyMu.RLock()
+	defer b.historyMu.RUnlock()
+	if id != b.CurrentSessionID() {
+		return nil, errors.New("session changed")
+	}
+	records, durable, base, err := b.ctxMgr.TranscriptRecords(sequences)
+	if err != nil || len(durable) == 0 {
+		return records, err
+	}
+	messages, err := b.sess.HistoryRecords(durable, base)
+	if err != nil {
+		return nil, err
+	}
+	for i, seq := range durable {
+		records[seq] = messages[i]
+	}
+	return records, nil
+}
+
+// WalkSessionHistory reads a consistent chronological transcript, including
+// the pending tail, without materializing the durable history in memory.
+func (b *Bot) WalkSessionHistory(ctx context.Context, id string, visit func(types.Message) error) error {
+	b.historyMu.RLock()
+	defer b.historyMu.RUnlock()
+	if id != b.CurrentSessionID() {
+		return errors.New("session changed")
+	}
+	base, tail, lazy := b.ctxMgr.TranscriptTail()
+	if lazy && base > 0 {
+		if err := b.sess.WalkHistoryContext(ctx, base, visit); err != nil {
+			return err
+		}
+	}
+	for _, msg := range tail {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := visit(msg); err != nil {
+			return err
+		}
+	}
+	return nil
 }

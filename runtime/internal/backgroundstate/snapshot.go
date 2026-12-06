@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -28,7 +29,7 @@ func Load(path, sessionID string, recovery Recovery) (Snapshot, error) {
 	if path == "" {
 		return Snapshot{}, nil
 	}
-	file, err := os.Open(path)
+	file, err := fs.OpenRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return Snapshot{}, nil
 	}
@@ -57,11 +58,18 @@ func ReadSnapshot(file *os.File, sessionID string) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
+	if !info.Mode().IsRegular() {
+		return Snapshot{}, fmt.Errorf("%w: %s", fs.ErrNotRegular, file.Name())
+	}
 	if info.Size() > maxSnapshotBytes {
 		return Snapshot{}, fmt.Errorf("background state exceeds size limit")
 	}
-	if err := json.NewDecoder(file).Decode(&state); err != nil {
+	decoder := json.NewDecoder(file)
+	if err := decoder.Decode(&state); err != nil {
 		return Snapshot{}, fmt.Errorf("read background state: %w", err)
+	}
+	if _, err := decoder.Token(); err != io.EOF {
+		return Snapshot{}, fmt.Errorf("unexpected trailing data in background state")
 	}
 	if err := state.validate(sessionID); err != nil {
 		return Snapshot{}, err

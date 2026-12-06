@@ -68,6 +68,19 @@ func TestTranslatePreviewAndResult(t *testing.T) {
 	}
 }
 
+func TestFailedRunDeliversPartialOutput(t *testing.T) {
+	const partial = "Processed 2 of 3 files."
+	intents := Translate(controlruntime.Event{
+		Type:    controlruntime.EventRunFailed,
+		RunID:   "r1",
+		Payload: controlruntime.RunResult{Output: partial, Error: "third file unavailable"},
+	})
+	if len(intents) != 1 || intents[0].Kind != IntentFailed || intents[0].RunID != "r1" ||
+		!strings.Contains(intents[0].Text, partial) || !strings.Contains(intents[0].Text, "third file unavailable") {
+		t.Fatalf("failure message lost the output or error: %+v", intents)
+	}
+}
+
 func TestTranslatePreviewReset(t *testing.T) {
 	intents := Translate(controlruntime.Event{Type: controlruntime.EventAssistantReset, RunID: "r1"})
 	if len(intents) != 1 || intents[0].Kind != "preview_reset" || intents[0].RunID != "r1" {
@@ -145,12 +158,11 @@ func TestTranslateResolvedIntents(t *testing.T) {
 }
 
 func TestDeliverableGatesPreviewOnEditMessages(t *testing.T) {
-	preview := Intent{Kind: IntentPreview}
-	if deliverable(preview, Capabilities{}) {
-		t.Fatal("preview must be dropped without EditMessages (multi-message streaming is spam)")
-	}
-	if !deliverable(preview, Capabilities{EditMessages: true}) {
-		t.Fatal("preview must be delivered with EditMessages")
+	for _, kind := range []IntentKind{IntentPreview, IntentPreviewReset, IntentPreviewEnd} {
+		in := Intent{Kind: kind}
+		if deliverable(in, Capabilities{}) || !deliverable(in, Capabilities{EditMessages: true}) {
+			t.Errorf("preview event %s must only reach edit-capable channels", kind)
+		}
 	}
 	// Resolved intents go to every channel: text-only channels use them for
 	// bookkeeping (clearing pending-question trackers).
@@ -212,5 +224,26 @@ func TestApprovalActionsUseBackendScopes(t *testing.T) {
 		if !strings.Contains(ApprovalText(view), req.Approval.Options[1].Label) {
 			t.Fatal("text did not use backend choice")
 		}
+	}
+}
+
+func TestPlainQuestionReplyTargetsItsOwnPendingRequest(t *testing.T) {
+	tracker := NewQuestionTracker()
+	old := questionView("q_1", false)
+	tracker.Add(old)
+	tracker.Add(questionView("q_2", false))
+	intent := Translate(controlruntime.Event{Type: controlruntime.EventQuestionRequested, Payload: old})[0]
+	_, command, found := strings.Cut(intent.Text, "/answer ")
+	if !found {
+		t.Fatal("missing answer command")
+	}
+	prefix, _, found := strings.Cut(command, "<回答内容>")
+	if !found {
+		t.Fatal("missing answer placeholder")
+	}
+	id, answer := ParseAnswerCommand("/answer " + prefix + "Beta")
+	_, resolved, err := tracker.BuildReply(id, answer)
+	if err != nil || resolved != old.ID {
+		t.Fatalf("answer from first message targets %q, want %q: %v", resolved, old.ID, err)
 	}
 }

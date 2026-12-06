@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -60,20 +61,27 @@ func newRetainedTaskStoreWithBudget(limit, maxBytes int, authenticator taskstore
 }
 
 func (s *retainedTaskStore) Create(ctx context.Context, task *a2a.Task) (taskstore.TaskVersion, error) {
-	if task == nil {
+	if task == nil || task.ID == "" {
 		return taskstore.TaskVersionMissing, a2a.ErrInvalidParams
 	}
-	size, err := boundRetainedTask(task)
+	if err := ctx.Err(); err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
+	retained := *task
+	size, err := boundRetainedTask(&retained)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
 	store := taskstore.NewInMemory(&taskstore.InMemoryStoreConfig{Authenticator: s.authenticator})
-	version, err := store.Create(ctx, task)
+	version, err := store.Create(ctx, &retained)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
 	if _, exists := s.tasks[task.ID]; exists {
 		return taskstore.TaskVersionMissing, taskstore.ErrTaskAlreadyExists
 	}
@@ -95,15 +103,22 @@ func (s *retainedTaskStore) Create(ctx context.Context, task *a2a.Task) (tasksto
 }
 
 func (s *retainedTaskStore) Update(ctx context.Context, update *taskstore.UpdateRequest) (taskstore.TaskVersion, error) {
-	if update == nil || update.Task == nil {
+	if update == nil || update.Task == nil || update.Task.ID == "" {
 		return taskstore.TaskVersionMissing, a2a.ErrInvalidParams
 	}
-	size, err := boundRetainedTask(update.Task)
+	if err := ctx.Err(); err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
+	retained := *update.Task
+	size, err := boundRetainedTask(&retained)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return taskstore.TaskVersionMissing, err
+	}
 	entry := s.tasks[update.Task.ID]
 	if entry == nil {
 		return taskstore.TaskVersionMissing, a2a.ErrTaskNotFound
@@ -115,7 +130,9 @@ func (s *retainedTaskStore) Update(ctx context.Context, update *taskstore.Update
 	if !s.canReclaimLocked(update.Task.ID, 0, required) {
 		return taskstore.TaskVersionMissing, fmt.Errorf("A2A task retention limit reached: %w", a2a.ErrServerError)
 	}
-	version, err := entry.store.Update(ctx, update)
+	request := *update
+	request.Task = &retained
+	version, err := entry.store.Update(ctx, &request)
 	if err != nil {
 		return taskstore.TaskVersionMissing, err
 	}
@@ -163,6 +180,9 @@ func (s *retainedTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest)
 	if req == nil {
 		return nil, a2a.ErrInvalidParams
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if user, err := s.authenticator(ctx); err != nil || user == "" {
 		return nil, a2a.ErrUnauthenticated
 	}
@@ -181,9 +201,15 @@ func (s *retainedTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest)
 	s.mu.RUnlock()
 	listed := make([]retainedListItem, 0, len(entries))
 	for id, entry := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		stored, err := entry.store.Get(ctx, id)
-		if err != nil {
+		if errors.Is(err, a2a.ErrTaskNotFound) {
 			continue
+		}
+		if err != nil {
+			return nil, err
 		}
 		task := stored.Task
 		if req.ContextID != "" && task.ContextID != req.ContextID {
@@ -218,6 +244,9 @@ func (s *retainedTaskStore) List(ctx context.Context, req *a2a.ListTasksRequest)
 	next := ""
 	if end < total {
 		next = encodeListCursor(listed[end-1].updated, listed[end-1].task.ID)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	return &a2a.ListTasksResponse{Tasks: tasks, TotalSize: total, PageSize: pageSize, NextPageToken: next}, nil
 }
@@ -274,29 +303,33 @@ func boundRetainedTask(task *a2a.Task) (int, error) {
 }
 
 type listCursor struct {
-	Updated int64      `json:"updated"`
+	Updated *int64     `json:"updated"`
 	TaskID  a2a.TaskID `json:"taskId"`
 }
 
 func encodeListCursor(updated time.Time, taskID a2a.TaskID) string {
-	data, _ := json.Marshal(listCursor{Updated: updated.UnixNano(), TaskID: taskID})
+	data, _ := json.Marshal(listCursor{Updated: new(updated.UnixNano()), TaskID: taskID})
 	return base64.RawURLEncoding.EncodeToString(data)
 }
 
 func listStart(listed []retainedListItem, token string) (int, error) {
-	if strings.TrimSpace(token) == "" {
+	if token == "" {
 		return 0, nil
+	}
+	// The base64 decoder ignores line breaks, but issued cursors never contain them.
+	if strings.ContainsAny(token, "\r\n") {
+		return 0, fmt.Errorf("invalid page token: %w", a2a.ErrInvalidRequest)
 	}
 	data, err := base64.RawURLEncoding.DecodeString(token)
 	if err != nil {
 		return 0, fmt.Errorf("invalid page token: %w", a2a.ErrInvalidRequest)
 	}
 	var cursor listCursor
-	if json.Unmarshal(data, &cursor) != nil {
+	if json.Unmarshal(data, &cursor) != nil || cursor.Updated == nil || cursor.TaskID == "" {
 		return 0, fmt.Errorf("invalid page token: %w", a2a.ErrInvalidRequest)
 	}
 	for i, item := range listed {
-		if item.updated.UnixNano() < cursor.Updated || (item.updated.UnixNano() == cursor.Updated && item.task.ID < cursor.TaskID) {
+		if item.updated.UnixNano() < *cursor.Updated || (item.updated.UnixNano() == *cursor.Updated && item.task.ID < cursor.TaskID) {
 			return i, nil
 		}
 	}

@@ -10,6 +10,9 @@ const (
 	ReplayNone ReplayPolicy = iota
 	ReplayToolCalls
 	ReplaySigned
+	// ReplaySignedText sends eligible signed thinking as a scalar field on
+	// OpenAI-compatible endpoints. Signatures and opaque blocks stay local.
+	ReplaySignedText
 )
 
 // Settings is one coherent snapshot of model reasoning controls.

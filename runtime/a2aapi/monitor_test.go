@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -154,6 +155,49 @@ func TestExecutorPreservesSystemCommandOutput(t *testing.T) {
 		}
 	}
 	t.Fatal("command completed but its output was discarded")
+}
+
+// The other transport completes the run after the cancel request has paused
+// the A2A monitor, before cancellation can claim the runtime's terminal state.
+type completedDuringCancel struct{ *interactiveRuntime }
+
+func (r completedDuringCancel) CancelRunWithResult(_ context.Context, id controlruntime.RunID) (controlruntime.RunCancellation, error) {
+	r.publish(controlruntime.EventRunDone, controlruntime.RunResult{Output: "finished before cancellation"})
+	return controlruntime.RunCancellation{RunID: id, State: controlruntime.CancellationTerminal}, nil
+}
+
+func TestLateRESTCancellationPreservesCompletedRun(t *testing.T) {
+	rt := completedDuringCancel{newInteractiveRuntime(t, "question")}
+	server, err := New(rt, Options{Endpoint: "http://127.0.0.1:8765/a2a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	task := startInteractiveTask(t, server)
+	path := "/tasks/" + string(task.ID)
+	req := httptest.NewRequest(http.MethodPost, path+":cancel", nil)
+	req.Header.Set("Content-Type", "application/a2a+json")
+	req.Header.Set("A2A-Version", "1.0")
+	res := httptest.NewRecorder()
+	server.Handler().ServeHTTP(res, req)
+	if res.Code != http.StatusBadRequest {
+		t.Fatalf("late cancellation = %d, %s", res.Code, res.Body.String())
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reply := serveA2ARequest(t, server, http.MethodGet, path, nil)
+		var stored a2a.Task
+		if err := json.Unmarshal(reply.Body.Bytes(), &stored); err != nil {
+			t.Fatal(err)
+		}
+		if stored.Status.State == a2a.TaskStateCompleted && len(stored.Artifacts) == 1 &&
+			stored.Artifacts[0].Parts[0].Text() == "finished before cancellation" {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("terminal replay = %s", reply.Body.String())
+		}
+		time.Sleep(time.Millisecond)
+	}
 }
 
 func TestRejectedFollowUpDoesNotStealForegroundExecution(t *testing.T) {

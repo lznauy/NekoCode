@@ -339,3 +339,45 @@ func TestLegacyAttemptOwnershipWhenResumingMixedChildHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestStoppedForegroundAttemptDoesNotPromiseACompletionNotification(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	child := seedObservedSubagent(t, nil)
+	q := taskbridge.ResultQuery{ID: "child", Limit: 1}
+	var pending *taskbridge.ResultNotReadyError
+	_, err := ReadSynchronousSubagentResult(t.Context(), "parent", q)
+	if !errors.As(err, &pending) {
+		t.Fatalf("live attempt: %v", err)
+	}
+	if err := child.Close(); err != nil {
+		t.Fatal(err)
+	}
+	_, err = ReadSynchronousSubagentResult(t.Context(), "parent", q)
+	if err == nil || errors.As(err, &pending) || !strings.Contains(err.Error(), "interrupted") {
+		t.Fatalf("stopped attempt: %v", err)
+	}
+}
+
+func TestSubagentCanContinueResultWithLongEscapedIDs(t *testing.T) {
+	isolateSaveTestHome(t)
+	parent, task := strings.Repeat("&", 250), strings.Repeat("&", 249)+"x"
+	child, err := OpenSubagent(parent, task, "/workspace", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer child.Close()
+	if err := child.Begin("executor", "report", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Checkpoint(ctxmgr.ManagerSnapshot{}, "completed", "ab"); err != nil {
+		t.Fatal(err)
+	}
+	first, err := ReadSynchronousSubagentResult(t.Context(), parent, taskbridge.ResultQuery{ID: task, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := ReadSynchronousSubagentResult(t.Context(), parent, taskbridge.ResultQuery{Ref: first.Ref, Offset: first.NextOffset, Limit: 1})
+	if err != nil || next.Content != "b" || next.Ref != first.Ref {
+		t.Fatalf("cannot continue %d-byte reference: %v", len(first.Ref), err)
+	}
+}

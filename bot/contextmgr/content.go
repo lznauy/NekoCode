@@ -50,10 +50,11 @@ type contextContent struct {
 
 	// Dynamic controller state. BuildRequest snapshots todos into runtime
 	// context and appends hints independently whenever their visible value changes.
-	TodoItems []protocol.TodoItem
-	TodoGroup string
-	TodoPlans TodoPlans
-	Hints     string // per-turn system hints (quota, exploration status, etc.)
+	TodoItems       []protocol.TodoItem
+	TodoGroup       string
+	SequentialPlans map[string]bool
+	TodoPlans       TodoPlans
+	Hints           string // per-turn system hints (quota, exploration status, etc.)
 
 }
 
@@ -84,6 +85,9 @@ func (c *contextContent) AllTasksDone() bool {
 
 func (c *contextContent) HasActionableTasks() bool {
 	for _, item := range c.TodoItems {
+		if c.SequentialPlans[c.TodoGroup] && item.Status == "blocked" {
+			return false
+		}
 		if protocol.TodoActionable(item) {
 			return true
 		}
@@ -106,7 +110,7 @@ func formatTodoItems(items []protocol.TodoItem) string {
 	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%d tasks, %d done:", len(items), done)
-	for _, it := range items {
+	for i, it := range items {
 		mark := "[ ]"
 		switch it.Status {
 		case "completed":
@@ -114,10 +118,7 @@ func formatTodoItems(items []protocol.TodoItem) string {
 		case "in_progress":
 			mark = "[>]"
 		}
-		fmt.Fprintf(&sb, "\n  %s %s: %s", mark, it.Status, it.Content)
-		if it.ID != "" {
-			fmt.Fprintf(&sb, "; id: %s", it.ID)
-		}
+		fmt.Fprintf(&sb, "\n  #%d %s %s: %s", it.StepNumber(i), mark, it.Status, it.Content)
 		if it.Result != "" {
 			fmt.Fprintf(&sb, "; result: %s", it.Result)
 		}

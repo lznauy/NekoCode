@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"testing"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 func TestAllTasksPaginationAndDeletedProjection(t *testing.T) {
 	deleted := false
 	services := testsupport.Services(t.TempDir())
+	services.Sessions.CurrentSessionID = func() string { return "two" }
 	services.Sessions.ListSessions = func() []api.SessionMeta { return []api.SessionMeta{{ID: "two"}, {ID: "one"}} }
 	services.Sessions.Subagents = func(parent string) ([]api.SubagentSummary, error) {
 		items := []api.SubagentSummary{}
@@ -85,6 +87,7 @@ func TestTaskMutationsRespectDeadlineWaitingForAdmission(t *testing.T) {
 
 func TestAllTasksUsesOneSnapshotPerSession(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
+	services.Sessions.CurrentSessionID = func() string { return "later" }
 	services.Sessions.ListSessions = func() []api.SessionMeta { return []api.SessionMeta{{ID: "later"}, {ID: "first"}} }
 	calls := make(map[string]int)
 	services.Sessions.Subagents = func(parent string) ([]api.SubagentSummary, error) {
@@ -112,8 +115,26 @@ func TestAllTasksUsesOneSnapshotPerSession(t *testing.T) {
 	}
 }
 
+func TestExpiredTaskOffsetsReportCurrentCount(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	services.Sessions.CurrentSessionID = func() string { return "parent" }
+	services.Sessions.ListSessions = func() []api.SessionMeta { return []api.SessionMeta{{ID: "parent"}} }
+	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) {
+		return []api.SubagentSummary{{ID: "remaining", SessionID: "parent"}}, nil
+	}
+	rt := New(&testBot{}, services)
+	defer rt.Close()
+	for _, all := range []bool{false, true} {
+		page, err := rt.Subagents(api.SubagentFilter{SessionID: "parent", AllSessions: all, Offset: math.MaxInt, Limit: 50})
+		if !errors.Is(err, api.ErrTaskPagePastEnd) || page.Total != 1 || page.NextOffset != 1 || len(page.Items) != 0 || page.HasMore {
+			t.Errorf("all=%t returned %+v, %v", all, page, err)
+		}
+	}
+}
+
 func TestAllTasksHonorsPriorityWithinSession(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
+	services.Sessions.CurrentSessionID = func() string { return "z" }
 	services.Sessions.ListSessions = func() []api.SessionMeta { return []api.SessionMeta{{ID: "z"}, {ID: "a"}} }
 	services.Sessions.Subagents = func(parent string) ([]api.SubagentSummary, error) {
 		return []api.SubagentSummary{{ID: "done", SessionID: parent, Status: "completed"}, {ID: "running", SessionID: parent, Status: "running"}}, nil
@@ -123,5 +144,18 @@ func TestAllTasksHonorsPriorityWithinSession(t *testing.T) {
 	page, err := rt.Subagents(api.SubagentFilter{AllSessions: true, PrioritizeActive: true, Limit: 1})
 	if err != nil || page.Total != 4 || len(page.Items) != 1 || page.Items[0].ID != "running" || page.Items[0].SessionID != "a" {
 		t.Fatalf("page=%+v, err=%v", page, err)
+	}
+}
+
+func TestAllTasksIncludesActiveSessionBeforeFirstSave(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	services.Sessions.Subagents = func(parent string) ([]api.SubagentSummary, error) {
+		return []api.SubagentSummary{{ID: "child", SessionID: parent}}, nil
+	}
+	rt := New(&testBot{}, services)
+	defer rt.Close()
+	page, err := rt.Subagents(api.SubagentFilter{AllSessions: true, Limit: 10})
+	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].SessionID != rt.CurrentSessionID() {
+		t.Fatalf("unsaved active session: %+v, %v", page, err)
 	}
 }

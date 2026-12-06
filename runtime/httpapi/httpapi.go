@@ -148,7 +148,7 @@ func (s *Server) handleCapabilities(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleRuns(w http.ResponseWriter, r *http.Request) {
-	limit := parseLimit(r.URL.Query().Get("limit"), 50)
+	limit := parseLimit(r.URL.Query().Get("limit"), 50, 200)
 	writeJSON(w, http.StatusOK, map[string]any{"runs": s.rt.Runs(limit)})
 }
 
@@ -391,6 +391,10 @@ func (s *Server) handleQuestion(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
+	if r.Method == http.MethodHead {
+		setEventStreamHeaders(w)
+		return
+	}
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "streaming is not supported")
@@ -412,9 +416,7 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 		writeRuntimeError(w, err)
 		return
 	}
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
+	setEventStreamHeaders(w)
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
@@ -432,6 +434,12 @@ func (s *Server) handleEvents(w http.ResponseWriter, r *http.Request) {
 			flusher.Flush()
 		}
 	}
+}
+
+func setEventStreamHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("Connection", "keep-alive")
 }
 
 func decodeJSON(r *http.Request, out any) error {
@@ -523,26 +531,24 @@ func writeSSE(w http.ResponseWriter, ev controlruntime.Event) error {
 	return err
 }
 
-func parseLimit(raw string, fallback int) int {
-	if raw == "" {
+func parseLimit(raw string, fallback, maximum int) int {
+	n, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || n <= 0 {
 		return fallback
 	}
-	var n int
-	if _, err := fmt.Sscanf(raw, "%d", &n); err != nil || n <= 0 {
-		return fallback
-	}
-	if n > 200 {
-		return 200
-	}
-	return n
+	return min(n, maximum)
 }
 
 func parseEventCursor(raw, lastEventID string) uint64 {
-	if raw == "" {
-		raw = strings.TrimPrefix(lastEventID, "evt_")
+	// EventSource reuses its original URL on reconnect and sends its
+	// newer position in Last-Event-ID.
+	var after uint64
+	for _, value := range []string{raw, strings.TrimPrefix(lastEventID, "evt_")} {
+		if cursor, err := strconv.ParseUint(value, 10, 64); err == nil {
+			after = max(after, cursor)
+		}
 	}
-	cursor, _ := strconv.ParseUint(raw, 10, 64)
-	return cursor
+	return after
 }
 
 type modeRuntime interface {

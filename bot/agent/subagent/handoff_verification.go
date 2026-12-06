@@ -2,6 +2,7 @@ package subagent
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"nekocode/bot/provider/types"
@@ -14,11 +15,14 @@ const maxVerificationChecks = 32
 // host-certified verdict. A passing probe may still model the wrong scope.
 type VerificationCheck = protocol.TaskReviewCheck
 
+var verificationMethods = []string{"executed", "static", "manual", "unspecified"}
+var verificationStatuses = []string{"passed", "failed", "blocked", "not_run"}
+
 func verificationChecksSchema() types.Property {
 	return types.Property{Type: "array", Description: "At most 32 checks; synthetic probes do not prove production reachability.", Items: &types.Property{Type: "object", Properties: map[string]types.Property{
 		"name":        {Type: "string"},
-		"method":      {Type: "string", Enum: []string{"executed", "static", "manual", "unspecified"}, Description: "How checked."},
-		"status":      {Type: "string", Enum: []string{"passed", "failed", "blocked", "not_run"}, Description: "Use not_run when no result was established."},
+		"method":      {Type: "string", Enum: verificationMethods, Description: "Optional. Omit for checks not performed. not_run is a status."},
+		"status":      {Type: "string", Enum: verificationStatuses, Description: "Use not_run when no result was established."},
 		"evidence":    {Type: "string", Description: "Command/assertion and result."},
 		"entrypoint":  {Type: "string", Description: "Entrypoint; identify synthetic probes."},
 		"scope":       {Type: "string", Description: "Coverage and applicability."},
@@ -26,74 +30,66 @@ func verificationChecksSchema() types.Property {
 	}, Required: []string{"name", "status", "evidence", "entrypoint", "scope", "limitations"}}}
 }
 
-func optionalVerificationChecks(args map[string]any) ([]VerificationCheck, error) {
+func optionalVerificationChecks(args map[string]any) ([]VerificationCheck, handoffErrors) {
 	raw, present := args["verification_checks"]
 	if !present {
 		return nil, nil
 	}
 	items, ok := raw.([]any)
 	if !ok || len(items) > maxVerificationChecks {
-		return nil, fmt.Errorf("verification_checks must be an array of at most %d checks", maxVerificationChecks)
+		return nil, handoffErrors{{-1, "verification_checks", fmt.Sprintf("must be an array of at most %d checks", maxVerificationChecks)}}
 	}
-	checks := make([]VerificationCheck, 0, len(items))
+	var errs handoffErrors
+	var checks []VerificationCheck
 	total := 0
-	for _, item := range items {
+	for i, item := range items {
 		fields, ok := item.(map[string]any)
 		if !ok {
-			return nil, fmt.Errorf("verification_checks entries must be objects")
+			errs = append(errs, handoffField{i, "", "must be an object"})
+			continue
 		}
-		var check VerificationCheck
+		check := VerificationCheck{Method: "unspecified"}
 		for _, field := range []struct {
 			name   string
 			target *string
-		}{{"name", &check.Name}, {"status", &check.Status}, {"evidence", &check.Evidence}, {"entrypoint", &check.Entrypoint}, {"scope", &check.Scope}} {
-			text, err := requiredResultString(fields, field.name)
-			if err != nil {
-				return nil, fmt.Errorf("verification_checks: %w", err)
+		}{
+			{"name", &check.Name}, {"evidence", &check.Evidence}, {"entrypoint", &check.Entrypoint}, {"scope", &check.Scope},
+		} {
+			value, err := requiredResultString(fields, field.name)
+			if err != nil || len(value) > 4096 {
+				errs = append(errs, handoffField{i, field.name, "requires a non-empty string of at most 4096 bytes"})
+				continue
 			}
-			if len(text) > 4096 {
-				return nil, fmt.Errorf("verification_checks.%s exceeds 4096 bytes", field.name)
-			}
-			*field.target = text
-			total += len(text)
+			*field.target = value
+			total += len(value)
 		}
-		if rawMethod, present := fields["method"]; present {
-			method, ok := rawMethod.(string)
-			if !ok {
-				return nil, fmt.Errorf("verification_checks.method must be a string")
-			}
-			switch method {
-			case "executed", "static", "manual", "unspecified":
-			default:
-				return nil, fmt.Errorf("invalid verification method %q", method)
-			}
-			check.Method = method
-			total += len(method)
-		} else {
-			check.Method = "unspecified"
+		check.Status, _ = fields["status"].(string)
+		check.Status = strings.TrimSpace(check.Status)
+		if !slices.Contains(verificationStatuses, check.Status) {
+			errs = append(errs, handoffField{i, "status", "expected " + strings.Join(verificationStatuses, "/")})
 		}
-		switch check.Status {
-		case "passed", "failed", "blocked", "not_run":
-		default:
-			return nil, fmt.Errorf("invalid verification status %q; use passed/failed/blocked/not_run, and put static/executed/manual in method", check.Status)
+		if raw, present := fields["method"]; present {
+			check.Method, _ = raw.(string)
+			total += len(check.Method)
+			if !slices.Contains(verificationMethods, check.Method) {
+				errs = append(errs, handoffField{i, "method", "expected " + strings.Join(verificationMethods, "/") + "; not_run belongs in status"})
+			}
 		}
+		total += len(check.Status)
 		var err error
 		check.Limitations, err = requiredResultStrings(fields, "limitations")
-		if err != nil {
-			return nil, fmt.Errorf("verification_checks: %w", err)
+		if err != nil || len(check.Limitations) > 16 {
+			errs = append(errs, handoffField{i, "limitations", "expected an array of at most 16 non-empty strings"})
 		}
-		if len(check.Limitations) > 16 {
-			return nil, fmt.Errorf("too many verification limitations")
-		}
-		for _, text := range check.Limitations {
-			total += len(text)
-		}
-		if total > 32<<10 {
-			return nil, fmt.Errorf("verification_checks exceeds 32 KiB")
+		for _, v := range check.Limitations {
+			total += len(v)
 		}
 		checks = append(checks, check)
 	}
-	return checks, nil
+	if total > 32<<10 {
+		return nil, handoffErrors{{-1, "verification_checks", "exceeds 32 KiB; shorten the checks"}}
+	}
+	return checks, errs
 }
 
 func writeVerificationChecks(out *strings.Builder, checks []VerificationCheck) {

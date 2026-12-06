@@ -8,6 +8,8 @@
 
 连接后，你可以不在电脑前，通过手机上的 Telegram / 飞书 / QQ / 企业微信给 NekoCode 派任务、收结果、批审批。各平台的凭证都保存在 `~/.nekocode/connect.json`（由命令自动管理，无需手改）。
 
+在 TUI 输入 `/im`，选择「连接或配置渠道」后选平台，可以配对、配置或连接账号。要断开时，在 `/im` 选择「断开渠道」，再选择已初始化的平台。
+
 在任一已连接渠道发送 `/help` 会打开统一命令菜单；发送 `/model`、`/rewind`、`/sessions` 等有限候选命令会继续打开下一级。Telegram 和飞书显示按钮，QQ、企业微信等文本交互显示编号并接受数字回复。菜单 5 分钟未操作会失效。翻页、换会话或在群聊里换人操作时，请由发起人在目标会话重新打开菜单。
 
 如果部署的是 daemon，启动时用 `NEKOCODE_CONNECTORS` 选择渠道，例如 `NEKOCODE_CONNECTORS=telegram,feishu`。可选值为 `telegram`、`feishu`、`qqbot`、`wecom`。即使已有凭据，重启也需明确选择。只运行 HTTP 或 A2A 服务时可设为 `none`。[daemon 配置示例](../../developers/RUNTIME_HTTP_API.md)
@@ -18,20 +20,20 @@
 2. 在 NekoCode 里执行：
 
    ```
-   /connect telegram add <你的token>
+   /im connect telegram add <你的token>
    ```
 
-3. 执行 `/connect telegram pair`，终端会显示一个配对链接和二维码
+3. 执行 `/im connect telegram pair`，终端会显示一个配对链接和二维码
 4. 用手机点开链接（或扫码），自动跳转到你的机器人，点击「开始」即完成绑定
 
 之后直接在 Telegram 里给机器人发消息就能用。Telegram 的 `/` 原生命令列表会从 Runtime 自动同步；动态候选和审批请求以按钮展示。
 
 其他常用命令：
 
-- `/connect telegram profiles` — 查看已添加的机器人（支持多个）
-- `/connect telegram use <名字>` — 切换当前使用的机器人
-- `/connect telegram unpair` — 解除绑定
-- `/connect telegram status` — 查看连接状态
+- `/im connect telegram profiles` — 查看已添加的机器人（支持多个）
+- `/im connect telegram use <名字>` — 切换当前使用的机器人
+- `/im connect telegram unpair` — 解除绑定
+- `/im connect telegram status` — 查看连接状态
 
 Telegram 聊天内额外支持：`/status`（查看任务状态）、`/last`（最近一次任务结果）、`/diff`（查看代码改动）。
 
@@ -42,10 +44,10 @@ Telegram 聊天内额外支持：`/status`（查看任务状态）、`/last`（�
 3. 在 NekoCode 里执行：
 
    ```
-   /connect feishu add <App ID> <App Secret>
+   /im connect feishu add <App ID> <App Secret>
    ```
 
-4. 执行 `/connect feishu pair`，得到一串配对码
+4. 执行 `/im connect feishu pair`，得到一串配对码
 5. 在飞书里**私聊你的机器人**，把配对码发给它，即完成绑定
 
 之后私聊机器人即可派任务。命令候选和审批都会以交互卡片出现，点按钮即可处理；卡片发送失败时自动降级为编号文本。
@@ -56,16 +58,16 @@ Telegram 聊天内额外支持：`/status`（查看任务状态）、`/last`（�
 2. 在 NekoCode 里执行：
 
    ```
-   /connect qqbot add <AppID> <AppSecret>
+   /im connect qqbot add <AppID> <AppSecret>
    ```
 
    保存后会自动连接，无需配对。
 
 3. 群聊中 @机器人 或私聊机器人即可使用
 
-如果读取旧配置时提示缺少 `_revision`，可执行 `/connect qqbot reset` 清除 QQ 渠道的旧凭据和设置，再用 `/connect qqbot add` 录入凭据。其他渠道的配置会保留。
+如果读取旧配置时提示缺少 `_revision`，可执行 `/im connect qqbot reset` 清除 QQ 渠道的旧凭据和设置，再用 `/im connect qqbot add` 录入凭据。其他渠道的配置会保留。
 
-注意：QQ 机器人的访问控制由平台侧管理（沙箱环境用 `/connect qqbot sandbox on` 切换），请通过平台后台控制谁能触达你的机器人。
+注意：QQ 机器人的访问控制由平台侧管理（沙箱环境用 `/im connect qqbot sandbox on` 切换），请通过平台后台控制谁能触达你的机器人。
 
 ### 企业微信智能机器人
 
@@ -76,10 +78,10 @@ Telegram 聊天内额外支持：`/status`（查看任务状态）、`/last`（�
 3. 在 NekoCode 里执行：
 
    ```
-   /connect wecom add <Bot ID> <Secret>
+   /im connect wecom add <Bot ID> <Secret>
    ```
 
-4. 执行 `/connect wecom pair`，得到一串配对码
+4. 执行 `/im connect wecom pair`，得到一串配对码
 5. 在企业微信中私聊机器人，或在内部群中 @机器人并发送配对码
 
 配对成功后可以发送文本、图片、语音转写文本和通用命令。机器人用 Markdown 或纯文本返回结果、审批和提问。图片结果显示为主机上的文件路径。文件投递和模板卡片暂不支持。[各入口怎样收发图片](../daily/IMAGES.md#各入口怎样收发图片)
@@ -104,9 +106,9 @@ Telegram 聊天内额外支持：`/status`（查看任务状态）、`/last`（�
 
 ### 连接与配对问题
 
-先用 `/connect <平台> status` 查看状态和错误提示；Telegram 确认 token 没复制错，飞书确认已开启长连接模式并订阅了消息事件，企业微信确认创建的是 API 模式智能机器人并选择了长连接。
+先用 `/im connect <平台> status` 查看状态和错误提示；Telegram 确认 token 没复制错，飞书确认已开启长连接模式并订阅了消息事件，企业微信确认创建的是 API 模式智能机器人并选择了长连接。
 
-Telegram、飞书和企业微信的配对码过期时，重新运行 `/connect <平台> pair`。配对码有效期为 5 分钟。
+Telegram、飞书和企业微信的配对码过期时，重新运行 `/im connect <平台> pair`。配对码有效期为 5 分钟。
 
 ## 脚本与编辑器接入
 

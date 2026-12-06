@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "review-clean",
-  "version": 1,
+  "version": 2,
   "title": "句柄泄漏阴性审查",
   "tags": [
     "review",

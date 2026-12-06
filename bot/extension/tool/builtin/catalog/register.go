@@ -21,7 +21,7 @@ import (
 	"nekocode/bot/extension/tool/builtin/web"
 )
 
-func registerAll(r *tools.Registry, imageUnderstandModels []config.ImageUnderstandConfig, shellTool *shell.ShellTool, lspTool *lsp.LSPTool, indexTool *index.IndexTool, taskTool *task.TaskTool, taskListTool *task.TaskListTool, questionTool *question.Tool, todoTool *todo.TodoWriteTool, referencesTool, evidenceTool *contextrefs.Tool) {
+func registerAll(r *tools.Registry, imageUnderstandModels []config.ImageUnderstandConfig, shellTool *shell.ShellTool, lspTool *lsp.LSPTool, indexTool *index.IndexTool, taskTool *task.TaskTool, taskListTool *task.TaskListTool, questionTool *question.Tool, todoTool *todo.UpdateTool, referencesTool, evidenceTool *contextrefs.Tool) {
 	plan := tools.RegistrationOptions{PlanAllowed: true, DelegationAllowed: true}
 	r.RegisterWithOptions(shellTool, tools.RegistrationOptions{
 		DelegationAllowed: true,
@@ -42,6 +42,7 @@ func registerAll(r *tools.Registry, imageUnderstandModels []config.ImageUndersta
 	r.RegisterWithOptions(web.NewWebFetchTool(), plan)
 	r.RegisterWithOptions(web.NewWebExtractTool(), plan)
 	r.RegisterWithOptions(questionTool, tools.RegistrationOptions{CoordinatorAllowed: true})
+	r.RegisterWithOptions(&todo.CreateTool{UpdateTool: todoTool}, tools.RegistrationOptions{CoordinatorAllowed: true, PlanAllowed: true})
 	r.RegisterWithOptions(todoTool, tools.RegistrationOptions{CoordinatorAllowed: true, PlanAllowed: true})
 	r.Register(taskTool)
 	r.RegisterWithOptions(&task.BatchTool{}, tools.RegistrationOptions{StandardOnly: true})

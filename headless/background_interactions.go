@@ -12,6 +12,9 @@ import (
 // Background workers outlive the foreground turn. Route their interactions
 // independently, after checking the task belongs to this connection's session.
 func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) error {
+	if event.SessionID != "" && event.SessionID != s.sessionID {
+		return nil
+	}
 	switch event.Type {
 	case rt.EventRunStarted:
 		if s.active == nil && s.ownsCoordinatorRun(event) {
@@ -34,7 +37,7 @@ func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) erro
 		}
 	case rt.EventApprovalRequested:
 		p, ok := event.Payload.(rt.ApprovalView)
-		if !ok || !s.ownsBackgroundTask(p.SubAgentID) {
+		if !ok || !s.ownsBackgroundTask(p.SubAgentID, p.SessionID, p.AttemptID) {
 			return nil
 		}
 		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "approval", id: p.ID, approval: &p}, map[string]any{
@@ -43,7 +46,7 @@ func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) erro
 		})
 	case rt.EventQuestionRequested:
 		p, ok := event.Payload.(rt.QuestionView)
-		if !ok || !s.ownsBackgroundTask(p.SubAgentID) {
+		if !ok || !s.ownsBackgroundTask(p.SubAgentID, p.SessionID, p.AttemptID) {
 			return nil
 		}
 		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "question", id: p.ID}, map[string]any{
@@ -88,8 +91,8 @@ func (s *server) ownsCoordinatorRun(event rt.Event) bool {
 	return false
 }
 
-func (s *server) ownsBackgroundTask(id string) bool {
-	if id == "" || s.backend.CurrentSessionID() != s.sessionID {
+func (s *server) ownsBackgroundTask(id, sessionID, attemptID string) bool {
+	if id == "" || (sessionID != "" && sessionID != s.sessionID) || s.backend.CurrentSessionID() != s.sessionID {
 		return false
 	}
 	source, ok := s.backend.(interface {
@@ -103,7 +106,7 @@ func (s *server) ownsBackgroundTask(id string) bool {
 		return false
 	}
 	for _, task := range tasks {
-		if task.ID == id && task.SessionID == s.sessionID {
+		if task.ID == id && task.SessionID == s.sessionID && (attemptID == "" || attemptID == task.AttemptID) {
 			return true
 		}
 	}

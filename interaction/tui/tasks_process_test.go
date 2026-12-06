@@ -41,7 +41,7 @@ func TestTaskProcessIsSeparateSelectablePage(t *testing.T) {
 		t.Fatalf("initial selection=%q follow=%v", p.selected, p.follow)
 	}
 	view := ansi.Strip(m.taskPanelView(90, 28))
-	if !strings.Contains(view, "执行过程") || !strings.Contains(view, "▸") || !strings.Contains(view, "↑↓ 选择") {
+	if !strings.Contains(view, "执行过程") || !strings.Contains(view, "›") || !strings.Contains(view, "↑↓ 选择") {
 		t.Fatalf("missing process navigation: %s", view)
 	}
 	processKey(m, "up")
@@ -222,4 +222,215 @@ func TestTaskProcessPreservesLiveExecutionEvidence(t *testing.T) {
 		}
 	}
 	t.Fatal("call absent")
+}
+
+func TestTaskProcessCanNavigatePastPageWithoutToolCalls(t *testing.T) {
+	for _, key := range []string{"home", "up", "pgup"} {
+		t.Run(key, func(t *testing.T) {
+			m := openedTaskModel(t)
+			openTestDetail(m)
+			d := m.tasks.detail
+			d.page = controlruntime.SubagentHistoryPage{Before: 100, End: 100, Total: 100, HasMore: true, Records: []controlruntime.SubagentRecord{{Sequence: 100, Role: "assistant", Content: "done"}}}
+			d.tools = nil
+			d.liveOrder = nil
+			processKey(m, "p")
+			cmd := processKey(m, key)
+			if cmd == nil {
+				t.Fatal("no earlier history requested")
+			}
+			reply := cmd().(taskHistoryMsg)
+			if reply.before != 100 {
+				t.Fatalf("requested cursor %d, want 100", reply.before)
+			}
+			reply.page = controlruntime.SubagentHistoryPage{Before: 1, End: 99, Total: 100, Records: []controlruntime.SubagentRecord{{Sequence: 1, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: "first", Name: "read"}}}}}
+			m.handleTaskMessage(reply)
+			if d.process.selected != "first" || d.process.follow {
+				t.Fatalf("selected=%q follow=%t", d.process.selected, d.process.follow)
+			}
+		})
+	}
+}
+
+func TestTaskProcessDownOnOnlyCallDoesNotReadOlderHistory(t *testing.T) {
+	for _, key := range []string{"down", "pgdown"} {
+		t.Run(key, func(t *testing.T) {
+			m := openedTaskModel(t)
+			openTestDetail(m)
+			d := m.tasks.detail
+			d.page = controlruntime.SubagentHistoryPage{Before: 2, End: 2, Total: 2, HasMore: true, Records: []controlruntime.SubagentRecord{
+				{Sequence: 2, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: "only", Name: "read"}}},
+			}}
+			processKey(m, "p")
+			if cmd := processKey(m, key); cmd != nil || d.loading || d.process.selected != "only" {
+				t.Fatalf("%s unexpectedly requested history, selected=%q", key, d.process.selected)
+			}
+		})
+	}
+}
+
+func TestTaskProcessHomeReplyRespectsSubsequentSelection(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.page.Before, d.page.HasMore = 2, true
+	d.page.Records = d.page.Records[1:]
+	d.fullPromptLoaded = true
+	processKey(m, "p")
+	load := processKey(m, "home")
+	if load == nil {
+		t.Fatal("expected Home to request earlier history")
+	}
+	processKey(m, "down")
+	selected := d.process.selected
+	reply := load().(taskHistoryMsg)
+	reply.page = controlruntime.SubagentHistoryPage{Before: 1, End: 1, Total: 4, Records: []controlruntime.SubagentRecord{
+		{Sequence: 1, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: "oldest", Name: "read"}}},
+	}}
+	m.handleTaskMessage(reply)
+	if d.process.selected != selected {
+		t.Fatalf("late Home response moved selection from %q to %q", selected, d.process.selected)
+	}
+}
+
+func TestTaskProcessCrossPageHeaderPrecedesLaterCalls(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.page = controlruntime.SubagentHistoryPage{Before: 3, End: 4, Total: 4, HasMore: true, Records: append([]controlruntime.SubagentRecord{
+		{ContextOnly: true, Role: "assistant", ToolCalls: taskTestHistory().Records[1].ToolCalls},
+	}, taskTestHistory().Records[2:]...)}
+	processKey(m, "p")
+	p := d.process
+	if p.calls[0].entry.call.ID != "read-1" || p.selected != "shell-1" {
+		t.Fatalf("first=%s latest=%s", p.calls[0].entry.call.ID, p.selected)
+	}
+}
+
+func TestTaskProcessFullCachePagesInBothDirections(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.fullPromptLoaded = true
+	total := taskProcessCacheLimit + 1
+	record := func(seq int) controlruntime.SubagentRecord {
+		return controlruntime.SubagentRecord{Sequence: seq, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: fmt.Sprint(seq), Name: "read"}}}
+	}
+	d.page = controlruntime.SubagentHistoryPage{Before: total, End: total, Total: total, HasMore: true, Records: []controlruntime.SubagentRecord{record(total)}}
+	processKey(m, "p")
+	p := d.process
+	for seq := total - 1; seq >= 2; seq-- {
+		call := record(seq).ToolCalls[0]
+		p.calls = append(p.calls, taskProcessCall{entry: taskEntry{key: "process:" + call.ID, call: &call}, sequence: seq})
+	}
+	d.page = controlruntime.SubagentHistoryPage{Before: 2, End: 2, Total: total, HasMore: true, Records: []controlruntime.SubagentRecord{record(2)}}
+	d.cursors = []int{0, 3}
+	d.loadedCursor = 3
+	m.rebuildTaskProcess()
+	p.selected = "2"
+	older := processKey(m, "up")
+	if older == nil {
+		t.Fatal("missing older request")
+	}
+	reply := older().(taskHistoryMsg)
+	reply.page = controlruntime.SubagentHistoryPage{Before: 1, End: 1, Total: total, Records: []controlruntime.SubagentRecord{record(1)}}
+	m.handleTaskMessage(reply)
+	processKey(m, "up")
+	if p.selected != "1" || len(p.calls) != taskProcessCacheLimit {
+		t.Fatalf("older selection=%s cache=%d", p.selected, len(p.calls))
+	}
+	p.selected = fmt.Sprint(total - 1)
+	newer := processKey(m, "down")
+	if newer == nil {
+		t.Fatal("missing request for evicted newer call")
+	}
+	reply = newer().(taskHistoryMsg)
+	if reply.before != 0 {
+		t.Fatalf("newer cursor=%d", reply.before)
+	}
+	reply.page = controlruntime.SubagentHistoryPage{Before: total, End: total, Total: total, HasMore: true, Records: []controlruntime.SubagentRecord{record(total)}}
+	m.handleTaskMessage(reply)
+	processKey(m, "down")
+	if p.selected != fmt.Sprint(total) || len(p.calls) != taskProcessCacheLimit {
+		t.Fatalf("newer selection=%s cache=%d", p.selected, len(p.calls))
+	}
+}
+
+func TestTaskProcessEmptyCompletionReplacesLivePreview(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	processKey(m, "p")
+	processEvent(m, controlruntime.EventToolPreview, controlruntime.ToolPayload{CallID: "shell-1", ToolName: "shell", Preview: "working..."})
+	processEvent(m, controlruntime.EventToolBlocked, controlruntime.ToolPayload{CallID: "shell-1", ToolName: "shell"})
+	p := m.tasks.detail.process
+	call := p.calls[len(p.calls)-1]
+	if !call.done || !call.entry.result.IsError || call.entry.result.Content != "" {
+		t.Fatalf("done=%v error=%v output=%q", call.done, call.entry.result.IsError, call.entry.result.Content)
+	}
+}
+
+func TestTaskProcessSavedResultSurvivesReplayedCompletion(t *testing.T) {
+	for _, pagedAway := range []bool{false, true} {
+		t.Run(fmt.Sprintf("pagedAway=%t", pagedAway), func(t *testing.T) {
+			m := openedTaskModel(t)
+			openTestDetail(m)
+			processKey(m, "p")
+			d := m.tasks.detail
+			if pagedAway {
+				page := controlruntime.SubagentHistoryPage{Before: 1, End: 1, Total: 4, Records: taskTestHistory().Records[:1]}
+				m.handleTaskMessage(taskHistoryMsg{generation: m.tasks.generation, request: d.request, id: d.id, before: 2, page: page})
+			}
+			processEvent(m, controlruntime.EventToolCompleted, controlruntime.ToolPayload{CallID: "read-1", ToolName: "read", Output: "event preview", IsError: true})
+			for _, c := range d.process.calls {
+				if c.entry.call.ID == "read-1" {
+					if c.entry.result.IsError || c.entry.result.Content != taskTestHistory().Records[2].Content {
+						t.Fatalf("saved result replaced by replay: %+v", c.entry.result)
+					}
+					return
+				}
+			}
+			t.Fatal("saved call missing")
+		})
+	}
+}
+
+func TestTaskProcessingInspectorOpensDisplayedTool(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.tasks.detail
+	d.page.Records[3].ToolCalls = append(d.page.Records[3].ToolCalls, controlruntime.SubagentToolCall{ID: "internal", Name: "nekocode_submit_result"})
+	m.rebuildTaskDetail()
+	m.inspectVisibleTaskTool()
+	if d.inspectedEntry == nil || d.inspectedEntry.call.ID != "shell-1" {
+		t.Fatalf("unexpected selected entry: %+v", d.inspectedEntry)
+	}
+}
+
+func TestToolActivityRowsFitAndAlign(t *testing.T) {
+	rows := []taskProcessRow{
+		{number: 1, name: "task_submit", args: "检查 Git 改动", status: "已返回", selected: true},
+		{number: 102, name: "read", args: "README.md", status: "错误", failed: true},
+	}
+	for _, width := range []int{24, 53, 54, 90} {
+		argCol := -1
+		for _, row := range rows {
+			view := ansi.Strip(row.Render(width))
+			lines := strings.Split(view, "\n")
+			if len(lines) != row.Height(width) {
+				t.Fatalf("wrong height: %q", view)
+			}
+			for _, line := range lines {
+				if ansi.StringWidth(line) != width {
+					t.Fatalf("width %d: %q", width, view)
+				}
+			}
+			if !strings.HasSuffix(lines[0], row.status) {
+				t.Fatalf("missing status: %q", view)
+			}
+			left, _, found := strings.Cut(lines[len(lines)-1], row.args)
+			if !found || argCol >= 0 && ansi.StringWidth(left) != argCol {
+				t.Fatalf("unaligned arguments at width %d: %q", width, view)
+			}
+			argCol = ansi.StringWidth(left)
+		}
+	}
 }

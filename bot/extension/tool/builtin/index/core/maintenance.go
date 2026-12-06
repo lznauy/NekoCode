@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -43,7 +44,10 @@ func (m *Manager) StatusReport() (string, error) {
 // rebuilding. If rollback leaves the active database incomplete, the returned
 // Manager owns the exclusive lease; the caller must Close it after recovery.
 func BackupDatabase(cwd string) (manager *Manager, backup string, err error) {
-	root := findProjectRoot(cwd)
+	cwd, root, err := projectDirectories(cwd)
+	if err != nil {
+		return nil, "", err
+	}
 	if root == "" {
 		return nil, "", fmt.Errorf("no supported project marker found in this workspace")
 	}
@@ -66,8 +70,18 @@ func BackupDatabase(cwd string) (manager *Manager, backup string, err error) {
 
 // RebuildManager keeps other processes from opening the database between the
 // backup and replacement initialization. The caller must close its old Manager.
-func RebuildManager(cwd string) (manager *Manager, backup string, err error) {
-	root := findProjectRoot(cwd)
+func RebuildManager(cwd string) (*Manager, string, error) {
+	return RebuildManagerContext(context.Background(), cwd)
+}
+
+func RebuildManagerContext(ctx context.Context, cwd string) (manager *Manager, backup string, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	cwd, root, err := projectDirectories(cwd)
+	if err != nil {
+		return nil, "", err
+	}
 	if root == "" {
 		return nil, "", fmt.Errorf("no supported project marker found in this workspace")
 	}
@@ -115,7 +129,7 @@ func RebuildManager(cwd string) (manager *Manager, backup string, err error) {
 	}
 	err = openErr
 	if err == nil {
-		err = initializeManager(manager)
+		err = initializeManager(manager, ctx)
 	}
 	if err == nil {
 		err = lease.share()
@@ -123,9 +137,7 @@ func RebuildManager(cwd string) (manager *Manager, backup string, err error) {
 	return manager, backup, err
 }
 
-var initializeManager = func(manager *Manager) error {
-	return manager.Init()
-}
+var initializeManager = (*Manager).InitContext
 
 func rollbackReplacement(root, backup string, manager *Manager, retErr error) (bool, error) {
 	if manager != nil {

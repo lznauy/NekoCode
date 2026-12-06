@@ -85,13 +85,20 @@ func ReadSafeFile(path string) ([]byte, error) {
 }
 
 func ReadSafeFileContext(ctx context.Context, path string) ([]byte, error) {
+	_, data, err := ReadResolvedFileContext(ctx, path)
+	return data, err
+}
+
+// ReadResolvedFileContext returns the checked path together with its contents.
+func ReadResolvedFileContext(ctx context.Context, path string) (string, []byte, error) {
 	safePath, err := ValidatePathReadableContext(ctx, path)
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
 	// Mutation planning requires the full existing file. Leave room for
 	// ReadRegularFile's extra byte used to detect growth past the limit.
-	return fs.ReadRegularFile(ctx, safePath, math.MaxInt64-1)
+	data, err := fs.ReadRegularFile(ctx, safePath, math.MaxInt64-1)
+	return safePath, data, err
 }
 
 func NewToolHTTPClient(timeout time.Duration) *nethttp.Client {
@@ -108,8 +115,9 @@ func NormalizeToLF(text string) string {
 	return text
 }
 
-// DetectLineEnding returns the first line ending found ("\r\n" or "\n").
-// Defaults to "\n" if no line endings are present.
+// DetectLineEnding returns CRLF if present and LF otherwise.
+//
+// Deprecated: Preserve line endings at the edited location when handling mixed files.
 func DetectLineEnding(text string) string {
 	if strings.Contains(text, "\r\n") {
 		return "\r\n"
@@ -117,14 +125,14 @@ func DetectLineEnding(text string) string {
 	return "\n"
 }
 
-// RestoreLineEndings converts LF back to the original line ending style.
+// RestoreLineEndings converts normalized text to a single line ending style.
+//
+// Deprecated: Preserve unchanged file bytes when applying text edits.
 func RestoreLineEndings(text, lineEnding string) string {
 	if lineEnding == "\n" {
 		return text
 	}
-	// First normalize to LF, then convert to target.
-	text = NormalizeToLF(text)
-	return strings.ReplaceAll(text, "\n", lineEnding)
+	return strings.ReplaceAll(NormalizeToLF(text), "\n", lineEnding)
 }
 
 // ComputeFileHash returns an 8-char uppercase hex tag from normalized text.

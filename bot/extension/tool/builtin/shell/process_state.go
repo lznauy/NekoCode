@@ -11,6 +11,7 @@ import (
 
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/toolutil"
+	"nekocode/protocol"
 )
 
 type taskStatus int
@@ -39,6 +40,11 @@ func (s taskStatus) String() string {
 }
 
 type shellTask struct {
+	record   func(string, protocol.ShellProcess)
+	identity protocol.ExecutionIdentity
+	callID   string
+
+	id, actor   string
 	goReport    *emptyGoReport
 	testName    string
 	testOutcome string // readable after drained closes
@@ -125,6 +131,7 @@ func (t *shellTask) markEnded(status taskStatus, code int) {
 	t.status = status
 	t.endedAt = time.Now()
 	t.exitCode = code
+	t.recordLocked(true)
 	t.mu.Unlock()
 	close(t.done)
 	t.signalChanged()
@@ -147,7 +154,7 @@ func (t *shellTask) completeObservation(max int) processResult {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.status == taskRunning {
-		t.managed = true
+		t.manageLocked()
 		t.watchOffset = t.logEnd
 	}
 	// Keep an exited command discoverable until its pipes and saved output
@@ -155,7 +162,7 @@ func (t *shellTask) completeObservation(max int) processResult {
 	select {
 	case <-t.drained:
 	default:
-		t.managed = true
+		t.manageLocked()
 	}
 	return t.resultLocked("", tailCopy(t.logs, max), true, false)
 }
@@ -179,6 +186,9 @@ func (t *shellTask) finishOutput() {
 	}
 	output.Artifact.Incomplete = output.Artifact.Incomplete || t.readFailed || t.captureErr != nil
 	t.savedOutput = output
+	if t.status != taskRunning {
+		t.recordLocked(true)
+	}
 }
 
 func (t *shellTask) isRunning() bool {

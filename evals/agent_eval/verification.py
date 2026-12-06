@@ -37,7 +37,7 @@ def verify(case, workspace, output, final_text="", input_sha256=None, events_pat
     if output.is_relative_to(workspace) or workspace.is_relative_to(output):
         raise ValueError('verification input and output must not overlap')
     output.mkdir(parents=True, exist_ok=False)
-    (output / "answer.txt").write_text(final_text)
+    (output / "answer.txt").write_text(final_text, encoding="utf-8")
     info = {}
     if workspace_change_ns is not None:
         info["workspace_change_ns"] = workspace_change_ns
@@ -82,10 +82,12 @@ def verify(case, workspace, output, final_text="", input_sha256=None, events_pat
     try:
         if error:
             raise ValueError(error)
-        result = json.loads(result_path.read_text())
+        result = json.loads(result_path.read_text(encoding="utf-8"))
         expected = {r["id"] for r in case["manifest"]["requirements"]}
-        checks = result["checks"]
-        if result.get("schema_version") != 1 or not isinstance(checks, list) or len(checks) != len(expected):
+        if not isinstance(result, dict) or type(result.get("schema_version")) is not int or result["schema_version"] != 1:
+            raise ValueError("invalid verification schema")
+        checks = result.get("checks")
+        if not isinstance(checks, list) or len(checks) != len(expected):
             raise ValueError("invalid verification schema")
         if {c["id"] for c in checks} != expected or any(c.get("status") not in {"passed", "failed", "not_run"} or not isinstance(c.get("evidence"), str) for c in checks):
             raise ValueError("verification requirements/status mismatch")

@@ -235,7 +235,7 @@ func renderProcessingActive() string {
 	p := processing.NewProcessingItem(&sty)
 	p.SetSpinnerView("⠋")
 	p.SetStatusText("Running edit tool_edit.go (3.2s)")
-	p.SetTokens(12400, 890)
+	p.SetLiveOutputTokens(890)
 	p.SetSkill("refactor")
 
 	// Task list
@@ -271,7 +271,7 @@ func renderProcessingIdle() string {
 	p := processing.NewProcessingItem(&sty)
 	p.SetSpinnerView("⠿")
 	p.SetStatusText("Thinking (0.8s)")
-	p.SetTokens(5600, 0)
+	p.SetLiveOutputTokens(0)
 
 	p.AppendThinkingText("Analyzing the codebase structure...\nFound 3 files that need modification.\nThe edit tool Description is too verbose.")
 
@@ -284,7 +284,7 @@ func renderProcessingSubAgent() string {
 	p := processing.NewProcessingItem(&sty)
 	p.SetSpinnerView("⠋")
 	p.SetStatusText("Running task(explore) + task(coder) (12.5s)")
-	p.SetTokens(32400, 2890)
+	p.SetLiveOutputTokens(2890)
 	p.SetSkill("refactor")
 
 	// Register two active sub-agents in header
@@ -294,7 +294,7 @@ func renderProcessingSubAgent() string {
 	// Task list
 	p.SetTodos("Tasks 2/3\n· 分析代码结构\n▸ 修改edit工具\n✓ 重构run_exec.go")
 
-	// Main agent tools (ฅ teal)
+	// Main agent tools (teal)
 	p.AddToolBlock(block.ContentBlock{
 		Type: block.BlockTool, ToolName: "read", ToolArgs: "run_exec.go 1-100",
 		Content: "[run_exec.go#A1B2]\n1:package agent\n...", Done: true,
@@ -304,7 +304,7 @@ func renderProcessingSubAgent() string {
 		Content: "Sub-agent explore completed: found 3 issues in run_exec.go", Done: true,
 	})
 
-	// Sub-agent explore tools (೬ red #e57373)
+	// Sub-agent explore tools (red #e57373)
 	p.AddToolBlock(block.ContentBlock{
 		Type: block.BlockTool, ToolName: "read", ToolArgs: "run_exec.go 50-120",
 		Content: "[run_exec.go#C3D4]\n50:func (a *Agent)...", Done: true,
@@ -316,7 +316,7 @@ func renderProcessingSubAgent() string {
 		SubID: "a1b2", SubColor: 0,
 	})
 
-	// Sub-agent coder tools (೬ orange #ffb74d)
+	// Sub-agent coder tools (orange #ffb74d)
 	p.AddToolBlock(block.ContentBlock{
 		Type: block.BlockTool, ToolName: "read", ToolArgs: "subslot.go 1-60",
 		Content: "[subslot.go#E5F6]\n1:package agent\n...", Done: true,

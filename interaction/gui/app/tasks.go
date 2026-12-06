@@ -26,7 +26,7 @@ func (a *App) ListTasks(sessionID string, all bool, offset, limit int) (controlr
 	if !ok {
 		return controlruntime.SubagentPage{}, fmt.Errorf("task management unavailable")
 	}
-	return rt.Subagents(controlruntime.SubagentFilter{SessionID: sessionID, AllSessions: all, Offset: offset, Limit: limit})
+	return controlruntime.TaskPageForDisplay(rt.Subagents(controlruntime.SubagentFilter{SessionID: sessionID, AllSessions: all, Offset: offset, Limit: limit}))
 }
 func (a *App) TaskHistory(parent, id string, before, limit int) (controlruntime.SubagentHistoryPage, error) {
 	rt, ok := a.rt.(taskManager)

@@ -14,7 +14,7 @@ import (
 
 func TestPermissionConfirmDoesNotRepeatCommand(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args: map[string]any{
@@ -29,7 +29,7 @@ func TestPermissionConfirmDoesNotRepeatCommand(t *testing.T) {
 		}).WithDecisionOptions("shell"),
 	}, nil)
 
-	view := cb.View(100, 40)
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
 	if strings.Contains(view, "echo") || strings.Contains(view, "pwd") {
 		t.Fatalf("permission confirm should not repeat the full command:\n%s", view)
 	}
@@ -45,7 +45,7 @@ func TestPermissionConfirmDoesNotRepeatCommand(t *testing.T) {
 
 func TestWorkspacePermissionConfirmShowsPath(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "workspace",
 		Args: map[string]any{
@@ -62,8 +62,8 @@ func TestWorkspacePermissionConfirmShowsPath(t *testing.T) {
 		}).WithDecisionOptions("workspace"),
 	}, nil)
 
-	view := cb.View(100, 40)
-	for _, want := range []string{"目录及其子项: /repo/other", "/repo/other/src/a.go"} {
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
+	for _, want := range []string{"目录及其子项 /repo/other", "/repo/other/src/a.go"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("workspace confirm missing %q:\n%s", want, view)
 		}
@@ -72,7 +72,7 @@ func TestWorkspacePermissionConfirmShowsPath(t *testing.T) {
 
 func TestUnifiedPermissionConfirmAllowsOnce(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	ch := make(chan controlruntime.ConfirmReply, 1)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
@@ -83,7 +83,7 @@ func TestUnifiedPermissionConfirmAllowsOnce(t *testing.T) {
 		ch <- controlruntime.ConfirmReply{Allowed: ok, Remember: ok && remember}
 	})
 
-	view := cb.View(100, 40)
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
 	if strings.Contains(view, "并授权") {
 		t.Fatalf("unified confirm must not expose a separate escalation action:\n%s", view)
 	}
@@ -100,7 +100,7 @@ func TestUnifiedPermissionConfirmAllowsOnce(t *testing.T) {
 
 func TestUnifiedPermissionConfirmCanRemember(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	ch := make(chan controlruntime.ConfirmReply, 1)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
@@ -113,7 +113,7 @@ func TestUnifiedPermissionConfirmCanRemember(t *testing.T) {
 		ch <- controlruntime.ConfirmReply{Allowed: ok, Remember: ok && remember}
 	})
 
-	view := cb.View(100, 40)
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
 	if strings.Contains(view, "并授权") {
 		t.Fatalf("confirm view must not expose merged allow+escalate button:\n%s", view)
 	}
@@ -132,7 +132,7 @@ func TestUnifiedPermissionConfirmCanRemember(t *testing.T) {
 
 func TestDestructiveConfirmDefaultsToCancel(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	confirmed := true
 	cb.SetDestructive("删除会话", "确定删除 session_1？", "删除", func(ok bool) {
 		confirmed = ok
@@ -167,7 +167,7 @@ func TestDestructiveConfirmDefaultsToCancel(t *testing.T) {
 
 func TestCombinedApprovalShowsCommandRiskAndCapabilities(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args: map[string]any{
@@ -186,8 +186,8 @@ func TestCombinedApprovalShowsCommandRiskAndCapabilities(t *testing.T) {
 		}).WithDecisionOptions("shell"),
 	}, nil)
 
-	view := cb.View(100, 40)
-	for _, want := range []string{"执行确认", `bash -c`, "原因: 运行时生成内容", "出站网络", "/tmp/cache", "registry.npmjs.org", "始终允许"} {
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
+	for _, want := range []string{"允许执行这条命令？", `bash -c`, "原因 运行时生成内容", "出站网络", "/tmp/cache", "registry.npmjs.org", "始终允许"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("combined approval missing %q:\n%s", want, view)
 		}
@@ -199,7 +199,7 @@ func TestCombinedApprovalShowsCommandRiskAndCapabilities(t *testing.T) {
 
 func TestDynamicApprovalWithoutCapabilitiesShowsExecutionRisk(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args:     map[string]any{"command": `env -S "bash -c echo"`},
@@ -212,8 +212,8 @@ func TestDynamicApprovalWithoutCapabilitiesShowsExecutionRisk(t *testing.T) {
 		}).WithDecisionOptions("shell"),
 	}, nil)
 
-	view := cb.View(100, 40)
-	for _, want := range []string{"执行确认", "原因: 运行时生成内容"} {
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
+	for _, want := range []string{"允许执行这条命令？", "原因 运行时生成内容"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("dynamic approval missing %q:\n%s", want, view)
 		}
@@ -230,7 +230,7 @@ func TestDynamicApprovalWithoutCapabilitiesShowsExecutionRisk(t *testing.T) {
 
 func TestJevJudgedApprovalShowsFooterNote(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args:     map[string]any{"command": "rm -rf build"},
@@ -242,8 +242,8 @@ func TestJevJudgedApprovalShowsFooterNote(t *testing.T) {
 		}).WithDecisionOptions("shell"),
 	}, nil)
 
-	view := cb.View(100, 40)
-	for _, want := range []string{"原因: 风险判定不安全"} {
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
+	for _, want := range []string{"原因 风险判定不安全"} {
 		if !strings.Contains(view, want) {
 			t.Fatalf("jev approval missing %q:\n%s", want, view)
 		}
@@ -252,7 +252,7 @@ func TestJevJudgedApprovalShowsFooterNote(t *testing.T) {
 
 func TestNonJevApprovalHasNoJevFooter(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args:     map[string]any{"command": "rm -rf build"},
@@ -264,20 +264,20 @@ func TestNonJevApprovalHasNoJevFooter(t *testing.T) {
 		}).WithDecisionOptions("shell"),
 	}, nil)
 
-	if view := cb.View(100, 40); strings.Contains(view, "经过 Jev 判定") {
+	if view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " "); strings.Contains(view, "经过 Jev 判定") {
 		t.Fatalf("non-jev approval must not show the jev footer:\n%s", view)
 	}
 }
 
 func TestPartialShellApprovalShowsOnlyNewGrants(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test && python report.py"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
 		ApprovedRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "curl *"}},
 		RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Specifier: "python *"}},
 	}).WithDecisionOptions("shell")}, nil)
-	desc := cb.formatPermissionDesc()
+	desc := permissionSummary(cb)
 	if !strings.Contains(desc, "待确认: shell(python *)") || !strings.Contains(desc, "通过: shell(curl *)") {
 		t.Fatalf("misleading partial approval:\n%s", desc)
 	}
@@ -291,12 +291,12 @@ func TestPartialShellApprovalShowsOnlyNewGrants(t *testing.T) {
 
 func TestSessionOnlyApprovalOffersNoPersistentOption(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
 		RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: `curl https://a.test > out.json`, Lifetime: "session"}},
 	}).WithDecisionOptions("shell")}, nil)
-	desc := cb.formatPermissionDesc()
+	desc := permissionSummary(cb)
 	if !strings.Contains(desc, "本会话: 整段脚本") || !strings.Contains(desc, "会话结束后失效") {
 		t.Fatalf("session grant not explained:\n%s", desc)
 	}
@@ -323,9 +323,9 @@ func hasOptionLabel(opts []confirmOption, label string) bool {
 
 func TestMandatoryAskExplainsWhyPermanentApprovalIsUnavailable(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "curl https://a.test"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeOnce, Source: "user_rule", Reason: "explicit ask rule requires approval on every call"}).WithDecisionOptions("shell")}, nil)
-	view := cb.View(100, 40)
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
 	if strings.Contains(view, "始终允许") || !strings.Contains(view, "每次确认") {
 		t.Fatalf("misleading mandatory approval:\n%s", view)
 	}
@@ -333,9 +333,9 @@ func TestMandatoryAskExplainsWhyPermanentApprovalIsUnavailable(t *testing.T) {
 
 func TestFailedJevApprovalDoesNotClaimACompletedJudgment(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "make all"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Risk: "jev: judgment failed", Reason: "jev: judgment failed", Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("shell")}, nil)
-	view := cb.View(100, 40)
+	view := strings.Join(strings.Fields(ansi.Strip(cb.View(100, 40))), " ")
 	// Stated exactly once, and it must not read as a completed safe verdict.
 	if strings.Count(view, "风险判定失败") != 1 || strings.Contains(view, "安全") {
 		t.Fatalf("misleading failure status:\n%s", view)
@@ -347,7 +347,7 @@ func TestFailedJevApprovalDoesNotClaimACompletedJudgment(t *testing.T) {
 // nothing more the second and third time.
 func TestApprovalHeaderStatesTheReasonOnce(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{
 		ToolName: "shell",
 		Args:     map[string]any{"command": "x=$(date)\necho \"$x\""},
@@ -359,7 +359,7 @@ func TestApprovalHeaderStatesTheReasonOnce(t *testing.T) {
 			Structures: []string{"command_substitution", "file_redirection"},
 		}).WithDecisionOptions("shell"),
 	}, nil)
-	desc := cb.formatPermissionDesc()
+	desc := permissionSummary(cb)
 	header := strings.SplitN(desc, "\n", 2)[0]
 	if got := strings.Count(desc, "运行时生成内容"); got != 1 {
 		t.Fatalf("reason repeated %d times:\n%s", got, desc)
@@ -379,7 +379,7 @@ func TestApprovalHeaderStatesTheReasonOnce(t *testing.T) {
 // file write.
 func TestRememberButtonNamesEveryPersistentRule(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": "npm install && go build"}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:             controlruntime.ApprovalScopeProject,
 		RememberWorkspace: "/repo",
@@ -392,7 +392,7 @@ func TestRememberButtonNamesEveryPersistentRule(t *testing.T) {
 	if !hasOptionLabel(opts, "始终允许（记住 2 条规则）") {
 		t.Fatalf("multi-rule decision not summarized on the button: %+v", opts)
 	}
-	desc := cb.formatPermissionDesc()
+	desc := permissionSummary(cb)
 	if !strings.Contains(desc, "待确认: shell(npm *, go *)") {
 		t.Fatalf("same-tool rules should share one pair of parentheses:\n%s", desc)
 	}
@@ -405,7 +405,7 @@ func TestRememberButtonNamesEveryPersistentRule(t *testing.T) {
 // the exact statement only holds for this session.
 func TestMixedApprovalOffersPersistentScopeOnly(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `npm install && curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:             controlruntime.ApprovalScopeProject,
 		RememberWorkspace: "/repo",
@@ -421,7 +421,7 @@ func TestMixedApprovalOffersPersistentScopeOnly(t *testing.T) {
 	if hasOptionLabel(opts, "本次会话允许") {
 		t.Fatalf("a mixed decision is still persistable; session-only label is wrong: %+v", opts)
 	}
-	desc := cb.formatPermissionDesc()
+	desc := permissionSummary(cb)
 	for _, want := range []string{"待确认: shell(npm *)", "本会话: 整段脚本", "长期授权生效项目: /repo"} {
 		if !strings.Contains(desc, want) {
 			t.Fatalf("mixed approval missing %q:\n%s", want, desc)
@@ -437,14 +437,14 @@ func TestRuleListCollapsesPastThreeEntries(t *testing.T) {
 		{Tool: "shell", Specifier: "c *"},
 		{Tool: "shell", Specifier: "d *"},
 	}
-	got := formatRuleList(rules)
+	got := (&ConfirmBar{Language: "zh"}).formatRuleList(rules)
 	if !strings.Contains(got, "等 4 项") {
 		t.Fatalf("long list should collapse to a count, got %q", got)
 	}
 	if strings.Contains(got, "d *") {
 		t.Fatalf("collapsed list must not spell out the overflow, got %q", got)
 	}
-	if got := formatRuleList(nil); got != "" {
+	if got := (&ConfirmBar{Language: "zh"}).formatRuleList(nil); got != "" {
 		t.Fatalf("empty list should render nothing, got %q", got)
 	}
 }
@@ -453,7 +453,7 @@ func TestRuleListCollapsesPastThreeEntries(t *testing.T) {
 // clears itself afterwards so a stale request cannot be resubmitted.
 func TestSessionOnlyButtonSendsRemember(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	replies := make(chan controlruntime.ConfirmReply, 1)
 	cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `curl https://a.test > out.json`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{
 		Scope:         controlruntime.ApprovalScopeProject,
@@ -477,7 +477,7 @@ func TestConfirmCardSeparatesContentAndFitsTerminal(t *testing.T) {
 	for _, size := range [][2]int{{180, 48}, {80, 24}, {40, 40}} {
 		t.Run(fmt.Sprintf("%dx%d", size[0], size[1]), func(t *testing.T) {
 			sty := styles.DefaultStyles()
-			cb := NewConfirmBar(&sty)
+			cb := newChineseConfirmBar(&sty)
 			cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: "shell", Args: map[string]any{"command": `cd /home/lznauy/precode/NekoCode && git status --porcelain=v1 && git diff --stat && git log --oneline -5`}, Kind: controlruntime.ConfirmKindPermission, Approval: (&controlruntime.ApprovalContext{Combined: true, Risk: "dynamic shell execution", Scope: controlruntime.ApprovalScopeProject, RememberRules: []protocol.ApprovalRememberRule{{Tool: "shell", Literal: "git status && git diff", Lifetime: "session"}}}).WithDecisionOptions("shell")}, nil)
 			view := cb.View(size[0], size[1])
 			plain := ansi.Strip(view)
@@ -489,10 +489,38 @@ func TestConfirmCardSeparatesContentAndFitsTerminal(t *testing.T) {
 					t.Fatalf("card exceeds terminal width: %d > %d", lipgloss.Width(line), size[0])
 				}
 			}
+			border := lipgloss.RoundedBorder()
+			if styles.Horizontal == "-" {
+				border = lipgloss.ASCIIBorder()
+			}
+			rows := strings.Split(strings.Trim(plain, "\n"), "\n")
+			labelColumn, optionColumn := -1, -1
+			for _, row := range rows {
+				if before, _, ok := strings.Cut(row, "原因"); ok {
+					labelColumn = lipgloss.Width(before)
+				}
+				if before, _, ok := strings.Cut(row, "仅本次允许"); ok {
+					optionColumn = lipgloss.Width(before)
+				}
+			}
+			if labelColumn < 0 || labelColumn != optionColumn {
+				t.Fatalf("permission label column %d, option text column %d:\n%s", labelColumn, optionColumn, plain)
+			}
+			first, last := strings.TrimLeft(rows[0], " "), strings.TrimLeft(rows[len(rows)-1], " ")
+			if !strings.HasPrefix(first, border.TopLeft) || !strings.HasSuffix(first, border.TopRight) ||
+				!strings.HasPrefix(last, border.BottomLeft) || !strings.HasSuffix(last, border.BottomRight) {
+				t.Fatalf("confirmation frame is open:\n%s", plain)
+			}
+			for _, row := range rows[1 : len(rows)-1] {
+				if !strings.HasPrefix(strings.TrimLeft(row, " "), border.Left) || !strings.HasSuffix(row, border.Right) ||
+					lipgloss.Width(row) != lipgloss.Width(rows[0]) || lipgloss.Width(row) != lipgloss.Width(rows[len(rows)-1]) {
+					t.Fatalf("confirmation frame is misaligned:\n%s", plain)
+				}
+			}
 			if lipgloss.Height(view) > size[1]-6 {
 				t.Fatalf("card crowds out input: %d rows in %d-row terminal\n%s", lipgloss.Height(view), size[1], plain)
 			}
-			for _, want := range []string{"执行确认", "$ ", "原因:", "本次会话允许", "Esc"} {
+			for _, want := range []string{"允许执行这条命令？", "$ ", "原因", "本次会话允许", "Esc"} {
 				if !strings.Contains(plain, want) {
 					t.Fatalf("missing %q\n%s", want, plain)
 				}
@@ -504,9 +532,43 @@ func TestConfirmCardSeparatesContentAndFitsTerminal(t *testing.T) {
 	}
 }
 
+func TestConfirmSelectionKeepsLabelsAlignedAndHintsTogether(t *testing.T) {
+	sty := styles.DefaultStyles()
+	for _, lang := range []string{"en", "zh"} {
+		cb := NewConfirmBar(&sty)
+		if lang == "zh" {
+			cb.Language = "zh"
+		}
+		for _, width := range []int{22, 28, 40, 80} {
+			cb.SetDestructive("Confirm", "session_1", cb.Language.Text("删除归档", "Delete archive"), nil)
+			before := ansi.Strip(cb.View(width, 24))
+			cb.Move(1)
+			after := ansi.Strip(cb.View(width, 24))
+			if strings.Count(after, "▸") != 1 || before == after ||
+				strings.ReplaceAll(before, "▸", " ") != strings.ReplaceAll(after, "▸", " ") {
+				t.Fatalf("%s %d columns: moving focus shifted text\n%s\n%s", lang, width, before, after)
+			}
+			nav := "↑↓"
+			for _, line := range strings.Split(after, "\n") {
+				if strings.Contains(line, cb.Language.Text("取消", "Cancel")) && strings.Contains(line, "▸") {
+					nav = "←→"
+				}
+			}
+			for _, hint := range []string{nav + cb.Language.Text(" 选择", " select"), cb.Language.Text("Enter 确认", "Enter confirm"), cb.Language.Text("Esc 取消", "Esc cancel")} {
+				if !strings.Contains(after, hint) {
+					t.Errorf("%s %d columns: split hint %q\n%s", lang, width, hint, after)
+				}
+			}
+			if lipgloss.Width(after) > width || cb.Height(width, 24) != lipgloss.Height(after) {
+				t.Errorf("%s %d columns: confirmation exceeds layout\n%s", lang, width, after)
+			}
+		}
+	}
+}
+
 func TestDestructiveOptionCarriesExplicitDanger(t *testing.T) {
 	sty := styles.DefaultStyles()
-	cb := NewConfirmBar(&sty)
+	cb := newChineseConfirmBar(&sty)
 	cb.SetDestructive("删除", "记录", "删除", nil)
 	opts := cb.options()
 	if len(opts) != 2 || opts[0].Danger || !opts[1].Danger {
@@ -527,10 +589,100 @@ func TestCapabilityAndWorkspaceApprovalsShowProject(t *testing.T) {
 	} {
 		approval.Scope = protocol.ApprovalScopeProject
 		approval.RememberWorkspace = "/checkout"
-		cb := NewConfirmBar(&sty)
+		cb := newChineseConfirmBar(&sty)
 		cb.SetRequest(&controlruntime.ConfirmRequest{ToolName: approval.Source, Kind: controlruntime.ConfirmKindPermission, Approval: approval.WithDecisionOptions(approval.Source)}, nil)
-		if desc := cb.formatPermissionDesc(); !strings.Contains(desc, "长期授权生效项目: /checkout") {
+		if desc := permissionSummary(cb); !strings.Contains(desc, "长期授权生效项目: /checkout") {
 			t.Fatalf("%s approval omitted checkout: %s", approval.Source, desc)
 		}
+	}
+}
+
+func newChineseConfirmBar(sty *styles.Styles) *ConfirmBar {
+	cb := NewConfirmBar(sty)
+	cb.Language = "zh"
+	return cb
+}
+
+func TestConfirmBarFormatsChainedCommandWithoutOrphanCd(t *testing.T) {
+	sty := styles.DefaultStyles()
+	cb := newChineseConfirmBar(&sty)
+	cmd := `cd /home/lznauy/.nekocode/worktrees/20261205T082944-152414203/f48a79b8-2e34-41df-abd3-7bd40a808c93/tree && echo "=== toplevel ===" && git rev-parse --show-toplevel && echo "=== branch ===" && git branch --show-current && echo "=== status --short ===" && git status --short`
+	cb.SetRequest(&controlruntime.ConfirmRequest{
+		ToolName: "shell",
+		Args:     map[string]any{"command": cmd},
+		Kind:     controlruntime.ConfirmKindPermission,
+		Approval: (&protocol.ApprovalContext{Reason: "运行时生成内容", Scope: protocol.ApprovalScopeProject, Structures: []string{"compound_command"}}).WithDecisionOptions("shell"),
+	}, nil)
+	view := ansi.Strip(cb.View(110, 48))
+	if strings.Contains(view, "$ cd \n") || strings.Contains(view, "$ cd│") {
+		t.Fatalf("command preview stranded '$ cd' on its own line:\n%s", view)
+	}
+	if !strings.Contains(view, "$ cd /home/lznauy/") {
+		t.Fatalf("expected path prefix to stay on the first command line:\n%s", view)
+	}
+	if !strings.Contains(view, "  && git status --short") {
+		t.Fatalf("expected chained && step on its own indented line:\n%s", view)
+	}
+}
+
+func permissionSummary(cb *ConfirmBar) string {
+	var lines []string
+	for _, field := range cb.permissionFields() {
+		lines = append(lines, field.label+": "+field.value)
+	}
+	return strings.Join(lines, "\n")
+}
+
+func TestNetworkConfirmationLayoutAndPaging(t *testing.T) {
+	sty := styles.DefaultStyles()
+	cb := newChineseConfirmBar(&sty)
+	a := protocol.ApprovalContext{Combined: true, Rule: "image_understand()", Scope: protocol.ApprovalScopeOnce, Capabilities: []string{"net.outbound"}, Workspace: "/home/lznauy/precode"}
+	request := func() {
+		cb.SetRequest(&protocol.ConfirmRequest{ToolName: "image_understand", Approval: a.WithDecisionOptions("image_understand")}, nil)
+	}
+	request()
+	view := ansi.Strip(cb.View(80, 24))
+	for _, want := range []string{"允许 image_understand 访问网络？", "工作区  /home/lznauy/precode", "▸ 仅本次允许", "Esc 拒绝"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in %s", want, view)
+		}
+	}
+	for _, redundant := range []string{"触发规则", "不会记住", "Tab", "出站网络"} {
+		if strings.Contains(view, redundant) {
+			t.Fatalf("unexpected %q in %s", redundant, view)
+		}
+	}
+	a.Rule = "image_understand(custom)"
+	a.Reason = "send local images /tmp/a.png to vision.example"
+	a.OutboundDomains = []string{"vision.example"}
+	a.Workspace = "/" + strings.Repeat("long-directory/", 18)
+	request()
+	cb.Move(1)
+	first := ansi.Strip(cb.View(36, 24))
+	if !strings.Contains(first, "Tab") || cb.detailPages < 2 {
+		t.Fatalf("missing details navigation: %s", first)
+	}
+	var pages []string
+	for i := 0; i < cb.detailPages; i++ {
+		page := ansi.Strip(cb.View(36, 24))
+		if lipgloss.Width(page) > 36 || strings.Index(page, "▸ 拒绝") < 0 || lipgloss.Height(page) != lipgloss.Height(first) {
+			t.Fatal(page)
+		}
+		pages = append(pages, page)
+		cb.NextDetails()
+	}
+	all := strings.Join(strings.Fields(strings.ReplaceAll(strings.Join(pages, "\n"), styles.Vertical, "")), "")
+	for _, want := range []string{"image_understand(custom)", "本地图片", "网络域名", "vision.example"} {
+		if !strings.Contains(all, want) {
+			t.Fatalf("missing %q in %s", want, all)
+		}
+	}
+	if ansi.Strip(cb.View(36, 24)) != first {
+		t.Fatal("paging should cycle without changing the selected decision")
+	}
+	cb.NextDetails()
+	request()
+	if cb.detailPage != 0 || cb.Selected() != 0 {
+		t.Fatal("new request inherited state")
 	}
 }

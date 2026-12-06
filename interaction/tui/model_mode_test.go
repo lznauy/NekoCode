@@ -52,7 +52,7 @@ func TestModePickerRejectsSessionSwitchBeforeMutation(t *testing.T) {
 
 func TestModePickerPreservesDraftAndAttachments(t *testing.T) {
 	r := &modeFakeRuntime{selected: mode.Standard}
-	m, err := NewModel(r)
+	m, err := newChineseTestModel(r)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,8 +78,8 @@ func TestModePickerPreservesDraftAndAttachments(t *testing.T) {
 		t.Fatal("mode selection destroyed draft")
 	}
 	clean := ansi.Strip(m.Input.View())
-	if !strings.Contains(clean, "Plan") || strings.Index(clean, "Plan") > strings.Index(clean, "F:") && strings.Contains(clean, "F:") {
-		t.Fatalf("mode is not before Follow: %s", clean)
+	if !strings.Contains(clean, "规划") {
+		t.Fatalf("selected mode missing from footer: %s", clean)
 	}
 	r.failure = errors.New("busy")
 	m.openModePicker()
@@ -88,26 +88,26 @@ func TestModePickerPreservesDraftAndAttachments(t *testing.T) {
 		t.Fatal("standard selection produced no mutation")
 	}
 	m.Update(cmd())
-	if r.selected != mode.Plan || !strings.Contains(ansi.Strip(m.Input.View()), "Plan") || m.Input.Value() != draft {
+	if r.selected != mode.Plan || !strings.Contains(ansi.Strip(m.Input.View()), "规划") || m.Input.Value() != draft {
 		t.Fatal("failed mutation changed displayed mode or draft")
 	}
 }
 
 func TestModeLabelIsDisplayOnlyAndPickerRespectsBusyLock(t *testing.T) {
 	r := &modeFakeRuntime{selected: mode.SuperAgent}
-	m, _ := NewModel(r)
+	m, _ := newChineseTestModel(r)
 	m.Update(tea.WindowSizeMsg{Width: 100, Height: 35})
 	view := strings.Split(ansi.Strip(m.View().Content), "\n")
 	actual := -1
 	for n, line := range view {
-		if strings.Contains(line, "Mode:") {
+		if strings.Contains(line, "模式：") {
 			actual = n
 		}
 	}
 	if actual < 0 {
 		t.Fatal("mode label missing")
 	}
-	if !strings.Contains(view[actual], "Mode: Super") || strings.Contains(view[actual], "Super Agent") || strings.Contains(view[actual], "▾") {
+	if !strings.Contains(view[actual], "模式：协调") || strings.Contains(view[actual], "Super Agent") || strings.Contains(view[actual], "▾") {
 		t.Fatalf("unexpected mode label: %s", view[actual])
 	}
 	m.Update(tea.MouseClickMsg{X: 3, Y: actual, Button: tea.MouseLeft})
@@ -124,21 +124,21 @@ func TestModeLabelIsDisplayOnlyAndPickerRespectsBusyLock(t *testing.T) {
 
 func TestOneShotPlanDisplaySurvivesStatusAndResetsOnCompletion(t *testing.T) {
 	r := &modeFakeRuntime{selected: mode.Standard}
-	m, _ := NewModel(r)
+	m, _ := newChineseTestModel(r)
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunStarted})
 	plan, _ := mode.Resolve(mode.Plan)
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventInputAccepted, Payload: controlruntime.MessagePayload{Content: "/plan inspect", InteractionMode: plan.Snapshot}})
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventSystemMessage})
-	if !strings.Contains(ansi.Strip(m.Input.View()), "Plan*") {
+	if !strings.Contains(ansi.Strip(m.Input.View()), "规划*") {
 		t.Fatal("status refresh lost active policy")
 	}
 	// Steering has no new policy and must not replace the captured one.
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventInputAccepted, Payload: controlruntime.MessagePayload{Content: "more context"}})
-	if !strings.Contains(ansi.Strip(m.Input.View()), "Plan*") {
+	if !strings.Contains(ansi.Strip(m.Input.View()), "规划*") {
 		t.Fatal("steering replaced active policy")
 	}
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone})
-	if strings.Contains(ansi.Strip(m.Input.View()), "Plan") {
+	if strings.Contains(ansi.Strip(m.Input.View()), "规划") {
 		t.Fatal("one-shot mode stuck after completion")
 	}
 }
@@ -169,7 +169,7 @@ func TestLateModeReplyDoesNotOverwriteNewSessionMode(t *testing.T) {
 	m.Input.SetValue("session B draft")
 	m.refreshRuntimeStatus()
 	m.Update(reply)
-	if strings.Contains(ansi.Strip(m.Input.View()), "Plan") {
+	if strings.Contains(ansi.Strip(m.Input.View()), "规划") {
 		t.Fatal("late session A reply overwrote session B mode")
 	}
 	if m.Input.Value() != "session B draft" || m.modeChanging {

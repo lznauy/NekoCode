@@ -44,7 +44,7 @@ export const ActivityRow = memo(function ActivityRow({ messageId, step, toggleSt
   }, [canExpand, toggleStep, messageId, step, scrollRef])
 
   // hook 顺序: useMemo 必须无条件调用。
-  const argsLabel = useMemo(() => compactArgs(step.args), [step.args])
+  const argsLabel = useMemo(() => compactArgs(step.args, step.toolName), [step.args, step.toolName])
   const editSum = useMemo(() => editSummary(content), [content])
   const detailLabel = useMemo(() => toolDetail(step.toolName), [step.toolName])
 
@@ -166,27 +166,19 @@ function ToolGlyph({ name }: { name: string }) {
 function RowBody({ id, step }: { id: string; step: ToolStep }) {
   const isDiffTool = isDiffPreviewTool(step.toolName)
   const content = contentForStep(step)
-  if (step.toolName === 'edit' && step.isError) {
-    return <TextResult id={id} step={step} text={content || 'edit failed'} />
-  }
-  if (step.toolName === 'diff' && step.isError) {
-    return <TextResult id={id} step={step} text={content || 'diff failed'} />
-  }
-  if (step.toolName === 'write' && step.isError) {
-    return <TextResult id={id} step={step} text={content || 'write failed'} />
-  }
-  if (isDiffTool && isUnifiedDiffContent(content)) {
+  if (!step.isError && isDiffTool && isUnifiedDiffContent(content)) {
+    // The edit result appends gofmt output verbatim after the line-numbered diff.
+    const lintStart = step.toolName === 'edit' && step.status === 'done' ? content.indexOf('\ngofmt: ') : -1
+    const diff = lintStart < 0 ? content : content.slice(0, lintStart)
     return (
       <div id={id} className="w-full min-w-0 border-t border-border/35 bg-surface-2/25 px-3 pb-3 pt-2">
         <ResultHeader label="变更结果" step={step} />
         <div className="mt-2 w-full min-w-0 overflow-hidden rounded-md border border-border/35 bg-surface">
-          <UnifiedDiff content={content} filePath={pathFromArgs(step.args)} defaultCollapsed={false} skipHeader />
+          <UnifiedDiff content={diff} filePath={pathFromArgs(step.args)} defaultCollapsed={false} skipHeader />
         </div>
+        {lintStart >= 0 && <pre className="mt-2 whitespace-pre-wrap break-words font-mono text-xs text-warning">{content.slice(lintStart + 1)}</pre>}
       </div>
     )
-  }
-  if (step.isError) {
-    return <TextResult id={id} step={step} text={content} />
   }
   return <TextResult id={id} step={step} text={content} />
 }
@@ -238,6 +230,7 @@ function resultLineCount(content: string): number {
 }
 
 function contentForStep(step: ToolStep): string {
+  if (step.isError) return step.output || `${step.toolName} failed`
   if (isDiffPreviewTool(step.toolName)) return step.preview || step.output || ''
   if (step.status === 'running') return step.preview || ''
   return step.output || ''

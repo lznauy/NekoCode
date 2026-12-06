@@ -120,3 +120,27 @@ func TestTodoFailedSaveCannotResurrectPlanAfterResetOrRestore(t *testing.T) {
 		})
 	}
 }
+
+func TestSequentialPlanRollbackAndBlockedHead(t *testing.T) {
+	m := New(Config{})
+	m.SelectTodoGroup("first")
+	sequential := true
+	create := protocol.TodoUpdate{Patch: true, Sequential: &sequential, Items: []protocol.TodoItem{{Content: "one", Status: "pending"}, {Content: "two", Status: "pending"}}}
+	if _, err := m.ApplyTodos(create, func() error { return errors.New("save failed") }); err == nil || m.Snapshot().SequentialPlans["first"] {
+		t.Fatal("failed creation leaked sequential mode")
+	}
+	if _, err := m.ApplyTodos(create, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 1, Status: "blocked", Reason: "needs input"}}}, nil); err != nil || m.Status().TasksActionable {
+		t.Fatalf("queued step after a blocker became actionable: %v", err)
+	}
+	m.SelectTodoGroup("other")
+	sequential = false
+	if _, err := m.ApplyTodos(create, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 2, Status: "completed", Result: "done"}}}, nil); err != nil {
+		t.Fatal("ordering leaked across plans", err)
+	}
+}

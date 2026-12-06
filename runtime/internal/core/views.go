@@ -33,12 +33,36 @@ type RunSnapshot struct {
 	EvidenceIncomplete bool `json:"evidence_incomplete,omitempty"`
 }
 
+// RunListEntry contains only the fields needed to rank runs and identify
+// the public and recorded IDs of the same background attempt.
+type RunListEntry struct {
+	ID        RunID       `json:"run_id"`
+	UpdatedAt time.Time   `json:"updated_at"`
+	Task      TaskAttempt `json:"task,omitzero"`
+}
+
+type TaskAttempt struct {
+	SessionID string `json:"session_id,omitempty"`
+	TaskID    string `json:"task_id,omitempty"`
+	AttemptID string `json:"attempt_id,omitempty"`
+}
+
+func (r *RunSnapshot) ListEntry() RunListEntry {
+	entry := RunListEntry{ID: r.ID, UpdatedAt: r.UpdatedAt}
+	if n := len(r.SubAgents); n != 0 {
+		task := r.SubAgents[n-1]
+		entry.Task = TaskAttempt{SessionID: task.SessionID, TaskID: task.ID, AttemptID: task.AttemptID}
+	}
+	return entry
+}
+
 type ToolStatus string
 
 const (
-	ToolRunning ToolStatus = "running"
-	ToolDone    ToolStatus = "done"
-	ToolBlocked ToolStatus = "blocked"
+	ToolRunning     ToolStatus = "running"
+	ToolDone        ToolStatus = "done"
+	ToolBlocked     ToolStatus = "blocked"
+	ToolInterrupted ToolStatus = "interrupted"
 )
 
 type ToolView struct {

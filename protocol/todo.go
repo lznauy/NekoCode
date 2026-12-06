@@ -6,7 +6,22 @@ import (
 	"strings"
 )
 
-const MaxTodoItems = 64
+const (
+	MaxTodoItems        = 64
+	TodoCreateTool      = "todo_create"
+	TodoUpdateTool      = "todo_update"
+	LegacyTodoWriteTool = "todo_write"
+)
+
+// StepNumber reads the original position for plans saved before short references existed.
+func (item TodoItem) StepNumber(index int) int {
+	if item.Step > 0 {
+		return item.Step
+	}
+	return index + 1
+}
+
+func IsTodoTool(name string) bool { return name == TodoCreateTool || name == TodoUpdateTool }
 
 // StatusIcon returns the compact marker used in textual checklists.
 func (item TodoItem) StatusIcon() string {
@@ -32,38 +47,45 @@ func TodoActionable(item TodoItem) bool {
 // New steps omit ID and still require content/status. Settled transitions keep
 // ReconcileTodos' requirement for fresh completion/reopening evidence.
 func PatchTodos(previous, updates []TodoItem) ([]TodoItem, error) {
-	old := previous
-	next := append([]TodoItem(nil), old...)
-	seen := map[string]bool{}
+	next := append([]TodoItem(nil), previous...)
+	byID, byStep := make(map[string]int, len(previous)), make(map[int]int, len(previous))
+	for i, item := range previous {
+		step := item.StepNumber(i)
+		if _, dup := byStep[step]; dup {
+			return nil, fmt.Errorf("duplicate saved step number %d", step)
+		}
+		byID[item.ID], byStep[step] = i, i
+	}
+	seen := make(map[int]bool, len(updates))
 	for _, item := range updates {
-		if item.ID == "" {
+		if item.ID == "" && item.Step == 0 {
 			next = append(next, item)
 			continue
 		}
-		if seen[item.ID] {
-			return nil, fmt.Errorf("duplicate todo id %q", item.ID)
-		}
-		seen[item.ID] = true
-		found := false
-		for i, prior := range next {
-			if prior.ID != item.ID {
-				continue
+		i, ok := byID[item.ID]
+		if item.Step != 0 {
+			i, ok = byStep[item.Step]
+			if !ok {
+				return nil, fmt.Errorf("unknown step %d; use a step number from this plan", item.Step)
 			}
-			found = true
-			if item.Content == "" {
-				item.Content = prior.Content
-			}
-			if item.Status == "" {
-				item.Status = prior.Status
-			}
-			next[i] = item
-			break
+		} else if !ok {
+			return nil, fmt.Errorf("unknown todo id %q", item.ID)
 		}
-		if !found {
-			return nil, fmt.Errorf("unknown todo id %q; use a returned ID or omit id for a new step", item.ID)
+		prior := previous[i]
+		if seen[i] {
+			return nil, fmt.Errorf("duplicate update for step %d", prior.StepNumber(i))
 		}
+		seen[i] = true
+		item.ID = prior.ID
+		if item.Content == "" {
+			item.Content = prior.Content
+		}
+		if item.Status == "" {
+			item.Status = prior.Status
+		}
+		next[i] = item
 	}
-	return ReconcileTodos(old, next)
+	return ReconcileTodos(previous, next)
 }
 
 // ReconcileTodos validates one replacement without losing unfinished steps.
@@ -76,7 +98,10 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 	contents := make(map[string]string, len(proposed))
 	byID := make(map[string]TodoItem, len(old))
 	oldContents := make(map[string]string, len(old))
-	for _, item := range old {
+	highestStep := 0
+	for i, item := range old {
+		item.Step = item.StepNumber(i)
+		highestStep = max(highestStep, item.Step)
 		if item.ID == "" {
 			return nil, fmt.Errorf("saved todo has no ID")
 		}
@@ -99,8 +124,11 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 			if item.ID != "" {
 				return nil, fmt.Errorf("unknown todo id %q; omit id to create a new step", item.ID)
 			}
+			highestStep++
+			item.Step = highestStep
 			item.ID = "todo_" + rand.Text()
 		} else {
+			item.Step = prior.Step
 			item.ID = prior.ID
 			if prior.Status == item.Status {
 				if item.Result == "" {
@@ -111,7 +139,7 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 				}
 			}
 			if (prior.Status == "completed" || prior.Status == "cancelled") && item.Status != prior.Status && item.Reason == "" {
-				return nil, fmt.Errorf("reopening todo %s requires a reason", item.ID)
+				return nil, fmt.Errorf("reopening step %d requires a reason", item.Step)
 			}
 		}
 		if used[item.ID] {
@@ -120,7 +148,7 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 		// Existing duplicate descriptions remain editable by stable ID, but
 		// neither additions nor renames may introduce another duplicate.
 		if id, exists := contents[item.Content]; exists && (oldContents[id] != item.Content || oldContents[item.ID] != item.Content) {
-			return nil, fmt.Errorf("duplicate todo content %q (existing id %s); no changes were applied. Update the existing step using its returned ID; distinct steps must describe their distinct targets", item.Content, id)
+			return nil, fmt.Errorf("duplicate todo content %q; update the existing step by number, or give a distinct step a different title; no changes applied", item.Content)
 		}
 		contents[item.Content] = item.ID
 		used[item.ID] = true
@@ -129,11 +157,11 @@ func ReconcileTodos(previous, proposed []TodoItem) ([]TodoItem, error) {
 		case "in_progress":
 		case "completed":
 			if item.Result == "" && (!exists || prior.Status != "completed") {
-				return nil, fmt.Errorf("completed todo %s requires a brief result", item.ID)
+				return nil, fmt.Errorf("completed step %d requires a brief result", item.Step)
 			}
 		case "blocked", "cancelled":
 			if item.Reason == "" {
-				return nil, fmt.Errorf("%s todo %s requires a reason", item.Status, item.ID)
+				return nil, fmt.Errorf("%s step %d requires a reason", item.Status, item.Step)
 			}
 		default:
 			return nil, fmt.Errorf("invalid todo status %q", item.Status)

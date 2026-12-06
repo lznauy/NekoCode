@@ -152,7 +152,7 @@ func (r *engineRun) foregroundPartial() *Result {
 	if detail := r.state.processWait.description(); detail != "" {
 		content += " " + detail
 	}
-	result := buildProtocolPartialResult(r.state.lastText, content, r.state.meta(r.ctxMgr.Status()))
+	result := r.protocolPartial(content)
 	result.Summary = protocol.RunSummary{StepCount: r.step, StopReason: "foreground_interval"}
 	return result
 }

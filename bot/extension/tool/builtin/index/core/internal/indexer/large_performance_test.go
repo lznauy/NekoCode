@@ -19,7 +19,7 @@ func BenchmarkResolveExternalImports(b *testing.B) {
 	b.ReportAllocs()
 	b.ResetTimer()
 	for j := 0; j < b.N; j++ {
-		resolveReferences(g)
+		resolveReferences(g, "")
 	}
 }
 func BenchmarkStartupSingleChangedFile(b *testing.B) {

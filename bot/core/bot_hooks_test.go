@@ -9,6 +9,7 @@ import (
 	"nekocode/bot/policy/builtin"
 	"nekocode/bot/policy/contract"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 func TestHooksCommandReadsCurrentRegistrations(t *testing.T) {
@@ -17,6 +18,15 @@ func TestHooksCommandReadsCurrentRegistrations(t *testing.T) {
 	menu, ok := b.CommandMenu(t.Context(), "/hooks")
 	if !ok || len(menu.Items) != len(contract.Points())+1 || !strings.Contains(menu.Title, "已注册 2 · 激活 2") {
 		t.Fatalf("default menu = %+v", menu)
+	}
+	english := i18n.WithLanguage(t.Context(), i18n.English)
+	translated, ok := b.CommandMenu(english, "/hooks")
+	if !ok || !strings.Contains(translated.Title, "2 registered · 2 active") || !strings.Contains(translated.Items[1].Description, "First run in the session") {
+		t.Fatalf("English hooks menu = %+v", translated)
+	}
+	detail, ok := b.CommandMenu(english, "/hooks SessionStart")
+	if !ok || detail.Title != "SessionStart · First run in the session" {
+		t.Fatalf("English hook detail = %+v", detail)
 	}
 	execute := func(input string) string {
 		t.Helper()

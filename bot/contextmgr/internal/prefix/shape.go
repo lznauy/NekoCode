@@ -71,7 +71,7 @@ func canonicalMessages(messages []types.Message) []types.Message {
 func prefixMessage(m types.Message) types.Message {
 	return types.Message{
 		Role: m.Role, Content: m.Content, Name: m.Name,
-		ReasoningContent: m.ReasoningContent, ReasoningSignature: m.ReasoningSignature,
+		ReasoningContent: m.ReasoningContent, ReplayBlocks: m.ReplayBlocks, SignedThinking: m.SignedThinking, ReasoningSignature: m.ReasoningSignature,
 		ToolCalls: m.ToolCalls, ToolCallID: m.ToolCallID, IsError: m.IsError,
 		Images: m.Images,
 	}

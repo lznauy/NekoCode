@@ -416,7 +416,11 @@ func TestContextSnapshotExposesComposition(t *testing.T) {
 }
 
 func TestObserveControlMethods(t *testing.T) {
-	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "ok", nil }, Options{}, rt.ServiceGroups{
+	h := newHarnessWithServices(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
+		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "child", SubAgentPrompt: "Count the examples."})
+		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentID: "child", SubAgentStatus: "completed"})
+		return "ok", nil
+	}, Options{}, rt.ServiceGroups{
 		Context: rt.ContextServices{
 			ContextSnapshot: func() rt.ContextSnapshot { return rt.ContextSnapshot{} },
 			MemoryView:      func(rt.MemoryScope) rt.MemoryView { return rt.MemoryView{} },
@@ -459,7 +463,7 @@ func TestObserveControlMethods(t *testing.T) {
 	}
 	// Privacy: no prompt or output text in the observation payloads.
 	raw, _ := json.Marshal([]any{overview, runs, detail})
-	if strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"output"`) {
+	if strings.Contains(string(raw), `"input"`) || strings.Contains(string(raw), `"output"`) || strings.Contains(string(raw), `"prompt"`) {
 		t.Fatalf("observation leaked run content: %s", raw)
 	}
 

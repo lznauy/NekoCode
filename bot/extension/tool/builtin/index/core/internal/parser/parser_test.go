@@ -1,8 +1,43 @@
 package parser
 
 import (
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
+
+func TestIndexedTypeAliases(t *testing.T) {
+	p := NewParser()
+	defer p.Close()
+	for _, tc := range []struct{ path, source string }{
+		{"types.go", "package p\ntype (\n Alias = Original\n)\n"},
+		{"types.ts", "export type Alias<T> = T | undefined;"},
+		{"view.tsx", "type Alias = 'left' | 'right';"},
+	} {
+		nodes, _ := p.ParseFile(tc.path, []byte(tc.source))
+		if len(nodes) != 1 || nodes[0].Name != "Alias" || nodes[0].Kind != KindType {
+			t.Errorf("%s: missing type alias: %+v", tc.path, nodes)
+		}
+	}
+}
+
+func TestUnicodeSignatureAndDocTruncation(t *testing.T) {
+	p := NewParser()
+	defer p.Close()
+	source := "package p\n// " + strings.Repeat("界", 200) + "\nfunc A" + strings.Repeat("名", 100) + "() {}"
+	nodes, _ := p.ParseFile("source.go", []byte(source))
+	if len(nodes) != 1 {
+		t.Fatalf("expected one function, got %d", len(nodes))
+	}
+	for _, tc := range []struct {
+		value string
+		limit int
+	}{{nodes[0].Signature, 200}, {nodes[0].Doc, 500}} {
+		if !utf8.ValidString(tc.value) || !strings.HasSuffix(tc.value, "...") || len(tc.value) > tc.limit+3 {
+			t.Errorf("invalid truncated text for limit %d: %q", tc.limit, tc.value)
+		}
+	}
+}
 
 func TestTSXCallsInsideJSX(t *testing.T) {
 	p := NewParser()
@@ -101,6 +136,7 @@ func TestImportVariants(t *testing.T) {
 		path, source string
 		want         []string
 	}{
+		{"imports.go", "package example\nimport _ `example/raw`\nimport _ \"example/\\x65scaped\"\n", []string{"example/raw", "example/escaped"}},
 		{"imports.py", "import os\nimport numpy as np\nfrom . import sibling\nfrom pkg import (a, b)\nfrom .mod import thing\n", []string{"os", "numpy", ".", "pkg", ".mod"}},
 		{"imports.rs", "use std::fmt;\nuse std::io::*;\n", []string{"std::fmt", "std::io::*"}},
 	} {
@@ -508,6 +544,35 @@ func TestNewParserCreatesAllParsers(t *testing.T) {
 	for ext := range supportedLangs {
 		if _, ok := p.parsers[ext]; !ok {
 			t.Errorf("missing parser for %s", ext)
+		}
+	}
+}
+
+func TestStaticCommonJSImports(t *testing.T) {
+	p := NewParser()
+	defer p.Close()
+	for _, ext := range []string{".cjs", ".cts", ".js", ".jsx", ".ts", ".tsx"} {
+		source := `const real = require(/* chosen at build time */ '../lib/real\x2ecjs');
+require('../lib/' + selected);
+require(variable);
+const load = require;
+load('../lib/alias');
+other.require('../lib/member');
+function local(require) { return require('../lib/parameter'); }
+function nested() {
+  { const require = identity; require('../lib/shadowed'); }
+  require('../lib/unshadowed');
+}
+`
+		got := map[string]int{}
+		_, edges := p.ParseFile("sample"+ext, []byte(source))
+		for _, e := range edges {
+			if e.Kind == EdgeImports {
+				got[e.ImportPath]++
+			}
+		}
+		if len(got) != 2 || got["../lib/real.cjs"] != 1 || got["../lib/unshadowed"] != 1 {
+			t.Errorf("%s static imports = %v", ext, got)
 		}
 	}
 }

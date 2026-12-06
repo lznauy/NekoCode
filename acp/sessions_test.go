@@ -16,6 +16,8 @@ import (
 	"nekocode/bot/session"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/standard"
+	"nekocode/util/attachment"
+	"nekocode/util/fs"
 )
 
 func TestSessionLifecycle(t *testing.T) {
@@ -205,6 +207,40 @@ func TestListSessionsAcceptsMissingParams(t *testing.T) {
 	}
 }
 
+func TestSessionListReportsSavedTitles(t *testing.T) {
+	s := &server{initialized: true, cwd: "/workspace", backend: &fakeBackend{sessions: []controlruntime.SessionMeta{
+		{ID: "named", Name: "周末计划", CWD: "/workspace"}, {ID: "unnamed", CWD: "/workspace"},
+	}}}
+	result, failure := s.handle(t.Context(), "session/list", nil)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	items := result.(map[string]any)["sessions"].([]map[string]any)
+	if len(items) != 2 || items[0]["sessionId"] != "named" || items[0]["title"] != "周末计划" {
+		t.Fatalf("listed sessions = %+v", items)
+	}
+	if _, exists := items[1]["title"]; exists {
+		t.Fatalf("unexpected title for unnamed session: %+v", items[1])
+	}
+}
+
+func TestSessionListOptionalUpdateTime(t *testing.T) {
+	s := &server{initialized: true, cwd: "/workspace", backend: &fakeBackend{sessions: []controlruntime.SessionMeta{
+		{ID: "old", CWD: "/workspace"}, {ID: "saved", CWD: "/workspace", UpdatedAt: 86400},
+	}}}
+	result, failure := s.handle(t.Context(), "session/list", nil)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	items := result.(map[string]any)["sessions"].([]map[string]any)
+	if len(items) != 2 {
+		t.Fatalf("unexpected sessions: %+v", items)
+	}
+	if _, exists := items[0]["updatedAt"]; exists || items[1]["updatedAt"] != "1970-01-02T00:00:00Z" {
+		t.Fatalf("unexpected update times: %+v", items)
+	}
+}
+
 func TestLoadSessionReportsUsage(t *testing.T) {
 	var output bytes.Buffer
 	backend := &fakeBackend{
@@ -227,7 +263,7 @@ func TestHistoryUpdatesReplayFullHistory(t *testing.T) {
 	if err := os.WriteFile(imagePath, []byte("fakepng"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	updates := historyUpdates(t.Context(), controlruntime.DisplayMessage{
+	updates := historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{
 		Role:      "assistant",
 		Content:   "done",
 		Reasoning: "thinking",
@@ -263,15 +299,28 @@ func TestHistoryUpdatesReplayFullHistory(t *testing.T) {
 		t.Fatalf("replayed image = %#v", image)
 	}
 
-	user := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "user", Content: "hello"}, index)
-	if len(user) != 1 || user[0]["sessionUpdate"] != "user_message_chunk" {
+	t.Setenv("HOME", t.TempDir())
+	png := []byte{0x89, 'P', 'N', 'G', 13, 10, 26, 10}
+	saved, err := attachment.SaveImage("session-1", png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := attachment.SaveImage("session-2", png)
+	if err != nil {
+		t.Fatal(err)
+	}
+	user := historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{
+		Role: "user", Content: "hello", Images: []controlruntime.ImageRef{{Path: imagePath}, {Path: saved}, {Path: other}},
+	}, index)
+	if len(user) != 2 || user[0]["sessionUpdate"] != "user_message_chunk" ||
+		user[1]["sessionUpdate"] != "user_message_chunk" || user[1]["content"].(map[string]any)["data"] != "iVBORw0KGgo=" {
 		t.Fatalf("user replay = %#v", user)
 	}
 
 	var dropped []map[string]any
-	dropped = historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "system", Content: "note"}, index)
-	dropped = append(dropped, historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "user", Content: ""}, index)...)
-	dropped = append(dropped, historyUpdates(t.Context(), controlruntime.DisplayMessage{
+	dropped = historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{Role: "system", Content: "note"}, index)
+	dropped = append(dropped, historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{Role: "user", Content: ""}, index)...)
+	dropped = append(dropped, historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{
 		Role:   "assistant",
 		Images: []controlruntime.ImageRef{{Path: filepath.Join(t.TempDir(), "missing.png")}},
 	}, index)...)
@@ -293,7 +342,7 @@ func TestReplayImageRespectsSizeAndContext(t *testing.T) {
 		t.Fatal(err)
 	}
 	ref := controlruntime.ImageRef{Path: path}
-	if got := imageContent(t.Context(), ref); got != nil {
+	if got := imageContent(t.Context(), ref, fs.ReadRegularFile); got != nil {
 		t.Fatal("oversize image replayed")
 	}
 	if err := os.WriteFile(path, []byte("image"), 0600); err != nil {
@@ -301,7 +350,7 @@ func TestReplayImageRespectsSizeAndContext(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	if got := imageContent(ctx, ref); got != nil {
+	if got := imageContent(ctx, ref, fs.ReadRegularFile); got != nil {
 		t.Fatal("cancelled image replay continued")
 	}
 }
@@ -309,11 +358,11 @@ func TestReplayImageRespectsSizeAndContext(t *testing.T) {
 func TestHistoryReportsIncompleteToolBlocksAndKeepsTaskSummariesAsText(t *testing.T) {
 	const index = 7
 	blocks := []controlruntime.DisplayBlock{{Summary: true, ToolName: "子任务", Content: "完成 2"}, {ToolName: "edit", Content: "missing"}, {CallID: "call", ToolName: "edit", Content: "first"}, {CallID: "call", ToolName: "edit", Content: "second"}}
-	updates := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index)
+	updates := historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index)
 	if len(updates) != 6 || updates[2]["toolCallId"] == updates[4]["toolCallId"] || updates[2]["toolCallId"] != updates[3]["toolCallId"] || updates[4]["toolCallId"] != updates[5]["toolCallId"] {
 		t.Fatalf("reused provider ID conflated separate invocations: %+v", updates)
 	}
-	next := historyUpdates(t.Context(), controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index+1)
+	next := historyUpdates(t.Context(), "session-1", controlruntime.DisplayMessage{Role: "assistant", Blocks: blocks}, index+1)
 	if next[2]["toolCallId"] == updates[2]["toolCallId"] {
 		t.Fatal("replay IDs must be unique across messages")
 	}
@@ -336,6 +385,12 @@ func TestLoadReplaysPreamblesAndToolResultsInTranscriptOrder(t *testing.T) {
 	snapshot := store.Current()
 	snapshot.ContextRole = types.RoleIdentity{ID: "builtin/default", Revision: "fixture"}
 	actor := types.MessageActor{RoleIdentity: snapshot.ContextRole, RunID: "r"}
+	const imageData = "iVBORw0KGgo="
+	text, images, failure := promptContent([]contentBlock{{Type: "image", Data: imageData}}, snapshot.ID)
+	if failure != nil {
+		t.Fatal(failure)
+	}
+	snapshot.Transcript = append(snapshot.Transcript, types.Message{Role: "user", Actor: actor, Content: text, Images: []types.MessageImage{{Path: images[0].Path}}})
 	for i := 1; i <= 2; i++ {
 		id := fmt.Sprintf("call%d", i)
 		snapshot.Transcript = append(snapshot.Transcript,
@@ -377,6 +432,16 @@ func TestLoadReplaysPreamblesAndToolResultsInTranscriptOrder(t *testing.T) {
 		}
 		u := n.Params.Update
 		switch u.Kind {
+		case "user_message_chunk":
+			var c struct{ Type, Text, Data string }
+			if err := json.Unmarshal(u.Content, &c); err != nil {
+				t.Fatal(err)
+			}
+			if c.Type == "image" {
+				steps = append(steps, c.Data)
+			} else {
+				steps = append(steps, c.Text)
+			}
 		case "agent_message_chunk":
 			var c struct{ Text string }
 			if err := json.Unmarshal(u.Content, &c); err != nil {
@@ -389,7 +454,7 @@ func TestLoadReplaysPreamblesAndToolResultsInTranscriptOrder(t *testing.T) {
 			steps = append(steps, "call")
 		}
 	}
-	if got := strings.Join(steps, "|"); got != "preamble1|call|result1|preamble2|call|result2|final answer" {
+	if got := strings.Join(steps, "|"); got != text+"|"+imageData+"|preamble1|call|result1|preamble2|call|result2|final answer" {
 		t.Fatalf("replay order: %q", got)
 	}
 }
@@ -576,5 +641,24 @@ func TestLoadReplayFailureRestoresSessionAndMCP(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestDisconnectedSessionRequestsLeaveBackendUntouched(t *testing.T) {
+	for method, params := range map[string]json.RawMessage{
+		"session/new":               json.RawMessage(`{"cwd":"/workspace","mcpServers":[]}`),
+		"session/delete":            json.RawMessage(`{"sessionId":"saved"}`),
+		"session/set_config_option": booleanParams("saved", true),
+	} {
+		t.Run(method, func(t *testing.T) {
+			b := &fakeBackend{current: "saved", sessions: []controlruntime.SessionMeta{{ID: "saved", CWD: "/workspace"}}}
+			s := &server{initialized: true, backend: b, cwd: "/workspace", conn: newConnection(io.Discard)}
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, failure := s.handle(ctx, method, params)
+			if failure == nil || b.current != "saved" || len(b.sessions) != 1 || b.deleted != "" || b.fullAccess {
+				t.Fatalf("disconnected request mutated state: current=%q sessions=%d deleted=%q fullAccess=%t failure=%v", b.current, len(b.sessions), b.deleted, b.fullAccess, failure)
+			}
+		})
 	}
 }

@@ -37,6 +37,20 @@ func (c *Config) UnmarshalJSON(data []byte) error {
 	if fields["image_gen_models"] {
 		next.ImageGenModels = nil
 	}
+	// Supplied sections replace their old values. Starting them fresh also
+	// prevents a rejected decode from modifying the receiver through aliases.
+	if fields["image_understand_models"] {
+		next.ImageUnderstandModels = nil
+	}
+	if fields["workspaces"] {
+		next.Workspaces = nil
+	}
+	if fields["permissions"] {
+		next.Permissions = nil
+	}
+	if fields["jev"] {
+		next.Jev = nil
+	}
 	if err := decodeConfigJSON(data, &next); err != nil {
 		return err
 	}

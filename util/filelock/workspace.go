@@ -33,6 +33,22 @@ func ObjectID(path string) (string, error) {
 	return key.object, err
 }
 
+// CheckFileReplacement checks that a locked existing regular file can be
+// renamed over without separating it from a second hard-link name.
+func CheckFileReplacement(path string) error {
+	key, err := workspaceKeys(path)
+	if err != nil {
+		return err
+	}
+	if key.object == "" {
+		return os.ErrNotExist
+	}
+	if key.aliasable {
+		return errors.New("cannot atomically replace a directory or a file with multiple hard links")
+	}
+	return nil
+}
+
 type workspaceLock struct {
 	file      *os.File
 	exclusive bool
@@ -46,14 +62,14 @@ type WorkspaceLease struct {
 }
 
 func workspaceLockDir(state string) string {
-	return filepath.Join(filepath.Dir(filepath.Dir(state)), ".workspace-locks")
+	return filepath.Join(filepath.Dir(filepath.Dir(state)), fs.WorkspaceLocksDir)
 }
 
 // LockToolPath coordinates short file operations with rewind and Git operations.
 // Readers share the leaf lock. Return a retryable conflict for a long-lived
 // reservation (including one held by an older client).
 func LockToolPath(ctx context.Context, path string, write bool) (func(), error) {
-	dir := filepath.Join(fs.NekocodeDataDir("sessions"), ".workspace-locks")
+	dir := filepath.Join(fs.NekocodeDataDir("sessions"), fs.WorkspaceLocksDir)
 	deadline := time.Now().Add(2 * time.Second)
 	for {
 		l := &WorkspaceLease{dir: dir, locks: make(map[string]workspaceLock)}

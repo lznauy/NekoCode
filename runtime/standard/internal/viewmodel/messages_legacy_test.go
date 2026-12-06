@@ -87,14 +87,15 @@ func legacyDisplayAssistantTurn(msgs []types.Message, idx int) (controlruntime.D
 	var contentParts []string
 	var blocks []controlruntime.DisplayBlock
 	var images []controlruntime.ImageRef
+	seenImages := make(map[string]bool)
 
 	next := idx
 	for next < len(msgs) && msgs[next].Role == "assistant" {
 		m := msgs[next]
 		next++
 
-		if content := strings.TrimSpace(m.Content); content != "" && !isInternalMessage(m) {
-			contentParts = append(contentParts, content)
+		if len(m.ToolCalls) == 0 && strings.TrimSpace(m.Content) != "" && !isInternalMessage(m) {
+			contentParts = append(contentParts, m.Content)
 		}
 		if len(m.ToolCalls) == 0 {
 			continue
@@ -107,7 +108,7 @@ func legacyDisplayAssistantTurn(msgs []types.Message, idx int) (controlruntime.D
 					call = candidate.Function
 				}
 			}
-			blocks, images = appendDisplayToolResult(blocks, images, call.Name, call.Arguments, msgs[next])
+			blocks, images = appendDisplayToolResult(blocks, images, seenImages, call.Name, call.Arguments, msgs[next])
 			next++
 		}
 	}

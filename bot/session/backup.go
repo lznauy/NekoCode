@@ -2,9 +2,14 @@ package session
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
+
+	"nekocode/util/fs"
 )
 
 // BackupCurrent copies the durable pre-compaction snapshot without replacing
@@ -13,10 +18,10 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
 	id := m.CurrentID()
-	if err := validateID(id); err != nil {
+	if err := fs.ValidateSessionID(id); err != nil {
 		return "", err
 	}
-	if err := validateID(compactionID); err != nil {
+	if err := fs.ValidateSessionComponent(compactionID); err != nil {
 		return "", fmt.Errorf("invalid compaction id: %w", err)
 	}
 	unlock, err := lockSession(id)
@@ -25,7 +30,7 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 	}
 	defer unlock()
 	source := filepath.Join(dir(), id, "session.json")
-	data, err := os.ReadFile(source)
+	data, err := readSessionFile(nil, source)
 	if err != nil {
 		return "", err
 	}
@@ -34,7 +39,7 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 		return "", err
 	}
 	ref := stored.Messages
-	_, messages, err := readMessageSlot(os.DirFS(filepath.Dir(source)), ref)
+	_, messages, err := readMessageSlot(nil, filepath.Dir(source), ref)
 	if err != nil {
 		return "", err
 	}
@@ -47,18 +52,45 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 		return "", err
 	}
 	defer os.RemoveAll(stage)
-	if err := writeAtomic(messagesPath(stage, ref.Slot), messages, 0600); err != nil {
+	if err := writeBackupFiles(stage, ref.Slot, messages, data); err != nil {
 		return "", err
 	}
-	if err := writeAtomic(filepath.Join(stage, "session.json"), data, 0600); err != nil {
-		return "", err
+	suffix := rand.Text()
+	target := filepath.Join(backupDir, "pre-compact-"+compactionID+"-"+suffix)
+	err = os.Rename(stage, target)
+	if errors.Is(err, syscall.ENAMETOOLONG) {
+		target = filepath.Join(backupDir, fmt.Sprintf("pre-compact-%x-%s", sha256.Sum256([]byte(compactionID)), suffix))
+		err = os.Rename(stage, target)
 	}
-	target := filepath.Join(backupDir, "pre-compact-"+compactionID+"-"+rand.Text())
-	if err := os.Rename(stage, target); err != nil {
+	if err != nil {
 		return "", err
 	}
 	if err := syncDir(backupDir); err != nil {
 		return "", err
 	}
 	return filepath.Join(target, "session.json"), nil
+}
+
+func writeBackupFiles(stage string, slot int, messages, manifest []byte) error {
+	root, err := os.OpenRoot(stage)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	for _, entry := range []struct {
+		name string
+		data []byte
+	}{
+		{messagesPath("", slot), messages},
+		{"session.json", manifest},
+	} {
+		file, err := root.OpenFile(entry.name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+		if err != nil {
+			return err
+		}
+		if err := writeAndSync(file, entry.data, 0600); err != nil {
+			return err
+		}
+	}
+	return syncRootDir(root)
 }

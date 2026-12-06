@@ -13,3 +13,13 @@ func TestHandoffRequiresExplicitOutcome(t *testing.T) {
 		}
 	}
 }
+
+func TestHandoffRejectsBlankUnfinishedItems(t *testing.T) {
+	for _, outcome := range []string{"continue", "blocked", "decision"} {
+		for _, items := range [][]string{{"　"}, {"real work", ""}} {
+			if err := ValidateHandoff(outcome, "check the report", items); err == nil {
+				t.Errorf("%s accepted unfinished items %q", outcome, items)
+			}
+		}
+	}
+}

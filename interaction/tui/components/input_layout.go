@@ -94,7 +94,9 @@ func (i *Input) moveVisualRow(step int) {
 	i.setCursorRuneOffset(offset)
 }
 
-func (i *Input) Height() int { return 4 + min(maxInputLines, len(i.layout().rows)) }
+func (i *Input) Height() int {
+	return 4 + min(maxInputLines, len(i.layout().rows))
+}
 
 func (i *Input) Cursor() *tea.Cursor {
 	l := i.layout()

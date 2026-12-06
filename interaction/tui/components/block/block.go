@@ -14,15 +14,17 @@ type BlockType int
 const (
 	BlockTool BlockType = iota
 	BlockThought
+	BlockSubtaskSummary
 )
 
 type ContentBlock struct {
-	Type     BlockType
-	Content  string
-	ToolName string
-	CallID   string
-	JevNote  string // trusted verdict extracted from a tool preview, retained after completion
-	ToolArgs string
+	Type          BlockType
+	Content       string
+	ToolName      string
+	CallID        string
+	JevNote       string // trusted verdict extracted from a tool preview, retained after completion
+	ToolArgs      string
+	ActivityBrief string
 	// ToolAction preserves action-like tool args that affect display wording.
 	// For process this distinguishes list/wait/watch/stop.
 	ToolAction string
@@ -43,7 +45,9 @@ func NewTool(name, callID, arguments string) ContentBlock {
 func FilterFinalBlocks(blocks []ContentBlock) []ContentBlock {
 	out := make([]ContentBlock, 0, len(blocks))
 	for _, b := range blocks {
-		if b.Type == BlockTool && (controlruntime.RetainsToolOutput(b.ToolName) || b.JevNote != "") {
+		// A task dispatch with empty output has a separate failure detail card.
+		keepError := b.IsError && (b.ToolName != "task" || b.Content != "")
+		if b.Type == BlockTool && (keepError || controlruntime.RetainsToolOutput(b.ToolName) || b.JevNote != "") {
 			out = append(out, b)
 		}
 	}
@@ -88,4 +92,16 @@ func (b *ContentBlock) SetPreview(preview string, decision protocol.ToolDecision
 	if ok {
 		b.JevNote = note
 	}
+}
+
+// TaskReplySummary extracts the worker summary from a serialized handoff.
+func TaskReplySummary(result string) string {
+	summary, trailer, ok := strings.Cut(result, "\n\nHandoff outcome: ")
+	if ok {
+		_, rest, _ := strings.Cut(trailer, "\n")
+		if strings.HasPrefix(rest, "Next action: ") {
+			return summary
+		}
+	}
+	return result
 }

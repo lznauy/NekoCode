@@ -127,9 +127,17 @@ func (c *Connector) ConnectorStatusView() controlruntime.ConnectorView {
 	if cfg.AppID != "" {
 		view.Metadata["app_id"] = cfg.AppID
 	}
+	if owner := cfg.Owner; !owner.IsZero() {
+		view.Devices = []controlruntime.ConnectorDeviceView{{
+			ID:       owner.UserID,
+			Username: owner.Username,
+			PairedAt: owner.PairedAt,
+			LastSeen: owner.LastSeen,
+		}}
+	}
 	if !view.Configured {
 		view.Status = "unconfigured"
-		view.Message = "Run /connect feishu add <app-id> <app-secret> first."
+		view.Message = "Run /im connect feishu add <app-id> <app-secret> first."
 	}
 	return view
 }
@@ -186,7 +194,7 @@ func (c *Connector) handleMessage(ctx context.Context, client *feishuClient, ev 
 		return
 	}
 	if !cfg.isAllowed(openID) {
-		_ = client.sendText(ctx, chatID, "This Feishu account is not connected to NekoCode. Run /connect feishu pair in NekoCode to bind this account.")
+		_ = client.sendText(ctx, chatID, "This Feishu account is not connected to NekoCode. Run /im connect feishu pair in NekoCode to bind this account.")
 		return
 	}
 
@@ -282,94 +290,85 @@ func (s eventSink) Caps() connect.Capabilities {
 }
 
 func (s eventSink) Post(ctx context.Context, in connect.Intent) error {
-	if client, ok := s.client.(*feishuClient); ok {
-		cfg, err := loadConfig()
-		if err != nil {
-			return err
-		}
-		if !client.matchesConfig(cfg) {
-			return errConfigChanged
-		}
-	}
 	switch in.Kind {
-	case connect.IntentApproval:
-		// Approval requests go out as interactive cards; on any card
-		// failure the plain text (with /approve commands) is the fallback (降级).
-		if in.Approval != nil && in.Approval.ID != "" {
-			if err := s.c.sendApprovalCard(ctx, s.client, *in.Approval); err == nil {
-				return nil
-			}
-		}
-		s.c.sendToOwner(ctx, s.client, in.Text)
-	case connect.IntentQuestion:
-		if in.Question != nil {
-			s.c.questions.Add(*in.Question)
-		}
-		s.c.sendToOwner(ctx, s.client, in.Text)
+	case connect.IntentApprovalResolved:
+		s.c.approvals.Delete(in.ID)
+		return nil
 	case connect.IntentQuestionResolved:
 		s.c.questions.Remove(in.ID)
-	case connect.IntentApprovalResolved:
-		// Feishu does not replace cards from events — the resolved card is
-		// rendered in the button callback. Nothing to push.
-	case connect.IntentResult, connect.IntentFailed:
-		if in.Kind == connect.IntentResult && len(in.Images) > 0 {
-			// Generated images referenced by the result go out as native
-			// image messages first; the markdown card still cites the paths.
-			if cfg, err := loadConfig(); err == nil {
-				for _, chatID := range cfg.pairedChatIDs() {
-					for _, path := range in.Images {
-						_ = s.client.sendImage(ctx, chatID, path)
-					}
-				}
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	cfg, err := loadConfig()
+	if err != nil {
+		return err
+	}
+	if client, ok := s.client.(*feishuClient); ok && !client.matchesConfig(cfg) {
+		return errConfigChanged
+	}
+	if in.Kind == connect.IntentQuestion && in.Question != nil {
+		s.c.questions.Add(*in.Question)
+	}
+	for _, chatID := range cfg.pairedChatIDs() {
+		if err := s.deliver(ctx, chatID, in); err != nil {
+			if ctx.Err() == nil {
+				s.c.base.PublishStatus("error", "Feishu message delivery failed: "+err.Error())
 			}
+			return err
 		}
-		s.sendResult(ctx, in.Text)
-	case connect.IntentSystem:
-		// Command/system reply (e.g. /connect, /model): deliver as a
-		// result card, distinct from run terminalization.
-		s.sendResult(ctx, in.Text)
-	case connect.IntentStopped:
-		s.c.sendToOwner(ctx, s.client, in.Text)
 	}
 	return nil
 }
 
-// sendResult delivers a run outcome as a markdown card (card JSON 2.0): the
-// text is LLM-produced markdown and the 2.0 markdown component renders it
-// (headings, lists, tables, code blocks) where plain text would lose it.
-// Overlong content is truncated to a conservative size first.
-func (s eventSink) sendResult(ctx context.Context, text string) {
-	if strings.TrimSpace(text) == "" {
-		return
-	}
-	cfg, err := loadConfig()
-	if err != nil {
-		return
-	}
-	card := markdownCard(connect.TruncateRunes(text, maxMarkdownRunes))
-	for _, chatID := range cfg.pairedChatIDs() {
-		// 卡片发送失败时降级为原始纯文本(与审批卡片同一降级模式)。
-		if err := s.client.sendCard(ctx, chatID, card); err != nil {
-			_ = s.client.sendText(ctx, chatID, text)
+func (s eventSink) deliver(ctx context.Context, chatID string, in connect.Intent) error {
+	switch in.Kind {
+	case connect.IntentApproval:
+		if view := in.Approval; view != nil && view.ID != "" {
+			s.c.approvals.Store(view.ID, *view)
+			err := s.client.sendCard(ctx, chatID, approvalCard(*view))
+			if err != nil {
+				s.c.approvals.Delete(view.ID)
+			}
+			return s.cardFallback(ctx, chatID, in.Text, err)
 		}
+		return s.client.sendText(ctx, chatID, in.Text)
+	case connect.IntentQuestion, connect.IntentStopped:
+		return s.client.sendText(ctx, chatID, in.Text)
+	case connect.IntentResult, connect.IntentFailed, connect.IntentSystem:
+		var errs []error
+		if in.Kind == connect.IntentResult {
+			for _, path := range in.Images {
+				if err := ctx.Err(); err != nil {
+					return errors.Join(append(errs, err)...)
+				}
+				if err := s.client.sendImage(ctx, chatID, path); err != nil {
+					errs = append(errs, fmt.Errorf("send image: %w", err))
+				}
+			}
+		}
+		if strings.TrimSpace(in.Text) != "" {
+			card := markdownCard(in.Text)
+			err := s.client.sendCard(ctx, chatID, card)
+			errs = append(errs, s.cardFallback(ctx, chatID, in.Text, err))
+		}
+		return errors.Join(errs...)
 	}
+	return nil
 }
 
-// sendApprovalCard delivers the approval card to the paired chat and
-// remembers the view so the button callback can render the resolved card.
-func (c *Connector) sendApprovalCard(ctx context.Context, client messageSender, p controlruntime.ApprovalView) error {
-	cfg, err := loadConfig()
-	if err != nil {
-		return err
+// A successful fallback delivers the original message.
+func (s eventSink) cardFallback(ctx context.Context, chatID, text string, cardErr error) error {
+	if cardErr == nil {
+		return nil
 	}
-	chats := cfg.pairedChatIDs()
-	if len(chats) == 0 {
-		return fmt.Errorf("no paired chat")
+	if cancelErr := ctx.Err(); cancelErr != nil {
+		return cancelErr
 	}
-	if err := client.sendCard(ctx, chats[0], approvalCard(p)); err != nil {
-		return err
+	if textErr := s.client.sendText(ctx, chatID, text); textErr != nil {
+		return errors.Join(cardErr, textErr)
 	}
-	c.approvals.Store(p.ID, p)
 	return nil
 }
 
@@ -441,6 +440,9 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 	if err != nil {
 		return toastResponse("error", "无法识别的卡片操作"), nil
 	}
+	// The resolution event may release the cached view before DecideApproval
+	// returns. Keep this callback's copy until it renders the replacement.
+	cached, _ := c.approvals.Load(approvalID)
 	if err := c.rt.DecideApproval(ctx, approvalID, runtimeDecision); err != nil {
 		if connect.IsResolvedErr(err) {
 			// Double click, or already handled via the /approve text
@@ -452,10 +454,9 @@ func (c *Connector) handleCardAction(ctx context.Context, ev *larkcallback.CardA
 	}
 
 	resp := toastResponse("success", connect.VerdictForAction(decision))
-	if v, ok := c.approvals.LoadAndDelete(approvalID); ok {
-		if view, ok := v.(controlruntime.ApprovalView); ok {
-			resp.Card = &larkcallback.Card{Type: "raw", Data: resolvedCard(view, decision)}
-		}
+	c.approvals.Delete(approvalID)
+	if view, ok := cached.(controlruntime.ApprovalView); ok {
+		resp.Card = &larkcallback.Card{Type: "raw", Data: resolvedCard(view, decision)}
 	}
 	return resp, nil
 }
@@ -486,15 +487,5 @@ func (c *Connector) sendMenuResult(ctx context.Context, client messageSender, ch
 	}
 	if err != nil {
 		_ = client.sendText(ctx, chatID, "Error: "+err.Error())
-	}
-}
-
-func (c *Connector) sendToOwner(ctx context.Context, client messageSender, text string) {
-	cfg, err := loadConfig()
-	if err != nil {
-		return
-	}
-	for _, chatID := range cfg.pairedChatIDs() {
-		_ = client.sendText(ctx, chatID, text)
 	}
 }

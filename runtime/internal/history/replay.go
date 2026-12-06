@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"os"
+	"slices"
+	"sort"
 
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
@@ -25,7 +27,14 @@ func (a *Archive) Replay(ctx context.Context, filter core.EventFilter) (<-chan c
 						return
 					}
 				}
-				recent = append(recent, ev)
+				// Keep the window ordered before eviction as older journals can
+				// contain delayed writes. Equal sequences retain their file order.
+				if len(recent) == 0 || recent[len(recent)-1].Sequence <= ev.Sequence {
+					recent = append(recent, ev)
+				} else {
+					i := sort.Search(len(recent), func(i int) bool { return recent[i].Sequence > ev.Sequence })
+					recent = slices.Insert(recent, i, ev)
+				}
 				bytes += eventbus.EstimateEventBytes(ev)
 				// Keep at least the final record even when it alone exceeds
 				// the budget, just as a single oversized history page does.

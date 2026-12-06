@@ -25,12 +25,20 @@ func TestResumedTaskInteractionsSurviveOldAttemptCleanup(t *testing.T) {
 			defer rt.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
-			oldCtx, oldCancel := context.WithCancel(ctx)
+			oldCtx, oldCancel := context.WithCancel(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: "old-attempt"}))
 			defer oldCancel()
-			newCtx, newCancel := context.WithCancel(ctx)
+			newCtx, newCancel := context.WithCancel(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: "new-attempt"}))
 			defer newCancel()
 			old := backgroundHost{tasks: rt.background, ctx: oldCtx, id: "same-task", sessionID: "session", interactionID: "old-scope"}
 			current := backgroundHost{tasks: rt.background, ctx: newCtx, id: "same-task", sessionID: "session", interactionID: "new-scope"}
+			var archived []core.Event
+			rt.events.SetRecordingSink(func(event core.Event) error {
+				switch event.Type {
+				case core.EventApprovalRequested, core.EventApprovalResolved, core.EventQuestionRequested, core.EventQuestionResolved:
+					archived = append(archived, event)
+				}
+				return nil
+			})
 			setEntry := func(owner core.RunID, cancel context.CancelFunc) {
 				rt.background.mu.Lock()
 				rt.background.entries["same-task"] = &backgroundEntry{interactionID: owner, cancel: cancel, Task: backgroundstate.Task{ResultVersion: 1, ID: "same-task", SessionID: "session", Status: "running"}}
@@ -102,6 +110,26 @@ func TestResumedTaskInteractionsSurviveOldAttemptCleanup(t *testing.T) {
 				}
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
+			}
+			wantScopes := []core.RunID{old.interactionID, current.interactionID, old.interactionID, current.interactionID}
+			if len(archived) != len(wantScopes) {
+				t.Fatalf("interaction archive has %d events", len(archived))
+			}
+			for i, event := range archived {
+				wantAttempt := "old-attempt"
+				if wantScopes[i] == current.interactionID {
+					wantAttempt = "new-attempt"
+				}
+				var attempt string
+				switch view := event.Payload.(type) {
+				case core.ApprovalView:
+					attempt = view.AttemptID
+				case core.QuestionView:
+					attempt = view.AttemptID
+				}
+				if event.SessionID != "session" || event.RunID != wantScopes[i] || attempt != wantAttempt {
+					t.Errorf("interaction %d: session=%q journal=%q attempt=%q", i, event.SessionID, event.RunID, attempt)
+				}
 			}
 			old.Step(protocol.StepEvent{SubAgentAttemptID: "old-attempt", SubAgentAttemptSeq: 1})
 			rt.background.mu.Lock()

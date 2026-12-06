@@ -27,12 +27,13 @@ type DisplayMessage struct {
 }
 
 type DisplayBlock struct {
-	CallID   string `json:"callId,omitempty"`
-	Summary  bool   `json:"summary,omitempty"`
-	ToolName string `json:"toolName"`
-	Args     string `json:"args,omitempty"`
-	Content  string `json:"content"`
-	IsError  bool   `json:"isError,omitempty"`
+	CallID      string `json:"callId,omitempty"`
+	Summary     bool   `json:"summary,omitempty"`
+	ToolName    string `json:"toolName"`
+	Args        string `json:"args,omitempty"`
+	Content     string `json:"content"`
+	IsError     bool   `json:"isError,omitempty"`
+	FileChanged bool   `json:"fileChanged,omitempty"`
 }
 
 type ImageRef struct {

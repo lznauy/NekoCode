@@ -2,6 +2,7 @@ package session
 
 import (
 	"errors"
+	ctxmgr "nekocode/bot/contextmgr"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/provider/types"
 	"nekocode/protocol"
@@ -42,6 +43,33 @@ func TestNewSaveLoad(t *testing.T) {
 
 }
 
+func TestSequentialChecklistSurvivesSessionSave(t *testing.T) {
+	td := t.TempDir()
+	t.Setenv("HOME", td)
+	m := ctxmgr.New(ctxmgr.Config{})
+	ordered := true
+	_, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Sequential: &ordered, Items: []protocol.TodoItem{{Content: "first", Status: "pending"}, {Content: "second", Status: "pending"}}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := newSnapshot(td)
+	s.CaptureContext(m.Snapshot(), 0, 0, nil)
+	if err = s.save(); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := load(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restored := ctxmgr.New(ctxmgr.Config{})
+	restored.Restore(saved.ContextSnapshot())
+	if _, err = restored.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 2, Status: "completed", Result: "verified"}}}, nil); err == nil {
+		t.Fatal("reloaded sequential plan accepted an out-of-order completion")
+	}
+	if _, err = restored.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 1, Status: "completed", Result: "verified"}}}, nil); err != nil {
+		t.Fatal("lost step reference on reload", err)
+	}
+}
 func TestList(t *testing.T) {
 	td := t.TempDir()
 	t.Setenv("HOME", td)
@@ -268,4 +296,93 @@ func TestResumeClassifiesSnapshotFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(s.ID, protocol.SessionCorrupt)
+}
+
+func TestMetaAgeWithoutCreationTime(t *testing.T) {
+	if age := (Meta{UpdatedAt: time.Now().Unix()}).Age(); age != "unknown" {
+		t.Fatalf("missing creation time: %q", age)
+	}
+}
+
+func TestForkSourceWithOnlyRunHistoryIsDeleted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	source := newSnapshot("/project")
+	if err := source.save(); err != nil {
+		t.Fatal(err)
+	}
+	child := newSnapshot("/project")
+	child.ForkedFrom = source.ID
+	if err := child.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir(), source.ID, "runs"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := source.discardDraft(); err != nil {
+		t.Fatal(err)
+	}
+	items := list()
+	if len(items) != 1 || items[0].ID != child.ID || !items[0].ForkSourceDeleted {
+		t.Fatalf("fork with discarded source: %+v", items)
+	}
+}
+
+func TestSaveRejectsSessionIDThatJSONCannotRoundTrip(t *testing.T) {
+	isolateSaveTestHome(t)
+	s := newSnapshot("/workspace")
+	s.ID = "session-" + string([]byte{0xff})
+	if err := s.save(); err == nil {
+		t.Fatal("saved an ID that cannot match its manifest on reload")
+	}
+}
+
+func TestSessionManagementKeepsWorkspaceLockNamespaceReserved(t *testing.T) {
+	isolateSaveTestHome(t)
+	for _, id := range []string{".workspace-locks", ".WORKSPACE-LOCKS", ".workspace-locks. "} {
+		s := newSnapshot("/workspace")
+		s.ID = id
+		if err := s.save(); err == nil {
+			t.Errorf("accepted reserved session name %q", id)
+		}
+		if lease, err := BeginDeletion(id); err == nil {
+			lease.Close()
+			t.Errorf("admitted deletion of reserved name %q", id)
+		}
+	}
+}
+
+func TestSessionListIncludesValidDotPrefixedSession(t *testing.T) {
+	isolateSaveTestHome(t)
+	s := newSnapshot("/workspace")
+	s.ID = ".notes"
+	if err := s.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir(), ".workspace-locks"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	items := list()
+	if len(items) != 1 || items[0].ID != s.ID {
+		t.Fatalf("saved session missing from list: %+v", items)
+	}
+}
+
+func TestListRetainsForkSourceDuringManifestRecovery(t *testing.T) {
+	isolateSaveTestHome(t)
+	parent := newSnapshot(t.TempDir())
+	if err := parent.save(); err != nil {
+		t.Fatal(err)
+	}
+	child := newSnapshot(parent.CWD)
+	child.ForkedFrom = parent.ID
+	if err := child.save(); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir(), parent.ID, "session.json")); err != nil {
+		t.Fatal(err)
+	}
+	items := list()
+	if len(items) != 1 || items[0].ID != child.ID || items[0].ForkSourceDeleted {
+		t.Fatalf("recoverable fork source marked deleted: %+v", items)
+	}
 }

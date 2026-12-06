@@ -92,7 +92,7 @@ func TestHandleUpdatePhotoDownloadsAndAttaches(t *testing.T) {
 			MessageID: 7,
 			From:      &User{ID: 1, Username: "alice", FirstName: "Alice"},
 			Chat:      Chat{ID: 42},
-			Caption:   "这是什么",
+			Caption:   "这是什么 [Image #7]",
 			Photo: []PhotoSize{
 				{FileID: "small", Width: 80, Height: 80},
 				{FileID: "large", Width: 1280, Height: 720},
@@ -104,13 +104,13 @@ func TestHandleUpdatePhotoDownloadsAndAttaches(t *testing.T) {
 		t.Fatalf("runs started = %d, want 1", len(rt.started))
 	}
 	in := rt.started[0]
-	if in.Text != "这是什么\n[Image #7]" {
+	if in.Text != "这是什么 [Image #7]\n[Image #1]" {
 		t.Fatalf("input text = %q, want caption + image marker", in.Text)
 	}
 	if len(in.Images) != 1 {
 		t.Fatalf("images = %d, want 1", len(in.Images))
 	}
-	if in.Images[0].Label != "[Image #7]" {
+	if in.Images[0].Label != "[Image #1]" {
 		t.Fatalf("image label = %q", in.Images[0].Label)
 	}
 	data, err := os.ReadFile(in.Images[0].Path)

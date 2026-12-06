@@ -42,21 +42,24 @@ func RedactInputText(input string) string {
 			}
 		}
 	}
-	if len(fields) < 4 || !strings.EqualFold(strings.TrimPrefix(fields[0], "/"), "connect") {
+	verb := 0
+	if len(fields) != 0 && strings.EqualFold(fields[0], "/im") {
+		verb = 1
+	}
+	if len(fields) < verb+4 || !strings.EqualFold(strings.TrimPrefix(fields[verb], "/"), "connect") {
 		return input
 	}
-	switch {
-	case strings.EqualFold(fields[2], "token"):
-		return strings.Join(append(fields[:3], redactedSecret), " ")
-	case strings.EqualFold(fields[2], "add"):
-		keep := 3
-		if len(fields) >= 5 {
-			keep = 4
+	keep := verb + 3
+	switch strings.ToLower(fields[verb+2]) {
+	case "token":
+	case "add":
+		if len(fields) > keep+1 {
+			keep++
 		}
-		return strings.Join(append(fields[:keep], redactedSecret), " ")
 	default:
 		return input
 	}
+	return strings.Join(append(fields[:keep], redactedSecret), " ")
 }
 
 type detachedRunKey struct{}
@@ -135,6 +138,10 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 	}
 	if strings.TrimSpace(input.Text) == "" {
 		return "", api.NewError(api.ErrorInvalidInput, "start_run", "empty input")
+	}
+	// Recheck persisted demands against today's registry before claiming them.
+	if ctx.Value(coordination.QueuedRunKey{}) != nil && r.IsSlashCommand(input.Text) {
+		return "", api.NewError(api.ErrorInvalidInput, "queued_input", "a queued message cannot execute a control command")
 	}
 	if len(input.Images) > MaxImageAttachments {
 		return "", api.NewError(api.ErrorInvalidInput, "start_run", "too many image attachments")
@@ -284,7 +291,14 @@ func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *stri
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if !r.mutationMu.TryLock() {
+	// A named run can wait through a scheduler pass and still be validated
+	// against its original target. An unbound request must not cross an
+	// admission or session switch and accidentally steer the next run.
+	if runID != "" {
+		if err := r.mutationMu.LockContext(ctx); err != nil {
+			return err
+		}
+	} else if !r.mutationMu.TryLock() {
 		return api.NewError(api.ErrorBusy, "steer_run", "runtime operation in progress")
 	}
 	if expected != nil {
@@ -302,7 +316,7 @@ func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *stri
 		}
 	}
 	super := r.services.Modes.Current != nil && r.services.Modes.Current() == mode.SuperAgent
-	if super && !protocol.IsSlashCommandInput(input.Text) {
+	if super && !r.IsSlashCommand(input.Text) {
 		defer r.mutationMu.Unlock()
 		_, err := r.startRunLocked(ctx, input, nil, runID, nil)
 		return err

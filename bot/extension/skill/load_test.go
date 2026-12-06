@@ -68,6 +68,13 @@ func TestLoadErrors(t *testing.T) {
 	}
 }
 
+func TestSkillRejectsBlankDescription(t *testing.T) {
+	_, err := parseSkillContent("---\nname: demo\ndescription: \" 　\"\n---\nInstructions")
+	if err == nil || !strings.Contains(err.Error(), "description") {
+		t.Fatalf("expected missing description error, got %v", err)
+	}
+}
+
 func TestSkillNameRejectsUnicodeWhitespace(t *testing.T) {
 	for _, name := range []string{"has space", "has\ttab", "has\nnewline", "has\u00a0nbsp", "has\u2003em-space", "has\u3000ideographic-space", " \t\u00a0"} {
 		t.Run(name, func(t *testing.T) {
@@ -156,5 +163,60 @@ func TestBundledCreatorDraftIsLoadable(t *testing.T) {
 	}
 	if !strings.Contains(sk.Content, "## Steps") || !strings.Contains(sk.Content, "## Output") {
 		t.Fatalf("missing workflow scaffold: %s", sk.Content)
+	}
+}
+
+func TestSkillFrontmatterDelimiters(t *testing.T) {
+	for _, input := range []string{
+		"---name: example\ndescription: test\n---\nbody",
+		"---\nname: example\ndescription: test\n----\nbody",
+	} {
+		if _, err := parseSkillContent(input); err == nil {
+			t.Errorf("accepted malformed frontmatter %q", input)
+		}
+	}
+	for _, prefix := range []string{"", "\ufeff"} {
+		input := prefix + "--- \r\nname: example\r\n---notes: keep\r\ndescription: |-\r\n  first\r\n  ---\r\n  last\r\n---\t\r\n# Body"
+		sk, err := parseSkillContent(input)
+		if err != nil {
+			t.Errorf("parse: %v", err)
+		} else if sk.Description != "first\n---\nlast" || sk.Content != "# Body" {
+			t.Errorf("description %q, body %q", sk.Description, sk.Content)
+		}
+	}
+}
+
+func TestSkillBodyPreservesIndentedMarkdown(t *testing.T) {
+	const body = "    first line\n    second line"
+	sk, err := ParseContent("---\nname: example\ndescription: test\n---\n\n" + body + "\n")
+	if err != nil || sk.Content != body || !strings.Contains(FormatForContext(sk), body) {
+		t.Fatalf("indented skill body lost: %+v, %v", sk, err)
+	}
+}
+
+func TestLinkedSkillExposesReadableCompanionFiles(t *testing.T) {
+	source, installed := t.TempDir(), t.TempDir()
+	manifest := filepath.Join(source, "SKILL.md")
+	if err := os.WriteFile(manifest, []byte("---\nname: linked\ndescription: example\n---\nbody"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(source, "notes.txt"), []byte("reference"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(installed, "SKILL.md")
+	if err := os.Symlink(manifest, path); err != nil {
+		t.Skip(err)
+	}
+	sk, err := loadSkill(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(sk.Files) != 1 {
+		t.Fatalf("companion files = %v", sk.Files)
+	}
+	for _, path := range []string{sk.Files[0], filepath.Join(sk.Dir, "notes.txt")} {
+		if data, err := os.ReadFile(path); err != nil || string(data) != "reference" {
+			t.Errorf("unreadable skill reference %q: %v", path, err)
+		}
 	}
 }

@@ -263,35 +263,33 @@ func (s *server) start(ctx context.Context, input userInput) error {
 		"model": s.backend.CurrentModel().Model, "permissionMode": s.backend.PermissionMode(),
 		"capabilities": s.capabilities(), "server": s.metadata(ctx),
 	}
+	reject := func(err error) error {
+		cancel()
+		if sendErr := s.sendTurn("system", init); sendErr != nil {
+			return sendErr
+		}
+		return s.result(rt.RunResult{Error: err.Error()}, "error_during_execution")
+	}
 	inputImages := make([]rt.ImageAttachment, 0, len(input.images))
 	for _, image := range input.images {
 		path, err := resolveWithinCWD(s.cwd, image.Path)
 		if err != nil {
 			// Surface as a turn error so the host learns the frame was
 			// rejected instead of silently dropping the image.
-			cancel()
-			if sendErr := s.result(rt.RunResult{Error: err.Error()}, "error_during_execution"); sendErr != nil {
-				return sendErr
-			}
-			return nil
+			return reject(err)
 		}
 		inputImages = append(inputImages, rt.ImageAttachment{Label: image.Label, Path: path})
 	}
-	id, err := s.backend.StartRun(turnCtx, rt.Input{
-		Source: rt.SourceRef{Kind: "headless", ID: input.id}, Text: input.text, Images: inputImages,
-	})
+	submission := rt.Input{Source: rt.SourceRef{Kind: "headless", ID: input.id}, Text: input.text, Images: inputImages}
+	if s.options.schema != nil {
+		submission.ModelPromptSuffix = s.options.schema.instruction
+	}
+	id, err := s.backend.StartRun(turnCtx, submission)
 	if err == nil && id == "" {
 		err = errors.New("runtime did not return a run ID")
 	}
 	if err != nil {
-		cancel()
-		if sendErr := s.sendTurn("system", init); sendErr != nil {
-			return sendErr
-		}
-		if err := s.result(rt.RunResult{Error: err.Error()}, "error_during_execution"); err != nil {
-			return err
-		}
-		return nil
+		return reject(err)
 	}
 	// StartRun may accept an input into the runtime queue. Acceptance is not
 	// execution: only its RunStarted (or preparation failure) selects active.

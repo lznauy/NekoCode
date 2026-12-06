@@ -1,6 +1,9 @@
 package token
 
-import "nekocode/bot/provider/types"
+import (
+	"nekocode/bot/provider/types"
+	replay "nekocode/bot/reasoning"
+)
 
 const asciiCharsPerToken = 4
 
@@ -29,12 +32,23 @@ func estimateTokens(msgs []types.Message, reasoning *types.ReasoningSettings, vi
 				n += EstimateImageTokens(image)
 			}
 		}
-		if reasoning == nil {
+		if len(m.SignedThinking) != 0 && (reasoning == nil || reasoning.Replay == replay.ReplaySigned) {
+			for _, block := range m.SignedThinking {
+				n += EstimateString(block.Text) + EstimateString(block.Signature)
+			}
+		} else if reasoning == nil {
 			n += EstimateString(m.ReasoningContent)
 			n += EstimateString(m.ReasoningSignature)
-		} else if content, replay := types.ReasoningForRequest(m, *reasoning); replay {
+		} else if content, send := types.ReasoningForRequest(m, *reasoning); send {
 			n += EstimateString(content)
-			n += EstimateString(m.ReasoningSignature)
+			if reasoning.Replay != replay.ReplaySignedText {
+				n += EstimateString(m.ReasoningSignature)
+			}
+		}
+		if reasoning == nil || reasoning.Replay == replay.ReplaySigned {
+			for _, block := range m.ReplayBlocks {
+				n += EstimateString(block.Data)
+			}
 		}
 		n += EstimateString(m.Name)
 		for _, tc := range m.ToolCalls {
@@ -49,23 +63,29 @@ func estimateTokens(msgs []types.Message, reasoning *types.ReasoningSettings, vi
 
 // EstimateString estimates token count for a single string.
 func EstimateString(s string) int {
-	if len(s) == 0 {
-		return 0
-	}
-	asciiChars := 0
-	cjkChars := 0
+	var estimate TextEstimate
+	estimate.Add(s)
+	return estimate.Tokens()
+}
+
+// TextEstimate accumulates streamed text before rounding to whole tokens,
+// so estimates are independent of how the provider splits the stream.
+type TextEstimate struct {
+	asciiChars, cjkChars int
+}
+
+func (e *TextEstimate) Add(s string) {
 	for _, r := range s {
-		if r <= 127 {
-			asciiChars++
-		} else if r >= 0x4E00 && r <= 0x9FFF || r >= 0x3040 && r <= 0x30FF || r >= 0xAC00 && r <= 0xD7AF {
-			cjkChars++
+		if r >= 0x4E00 && r <= 0x9FFF || r >= 0x3040 && r <= 0x30FF || r >= 0xAC00 && r <= 0xD7AF {
+			e.cjkChars++
 		} else {
-			asciiChars++
+			e.asciiChars++
 		}
 	}
-	tokens := (asciiChars + asciiCharsPerToken - 1) / asciiCharsPerToken
-	tokens += (cjkChars*2 + 2) / 3
-	return tokens
+}
+
+func (e TextEstimate) Tokens() int {
+	return (e.asciiChars+asciiCharsPerToken-1)/asciiCharsPerToken + (e.cjkChars*2+2)/3
 }
 
 // EstimateImageTokens approximates one image's visual-token cost using the

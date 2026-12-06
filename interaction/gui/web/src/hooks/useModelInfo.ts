@@ -9,11 +9,10 @@ export function useModelInfo(refreshKey = 0): string {
     safeCurrentModel()
       .then((v: string) => {
         if (cancelled) return
-        if (!v) return
-        const [provider, name] = v.split('|')
-        if (provider && name) {
-          setModel(`${provider} / ${name}`)
-        }
+        const separator = v.indexOf('|')
+        setModel(separator > 0 && separator < v.length - 1
+          ? `${v.slice(0, separator)} / ${v.slice(separator + 1)}`
+          : '')
       })
       .catch(() => {
         /* ignore */

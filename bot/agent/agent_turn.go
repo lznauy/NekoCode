@@ -152,7 +152,7 @@ func (r *turnRunner) recordReasoningText(reasoning *reasoningResult, recordable 
 	a.run.lastText = reasoning.ActionInput
 	if recordable {
 		a.deps.ctxMgr.AddAssistant(types.Message{Role: "assistant", Content: reasoning.ActionInput,
-			ReasoningContent: reasoning.ReasoningContent, ReasoningSignature: reasoning.ReasoningSignature})
+			ReasoningContent: reasoning.ReasoningContent, ReplayBlocks: reasoning.ReplayBlocks, SignedThinking: reasoning.SignedThinking, ReasoningSignature: reasoning.ReasoningSignature})
 		a.run.finalText = reasoning.ActionInput
 		a.run.finalPersisted = true
 	} else {

@@ -23,7 +23,7 @@ func pathRememberSpec(p, workspace, home string) string {
 	}
 	rel := ""
 	if workspace != "" {
-		if r, err := filepath.Rel(workspace, abs); err == nil && !strings.HasPrefix(r, "..") {
+		if r, err := filepath.Rel(workspace, abs); err == nil && filepath.IsLocal(r) {
 			rel = "/" + filepath.ToSlash(r)
 		}
 	}
@@ -37,8 +37,10 @@ func pathRememberSpec(p, workspace, home string) string {
 		}
 		return dir + "/**"
 	}
-	if home != "" && strings.HasPrefix(abs, home+"/") {
-		return "~/" + filepath.ToSlash(strings.TrimPrefix(abs, home+"/"))
+	if home != "" {
+		if r, err := filepath.Rel(home, abs); err == nil && r != "." && filepath.IsLocal(r) {
+			return "~/" + filepath.ToSlash(r)
+		}
 	}
 	return "//" + filepath.ToSlash(abs)
 }

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"strings"
 
+	"nekocode/protocol"
 	rt "nekocode/runtime"
 )
 
@@ -101,12 +102,12 @@ func (f frame) user() (userInput, error) {
 		if json.Unmarshal(f.Message.Content, &blocks) != nil {
 			return userInput{}, errors.New("content must be text or content blocks")
 		}
-		parts := make([]string, 0, len(blocks))
+		parts := make([]protocol.ImagePromptPart, 0, len(blocks))
 		imageCount := 0
 		for _, block := range blocks {
 			switch block.Type {
 			case "text":
-				parts = append(parts, block.Text)
+				parts = append(parts, protocol.ImagePromptPart{Text: block.Text})
 			case "image":
 				if strings.TrimSpace(block.Path) == "" {
 					return userInput{}, errors.New("image block requires a path")
@@ -115,14 +116,12 @@ func (f frame) user() (userInput, error) {
 					return userInput{}, errors.New("too many image attachments")
 				}
 				imageCount++
-				marker := fmt.Sprintf("[Image #%d]", imageCount)
-				parts = append(parts, marker)
-				images = append(images, rt.ImageAttachment{Label: marker, Path: block.Path})
+				parts = append(parts, protocol.ImagePromptPart{ImagePath: block.Path})
 			default:
 				return userInput{}, fmt.Errorf("unsupported content block type %q", block.Type)
 			}
 		}
-		text = strings.Join(parts, "\n\n")
+		text, images = protocol.JoinImagePrompt(parts)
 	}
 	if strings.TrimSpace(text) == "" {
 		return userInput{}, errors.New("empty user message")

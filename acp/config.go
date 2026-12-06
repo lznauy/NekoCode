@@ -96,7 +96,7 @@ func (r setConfigRequest) fullAccessValue() (bool, *wireError) {
 
 // setConfigOption handles session/set_config_option: model selection,
 // reasoning effort and the full-takeover permission mode.
-func (s *server) setConfigOption(params json.RawMessage) (any, *wireError) {
+func (s *server) setConfigOption(ctx context.Context, params json.RawMessage) (any, *wireError) {
 	var request setConfigRequest
 	if err := json.Unmarshal(params, &request); err != nil ||
 		request.SessionID == "" || request.ConfigID == "" || len(request.Value) == 0 {
@@ -117,6 +117,9 @@ func (s *server) setConfigOption(params json.RawMessage) (any, *wireError) {
 		return nil, rpcError(-32602, "session %q is not active", request.SessionID)
 	}
 
+	if err := ctx.Err(); err != nil {
+		return nil, backendError("set session config", err)
+	}
 	switch request.ConfigID {
 	case configIDModel:
 		name, ok := request.stringValue()

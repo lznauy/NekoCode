@@ -78,7 +78,7 @@ func TestSetConfigOption(t *testing.T) {
 	s, backend := newConfigTestServer()
 
 	// Switching to the active model is an idempotent but valid request.
-	result, rpcErr := s.setConfigOption(configParams("session-1", "model", `"flash"`))
+	result, rpcErr := s.setConfigOption(t.Context(), configParams("session-1", "model", `"flash"`))
 	if rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
@@ -89,14 +89,14 @@ func TestSetConfigOption(t *testing.T) {
 		t.Fatalf("response missing configOptions: %#v", result)
 	}
 
-	if _, rpcErr := s.setConfigOption(configParams("session-1", "reasoning_effort", `"auto"`)); rpcErr != nil {
+	if _, rpcErr := s.setConfigOption(t.Context(), configParams("session-1", "reasoning_effort", `"auto"`)); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	if backend.effortSet != "auto" {
 		t.Fatalf("effortSet = %q", backend.effortSet)
 	}
 
-	if _, rpcErr := s.setConfigOption(booleanParams("session-1", true)); rpcErr != nil {
+	if _, rpcErr := s.setConfigOption(t.Context(), booleanParams("session-1", true)); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	if !backend.fullAccess {
@@ -104,13 +104,13 @@ func TestSetConfigOption(t *testing.T) {
 	}
 
 	// The select form is accepted regardless of client capability.
-	if _, rpcErr := s.setConfigOption(configParams("session-1", "full_access", `"manual"`)); rpcErr != nil {
+	if _, rpcErr := s.setConfigOption(t.Context(), configParams("session-1", "full_access", `"manual"`)); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	if backend.fullAccess {
 		t.Fatal("full access was not disabled")
 	}
-	if _, rpcErr := s.setConfigOption(configParams("session-1", "full_access", `"full"`)); rpcErr != nil {
+	if _, rpcErr := s.setConfigOption(t.Context(), configParams("session-1", "full_access", `"full"`)); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	if !backend.fullAccess {
@@ -130,7 +130,7 @@ func TestSetConfigOption(t *testing.T) {
 		{"full_access needs boolean or mode", configParams("session-1", "full_access", `"yes"`)},
 	}
 	for _, tt := range cases {
-		if _, rpcErr := s.setConfigOption(tt.params); rpcErr == nil {
+		if _, rpcErr := s.setConfigOption(t.Context(), tt.params); rpcErr == nil {
 			t.Fatalf("%s was accepted", tt.name)
 		}
 	}
@@ -159,7 +159,7 @@ func TestSessionConfigIsRestoredPerSession(t *testing.T) {
 func TestModelSwitchResetsEffortToConfiguredDefault(t *testing.T) {
 	s, backend := newConfigTestServer()
 	backend.models[1].ReasoningEffort = ""
-	if _, rpcErr := s.setConfigOption(configParams("session-1", "model", `"pro"`)); rpcErr != nil {
+	if _, rpcErr := s.setConfigOption(t.Context(), configParams("session-1", "model", `"pro"`)); rpcErr != nil {
 		t.Fatal(rpcErr)
 	}
 	if backend.currentEffort != "" {
@@ -252,7 +252,7 @@ func TestMalformedOptionTypePreservesSessionSettings(t *testing.T) {
 		s, backend := newConfigTestServer()
 		backend.fullAccess = tc.initial
 		body, _ := json.Marshal(map[string]any{"sessionId": "session-1", "configId": "full_access", "type": tc.kind, "value": json.RawMessage(tc.value)})
-		if _, failure := s.setConfigOption(body); failure == nil || failure.Code != -32602 || backend.fullAccess != tc.initial {
+		if _, failure := s.setConfigOption(t.Context(), body); failure == nil || failure.Code != -32602 || backend.fullAccess != tc.initial {
 			t.Errorf("type=%v value=%s: error=%v fullAccess=%v", tc.kind, tc.value, failure, backend.fullAccess)
 		}
 	}

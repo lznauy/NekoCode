@@ -2,11 +2,13 @@ package write
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 
 	"nekocode/bot/extension/tool/builtin/diff"
+	"nekocode/bot/extension/tool/builtin/filesystem/internal/atomicfile"
 	"nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/execution"
 	"nekocode/bot/extension/tool/runtime/toolutil"
@@ -95,7 +97,15 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 	if checked != safePath {
 		return core.ToolOutput{}, fmt.Errorf("write target changed while waiting; retry after reading it")
 	}
-	data, readErr := toolutil.ReadSafeFileContext(ctx, safePath)
+	readable, err := toolutil.ValidatePathReadableContext(ctx, safePath)
+	if err != nil {
+		return core.ToolOutput{}, err
+	}
+	if readable != safePath {
+		return core.ToolOutput{}, fmt.Errorf("write target changed before reading; retry after reading it")
+	}
+	before, readErr := atomicfile.Read(ctx, safePath)
+	data := before.Data
 	if readErr != nil && !os.IsNotExist(readErr) {
 		return core.ToolOutput{}, fmt.Errorf("cannot inspect write target: %w", readErr)
 	}
@@ -112,17 +122,22 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 	}
 	existing := string(data)
 
-	if err := os.MkdirAll(filepath.Dir(safePath), 0755); err != nil {
-		return core.ToolOutput{}, fmt.Errorf("failed to create directory: %w", err)
-	}
-	mode := toolutil.GetFileMode(safePath)
-	if err := os.WriteFile(safePath, []byte(content), mode); err != nil {
+	changed := readErr != nil || existing != content
+	if changed {
+		if err := os.MkdirAll(filepath.Dir(safePath), 0755); err != nil {
+			return core.ToolOutput{}, fmt.Errorf("failed to create directory: %w", err)
+		}
+		publishErr := atomicfile.Write(safePath, []byte(content), before)
+		if publishErr != nil && !errors.Is(publishErr, atomicfile.ErrPublished) {
+			return core.ToolOutput{}, fmt.Errorf("failed to write file: %w", publishErr)
+		}
 		reads.Invalidate(safePath)
-		return core.ToolOutput{}, fmt.Errorf("failed to write file: %w", err)
-	}
-	reads.Invalidate(safePath)
-	if cache := execution.FileCacheFromContext(ctx); cache != nil {
-		cache.Invalidate(safePath)
+		if cache := execution.FileCacheFromContext(ctx); cache != nil {
+			cache.Invalidate(safePath)
+		}
+		if publishErr != nil {
+			return core.ToolOutput{ChangedPath: safePath}, publishErr
+		}
 	}
 	// Record snapshot for read/edit continuity within the session.
 	tag := execution.RecordSnapshotInContext(ctx, safePath, content)
@@ -142,14 +157,19 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 		// content. On preservation failure retain the original inline diff.
 		if state := execution.ExecutionStateFromContext(ctx); state != nil && state.OutputStore != nil && len(output.Text) > writeEchoLimitBytes {
 			if artifact, err := state.OutputStore.PreserveOutput(output.Text); err == nil {
-				output = core.ToolOutput{Text: confirmation, Artifact: protocol.ToolOutputArtifact{Path: artifact, FullDiff: true}}
+				output.Text = confirmation
+				output.Artifact = protocol.ToolOutputArtifact{Path: artifact, FullDiff: true}
 			}
 		}
 	}
-	if os.IsNotExist(readErr) || existing != content {
+	if changed {
 		output.ChangedPath = safePath
 	}
-	return execution.MutationOutput(ctx, safePath, []byte(content), output), nil
+	output = execution.MutationOutput(ctx, safePath, []byte(content), output)
+	if output.Artifact.FullDiff {
+		output.DisplayDiff = core.LimitOutput(diffOutput, core.MaxOutputBytes-len(output.Render())-1)
+	}
+	return output, nil
 }
 
 func formatWriteDiff(path, existing, content string) string {

@@ -118,6 +118,9 @@ func TestSubagentModelsConcurrentAndResume(t *testing.T) {
 	if !found {
 		t.Fatal("catalog lost model override")
 	}
+	if _, err := task.Execute(t.Context(), map[string]any{"profile": "builtin/explore", "prompt": "run git diff", "required_tools": []any{"shell"}}); err == nil || !strings.Contains(err.Error(), "required tool") {
+		t.Fatalf("expected an admission error for missing shell, got %v", err)
+	}
 	run := func(id, name string, resume bool) {
 		t.Helper()
 		args := map[string]any{"prompt": "Inspect the supplied evidence and finish."}

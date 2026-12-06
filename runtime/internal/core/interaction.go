@@ -33,6 +33,8 @@ func (d ApprovalDecision) ConfirmReply() protocol.ConfirmReply {
 }
 
 type ApprovalView struct {
+	SessionID    string                    `json:"session_id,omitempty"`
+	AttemptID    string                    `json:"attempt_id,omitempty"`
 	ID           string                    `json:"id"`
 	ToolName     string                    `json:"tool_name"`
 	SubAgentID   string                    `json:"subagent_id,omitempty"`
@@ -69,6 +71,8 @@ const (
 )
 
 type QuestionView struct {
+	SessionID  string                  `json:"session_id,omitempty"`
+	AttemptID  string                  `json:"attempt_id,omitempty"`
 	SubAgentID string                  `json:"subagent_id,omitempty"`
 	ID         string                  `json:"id"`
 	Questions  []protocol.QuestionItem `json:"questions"`

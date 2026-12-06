@@ -21,6 +21,7 @@ import (
 	"nekocode/bot/extension"
 	"nekocode/bot/extension/roles"
 	"nekocode/bot/extension/tool/builtin/catalog"
+	"nekocode/bot/extension/tool/builtin/shell"
 	toolcore "nekocode/bot/extension/tool/runtime/core"
 	"nekocode/bot/extension/tool/runtime/permission"
 	"nekocode/bot/extension/tool/runtime/runner"
@@ -60,6 +61,9 @@ type RunHost interface {
 }
 
 type Bot struct {
+	shellHistory         session.ShellHistory
+	mainShell            *shell.ShellTool // stable monitor handle across registry rebuilds
+	workerProcesses      sync.Map         // *processSource for live background workers
 	imageStoreLease      *os.File
 	role                 *roles.Profile
 	roleBinding          atomic.Pointer[extension.RoleBinding]
@@ -155,7 +159,7 @@ func newAt(cwd, rolePath string) (*Bot, error) {
 	}
 	b.initSession()
 	b.imageStoreLease, err = attachment.OpenImageStore(func() {
-		if err := attachment.ReconcileSessionImages(b.sess.Exists); err != nil {
+		if err := attachment.ReconcileSessionImages(b.sess.OwnsAttachments); err != nil {
 			logger.Log("attachment: reconcile session image storage: %v", err)
 		}
 	})
@@ -372,6 +376,8 @@ func (b *Bot) initToolRegistry() {
 			Workspace:      workspace.New(b.cwd, roots),
 			ImageGenModels: b.cfg.ImageGenModels, ImageUnderstandModels: b.cfg.ImageUnderstandModels,
 		})
+		b.mainShell = b.toolbox.Shell()
+		b.mainShell.RecordProcess = session.SaveShellProcess
 		b.toolbox.WireReferences(b.readContextReferences)
 		return
 	}

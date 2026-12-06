@@ -92,13 +92,21 @@ func (r RecordedRun) ModifiedTime() time.Time {
 }
 
 func (r RecordedRun) Walk(ctx context.Context, visit func(core.Event)) error {
-	_, err := r.walk(ctx, 0, visit)
+	_, err := r.walk(ctx, 0, walkRecordedEventFile, visit)
 	return err
 }
 
-func (r RecordedRun) walk(ctx context.Context, maxBytes int64, visit func(core.Event)) (bool, error) {
+// WalkOrdered projects an archived run in cursor order, including delayed writes.
+func (r RecordedRun) WalkOrdered(ctx context.Context, visit func(core.Event)) error {
+	_, err := r.walk(ctx, 0, walkOrderedEventFile, visit)
+	return err
+}
+
+type journalWalker func(context.Context, string, int64, func(core.Event)) (bool, error)
+
+func (r RecordedRun) walk(ctx context.Context, maxBytes int64, walk journalWalker, visit func(core.Event)) (bool, error) {
 	if r.cleanupPath == "" {
-		return walkRecordedEventFile(ctx, r.Path, maxBytes, visit)
+		return walk(ctx, r.Path, maxBytes, visit)
 	}
 	if maxBytes > 0 {
 		if info, err := os.Stat(r.cleanupPath); err == nil {
@@ -111,7 +119,7 @@ func (r RecordedRun) walk(ctx context.Context, maxBytes int64, visit func(core.E
 	id := core.RunID(filepath.Base(filepath.Dir(r.Path)))
 	var through uint64
 	terminal := false
-	read, err := walkRecordedEventFile(ctx, r.Path, maxBytes, func(ev core.Event) {
+	read, err := walk(ctx, r.Path, maxBytes, func(ev core.Event) {
 		if ev.RunID == id {
 			through = max(through, ev.Sequence)
 			terminal = terminal || ev.IsRunTerminal()

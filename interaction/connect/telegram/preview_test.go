@@ -6,13 +6,15 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"nekocode/interaction/connect"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
 
+	"nekocode/interaction/connect"
+	"nekocode/interaction/connect/telegram/internal/taskview"
+	controlruntime "nekocode/runtime"
 	sharedhttp "nekocode/util/http"
 )
 
@@ -56,7 +58,7 @@ func TestPreviewShortReplyNeverCreatesPreview(t *testing.T) {
 	p := newTestPreview(sender, &now)
 
 	p.addDelta(context.Background(), "run1", "短回复")
-	if p.hasPreview {
+	if p.hasPreview() {
 		t.Fatal("preview created for short reply")
 	}
 	if handled, err := p.finalize(context.Background(), "run1"); handled || err != nil {
@@ -73,7 +75,7 @@ func TestPreviewCreatedAfterThreshold(t *testing.T) {
 	p := newTestPreview(sender, &now)
 
 	p.addDelta(context.Background(), "run1", strings.Repeat("a", previewMinStart))
-	if !p.hasPreview {
+	if !p.hasPreview() {
 		t.Fatal("preview not created at threshold")
 	}
 	if len(sender.sent) != 1 {
@@ -170,7 +172,7 @@ func TestPreviewRunSwitchResets(t *testing.T) {
 	if p.runID != "run2" {
 		t.Fatalf("runID = %q, want run2", p.runID)
 	}
-	if p.hasPreview {
+	if p.hasPreview() {
 		t.Fatal("preview state should reset on run switch")
 	}
 	if len(sender.sent) != 1 {
@@ -180,7 +182,7 @@ func TestPreviewRunSwitchResets(t *testing.T) {
 
 func TestChunkText(t *testing.T) {
 	short := "短文本"
-	if chunks := chunkText(short, 100); len(chunks) != 1 || chunks[0] != short {
+	if chunks := taskview.SplitMessageHTML(short, 100); len(chunks) != 1 || chunks[0] != short {
 		t.Fatalf("short text chunks = %v", chunks)
 	}
 
@@ -190,22 +192,17 @@ func TestChunkText(t *testing.T) {
 		paragraphs[i] = fmt.Sprintf("第%d段的内容，包含一些文字。", i)
 	}
 	full := strings.Join(paragraphs, "\n\n")
-	chunks := chunkText(full, 200)
+	chunks := taskview.SplitMessageHTML(full, 200)
 	if len(chunks) < 2 {
 		t.Fatalf("expected multiple chunks, got %d", len(chunks))
 	}
-	var joined string
 	for i, c := range chunks {
 		if len([]rune(c)) > 200 {
 			t.Fatalf("chunk %d exceeds limit: %d runes", i, len([]rune(c)))
 		}
-		joined += c
-		if i < len(chunks)-1 {
-			joined += "\n\n"
-		}
 	}
-	if !strings.Contains(joined, "第49段") {
-		t.Fatal("tail paragraph lost in chunking")
+	if strings.Join(chunks, "") != full {
+		t.Fatal("paragraph text changed between messages")
 	}
 }
 
@@ -312,5 +309,123 @@ func TestLongPreviewRetriesAndStopsEditingAtCap(t *testing.T) {
 	p.retract(ctx, "r")
 	if len([]rune(sender.edits[2].text)) != previewMaxChunk {
 		t.Fatal("oversized retraction")
+	}
+}
+
+func TestChunkTextUsesCharacterPositionsForChineseBreaks(t *testing.T) {
+	text := "中文\n\n甲乙丙丁\n末尾还有正文"
+	chunks := taskview.SplitMessageHTML(text, 10)
+	if len(chunks) != 2 || chunks[0] != "中文\n\n甲乙丙丁\n" || chunks[1] != "末尾还有正文" {
+		t.Fatalf("chunks = %q", chunks)
+	}
+}
+
+type deliveryStatusRuntime struct {
+	photoStubRuntime
+	statuses []controlruntime.ConnectorStatusPayload
+}
+
+func (r *deliveryStatusRuntime) ReportConnectorStatus(status controlruntime.ConnectorStatusPayload) {
+	r.statuses = append(r.statuses, status)
+}
+
+func TestResultReportsMissingImageAndStillSendsText(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	if err := saveConfig(Config{Profiles: []BotProfile{{Name: "main", Owner: &Device{UserID: 1, ChatID: 42}}}}); err != nil {
+		t.Fatal(err)
+	}
+	var sent string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg struct{ Text string }
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			t.Error(err)
+		}
+		sent = msg.Text
+		io.WriteString(w, `{"ok":true,"result":{"message_id":1}}`)
+	}))
+	defer server.Close()
+	client := newAPIClient("token")
+	client.base, client.client = server.URL, server.Client()
+	rt := &deliveryStatusRuntime{}
+	sink := newEventSink(New(rt), client)
+	err := sink.Post(t.Context(), connect.Intent{Kind: connect.IntentResult, RunID: "run", Text: "final text", Images: []string{t.TempDir() + "/missing.png"}})
+	if len(rt.statuses) != 1 || rt.statuses[0].Status != "error" {
+		t.Fatalf("delivery status: %+v", rt.statuses)
+	}
+	if err == nil || sent != "final text" {
+		t.Fatalf("photo failure: sent=%q err=%v", sent, err)
+	}
+}
+
+func TestLongCodeReplyKeepsFormattingThroughFinalPreview(t *testing.T) {
+	now := time.Now()
+	sender := &stubSender{}
+	p := newTestPreview(sender, &now)
+	code := strings.Repeat("值<&>\n", 800)
+	p.addDelta(t.Context(), "run", "```go\n"+code+"\n```")
+	if handled, err := p.finalize(t.Context(), "run"); !handled || err != nil {
+		t.Fatalf("finalize = %v, %v", handled, err)
+	}
+	chunks := append(sender.edits, sender.sent[1:]...)
+	var joined strings.Builder
+	for _, msg := range chunks {
+		body, wrapped := strings.CutPrefix(msg.text, "<pre><code class=\"language-go\">")
+		body, closed := strings.CutSuffix(body, "</code></pre>")
+		if !wrapped || !closed {
+			t.Fatal("one of the chunks lost the code block formatting")
+		}
+		joined.WriteString(body)
+	}
+	if joined.String() != strings.Repeat("值&lt;&amp;&gt;\n", 800) {
+		t.Fatal("code changed at a message boundary")
+	}
+}
+
+func TestPreviewStopsEditingFormerlyPairedChat(t *testing.T) {
+	s := &stubSender{}
+	chats := []int64{42}
+	now := time.Now()
+	p := newPreviewTracker(s, func() []int64 { return chats })
+	p.now = func() time.Time { return now }
+	p.addDelta(t.Context(), "run", strings.Repeat("a", previewMinStart))
+	chats = []int64{55}
+	now = now.Add(previewEditInterval)
+	p.addDelta(t.Context(), "run", strings.Repeat("b", previewEditGrowth))
+	p.retract(t.Context(), "run")
+	for _, edit := range s.edits {
+		if edit.chatID == 42 {
+			t.Fatal("sent an update to the former chat after pairing changed")
+		}
+	}
+}
+
+func TestRunTerminalSettlesRetractedPreview(t *testing.T) {
+	for _, tc := range []struct {
+		kind controlruntime.EventType
+		want string
+	}{
+		{controlruntime.EventRunDone, "已完成"},
+		{controlruntime.EventRunFailed, "失败"},
+		{controlruntime.EventRunCancelled, "已停止"},
+	} {
+		t.Run(string(tc.kind), func(t *testing.T) {
+			sender := &stubSender{}
+			now := time.Now()
+			p := newTestPreview(sender, &now)
+			sink := &eventSink{c: New(nil), preview: p}
+			ctx := context.Background()
+			p.addDelta(ctx, "run1", strings.Repeat("x", previewMinStart))
+			p.retract(ctx, "run1")
+			event := controlruntime.Event{RunID: "run1", Type: tc.kind, Payload: controlruntime.RunResult{}}
+			sink.Track(event)
+			for _, in := range connect.Translate(event) {
+				if err := sink.post(ctx, in); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if p.hasPreview() || len(sender.sent) != 1 || !strings.Contains(sender.edits[len(sender.edits)-1].text, tc.want) {
+				t.Fatalf("preview active=%v, edits=%+v", p.hasPreview(), sender.edits)
+			}
+		})
 	}
 }

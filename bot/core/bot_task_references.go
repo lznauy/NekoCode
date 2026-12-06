@@ -33,7 +33,7 @@ func (b *Bot) taskReferences(ctx context.Context, sessionID string) contextmgr.T
 	refs.Total = page.Total
 	for _, item := range page.Items[:min(len(page.Items), contextmgr.MaxTaskReferences)] {
 		ref := contextmgr.TaskReference{ID: item.ID, Recorded: item.Recorded, Profile: item.Profile, Title: item.Title, Status: item.Status}
-		if attempt := item.LatestAttempt; attempt != nil {
+		if attempt := item.LatestAttempt; attempt != nil && !item.BeforeAttempt {
 			ref.AttemptID, ref.AttemptSeq = attempt.ID, attempt.Seq
 		}
 		refs.Items = append(refs.Items, ref)

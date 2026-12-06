@@ -5,10 +5,52 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/bot/config"
+	"nekocode/bot/contextmgr"
 	"nekocode/bot/provider/types"
 	"nekocode/bot/reasoning"
 	"nekocode/protocol"
 )
+
+func TestRequestBudgetAfterSwitchFromAnthropic(t *testing.T) {
+	model := config.ModelConfig{Model: "claude-sonnet-4-6", Protocol: "anthropic"}
+	native, ok := config.ResolveReasoning(model)
+	if !ok {
+		t.Fatal("invalid Anthropic model configuration")
+	}
+	mgr := contextmgr.New(contextmgr.Config{ContextWindow: 8192, Reasoning: native})
+	signature := strings.Repeat("s", 40000)
+	mgr.AddAssistant(types.Message{
+		Content: "ok", ReasoningContent: "visible", ReasoningSignature: signature,
+		SignedThinking: []types.SignedThinkingBlock{{Text: "visible", Signature: signature}},
+		ReplayBlocks:   []types.ReplayBlock{{Type: "redacted_thinking", Data: strings.Repeat("A", 40000)}, {Type: "thinking"}, {Type: "text", TextBytes: 2}},
+	})
+	request := contextmgr.ModelRequest{HandoffOnly: true, OutputTokens: 256}
+	if _, err := mgr.PrepareRequest(t.Context(), request); err == nil {
+		t.Fatal("native Anthropic request omitted signed blocks from its budget")
+	}
+	for _, protocol := range []string{"openai", ""} {
+		model.Protocol = protocol
+		gateway, ok := config.ResolveReasoning(model)
+		if !ok {
+			t.Fatal("invalid gateway configuration")
+		}
+		mgr.ConfigureModel(contextmgr.ModelContext{Window: 8192, Reasoning: gateway})
+		messages, err := mgr.PrepareRequest(t.Context(), request)
+		if err != nil {
+			t.Fatalf("protocol %q: %v", protocol, err)
+		}
+		wire := New("", "", model.Model).toAPIMessages(messages, gateway)
+		last := wire[len(wire)-1]
+		if last.Content != "ok" || last.ReasoningContent == nil || *last.ReasoningContent != "visible" {
+			t.Fatalf("unexpected assistant message on gateway: %+v", last)
+		}
+	}
+	mgr.ConfigureModel(contextmgr.ModelContext{Window: 8192, Reasoning: native})
+	if _, err := mgr.PrepareRequest(t.Context(), request); err == nil {
+		t.Fatal("switching back lost the original Anthropic blocks")
+	}
+}
 
 func TestUnauthenticatedEndpointOmitsAuthorization(t *testing.T) {
 	if _, exists := New("", "", "test-model").headers()["Authorization"]; exists {
@@ -184,5 +226,31 @@ func TestBuildBodyDisablesThinkingWhenModelDeclaresIt(t *testing.T) {
 	}
 	if !strings.Contains(string(data), `"thinking":{"type":"disabled"}`) {
 		t.Fatalf("disabled thinking switch missing for GLM: %s", data)
+	}
+}
+
+func TestCompletionOptionsForNativeAndCompatibleEndpoints(t *testing.T) {
+	for _, tc := range []struct {
+		endpoint string
+		native   bool
+	}{
+		{"https://API.OPENAI.COM/v1", true},
+		{"https://api.openai.com:443/v1/chat/completions", true},
+		{"https://example.org/openai/v1", false},
+		{"https://api.openai.com.example.org/v1", false},
+	} {
+		for _, stream := range []bool{false, true} {
+			client := New("", tc.endpoint, "o4-mini")
+			client.SetMaxTokens(512)
+			body := client.buildBody(nil, nil, stream)
+			limit, legacy := body["max_completion_tokens"], body["max_tokens"]
+			if tc.native && (limit != 512 || legacy != nil) || !tc.native && (legacy != 512 || limit != nil) {
+				t.Errorf("%s: completion limit = %v, legacy limit = %v", tc.endpoint, limit, legacy)
+			}
+			options, ok := body["stream_options"].(map[string]bool)
+			if ok != (tc.native && stream) || ok && !options["include_usage"] {
+				t.Errorf("%s, stream=%t: stream_options = %v", tc.endpoint, stream, body["stream_options"])
+			}
+		}
 	}
 }

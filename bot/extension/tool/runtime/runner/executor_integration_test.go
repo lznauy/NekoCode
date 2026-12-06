@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"nekocode/bot/checkpoint"
 	"nekocode/bot/contextmgr"
 	"nekocode/bot/extension/tool"
@@ -18,7 +20,11 @@ import (
 	"nekocode/bot/extension/tool/runtime/runner"
 	"nekocode/bot/provider/types"
 	"nekocode/bot/session"
+	"nekocode/interaction/tui/components/block"
+	"nekocode/interaction/tui/components/processing"
+	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 type testTool struct{ name string }
@@ -93,6 +99,49 @@ func (t *fileMutationTool) Execute(_ context.Context, args map[string]any) (core
 	path, _ := args["path"].(string)
 	content, _ := args["content"].(string)
 	return core.ToolOutput{Text: "changed"}, os.WriteFile(path, []byte(content), 0o644)
+}
+
+func TestLargeWriteCompletionShowsCommittedDiff(t *testing.T) {
+	work := t.TempDir()
+	path := filepath.Join(work, "page.html")
+	registry := tools.New(&writebuiltin.WriteTool{})
+	registry.Workspace().Configure(work, nil)
+	executor := runner.NewExecutor(registry)
+	executor.ExecutionState().OutputStore = core.NewOutputStore(t.TempDir())
+	sty := styles.DefaultStyles()
+	card := processing.NewProcessingItem(&sty)
+	card.UseHistorySummary(i18n.Chinese)
+	for _, tc := range []struct {
+		line string
+		rows int
+		want string
+	}{
+		{"<p>created</p>", 180, "+180 −0"},
+		{"<p>updated</p>", 180, "+180 −180"},
+		{"<p>large</p>", 2000, "节选"},
+	} {
+		content := strings.Repeat(tc.line+"\n", tc.rows)
+		call := core.ToolCallItem{ID: tc.line, Name: "write", Args: map[string]any{"path": path, "content": content}}
+		result := executor.ExecuteBatch(t.Context(), []core.ToolCallItem{call})[0]
+		if result.Error != "" || !result.Artifact.FullDiff {
+			t.Fatalf("expected compact write with full diff, error %q, artifact %+v", result.Error, result.Artifact)
+		}
+		event := result.EventOutput()
+		if len(event) > core.MaxOutputBytes || !strings.Contains(event, "+1:"+tc.line) {
+			t.Fatalf("unexpected %d-byte completion event: %.256s", len(event), event)
+		}
+		card.AddToolBlock(block.ContentBlock{ToolName: "write", ToolArgs: path, CallID: call.ID})
+		card.FinishToolCall(call.ID, "", event, false)
+		view := ansi.Strip(card.RenderWithin(100, 16))
+		if !strings.Contains(view, tc.want) || !strings.Contains(view, "<p>") {
+			t.Fatalf("missing diff in completed write card:\n%s", view)
+		}
+		receipt := result.EffectiveOutput()
+		if strings.Contains(receipt, tc.line) || !strings.Contains(receipt, "[Full diff:") {
+			t.Fatalf("unexpected model receipt: %.256s", receipt)
+		}
+		executor.ExecutionState().Reads.Observe(map[string]string{result.ReadID: receipt})
+	}
 }
 
 func TestExecutorCheckpointsWriteBeforeMutation(t *testing.T) {

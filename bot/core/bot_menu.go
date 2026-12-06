@@ -2,16 +2,17 @@ package core
 
 import (
 	"context"
-	"strings"
+	"fmt"
 
 	"nekocode/bot/command"
 	"nekocode/bot/config"
 	"nekocode/bot/worktree"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 func (b *Bot) registerCommandMenus(p *command.Parser) {
-	p.RegisterMenu("worktree", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("worktree", func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) == 0 {
 			return protocol.CommandMenu{Title: "Manage worktrees", Items: []protocol.CommandMenuItem{
 				{Value: "/worktree list", Label: "list", Description: "List retained worktrees", Submit: true},
@@ -39,7 +40,7 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 				items = append(items, protocol.CommandMenuItem{
 					Value:       "/worktree remove " + info.TaskID + " --discard",
 					Label:       info.TaskID + " --discard",
-					Description: "WARNING: permanently discard all unapplied changes",
+					Description: i18n.FromContext(ctx, i18n.English).Text("警告：所有尚未应用的改动将被永久丢弃", "WARNING: permanently discard all unapplied changes"),
 					Submit:      true,
 				})
 			}
@@ -90,13 +91,19 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 		return protocol.CommandMenu{Title: "Permission mode", Items: items}, true
 	})
 
-	p.RegisterMenu("effort", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("effort", func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) != 0 {
 			return protocol.CommandMenu{}, false
 		}
 		model := b.activeRunModel()
 		current := model.ReasoningEffort
 		capability := config.ReasoningCapabilityFor(model)
+		language := i18n.FromContext(ctx, "")
+		notice := capability.ReferenceNotice()
+		// Clients without a language preference retain the original reference notice.
+		if notice != "" && language == i18n.English {
+			notice = fmt.Sprintf("(based on %s; unconfirmed by this provider)", capability.Reference)
+		}
 		levels := capability.Values()
 		currentValue := current
 		if currentValue == "" {
@@ -111,20 +118,24 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 			case "none":
 				label = "Off"
 			}
+			description := reasoningEffortDescription(level, language)
+			if notice != "" {
+				description += " " + notice
+			}
 			items = append(items, protocol.CommandMenuItem{
-				Value: "/effort " + level, Label: label,
-				Description: strings.TrimSpace(reasoningEffortDescription(level) + " " + capability.ReferenceNotice()),
+				Value: "/effort " + level, Label: language.Option(label),
+				Description: description,
 				Submit:      true, Current: level == currentValue,
 			})
 		}
-		return protocol.CommandMenu{Title: "Reasoning effort", Items: items}, true
+		return protocol.CommandMenu{Title: language.Text("推理强度", "Reasoning effort"), Items: items}, true
 	})
 
-	p.RegisterMenu("rewind", func(_ context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("rewind", func(ctx context.Context, cmd *command.Command) (protocol.CommandMenu, bool) {
 		if len(cmd.Args) != 0 || b.checkpoints == nil || b.sess == nil {
 			return protocol.CommandMenu{}, false
 		}
-		points, err := b.checkpointInfos()
+		points, err := b.checkpointInfos(i18n.FromContext(ctx, i18n.English))
 		if err != nil {
 			return protocol.CommandMenu{Title: "Rewind to message", Empty: err.Error()}, true
 		}
@@ -139,23 +150,23 @@ func (b *Bot) registerCommandMenus(p *command.Parser) {
 	})
 }
 
-func reasoningEffortDescription(effort string) string {
+func reasoningEffortDescription(effort string, language i18n.Language) string {
 	switch effort {
 	case "auto":
-		return "Use the provider/model default"
+		return language.Text("使用服务商或模型的默认设置", "Use the provider/model default")
 	case "none":
-		return "Disable reasoning when supported"
+		return language.Text("在支持的模型上关闭推理", "Disable reasoning when supported")
 	case "minimal":
-		return "Minimum reasoning budget"
+		return language.Text("使用最低推理预算", "Minimum reasoning budget")
 	case "low":
-		return "Faster, lighter reasoning"
+		return language.Text("优先速度，减少推理", "Faster, lighter reasoning")
 	case "medium":
-		return "Balanced reasoning"
+		return language.Text("平衡速度和推理深度", "Balanced reasoning")
 	case "high":
-		return "Deeper reasoning"
+		return language.Text("深入推理", "Deeper reasoning")
 	case "xhigh":
-		return "Extra-high reasoning when supported"
+		return language.Text("在支持的模型上使用极高推理强度", "Extra-high reasoning when supported")
 	default:
-		return "Maximum reasoning when supported"
+		return language.Text("在支持的模型上使用最高推理强度", "Maximum reasoning when supported")
 	}
 }

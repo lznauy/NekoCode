@@ -39,7 +39,7 @@ Runtime HTTP API.
   limits may be stricter (background task append remains limited to 16 KiB).
 - Runtime protocol errors include a stable `code`.
 - SSE event IDs are monotonic cursors. Clients reconnect with `after` or
-  `Last-Event-ID`.
+  `Last-Event-ID`. When both are present, replay starts after the larger valid cursor.
 - `replay=1` replays retained history before live events.
 - `WithBearerAuth` protects every endpoint except `/health`.
 - Optional management endpoints return `501 Not Implemented` when their
@@ -368,7 +368,7 @@ mixes them sees identical numbers.
 | `GET /tasks` | `all=1` 跨会话；`offset`、`limit`（1–1000）、`query`、`status` |
 | `GET /tasks/{taskID}/history` | `before`、`limit` |
 | `GET /tasks/{taskID}/attempts` | `before`、`limit` |
-| `GET /tasks/{taskID}/output` | `sequence`、字节 `offset` |
+| `GET /tasks/{taskID}/output` | `sequence`、字节 `offset`。若位置落在 UTF-8 字符内部，从下一个字符边界开始；响应的 `offset` 为实际起点，继续读取用 `next_offset`。 |
 | `GET /tasks/{taskID}/search` | `query`、`after`（消息序号）、`limit`（1–100）；返回 hits、next、has_more |
 | `GET /tasks/{taskID}/export` | 流式纯文本导出所有已提交工具输出；中途失败通过 `X-Export-Error` trailer 标记，首字节前失败返回错误 |
 | `DELETE /tasks/{taskID}` | 删除任务和专属输出；活动/依赖任务拒绝删除；可幂等重试 |

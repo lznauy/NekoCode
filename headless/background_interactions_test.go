@@ -290,3 +290,27 @@ func TestForegroundInterruptDoesNotRejectBackgroundApproval(t *testing.T) {
 	}
 	h.finish(t)
 }
+
+func TestBackgroundRequestsMatchConnectionSessionAndAttempt(t *testing.T) {
+	backend := coordinatorOwnershipBackend{current: "session", tasks: []rt.BackgroundTask{{ID: "worker", SessionID: "session", AttemptID: "current", Status: "running"}}}
+	for _, typ := range []rt.EventType{rt.EventQuestionRequested, rt.EventApprovalRequested} {
+		for _, tc := range []struct {
+			envelope, session, attempt string
+			want                       bool
+		}{
+			{"session", "session", "current", true}, {"", "", "", true},
+			{"other", "other", "current", false}, {"other", "", "", false}, {"", "other", "", false}, {"session", "session", "old", false},
+		} {
+			s := server{backend: backend, sessionID: "session", pending: make(map[string]pendingRequest), conn: &transport{ctx: t.Context(), writes: make(chan writeItem, 1)}}
+			ev := rt.Event{RunID: "task_worker", SessionID: tc.envelope, Type: typ}
+			if typ == rt.EventApprovalRequested {
+				ev.Payload = rt.ApprovalView{ID: "approval", SubAgentID: "worker", SessionID: tc.session, AttemptID: tc.attempt}
+			} else {
+				ev.Payload = rt.QuestionView{ID: "question", SubAgentID: "worker", SessionID: tc.session, AttemptID: tc.attempt}
+			}
+			if err := s.backgroundInteraction(t.Context(), ev); err != nil || (len(s.pending) == 1) != tc.want || (len(s.conn.writes) == 1) != tc.want {
+				t.Errorf("%s envelope=%q session=%q attempt=%q: pending=%d writes=%d err=%v", typ, tc.envelope, tc.session, tc.attempt, len(s.pending), len(s.conn.writes), err)
+			}
+		}
+	}
+}

@@ -9,6 +9,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"syscall"
 
 	"nekocode/util/filelock"
 	"nekocode/util/fs"
@@ -100,7 +102,7 @@ func readSettings[T any](read func() (T, error)) (T, error) {
 	var zero T
 	path := configLockPath()
 	for {
-		lock, err := os.Open(path)
+		lock, err := fs.OpenRegularFile(path)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return zero, err
 		}
@@ -138,6 +140,17 @@ func readSettings[T any](read func() (T, error)) (T, error) {
 	}
 }
 
+// Retain the existing lock name wherever the filesystem accepts it. A shared
+// manifest can have a valid basename with no room left for the lock suffix.
+func lockMCPManifest(ctx context.Context, path string) (func(), error) {
+	release, err := filelock.AcquireContext(ctx, path+".lock")
+	if !errors.Is(err, syscall.ENAMETOOLONG) {
+		return release, err
+	}
+	key := sha256.Sum256([]byte(strings.ToLower(filepath.Base(path))))
+	return filelock.AcquireContext(ctx, filepath.Join(filepath.Dir(path), fmt.Sprintf(".mcp-%x.lock", key)))
+}
+
 // LockProjectMCP serializes a resolved project's manifest with user settings
 // recovery when both scopes edit the same file.
 func LockProjectMCP(ctx context.Context, target string) (func(), error) {
@@ -150,7 +163,7 @@ func LockProjectMCP(ctx context.Context, target string) (func(), error) {
 			return nil, err
 		}
 	}
-	releaseTarget, err := filelock.AcquireContext(ctx, target+".lock")
+	releaseTarget, err := lockMCPManifest(ctx, target)
 	if err != nil {
 		releaseSettings()
 		return nil, err
@@ -194,7 +207,7 @@ func (u configUndo) recover(ctx context.Context, main, mcp string) error {
 	if u.MainPath != main || u.MCPPath != mcp || sameConfigTarget(main, mcp) || u.OldMainHash == "" || len(u.NewMCPHash) != sha256.Size*2 {
 		return fmt.Errorf("configuration targets changed since the interrupted save; inspect %s", configUndoPath())
 	}
-	mainData, err := os.ReadFile(main)
+	mainData, err := readMainConfigBytes(main, false)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}

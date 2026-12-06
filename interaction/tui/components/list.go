@@ -63,7 +63,22 @@ func (l *List) SetSize(width, height int) {
 	}
 }
 
-func (l *List) SetGap(gap int) { l.gap = gap }
+func (l *List) SetGap(gap int) {
+	gap = max(0, gap)
+	if gap == l.gap {
+		return
+	}
+	l.gap = gap
+	l.totalHeight = -1
+	l.pixelsAbove = -1
+	if l.offsetIdx == 0 && l.offsetLine == 0 {
+		return
+	}
+	l.RestoreViewportAnchor(l.offsetIdx, l.offsetLine)
+	if l.ScrollY() > max(0, l.TotalContentHeight()-l.height) {
+		l.ScrollToBottom()
+	}
+}
 
 func (l *List) Width() int  { return l.width }
 func (l *List) Height() int { return l.height }
@@ -145,7 +160,7 @@ func (l *List) InsertItem(idx int, item Item) {
 	l.cache = shifted
 	l.cacheMu.Unlock()
 
-	if idx <= l.offsetIdx {
+	if len(l.items) > 1 && idx <= l.offsetIdx {
 		l.offsetIdx++
 	}
 }
@@ -306,10 +321,14 @@ func (l *List) ScrollBy(lines int) {
 	}
 
 	if lines > 0 {
-		if l.AtBottom() {
+		remaining := max(0, l.TotalContentHeight()-l.height) - l.pixelsAbove
+		if remaining <= 0 {
 			return
 		}
-
+		if lines >= remaining {
+			l.ScrollToBottom()
+			return
+		}
 		l.offsetLine += lines
 		for {
 			span := l.getItem(l.offsetIdx).height
@@ -331,16 +350,6 @@ func (l *List) ScrollBy(lines int) {
 
 		// pixelsAbove tracks cumulative scroll; lines already includes any consumed gaps.
 		l.pixelsAbove += lines
-		th := l.TotalContentHeight()
-		if th > l.height && l.pixelsAbove >= th-l.height {
-			// Crossing the bottom: re-anchor every scroll offset to the real
-			// bottom so offsetIdx/offsetLine/pixelsAbove stay consistent. A bare
-			// clamp of pixelsAbove alone would leave offsetLine pointing past
-			// the last visible line and the bottom would "drift down" on the
-			// next round-trip to the top and back.
-			l.ScrollToBottom()
-			return
-		}
 	} else {
 		l.offsetLine += lines
 		for l.offsetLine < 0 {
@@ -366,51 +375,23 @@ func (l *List) ScrollBy(lines int) {
 }
 
 func (l *List) Render() string {
-	if len(l.items) == 0 {
-		return ""
-	}
-
 	var lines []string
-	currentIdx := l.offsetIdx
-	currentOffset := l.offsetLine
-	linesNeeded := l.height
-
-	for linesNeeded > 0 && currentIdx < len(l.items) {
-		item := l.getItem(currentIdx)
-		itemLines := item.lines
-		itemHeight := item.height
-
-		if currentOffset >= 0 && currentOffset < itemHeight {
-			startLine := currentOffset
-			if startLine < len(itemLines) {
-				lines = append(lines, itemLines[startLine:]...)
-			}
-
-			if l.gap > 0 {
-				for i := 0; i < l.gap && len(lines) < l.height; i++ {
-					lines = append(lines, "")
-				}
-			}
-		} else if currentOffset >= itemHeight && l.gap > 0 {
-			gapOffset := currentOffset - itemHeight
-			gapRemaining := l.gap - gapOffset
-			for i := 0; i < gapRemaining && len(lines) < l.height; i++ {
+	offset := l.offsetLine
+	for i := l.offsetIdx; i < len(l.items) && len(lines) < l.height; i++ {
+		item := l.getItem(i)
+		if offset < item.height {
+			count := min(item.height-offset, l.height-len(lines))
+			lines = append(lines, item.lines[offset:offset+count]...)
+		}
+		if i < len(l.items)-1 {
+			skippedGap := max(0, offset-item.height)
+			count := min(l.gap-skippedGap, l.height-len(lines))
+			for range count {
 				lines = append(lines, "")
 			}
 		}
-
-		linesNeeded = l.height - len(lines)
-		currentIdx++
-		currentOffset = 0
+		offset = 0
 	}
-
-	if l.height <= 0 {
-		return ""
-	}
-	if len(lines) > l.height {
-		lines = lines[:l.height]
-	}
-
 	return strings.Join(lines, "\n")
 }
 

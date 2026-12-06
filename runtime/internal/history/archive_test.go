@@ -94,6 +94,22 @@ func TestSplitSessionCleanupJournalSurvivesRestartAndReplay(t *testing.T) {
 			t.Fatalf("reader changed %s: %v, %v", path, info, err)
 		}
 	}
+	// Retention may remove the optional tail after this process indexed it.
+	if err := os.Remove(tail); err != nil {
+		t.Fatal(err)
+	}
+	if run, ok := archive.Current(); !ok || run.Output != "saved answer" {
+		t.Fatalf("cached snapshot still included the removed cleanup fragment: %+v", run)
+	}
+	cold := New(runstore.NewRunStore(2), eventbus.NewEventBus())
+	cold.RestoreIndex(runs)
+	if rows := cold.List(1); len(rows) != 1 || rows[0].Output != "saved answer" {
+		t.Fatalf("missing cleanup fragment hid the primary: %+v", rows)
+	}
+	store("20261129T235045-678675085Z", before.Add(time.Minute), core.Event{
+		Sequence: 14, Type: core.EventSystemMessage, Source: core.SourceRef{Kind: "runtime"},
+		Payload: core.MessagePayload{Role: "system", Content: diagnostic},
+	})
 	// A copied or overlapping diagnostic must not be appended to the run.
 	if err := os.Chmod(tail, 0600); err != nil {
 		t.Fatal(err)
@@ -323,4 +339,271 @@ func TestTaskHistorySeparatesResumedAttempts(t *testing.T) {
 	publish("task_worker", "second", 2, core.EventSubAgentEnded, "completed")
 	publish("task_scope_second", "second", 2, core.EventSubAgentEnded, "completed")
 	check("task_scope_second")
+}
+
+func TestLateEventKeepsNewestActivityInHistory(t *testing.T) {
+	store := runstore.NewRunStore(0)
+	bus := eventbus.NewEventBus()
+	defer bus.Close()
+	archive := New(store, bus)
+	start := time.Unix(100, 0)
+	store.Record(core.Event{RunID: "first", Type: core.EventRunStarted, Time: start})
+	store.Record(core.Event{RunID: "other", Type: core.EventRunDone, Time: start.Add(time.Second)})
+	store.Record(core.Event{RunID: "first", Type: core.EventRunDone, Time: start.Add(2 * time.Second)})
+	store.Record(core.Event{RunID: "first", Type: core.EventSystemMessage, Time: start, Payload: core.MessagePayload{Role: "system", Content: "delayed diagnostic"}})
+	got := archive.List(1)
+	if len(got) != 1 || got[0].ID != "first" || got[0].Output != "delayed diagnostic" {
+		t.Fatalf("latest run after late diagnostic: %+v", got)
+	}
+}
+
+func TestColdListRanksRecordedActivityBeforeLimiting(t *testing.T) {
+	root := t.TempDir()
+	at := time.Now().Add(-time.Hour)
+	older := writeJournal(t, root, "run_1_A", at, core.EventRunDone)
+	writeJournal(t, root, "run_2_B", at.Add(time.Minute), core.EventRunDone)
+	// Copying an older journal can give it a fresher filesystem timestamp.
+	copied := at.Add(2 * time.Minute)
+	if err := os.Chtimes(older, copied, copied); err != nil {
+		t.Fatal(err)
+	}
+	runs, err := recording.ScanRecordedRuns(root, runstore.DefaultLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bus := eventbus.NewEventBus()
+	defer bus.Close()
+	archive := New(runstore.NewRunStore(0), bus)
+	archive.RestoreIndex(runs)
+	for _, limit := range []int{1, 2, 1} {
+		list := archive.List(limit)
+		if len(list) != limit || list[0].ID != "run_2_B" {
+			t.Errorf("limit %d returned %+v", limit, list)
+		}
+	}
+}
+
+func TestHistoryKeepsSameAttemptInAnotherSession(t *testing.T) {
+	store := runstore.NewRunStore(10)
+	bus := eventbus.NewEventBus()
+	defer bus.Close()
+	archive := New(store, bus)
+	for i, id := range []core.RunID{"task_scope_old", "task_worker"} {
+		store.Record(core.Event{RunID: id, SessionID: fmt.Sprintf("session-%d", i), Type: core.EventSubAgentStarted,
+			Payload: core.SubAgentPayload{ID: "worker", AttemptID: "first", Status: "running"}})
+	}
+	if runs := archive.List(10); len(runs) != 2 {
+		t.Fatalf("lost task from another session: %+v", runs)
+	}
+}
+
+func TestListRefreshesRecencyForUntimedJournals(t *testing.T) {
+	root := t.TempDir()
+	old := time.Now().Add(-time.Hour)
+	left := writeJournal(t, root, "run_1_A", time.Time{}, core.EventRunStarted)
+	right := writeJournal(t, root, "run_2_B", time.Time{}, core.EventRunStarted)
+	touch := func(path string, at time.Time) {
+		t.Helper()
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	touch(left, old)
+	touch(right, old.Add(time.Minute))
+	bus := eventbus.NewEventBus()
+	defer bus.Close()
+	archive := New(runstore.NewRunStore(0), bus)
+	archive.RestoreIndex([]recording.RecordedRun{recording.InspectRun(left), recording.InspectRun(right)})
+	check := func(id core.RunID) {
+		t.Helper()
+		if runs := archive.List(1); len(runs) != 1 || runs[0].ID != id {
+			t.Fatalf("expected most recently written run %s, got %+v", id, runs)
+		}
+	}
+	check("run_2_B")
+	writeJournal(t, root, "run_1_A", time.Time{}, core.EventRunDone)
+	touch(left, old.Add(2*time.Minute))
+	check("run_1_A")
+}
+
+func TestListComparesUntimedJournalWithDatedActivity(t *testing.T) {
+	root := t.TempDir()
+	at := time.Now().Add(-time.Hour).Truncate(time.Second)
+	untimed := writeJournal(t, root, "run_1_A", time.Time{}, core.EventRunDone)
+	dated := writeJournal(t, root, "run_2_B", at, core.EventRunDone)
+	bus := eventbus.NewEventBus()
+	defer bus.Close()
+	archive := New(runstore.NewRunStore(0), bus)
+	archive.RestoreIndex([]recording.RecordedRun{recording.InspectRun(untimed), recording.InspectRun(dated)})
+	for _, tc := range []struct {
+		delta time.Duration
+		want  core.RunID
+	}{{time.Minute, "run_1_A"}, {-time.Minute, "run_2_B"}} {
+		stamp := at.Add(tc.delta)
+		if err := os.Chtimes(untimed, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		if runs := archive.List(1); len(runs) != 1 || runs[0].ID != tc.want {
+			t.Fatalf("latest run = %v, want %s", runs, tc.want)
+		}
+	}
+}
+
+func TestSnapshotAppliesDelayedJournalRecordsInSequence(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "events.jsonl")
+	const data = `{"version":"2.0","sequence":1,"run_id":"saved","type":"run_started"}
+{"version":"2.0","sequence":5,"run_id":"saved","type":"run_done","payload":{"output":"final answer"}}
+{"version":"2.0","sequence":2,"run_id":"saved","type":"assistant_delta","payload":{"delta":"draft"}}
+{"version":"2.0","sequence":3,"run_id":"saved","type":"assistant_reset"}
+{"version":"2.0","sequence":4,"run_id":"saved","type":"assistant_message","payload":{"content":"partial answer"}}
+{"version":"2.0","sequence":6,"run_id":"saved","type":"system_message","payload":{"content":"notice"}}
+`
+	if err := os.WriteFile(path, []byte(data), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, warm := range []bool{false, true} {
+		bus := eventbus.NewEventBus()
+		a := New(runstore.NewRunStore(1), bus)
+		run := recording.RecordedRun{Path: path}
+		a.Remember("saved", run)
+		if warm {
+			if err := a.Warm([]recording.RecordedRun{run}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		view, ok := a.Lookup("saved")
+		bus.Close()
+		if !ok || view.Status != core.RunDone || view.Output != "final answer\nnotice" || view.EventCount != 6 {
+			t.Errorf("warm=%v: status=%s output=%q count=%d", warm, view.Status, view.Output, view.EventCount)
+		}
+	}
+}
+
+func TestListOneLoadsOnlyRequestedArchiveSnapshot(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	for i := range 12 {
+		writeJournal(t, root, core.RunID(fmt.Sprintf("run_%d", i+1)), now.Add(time.Duration(i)*time.Minute), core.EventRunDone)
+	}
+	runs, err := recording.ScanRecordedRuns(root, runstore.DefaultLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	live := runstore.NewRunStore(0)
+	archive := New(live, eventbus.NewEventBus())
+	archive.RestoreIndex(runs)
+	if got := archive.List(1); len(got) != 1 || got[0].ID != "run_12" {
+		t.Fatalf("latest run: %+v", got)
+	}
+	if loaded := len(live.List(0)); loaded != 1 {
+		t.Fatalf("requesting one run loaded %d complete snapshots", loaded)
+	}
+}
+
+func TestRestoreFallsBackToReadableDuplicateID(t *testing.T) {
+	for _, bad := range []string{"", "{", "{\"version\":\"1.0\",\"sequence\":1,\"run_id\":\"run_1\",\"type\":\"run_done\"}\n"} {
+		root := t.TempDir()
+		writeJournal(t, root, "run_1", time.Now().Add(-time.Hour), core.EventRunDone)
+		dir := filepath.Join(root, "newer", "runs", "run_1")
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "events.jsonl"), []byte(bad), 0600); err != nil {
+			t.Fatal(err)
+		}
+		runs, err := recording.ScanRecordedRuns(root, 1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		archive := New(runstore.NewRunStore(0), eventbus.NewEventBus())
+		archive.RestoreIndex(runs)
+		if err := archive.Warm(runs); err != nil {
+			t.Fatal(err)
+		}
+		if run, ok := archive.Current(); !ok || run.ID != "run_1" || run.Output != "result" {
+			t.Fatalf("duplicate %q hid the older journal: %+v", bad, run)
+		}
+	}
+}
+
+func TestListKeepsLiveRowDuringCacheEviction(t *testing.T) {
+	live := runstore.NewRunStore(2)
+	at := time.Now()
+	live.Record(core.Event{RunID: "live-only", Type: core.EventRunDone, Time: at})
+	live.Record(core.Event{RunID: "current", Type: core.EventRunStarted, Time: at.Add(-time.Minute)})
+	path := writeJournal(t, t.TempDir(), "newest", at.Add(time.Minute), core.EventRunDone)
+	a := New(live, eventbus.NewEventBus())
+	a.Remember("newest", recording.InspectRun(path))
+	for range 2 {
+		if rows := a.List(2); len(rows) != 2 || rows[0].ID != "newest" || rows[1].ID != "live-only" {
+			t.Fatalf("lost live row while filling page: %+v", rows)
+		}
+	}
+}
+
+func TestRestoreOfCachedJournalRefreshesDetailsAndRanking(t *testing.T) {
+	root := t.TempDir()
+	now := time.Now()
+	path := writeJournal(t, root, "saved", now.Add(-time.Hour), core.EventRunDone)
+	live := runstore.NewRunStore(3)
+	archive := New(live, eventbus.NewEventBus())
+	if err := archive.Warm([]recording.RecordedRun{recording.InspectRun(path)}); err != nil {
+		t.Fatal(err)
+	}
+	if before, ok := archive.Current(); !ok || before.Status != core.RunDone {
+		t.Fatalf("initial snapshot: %+v", before)
+	}
+	live.Record(core.Event{RunID: "local", Type: core.EventRunStarted, Time: now})
+	if rows := archive.List(1); len(rows) != 1 || rows[0].ID != "local" {
+		t.Fatalf("initial list: %+v", rows)
+	}
+	backup := writeJournal(t, t.TempDir(), "saved", now.Add(time.Hour), core.EventRunFailed)
+	if err := os.Rename(backup, path); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if rows := archive.List(1); len(rows) != 1 || rows[0].ID != "saved" || rows[0].Status != core.RunFailed {
+			t.Fatalf("restored list: %+v", rows)
+		}
+		if run, ok := archive.Lookup("saved"); !ok || run.Status != core.RunFailed {
+			t.Fatalf("restored snapshot: %+v", run)
+		}
+	}
+	if current, ok := archive.Current(); !ok || current.ID != "local" {
+		t.Fatalf("restore changed live current run: %+v", current)
+	}
+}
+
+func TestUnreadableAttemptJournalKeepsPublicRowAtItsOwnRank(t *testing.T) {
+	now := time.Now()
+	for _, delta := range []time.Duration{-time.Hour, time.Hour} {
+		t.Run(delta.String(), func(t *testing.T) {
+			const id = "task_scope_first"
+			live := runstore.NewRunStore(4)
+			live.Record(core.Event{RunID: "task_worker", SessionID: "session", Type: core.EventSubAgentStarted,
+				Time: now, Payload: core.SubAgentPayload{ID: "worker", AttemptID: "first", Status: "running"}})
+			live.Record(core.Event{RunID: "other", Type: core.EventRunStarted, Time: now.Add(time.Minute)})
+			path := filepath.Join(t.TempDir(), "events.jsonl")
+			var journal bytes.Buffer
+			encode := json.NewEncoder(&journal)
+			for i, ev := range []core.Event{
+				{Type: core.EventSubAgentStarted, Payload: core.SubAgentPayload{ID: "worker", AttemptID: "first", Status: "running"}},
+				{Type: core.EventRunDone, Payload: "unreadable result"},
+			} {
+				ev.RunID, ev.Version, ev.SessionID = id, core.ProtocolVersion, "session"
+				ev.Sequence, ev.Time = uint64(i+1), now.Add(delta)
+				if err := encode.Encode(ev); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(path, journal.Bytes(), 0600); err != nil {
+				t.Fatal(err)
+			}
+			archive := New(live, eventbus.NewEventBus())
+			archive.Remember(id, recording.InspectRun(path))
+			if rows := archive.List(2); len(rows) != 2 || rows[0].ID != "other" || rows[1].ID != "task_worker" {
+				t.Fatalf("unreadable journal hid or reordered the live task: %+v", rows)
+			}
+		})
+	}
 }

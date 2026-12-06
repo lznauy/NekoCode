@@ -173,7 +173,7 @@ func (b *Bot) runAgent(ctx context.Context, input string, images []types.Message
 	}
 	actor, mixed := b.ctxMgr.RoleState()
 	defer b.ctxMgr.SetRole(types.MessageActor{RoleIdentity: actor.RoleIdentity}, nil)
-	scope := protocol.TaskRoleScope{Role: actor.RoleIdentity, Mixed: mixed}
+	scope := b.TaskRoleScope()
 	if err := checkBackgroundRole(ctx, scope); err != nil {
 		return "", err
 	}
@@ -357,6 +357,10 @@ func (b *Bot) configureAgent(ag *agentcore.Agent) {
 	ag.Executor().SetPermissionPolicy(b.cfg.Permissions.Clone(), b.cwd, b.home)
 }
 
+func (b *Bot) IsSlashCommand(input string) bool {
+	return b.cmd.Parser().Parse(input).Prefix == command.SlashPrefix
+}
+
 func (b *Bot) CommandMenu(ctx context.Context, input string) (protocol.CommandMenu, bool) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -365,7 +369,7 @@ func (b *Bot) CommandMenu(ctx context.Context, input string) (protocol.CommandMe
 	}
 	if b.reloadView != nil {
 		input = strings.TrimSpace(input)
-		if !strings.HasPrefix(input, "/") && !strings.HasPrefix(input, "$") {
+		if input != "/" && !b.IsSlashCommand(input) && !strings.HasPrefix(input, "$") {
 			return protocol.CommandMenu{}, false
 		}
 		return protocol.CommandMenu{Title: "Workspace refreshing", Empty: "Command choices will update when refresh completes."}, true
@@ -415,6 +419,9 @@ func (b *Bot) ExecuteCommand(ctx context.Context, input string, host RunHost) (p
 	previousSessionID := b.sess.CurrentID()
 	resp, handled := b.cmd.Execute(ctx, input, b.ctxMgr)
 	if !handled {
+		if b.cmd.TakeContinuation() {
+			return protocol.CommandResult{Action: protocol.CommandContinue}, nil
+		}
 		return protocol.CommandResult{Action: protocol.CommandIgnored}, nil
 	}
 
@@ -439,15 +446,7 @@ func (b *Bot) ExecuteCommand(ctx context.Context, input string, host RunHost) (p
 		}
 	}
 
-	wantsAgent := b.cmd.TakeContinuation()
-	result := protocol.CommandResult{
-		Action: protocol.CommandHandled,
-		Output: resp,
-	}
-	if wantsAgent {
-		result.Action = protocol.CommandContinue
-	}
-	return result, nil
+	return protocol.CommandResult{Action: protocol.CommandHandled, Output: resp}, nil
 }
 
 // ExecuteLocalCommand runs a during-task-safe command without a run

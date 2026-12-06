@@ -6,7 +6,7 @@ vi.mock('../hooks/useChat', () => ({ useChat: () => ({ msgs: [], text: '', busy:
 vi.mock('../hooks/useSessions', async (original) => ({ ...await original<typeof import('../hooks/useSessions')>(), useSessions: () => ({ sessions: [], currentId: null, loading: false, error: state.sessionError, createSession: vi.fn(), switchSession: vi.fn(), deleteSession: vi.fn(), refresh: vi.fn() }) }))
 vi.mock('../hooks/useTheme', () => ({ useTheme: () => ({ theme: 'dark', toggle: vi.fn() }) }))
 vi.mock('../hooks/useModelInfo', () => ({ useModelInfo: () => '' }))
-vi.mock('../hooks/useAutoScroll', () => ({ useAutoScroll: () => ({ containerRef: { current: null }, endRef: { current: null }, follow: vi.fn() }) }))
+vi.mock('../hooks/useAutoScroll', () => ({ useAutoScroll: () => ({ containerRef: { current: null }, follow: vi.fn() }) }))
 vi.mock('../lib/wails', async (original) => ({ ...await original<typeof import('../lib/wails')>(), safeContextSnapshot: state.contextRead, safeInteractionMode: () => state.modeRead(), safeSetInteractionMode: state.modeWrite, safeReplyQuestion: (...args: unknown[]) => state.reply(...args), safeGetConfig: async () => null, safeSkillManagementView: async () => null, safeEventsOn: (name: string, cb: (event: unknown) => void) => {
  if (!state.listeners.has(name)) state.listeners.set(name, new Set())
  state.listeners.get(name)!.add(cb)

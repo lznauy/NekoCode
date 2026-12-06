@@ -3,6 +3,9 @@ package openai
 import (
 	"encoding/base64"
 	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"testing"
@@ -60,6 +63,49 @@ func TestVisionUserMessageBecomesContentParts(t *testing.T) {
 	// The wire form must serialize cleanly.
 	if _, err := json.Marshal(got); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestChatAcceptsImageWithoutCaption(t *testing.T) {
+	path, png := writeTestImage(t, t.TempDir())
+	want := "data:image/png;base64," + base64.StdEncoding.EncodeToString(png)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			Stream   bool `json:"stream"`
+			Messages []struct {
+				Content []contentPart `json:"content"`
+			} `json:"messages"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&request); err != nil || len(request.Messages) != 1 {
+			http.Error(w, "invalid messages", http.StatusBadRequest)
+			return
+		}
+		parts := request.Messages[0].Content
+		if len(parts) != 1 || parts[0].Type != "image_url" || parts[0].ImageURL == nil || parts[0].ImageURL.URL != want {
+			http.Error(w, "expected only the supplied image", http.StatusBadRequest)
+			return
+		}
+		if request.Stream {
+			io.WriteString(w, "data: "+`{"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}]}`+"\n\ndata: [DONE]\n\n")
+		} else {
+			io.WriteString(w, `{"choices":[{"message":{"role":"assistant","content":"ok"}}]}`)
+		}
+	}))
+	defer server.Close()
+	client := New("", server.URL, "vision")
+	client.SetVision(true)
+	input := []types.Message{{Role: "user", Images: []types.MessageImage{{Path: path}}}}
+	reply, err := client.Chat(t.Context(), input, nil)
+	if err != nil || len(reply.Choices) != 1 || reply.Choices[0].Message.Content != "ok" {
+		t.Fatalf("image-only chat = %v, %v", reply, err)
+	}
+	tokens, errs := client.ChatStream(t.Context(), input, nil)
+	var text string
+	for token := range tokens {
+		text += token.Content
+	}
+	if err := <-errs; err != nil || text != "ok" {
+		t.Fatalf("image-only stream = %q, %v", text, err)
 	}
 }
 

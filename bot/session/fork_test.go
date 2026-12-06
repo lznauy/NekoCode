@@ -40,6 +40,8 @@ func TestForkCopiesCompactedHistoryAndOwnedAttachments(t *testing.T) {
 	source.CheckpointTurns = []string{"old-turn"}
 	source.CheckpointNext = 2
 	source.CompletionTokens = 99
+	source.TrackerPrompt = 3000
+	source.TrackerNewTokens = 200
 	source.CacheHitTokens = 50
 	source.LoadedSkills = []string{"check"}
 	if e := manager.Save(source); e != nil {
@@ -61,6 +63,9 @@ func TestForkCopiesCompactedHistoryAndOwnedAttachments(t *testing.T) {
 	}
 	if fork.CompletionTokens != 0 || fork.CacheHitTokens != 0 || len(fork.CheckpointTurns) != 0 || fork.CheckpointNext != 0 {
 		t.Fatal("inherited counters or file rollback authority")
+	}
+	if fork.TrackerPrompt != 3000 || fork.TrackerNewTokens != 200 {
+		t.Fatalf("fork changed its working-context estimate: baseline=%d delta=%d", fork.TrackerPrompt, fork.TrackerNewTokens)
 	}
 	after, _ := os.ReadFile(filepath.Join(dir(), source.ID, "session.json"))
 	if string(before) != string(after) {
@@ -247,5 +252,98 @@ func TestForkStopsWaitingForLockedSource(t *testing.T) {
 	}
 	if fork, err := m.ForkCurrent(t.Context(), live); err != nil || fork.ForkedFrom != source.ID {
 		t.Fatalf("retry: %+v %v", fork, err)
+	}
+}
+
+func TestForkCopiesEquivalentAttachmentPathsOnce(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	m := New(t.TempDir())
+	source := m.Current()
+	images, err := attachment.ImageDir(source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(images, 0700); err != nil {
+		t.Fatal(err)
+	}
+	image := filepath.Join(images, "sample.png")
+	alias := images + string(os.PathSeparator) + "." + string(os.PathSeparator) + "sample.png"
+	if err := os.WriteFile(image, []byte("image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	source.Transcript = []types.Message{{Role: "user", Content: alias, Images: []types.MessageImage{{Path: alias}}}, {Role: "user", Content: image, Images: []types.MessageImage{{Path: image}}}}
+	source.Messages = types.CloneMessages(source.Transcript)
+	if err := m.Save(source); err != nil {
+		t.Fatal(err)
+	}
+	fork, err := m.Fork(t.Context(), source.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	target, _ := attachment.ImageDir(fork.ID)
+	for _, message := range fork.Transcript {
+		if message.Images[0].Path != filepath.Join(target, "sample.png") || message.Content != message.Images[0].Path {
+			t.Fatalf("incorrect fork reference: %+v", message)
+		}
+	}
+}
+
+func TestForkKeepsAttachmentTextInItsReplayBlock(t *testing.T) {
+	isolateSaveTestHome(t)
+	m := New(t.TempDir())
+	s := m.Current()
+	s.ID = "notes"
+	dir, err := attachment.ImageDir(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "图.png")
+	if err := os.WriteFile(path, []byte("image"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, last := "参考 "+path, "第二段"
+	s.Transcript = []types.Message{
+		{Role: "user", Images: []types.MessageImage{{Path: path}}},
+		{Role: "assistant", Content: first + last,
+			ReplayBlocks: []types.ReplayBlock{{Type: "text", TextBytes: len(first)}, {Type: "redacted_thinking", Data: "opaque"}, {Type: "text", TextBytes: len(last)}},
+		},
+	}
+	// A path can also straddle a replay boundary. Keep it whole in its
+	// original starting block without moving the following commentary.
+	split := len(first) - len("图.png")
+	s.Transcript = append(s.Transcript, types.Message{Role: "assistant", Content: first + last,
+		ReplayBlocks: []types.ReplayBlock{{Type: "text", TextBytes: split}, {Type: "redacted_thinking", Data: "opaque"}, {Type: "text", TextBytes: len(first) - split + len(last)}},
+	})
+	// Older transcripts can leave the final text outside the declared slots.
+	s.Transcript = append(s.Transcript, types.Message{Role: "assistant", Content: first + last + path,
+		ReplayBlocks: []types.ReplayBlock{{Type: "text", TextBytes: len(first) - len(".png")}, {Type: "text", TextBytes: 1}, {Type: "redacted_thinking", Data: "opaque"}},
+	})
+	s.Messages = types.CloneMessages(s.Transcript)
+	if err := m.Save(s); err != nil {
+		t.Fatal(err)
+	}
+	fork, err := m.Fork(t.Context(), s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fork, err = m.Load(fork.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, messages := range [][]types.Message{fork.Messages, fork.Transcript} {
+		want := "参考 " + messages[0].Images[0].Path
+		for _, reply := range messages[1:3] {
+			if reply.Content != want+last || reply.ReplayBlocks[0].TextBytes != len(want) || reply.ReplayBlocks[2].TextBytes != len(last) || reply.ReplayBlocks[1].Data != "opaque" {
+				t.Fatalf("forked replay lost text boundary: slots=%+v, want %d bytes before thinking", reply.ReplayBlocks, len(want))
+			}
+		}
+		tail := messages[3]
+		if tail.Content != want+last+messages[0].Images[0].Path || tail.ReplayBlocks[0].TextBytes != len(want) ||
+			tail.ReplayBlocks[1].TextBytes != 0 || tail.ReplayBlocks[2].Data != "opaque" {
+			t.Fatalf("forked replay lost trailing text or slot ownership: %+v", tail)
+		}
 	}
 }

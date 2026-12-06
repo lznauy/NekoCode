@@ -17,6 +17,12 @@ func TestTaskManagementHTTPRoutes(t *testing.T) {
 		Subagents: func(parent string) ([]controlruntime.SubagentSummary, error) {
 			return []controlruntime.SubagentSummary{{ID: "child", SessionID: parent, Status: "completed"}}, nil
 		},
+		SubagentToolOutput: func(parent, id string, seq int, offset int64) (controlruntime.SubagentOutputPage, error) {
+			if seq != 3 || offset != 4294967307 {
+				return controlruntime.SubagentOutputPage{}, fmt.Errorf("wrong sequence %d or byte offset %d", seq, offset)
+			}
+			return controlruntime.SubagentOutputPage{}, nil
+		},
 		DeleteSubagent: func(parent, id string) error {
 			if parent != "parent" || id != "child" {
 				return fmt.Errorf("wrong identity")
@@ -47,10 +53,15 @@ func TestTaskManagementHTTPRoutes(t *testing.T) {
 		handler.ServeHTTP(rec, httptest.NewRequest(method, path, nil))
 		return rec
 	}
-	for _, path := range []string{"/tasks?all=1&limit=1", "/tasks/child/search?session_id=parent&query=needle&after=2&limit=3", "/background?session_id=parent", "/demands?session_id=parent"} {
+	for _, path := range []string{"/tasks?all=1&limit=1", "/tasks/child/output?session_id=parent&sequence=3&offset=4294967307", "/tasks/child/search?session_id=parent&query=needle&after=2&limit=3", "/background?session_id=parent", "/demands?session_id=parent"} {
 		rec := request("GET", path)
 		if rec.Code != 200 {
 			t.Fatalf("%s: %d %s", path, rec.Code, rec.Body.String())
+		}
+	}
+	for _, path := range []string{"/tasks", "/background", "/demands"} {
+		if rec := request("HEAD", path); rec.Code != 200 {
+			t.Errorf("HEAD %s: %d %s", path, rec.Code, rec.Body.String())
 		}
 	}
 	rec := request("GET", "/tasks/child/export?session_id=parent")

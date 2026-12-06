@@ -181,7 +181,11 @@ func (m *Manager) summarizeStreamOnce(ctx context.Context, client llm.Client, ms
 	tokens, errs := client.ChatStream(requestCtx, requestMessages, nil)
 	var summary strings.Builder
 	var usage types.StreamUsage
+	toolRequested := false
 	err = llm.ReadStream(requestCtx, tokens, errs, func(tok types.StreamToken) error {
+		if tok.ToolCallDelta != nil || tok.FinishReason == "tool_use" || tok.FinishReason == "tool_calls" {
+			toolRequested = true
+		}
 		if tok.Usage != nil {
 			usage.Merge(tok.Usage)
 		}
@@ -193,6 +197,9 @@ func (m *Manager) summarizeStreamOnce(ctx context.Context, client llm.Client, ms
 		}
 		return nil
 	})
+	if err == nil && toolRequested {
+		err = fmt.Errorf("%w: compaction summary requested a tool", protocol.ErrIncompleteResponse)
+	}
 	if ctx.Err() != nil {
 		// Account for usage a producer was already sending when cancelled.
 		// A stalled custom provider must not hold the session open.

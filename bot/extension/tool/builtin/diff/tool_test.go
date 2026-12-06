@@ -2,6 +2,7 @@ package diff
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -123,5 +124,44 @@ func TestDiffRejectsOversizeFileAndCancellation(t *testing.T) {
 	cancel()
 	if _, err := NewTool().Execute(cancelled, map[string]any{"old": "path:" + path, "new": ""}); err == nil {
 		t.Error("cancellation ignored")
+	}
+}
+
+func TestGreedyDiffContextMatchesBothInputs(t *testing.T) {
+	old := make([]string, 1010)
+	for i := range old {
+		old[i] = fmt.Sprintf("line %d", i)
+	}
+	next := append([]string{"inserted"}, old...)
+	next[len(next)-1] = "changed final line"
+	hunks := ComputeDiff(strings.Join(old, "\n"), strings.Join(next, "\n"), 3)
+	for _, hunk := range hunks {
+		for _, line := range hunk.Lines {
+			if line.Kind == LineCtx && (line.OldNo < 1 || line.NewNo < 1 || line.OldNo > len(old) || line.NewNo > len(next) || old[line.OldNo-1] != line.Text || next[line.NewNo-1] != line.Text) {
+				t.Fatalf("context does not match both inputs: %+v", line)
+			}
+		}
+	}
+}
+
+func TestExactDiffMergesOverlappingContext(t *testing.T) {
+	for _, tc := range []struct{ gap, wantHunks int }{{4, 1}, {6, 1}, {7, 2}} {
+		middle := strings.Repeat("context\n", tc.gap)
+		hunks := ComputeDiff("old\n"+middle+"last\n", "new\n"+middle+"end\n", 3)
+		if len(hunks) != tc.wantHunks {
+			t.Errorf("gap %d: got %d hunks, want %d", tc.gap, len(hunks), tc.wantHunks)
+		}
+		last := 0
+		for _, h := range hunks {
+			for _, line := range h.Lines {
+				if line.OldNo == 0 {
+					continue
+				}
+				if line.OldNo <= last {
+					t.Fatalf("gap %d: old line %d repeated", tc.gap, line.OldNo)
+				}
+				last = line.OldNo
+			}
+		}
 	}
 }

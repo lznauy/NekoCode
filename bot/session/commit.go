@@ -8,6 +8,8 @@ import (
 
 const commitHeaderName = "session.commit.json"
 
+var replaceSessionManifest = replaceRootFile
+
 // The small header fences recovery writes if session.json itself becomes
 // unavailable. Publish and sync it first, so a missing manifest can never
 // authorize a writer whose generation was superseded. A readable manifest
@@ -23,7 +25,7 @@ func commitManifest(root *os.Root, previous, next snapshotHeader, manifest []byt
 	}
 	if err == nil {
 		var committed bool
-		committed, err = replaceRootFile(root, "session.json", manifest, 0600)
+		committed, err = replaceSessionManifest(root, "session.json", manifest, 0600)
 		if committed {
 			return true, err
 		}

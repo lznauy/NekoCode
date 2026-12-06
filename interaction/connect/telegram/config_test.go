@@ -2,10 +2,12 @@ package telegram
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestProfileAllowsOnlyOwner(t *testing.T) {
@@ -37,7 +39,7 @@ func TestCommandMenuListsConfiguredProfileNamesWithoutTokens(t *testing.T) {
 		}
 		for i, name := range []string{"personal", "work"} {
 			item := menu.Items[i]
-			if item.Value != "/connect telegram "+action+" "+name || !item.Submit {
+			if item.Value != "/im connect telegram "+action+" "+name || !item.Submit {
 				t.Errorf("%s item %d = %+v", action, i, item)
 			}
 			if strings.Contains(item.Value, "secret") {
@@ -109,5 +111,50 @@ func TestLoadConfigRejectsLegacySingleBot(t *testing.T) {
 
 	if _, err := loadConfig(); err == nil || !strings.Contains(err.Error(), "unknown field") {
 		t.Fatalf("expected incompatible single-bot configuration error, got %v", err)
+	}
+}
+
+func TestCredentialsKeepOnlyTheSameBotsPollingState(t *testing.T) {
+	p := BotProfile{Name: "work", BotToken: "100:old", UpdateOffset: 125}
+	p.setOwner(42, "owner", 42)
+	p.Start("pair", time.Now(), pairingTTL)
+	p.setCredentials("100:rotated", User{ID: 100, Username: "renamed"})
+	if p.UpdateOffset != 125 || p.Owner == nil || p.Nonce != "pair" {
+		t.Fatal("rotation for the same bot lost its state")
+	}
+	p.setCredentials("200:new", User{ID: 200, Username: "replacement"})
+	if p.Name != "work" || p.UpdateOffset != 0 || p.Owner != nil || p.Nonce != "" || p.BotToken != "200:new" || p.BotUsername != "replacement" {
+		t.Fatal("different bot retained stale state or lost its profile")
+	}
+}
+
+func TestSaveVerifiedProfileMergesPollingChangesAndRejectsCredentialChanges(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const name = "team"
+	me := User{ID: 100, Username: "team_bot"}
+	profile := BotProfile{Name: name, BotToken: "100:old", UpdateOffset: 77}
+	profile.setOwner(42, "owner", 42)
+	if err := saveConfig(Config{Profiles: []BotProfile{profile}}); err != nil {
+		t.Fatal(err)
+	}
+	before, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current, err := loadConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	current.Profiles[0].UpdateOffset++
+	current.Profiles[0].Owner = nil
+	if err := saveConfig(current); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := saveVerifiedProfile(before, name, "100:rotated", me)
+	if err != nil || saved.UpdateOffset != 78 || saved.Owner != nil {
+		t.Fatalf("rotation lost a concurrent change, offset=%d, paired=%v, err=%v", saved.UpdateOffset, saved.Owner != nil, err)
+	}
+	if _, err := saveVerifiedProfile(before, name, "100:stale", me); !errors.Is(err, errConfigChanged) {
+		t.Fatalf("stale rotation returned %v", err)
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -297,11 +298,13 @@ type engineRun struct {
 	checkpoint func(string, string) error
 	log        func(string, ...any)
 
-	step               int
-	handoffPhase       handoffPhase
-	finalizationReason string
-	result             *Result
-	err                error
+	step                   int
+	handoffPhase           handoffPhase
+	finalizationReason     string
+	finalCorrectionPending bool
+	correction             *handoffCorrection
+	result                 *Result
+	err                    error
 }
 
 func (r *engineRun) stepLimitReached() bool {
@@ -315,6 +318,8 @@ func (r *engineRun) stepLimitReached() bool {
 		reason = "shared_budget"
 	} else if r.cfg.ForegroundInterval > 0 && r.state.processWait.reviewTask != "" {
 		reason = "process_wait_review"
+	} else if r.finalizationReason == "context_limit" {
+		reason = "context_limit"
 	} else if r.step < limit {
 		return false
 	}
@@ -330,8 +335,12 @@ func (r *engineRun) stepLimitReached() bool {
 		return false
 	}
 
+	if r.finalCorrectionPending {
+		r.finalCorrectionPending = false
+		return false
+	}
 	r.log("stage handoff ended: reason=%s step=%d", r.finalizationReason, r.step)
-	r.result = buildProtocolPartialResult(r.state.lastText, r.finalizationReason+" reached before submit_result. "+r.state.processWait.description(), r.state.meta(r.ctxMgr.Status()))
+	r.result = r.protocolPartial(r.finalizationReason + " reached before submit_result. " + r.state.processWait.description())
 	return true
 }
 
@@ -374,6 +383,7 @@ func (r *engineRun) stepOnce() bool {
 	r.step++
 	output := r.cfg
 	output.finalizing = handoffOnly
+	output.correction = r.correction
 	calls, text, err := r.engine.reason(ctx, r.ctxMgr, allowedTools, buildSkillWorkflow(r.cfg), r.state.addTokens(r.cfg), r.cfg.RecordLLMUsage, r.cfg.SessionID, r.phase, output)
 	r.ctxMgr.SetHints("")
 	if protocol.OnlyFailure(err, modelbudget.ErrExhausted) && r.handoffPhase != handoffFinalizing {
@@ -382,9 +392,16 @@ func (r *engineRun) stepOnce() bool {
 		r.step--
 		return false
 	}
+	if window, ok := err.(*ctxmgr.RequestBudgetError); ok && window.Remaining() < 0 && !handoffOnly && r.step > 1 {
+		// Ordinary tools and their schemas can exceed the window even when
+		// a report-only request still fits. No provider call was admitted.
+		r.step--
+		r.finalizationReason = "context_limit"
+		return false
+	}
 	var requestBudgetError *ctxmgr.RequestBudgetError
-	if handoffOnly && errors.As(err, &requestBudgetError) {
-		r.result = buildProtocolPartialResult(r.state.lastText, "Final handoff context exceeds the model window. Full task history remains saved; no evidence was silently dropped. Resume this task with ordinary budget for compaction or narrower work.", r.state.meta(r.ctxMgr.Status()))
+	if handoffOnly && !protocol.EvidenceIncomplete(err) && errors.As(err, &requestBudgetError) {
+		r.result = r.protocolPartial("Final handoff could not fit or prepare its context: " + err.Error() + ". Resume this task with a narrower scope or a larger-window model.")
 		return true
 	}
 	if err != nil {
@@ -408,11 +425,19 @@ func (r *engineRun) stepOnce() bool {
 			return true
 		}
 	}
+	if r.correction != nil && len(calls) == 1 && calls[0].Name == submitResultToolName && r.correction.feedback != "" {
+		r.rejectToolBatch(calls, r.correction.feedback)
+		return r.retryRejectedHandoff()
+	}
 	if handoff, submitted, protocolErr := submittedResult(calls); submitted {
 		if protocolErr == nil {
 			r.complete(handoff)
 			r.ctxMgr.AddToolResultsBatch([]ctxmgr.ToolResultMsg{{Message: providertypes.Message{Content: "Result submitted.", ToolCallID: calls[0].ID}, ToolName: submitResultToolName}})
 			return true
+		}
+		var fields handoffErrors
+		if errors.As(protocolErr, &fields) {
+			r.correction = &handoffCorrection{draft: calls[0].Args, fields: fields}
 		}
 		r.rejectToolBatch(calls, protocolErr.Error())
 		return r.retryRejectedHandoff()
@@ -430,7 +455,7 @@ func (r *engineRun) stepOnce() bool {
 	if r.handoffPhase == handoffFinalizing {
 		reason := r.finalizationReason + " reached; only submit_result is allowed"
 		r.rejectToolBatch(calls, reason)
-		r.result = buildProtocolPartialResult(r.state.lastText, reason, r.state.meta(r.ctxMgr.Status()))
+		r.result = r.protocolPartial(reason)
 		r.phase("done")
 		return true
 	}
@@ -454,40 +479,46 @@ func submittedResult(calls []core.ToolCallItem) (handoff Handoff, submitted bool
 		if len(calls) != 1 {
 			return Handoff{}, true, fmt.Errorf("%s must be the only tool call in its batch", submitResultToolName)
 		}
-		var parseErr error
-		handoff.Summary, parseErr = requiredResultString(call.Args, "summary")
-		if parseErr == nil {
-			handoff.Outcome, handoff.NextAction, parseErr = parseHandoffOutcome(call.Args)
+		args := call.Args
+		var errs handoffErrors
+		add := func(name string, err error) {
+			if err != nil {
+				errs = append(errs, handoffField{-1, name, err.Error()})
+			}
 		}
-		if parseErr == nil {
-			handoff.EvidenceIDs, parseErr = optionalEvidenceIDs(call.Args)
+		var err error
+		handoff.Summary, err = requiredResultString(args, "summary")
+		add("summary", err)
+		handoff.Outcome, _ = args["outcome"].(string)
+		handoff.NextAction, err = optionalNextAction(args)
+		add("next_action", err)
+		handoff.EvidenceIDs, err = optionalEvidenceIDs(args)
+		add("evidence_ids", err)
+		for _, field := range []struct {
+			name   string
+			target *[]string
+		}{
+			{"evidence", &handoff.Evidence}, {"files", &handoff.Files}, {"unfinished", &handoff.Unfinished}, {"risks", &handoff.Risks},
+		} {
+			*field.target, err = requiredResultStrings(args, field.name)
+			add(field.name, err)
 		}
-		if parseErr == nil {
-			handoff.Evidence, parseErr = requiredResultStrings(call.Args, "evidence")
+		handoff.Verification, err = requiredResultString(args, "verification")
+		add("verification", err)
+		var checkErrors handoffErrors
+		handoff.Checks, checkErrors = optionalVerificationChecks(args)
+		errs = append(errs, checkErrors...)
+		handoff.VerificationGaps, err = optionalResultStrings(args, "verification_gaps")
+		add("verification_gaps", err)
+		if related, conflict := protocol.ValidateHandoffFields(handoff.Outcome, handoff.NextAction, handoff.Unfinished); conflict != nil {
+			for _, name := range related {
+				if !slices.ContainsFunc(errs, func(f handoffField) bool { return f.check < 0 && f.name == name }) {
+					add(name, conflict)
+				}
+			}
 		}
-		if parseErr == nil {
-			handoff.Files, parseErr = requiredResultStrings(call.Args, "files")
-		}
-		if parseErr == nil {
-			handoff.Verification, parseErr = requiredResultString(call.Args, "verification")
-		}
-		if parseErr == nil {
-			handoff.Checks, parseErr = optionalVerificationChecks(call.Args)
-		}
-		if parseErr == nil {
-			handoff.VerificationGaps, parseErr = optionalResultStrings(call.Args, "verification_gaps")
-		}
-		if parseErr == nil {
-			handoff.Unfinished, parseErr = requiredResultStrings(call.Args, "unfinished")
-		}
-		if parseErr == nil {
-			handoff.Risks, parseErr = requiredResultStrings(call.Args, "risks")
-		}
-		if parseErr == nil {
-			parseErr = protocol.ValidateHandoff(handoff.Outcome, handoff.NextAction, handoff.Unfinished)
-		}
-		if parseErr != nil {
-			return Handoff{}, true, fmt.Errorf("%s: %w", submitResultToolName, parseErr)
+		if len(errs) != 0 {
+			return Handoff{}, true, fmt.Errorf("%s: %w", submitResultToolName, errs)
 		}
 		return handoff, true, nil
 	}
@@ -548,7 +579,7 @@ func (r *engineRun) rejectToolBatch(calls []core.ToolCallItem, reason string) {
 
 func (r *engineRun) retryCompletionProtocol(reason string) bool {
 	if r.state.completionRetries >= maxCompletionProtocolRetries {
-		r.result = buildProtocolPartialResult(r.state.lastText, reason, r.state.meta(r.ctxMgr.Status()))
+		r.result = r.protocolPartial(reason)
 		r.phase("done")
 		return true
 	}
@@ -565,16 +596,23 @@ func (r *engineRun) retryRejectedHandoff() bool {
 	if r.handoffPhase == handoffWorking {
 		r.handoffPhase = handoffCorrecting
 	}
+	budget := modelbudget.FromContext(r.ctx)
+	if r.handoffPhase == handoffFinalizing && budget != nil && budget.Snapshot().WorkRemaining == 0 {
+		r.result = r.protocolPartial("handoff rejected with no correction budget remaining")
+		return true
+	}
 	if r.state.completionRetries >= maxCompletionProtocolRetries {
-		r.result = buildProtocolPartialResult(r.state.lastText, "handoff schema was rejected after correction attempts", r.state.meta(r.ctxMgr.Status()))
+		r.result = r.protocolPartial("handoff schema was rejected after correction attempts")
 		r.phase("done")
 		return true
 	}
 	r.state.completionRetries++
-	r.ctxMgr.Add("user",
-		"[Sub-agent handoff correction]\nThe preceding tool result names the rejected field. Do not restart or extend the investigation and do not call ordinary tools. Correct only the handoff, then call nekocode_submit_result alone. Preserve the evidence. If a check has no established result, use status=not_run. For a non-complete outcome, provide a concrete next_action and at least one unfinished item. Provide risks as an array; use [] only when assessed and none remain.",
-		providertypes.MessageSourceRuntimeEvent,
-	)
+	r.finalCorrectionPending = r.handoffPhase == handoffFinalizing
+	instruction := "Call " + submitResultToolName + " alone with a valid report. No ordinary tools."
+	if r.correction != nil {
+		instruction = "The rejected draft is saved. Call " + submitResultToolName + " once with only the fields requested by the correction schema. The runtime merges the changes into the draft and validates the full report."
+	}
+	r.ctxMgr.Add("user", "[Sub-agent handoff correction]\n"+instruction, providertypes.MessageSourceRuntimeEvent)
 	r.phase("Waiting")
 	return false
 }
@@ -719,12 +757,21 @@ func buildFailedResult(errMsg string, meta runMeta) *Result {
 	return newResult(StatusFailed, errMsg, meta)
 }
 
-func buildProtocolPartialResult(lastText, reason string, meta runMeta) *Result {
-	content := "Sub-agent did not submit a structured result: " + reason
-	if text := strings.TrimSpace(lastText); text != "" {
-		content += "\n\nLast unsubmitted response:\n" + text
+func (r *engineRun) protocolPartial(reason string) *Result {
+	var content strings.Builder
+	content.WriteString("Sub-agent did not submit a structured result: " + reason)
+	if c := r.correction; c != nil {
+		content.WriteString("\n\nSaved draft (unvalidated excerpts):")
+		for _, key := range []string{"summary", "evidence", "evidence_ids", "unfinished", "verification_gaps", "next_action"} {
+			if value, ok := c.draft[key]; ok {
+				fmt.Fprintf(&content, "\n%s: %s", key, correctionPreview(value))
+			}
+		}
+		fmt.Fprintf(&content, "\nUnresolved fields: %s", correctionPreview(c.fields.Error()))
+	} else if text := strings.TrimSpace(r.state.lastText); text != "" {
+		content.WriteString("\n\nLast unsubmitted response:\n" + text)
 	}
-	return buildPartialResult(content, meta)
+	return buildPartialResult(content.String(), r.state.meta(r.ctxMgr.Status()))
 }
 
 // A persisted request may have been interrupted before tool results committed.

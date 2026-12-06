@@ -35,6 +35,7 @@ type TaskStorage struct {
 type Host struct {
 	Storage        TaskStorage
 	SuperAgent     func() bool
+	IsSlashCommand func(string) bool
 	Gate           runcontrol.Gate
 	Approvals      *broker.ApprovalBroker
 	Questions      *broker.QuestionBroker
@@ -75,7 +76,7 @@ type Tasks interface {
 	Done() <-chan struct{}
 	Submit(context.Context, protocol.BackgroundWork) (protocol.BackgroundReceipt, error)
 	PendingPlan(string, string) int
-	DeleteHistory(parent, id string) error
+	DeleteHistory(ctx context.Context, parent, id string) error
 	ResumeDemand(context.Context, string, core.RunID, protocol.TaskRoleScope) error
 	QueueInput(context.Context, core.Input) (core.RunID, error)
 	CancelQueued(core.RunID) (bool, error)

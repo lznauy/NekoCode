@@ -10,7 +10,7 @@ import (
 	"nekocode/protocol"
 )
 
-const usageAdd = "Usage: /connect feishu add <app-id> <app-secret>"
+const usageAdd = "Usage: /im connect feishu add <app-id> <app-secret>"
 
 func (c *Connector) CommandMenu(_ context.Context, args []string) (protocol.CommandMenu, bool) {
 	return connect.ConnectorCommandMenu("feishu", args, nil)
@@ -37,13 +37,13 @@ func (c *Connector) HandleCommand(ctx context.Context, args []string) (string, e
 			}
 			return "Feishu connector stopped.", nil
 		default:
-			return fmt.Sprintf("Unknown Feishu command %q.\nUsage: /connect feishu <connect|add|pair|unpair|reset|status|disconnect>", args[0]), nil
+			return fmt.Sprintf("Unknown Feishu command %q.\nUsage: /im connect feishu <connect|add|pair|unpair|reset|status|disconnect>", args[0]), nil
 		}
 	}
 	return c.connect(ctx)
 }
 
-// connect is the bare "/connect feishu": setup help, pairing, or start.
+// connect is the bare "/im connect feishu": setup help, pairing, or start.
 func (c *Connector) connect(ctx context.Context) (string, error) {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -87,7 +87,7 @@ func (c *Connector) addApp(args []string) (string, error) {
 			return "", err
 		}
 	}
-	return "Feishu app saved.\nRun /connect feishu pair to bind your Feishu account.", nil
+	return "Feishu app saved.\nRun /im connect feishu pair to bind your Feishu account.", nil
 }
 
 // pair starts (or restarts) the pairing flow: a fresh nonce is generated,
@@ -104,7 +104,7 @@ func (c *Connector) pair(ctx context.Context) (string, error) {
 		if err := c.Start(ctx); err != nil {
 			return "", err
 		}
-		return fmt.Sprintf("Feishu is already paired with %s.\nRun /connect feishu unpair before pairing another account.", cfg.Owner.UserID), nil
+		return fmt.Sprintf("Feishu is already paired with %s.\nRun /im connect feishu unpair before pairing another account.", cfg.Owner.UserID), nil
 	}
 	nonce, err := connect.NewNonce(9)
 	if err != nil {

@@ -32,13 +32,13 @@ export const RunCard = memo(function RunCard({ msg, toggleStep }: RunCardProps) 
   const allSteps = msg.steps ?? []
   const steps = streaming ? allSteps : allSteps.filter(s => persistentTool(s.toolName) || s.isError)
   const toolCount = allSteps.length
-  const persistCount = allSteps.filter((s) => persistentTool(s.toolName) && s.toolName !== 'task_batch').length
+  const changeCount = allSteps.filter((step) => step.fileChanged).length
   const visibleToolCount = steps.length
   const hiddenToolCount = Math.max(0, toolCount - visibleToolCount)
   const activity = msg.activity
   const tokenPrompt = msg.tokens?.prompt ?? 0
   const tokenCompl = msg.tokens?.completion ?? 0
-  const statusLabel = streaming ? PHASE_LABEL[phase] : '完成'
+  const statusLabel = streaming ? PHASE_LABEL[phase] : msg.runFailed ? '失败' : '完成'
 
   return (
     <div className="card-radius flex w-full flex-col gap-2 border border-border/60 bg-surface p-4">
@@ -47,6 +47,8 @@ export const RunCard = memo(function RunCard({ msg, toggleStep }: RunCardProps) 
         <div className="flex min-w-0 items-center gap-2">
           {streaming ? (
             <RunSpinner />
+          ) : msg.runFailed ? (
+            <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-danger/12 text-danger" aria-hidden>×</span>
           ) : (
             <span className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md bg-success/12 text-success" aria-hidden>
               <CheckIcon />
@@ -74,7 +76,7 @@ export const RunCard = memo(function RunCard({ msg, toggleStep }: RunCardProps) 
           {activity && activity.searches > 0 && <StatusPill>搜索 {activity.searches}</StatusPill>}
           {activity && activity.fetches > 0 && <StatusPill>网页 {activity.fetches}</StatusPill>}
           {activity && activity.other > 0 && <StatusPill>其他 {activity.other}</StatusPill>}
-          {persistCount > 0 && <StatusPill>改动 {persistCount}</StatusPill>}
+          {changeCount > 0 && <StatusPill>改动 {changeCount}</StatusPill>}
           {(msg.compactCount ?? 0) > 0 && (
             <StatusPill>compact {msg.compactCount}</StatusPill>
           )}

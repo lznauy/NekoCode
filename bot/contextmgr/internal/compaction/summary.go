@@ -2,6 +2,7 @@ package compaction
 
 import (
 	"encoding/json"
+	"regexp"
 	"strings"
 
 	"nekocode/bot/contextmgr/token"
@@ -70,19 +71,34 @@ func buildSummaryMessages(msgs []types.Message, prevSummary string) []types.Mess
 	}
 }
 
-func extractXMLBlock(raw, tag string) string {
-	openTag := "<" + tag + ">"
-	closeTag := "</" + tag + ">"
-	start := strings.Index(raw, openTag)
-	if start < 0 {
+var summaryTags = regexp.MustCompile(`</summary>|<summary(?:[[:space:]][^<>]*)?>`)
+
+func extractSummaryBlock(raw string) string {
+	_, body, ok := strings.Cut(raw, "<summary>")
+	if !ok {
 		return ""
 	}
-	start += len(openTag)
-	end := strings.Index(raw[start:], closeTag)
+	depth, end := 1, -1
+	for _, bounds := range summaryTags.FindAllStringIndex(body, -1) {
+		tag := body[bounds[0]:bounds[1]]
+		if tag == "</summary>" {
+			if depth > 0 {
+				depth--
+			}
+			if depth == 0 {
+				// A literal closing tag in plain text can precede the wrapper's close.
+				end = bounds[0]
+			}
+		} else if depth == 0 {
+			break // A second independent block is outside the first archive.
+		} else if !strings.HasSuffix(tag, "/>") {
+			depth++
+		}
+	}
 	if end < 0 {
 		return ""
 	}
-	return strings.TrimSpace(raw[start : start+end])
+	return strings.TrimSpace(body[:end])
 }
 
 // PrepareRequest validates the formatted summary input without recursively compacting it.
@@ -95,7 +111,7 @@ func PrepareRequest(messages []types.Message, archive string, window int, client
 	if err != nil {
 		return nil, err
 	}
-	if budget.Total() > budget.Window {
+	if budget.Remaining() < 0 {
 		return nil, budget
 	}
 	return request, nil

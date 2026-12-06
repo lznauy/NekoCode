@@ -8,6 +8,8 @@
 package skill
 
 import (
+	"path/filepath"
+
 	ctxmgr "nekocode/bot/contextmgr"
 	"nekocode/bot/extension/tool"
 )
@@ -57,7 +59,11 @@ func NewWithDirs(ctx *ctxmgr.Manager, toolRegistry *tools.Registry, contextWindo
 		ctx:           ctx,
 		tools:         toolRegistry,
 		contextWindow: contextWindow,
-		dirs:          append([]string(nil), dirs...),
+	}
+	for _, dir := range dirs {
+		if abs, err := filepath.Abs(dir); err == nil {
+			m.dirs = append(m.dirs, abs)
+		}
 	}
 	if ctx != nil {
 		ctx.SetSkillLoadedRecorder(m.MarkLoaded)

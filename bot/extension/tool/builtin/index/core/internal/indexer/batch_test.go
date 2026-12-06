@@ -116,3 +116,100 @@ func TestIndexAllReloadKeepsCalls(t *testing.T) {
 		}
 	}
 }
+
+func TestSharedIndexUpdatesRefreshIndependentGraphs(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(t.TempDir(), "index.db")
+	open := func() (*Indexer, *graphpkg.Graph) {
+		t.Helper()
+		idx, err := NewIndexer(dbPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = idx.Close() })
+		graph, err := idx.LoadOrBuild(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return idx, graph
+	}
+	path := filepath.Join(dir, "a.go")
+	if err := os.WriteFile(path, []byte("package sample\nfunc Old() {}"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, a := open()
+	second, b := open()
+	apply := func(idx *Indexer, graph *graphpkg.Graph, path, content string) {
+		t.Helper()
+		if err := idx.UpsertFile(graph, dir, path, []byte(content)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const renamed = "package sample\nfunc Target() {}"
+	apply(first, a, path, renamed)
+	apply(second, b, path, renamed)
+	if len(b.FindNodesByName("Old")) != 0 || len(b.FindNodesByName("Target")) != 1 {
+		t.Fatal("second graph did not observe the committed rename")
+	}
+	apply(first, a, filepath.Join(dir, "c.go"), "package sample\nfunc Extra() {}")
+	apply(second, b, filepath.Join(dir, "b.go"), "package sample\nfunc Caller() { Target() }")
+	stored, err := second.db.LoadGraph()
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolveReferences(stored, dir)
+	for _, g := range []*graphpkg.Graph{b, stored} {
+		if len(g.FindNodesByName("Extra")) != 1 {
+			t.Fatal("other writer's symbol lost")
+		}
+		assertBatchCall(t, g)
+	}
+}
+
+func TestIncrementalCallTargetsFollowAvailableDefinitions(t *testing.T) {
+	dir := t.TempDir()
+	idx, err := NewIndexer(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idx.Close()
+	g := graphpkg.NewGraph()
+	put := func(path, source string) {
+		t.Helper()
+		if err := idx.UpsertFile(g, dir, filepath.Join(dir, path), []byte(source)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put("other/lib.js", "export function Target() {}")
+	put("client/caller.ts", "export function Caller() { Target() }")
+	var caller *graphpkg.Node
+	for _, n := range g.FindNodesByName("Caller") {
+		if n.Kind == graphpkg.KindFunc {
+			caller = n
+		}
+	}
+	if caller == nil {
+		t.Fatal("missing Caller")
+	}
+	check := func(want string) {
+		t.Helper()
+		got := g.GetCallees(caller.ID)
+		if want == "" && len(got) == 0 {
+			return
+		}
+		if want == "" || len(got) != 1 || got[0].File != filepath.Join(dir, want) {
+			t.Errorf("got call targets %v, want %q", got, want)
+		}
+	}
+	check("other/lib.js")
+	put("off/lib.ts", "export function Target() {}")
+	check("")
+	put("client/local.ts", "export function Target() {}")
+	check("client/local.ts")
+	for _, path := range []string{"client/local.ts", "off/lib.ts"} {
+		if err := idx.DeleteFile(g, filepath.Join(dir, path)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check("other/lib.js")
+}

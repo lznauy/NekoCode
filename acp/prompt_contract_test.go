@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 	"time"
 
 	"nekocode/protocol"
 	rt "nekocode/runtime"
+	"nekocode/util/modelbudget"
 )
 
 func TestPromptRealRuntimeDiscardsRetriedText(t *testing.T) {
@@ -270,5 +272,42 @@ func TestPromptKeepsChildToolIDsSeparateAndWarnsOnUncorrelatedEvents(t *testing.
 		if open {
 			t.Errorf("unclosed invocation %s", id)
 		}
+	}
+}
+
+func TestPromptModelRequestLimitStopReason(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		summary    string
+		runErr     error
+		wantReason string
+	}{
+		{"step limit", "step_limit", nil, "max_turn_requests"},
+		{"call budget", "call_budget", modelbudget.ErrExhausted, "max_turn_requests"},
+		{"finished", "completed", nil, "end_turn"},
+		{"unrelated failure despite step limit", "step_limit", errors.New("save failed"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backend := newPromptContractBackend(func(_ context.Context, _ string, host rt.RunHost) (string, error) {
+				host.Step(protocol.StepEvent{Action: protocol.StepActionRunSummary, Summary: &protocol.RunSummary{StopReason: tc.summary}})
+				return "report from this turn", tc.runErr
+			})
+			defer backend.Close()
+			var wire bytes.Buffer
+			s := &server{backend: backend, cwd: "/workspace", active: make(map[string]*activeTurn), conn: newConnection(&wire)}
+			result, failure := s.prompt(t.Context(), json.RawMessage(`{"sessionId":"session-1","prompt":[{"type":"text","text":"hello"}]}`))
+			if tc.wantReason == "" {
+				if failure == nil || !strings.Contains(failure.Message, "save failed") {
+					t.Fatalf("expected original failure: %#v %v", result, failure)
+				}
+				return
+			}
+			if failure != nil || result.(map[string]any)["stopReason"] != tc.wantReason {
+				t.Fatalf("expected %s: %#v %v", tc.wantReason, result, failure)
+			}
+			if strings.Count(wire.String(), "report from this turn") != 1 {
+				t.Fatalf("terminal text must be delivered once: %s", &wire)
+			}
+		})
 	}
 }

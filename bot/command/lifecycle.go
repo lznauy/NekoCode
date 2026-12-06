@@ -15,12 +15,12 @@ import (
 	"nekocode/util/text"
 )
 
-// skillState tracks the selected skill's message range and continuation;
+// skillState tracks active workflow identities and command continuation;
 // it is owned by Handler and never leaves the command package.
 type skillState struct {
-	MsgStart   int
-	MsgEnd     int
-	WantsAgent bool
+	selectedSequence int
+	commandSequence  int
+	WantsAgent       bool
 }
 
 // Deps bundles services needed by registration and lifecycle operations.
@@ -357,15 +357,6 @@ func buildBar(total int, segments []barSegment, width int) string {
 }
 
 // clearSkillContext removes skill messages from the previous turn.
-func clearSkillContext(ctxMgr *ctxmgr.Manager, st *skillState) {
-	if st.MsgStart < 0 || st.MsgEnd <= st.MsgStart {
-		return
-	}
-	ctxMgr.RemoveMessages(st.MsgStart, st.MsgEnd-1)
-	st.MsgStart = -1
-	st.MsgEnd = 0
-}
-
 func EstimateToolDefTokens(descs []core.Descriptor) int {
 	n := 0
 	for _, d := range descs {

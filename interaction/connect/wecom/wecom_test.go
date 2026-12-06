@@ -104,10 +104,22 @@ func (s *fakeSender) sendMarkdownPart(_ context.Context, _ string, text string) 
 	return nil
 }
 
+func savedTestBinding(t *testing.T) deliveryBinding {
+	t.Helper()
+	t.Setenv("HOME", t.TempDir())
+	cfg := Config{BotID: "bot", Secret: "secret"}
+	cfg.finishPairing("owner", "chat")
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	return cfg.deliveryBinding()
+}
+
 func TestPendingMessagesSurviveFailedFlush(t *testing.T) {
+	binding := savedTestBinding(t)
 	c := New(nil)
-	c.enqueue(outboundMessage{chatID: "chat-1", parts: []string{"first"}})
-	c.enqueue(outboundMessage{chatID: "chat-1", parts: []string{"second"}})
+	c.queueDelivery(outboundMessage{binding: binding, chatID: "chat-1", parts: []string{"first"}}, false)
+	c.queueDelivery(outboundMessage{binding: binding, chatID: "chat-1", parts: []string{"second"}}, false)
 	failing := &fakeSender{err: errors.New("offline")}
 	c.flushPending(context.Background(), failing)
 	if len(c.pending) != 2 || strings.Join(c.pending[0].parts, "") != "first" {
@@ -121,9 +133,10 @@ func TestPendingMessagesSurviveFailedFlush(t *testing.T) {
 }
 
 func TestClearDeliveryStateDropsOldIdentityMessages(t *testing.T) {
+	binding := savedTestBinding(t)
 	c := New(nil)
 	c.routes["run-1"] = "old-chat"
-	c.enqueue(outboundMessage{chatID: "old-chat", parts: []string{"secret result"}})
+	c.queueDelivery(outboundMessage{binding: binding, chatID: "old-chat", parts: []string{"secret result"}}, false)
 	c.acceptMessage("msg-1", time.Now())
 	c.clearDeliveryState()
 	if len(c.routes) != 0 || len(c.pending) != 0 || len(c.seen) != 0 {
@@ -292,5 +305,72 @@ func TestNeverStartedQueuedTurnReleasesRoute(t *testing.T) {
 			t.Fatal("cancelled queued turn retained its route")
 		}
 		time.Sleep(time.Millisecond)
+	}
+}
+
+type failingDelivery struct {
+	fakeSender
+	duringSend func()
+}
+
+func (s *failingDelivery) sendMarkdownPart(context.Context, string, string) error {
+	s.duringSend()
+	return errors.New("offline")
+}
+
+func TestDeliveryResetDiscardsFailingSends(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		t.Setenv("HOME", t.TempDir())
+		cfg := Config{BotID: "test"}
+		cfg.finishPairing("owner", "owner")
+		if err := saveConfig(cfg); err != nil {
+			t.Fatal(err)
+		}
+		c := New(&statusRecorder{})
+		fail := &failingDelivery{duringSend: func() {
+			if _, err := c.unpair(); err != nil {
+				t.Fatal(err)
+			}
+		}}
+		sink := eventSink{c: c, sender: fail}
+		if retry {
+			sink.sender = &fakeSender{err: errors.New("offline")}
+		}
+		if err := sink.Post(t.Context(), connect.Intent{Kind: connect.IntentResult, Text: "result"}); err != nil {
+			t.Fatal(err)
+		}
+		if retry {
+			c.flushPending(t.Context(), fail)
+		}
+		if len(c.pending) != 0 {
+			t.Fatalf("reset retained %d pending messages (retry=%v)", len(c.pending), retry)
+		}
+	}
+}
+
+func TestPendingDeliveryRequiresOriginalPairing(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	// A pre-existing configuration can lack the new pairing ID.
+	cfg := Config{BotID: "bot", Owner: &connect.Owner[string]{UserID: "owner", ChatID: "owner"}}
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	c := New(&statusRecorder{})
+	if err := (eventSink{c: c, sender: &fakeSender{err: errors.New("offline")}}).Post(t.Context(), connect.Intent{Kind: connect.IntentResult, Text: "queued"}); err != nil {
+		t.Fatal(err)
+	}
+	if len(c.pending) != 1 {
+		t.Fatal("legacy pairing could not queue an ordinary delivery")
+	}
+	// Another window re-pairs the same account without touching this
+	// connector's in-memory queues.
+	cfg.finishPairing("owner", "owner")
+	if err := saveConfig(cfg); err != nil {
+		t.Fatal(err)
+	}
+	sender := &fakeSender{}
+	c.flushPending(t.Context(), sender)
+	if len(sender.sent) != 0 || len(c.pending) != 0 {
+		t.Fatal("a new pairing reused a pending delivery")
 	}
 }

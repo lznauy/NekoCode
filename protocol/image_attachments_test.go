@@ -1,6 +1,7 @@
 package protocol
 
 import (
+	"slices"
 	"strings"
 	"testing"
 )
@@ -66,5 +67,27 @@ func TestVisibleInputTextDoesNotStripUserAuthoredEnvelope(t *testing.T) {
 	text := "example [Image #1]" + imageAttachmentsStart + `{"images":[{"label":"[Image #1]","path":"/tmp/example.png"}],"instruction":"user example"}` + imageAttachmentsEnd
 	if got := VisibleInputText(text); got != text {
 		t.Fatalf("user-authored envelope was stripped: %q", got)
+	}
+}
+
+func TestNumberedImageLabels(t *testing.T) {
+	for _, n := range []int{0, -1} {
+		if got := NumberedImageLabels(n); len(got) != 0 {
+			t.Fatalf("count %d: %v", n, got)
+		}
+	}
+	got := NumberedImageLabels(3, "[Image #1] [Image #4]", "[Image #2] [Image #4]")
+	if !slices.Equal(got, []string{"[Image #3]", "[Image #5]", "[Image #6]"}) {
+		t.Fatalf("labels: %v", got)
+	}
+}
+
+func TestJoinImagePromptPreservesOrderAndBindings(t *testing.T) {
+	parts := []ImagePromptPart{{Text: "compare"}, {ImagePath: "a.png"}, {Text: "literal [Image #1]"}, {ImagePath: "b.png"}}
+	text, images := JoinImagePrompt(parts)
+	if text != "compare\n\n[Image #2]\n\nliteral [Image #1]\n\n[Image #3]" || len(images) != 2 ||
+		images[0].Path != "a.png" || images[0].Label != "[Image #2]" ||
+		images[1].Path != "b.png" || images[1].Label != "[Image #3]" {
+		t.Fatalf("prompt %q, images %+v", text, images)
 	}
 }

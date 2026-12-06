@@ -35,7 +35,7 @@ type Toolbox struct {
 	references *contextrefs.Tool
 	evidence   *contextrefs.Tool
 	question   *question.Tool
-	todo       *todo.TodoWriteTool
+	todo       *todo.UpdateTool
 	workspace  *workspace.Manager
 	// extraTools survive registry rebuilds (triggered by config changes
 	// like /model) without being re-declared by the caller.
@@ -118,7 +118,7 @@ func (e *Toolbox) RebuildRegistryWithConfig(cfg ToolboxConfig) {
 		e.question = question.NewTool()
 	}
 	if e.todo == nil {
-		e.todo = &todo.TodoWriteTool{}
+		e.todo = &todo.UpdateTool{}
 	}
 	if e.workspace == nil {
 		e.workspace = workspace.New("", nil)
@@ -149,6 +149,8 @@ func (e *Toolbox) SetExtraTools(tools ...core.Tool) {
 		e.Registry.Register(t)
 	}
 }
+
+func (e *Toolbox) Shell() *shell.ShellTool { return e.shell }
 
 func (e *Toolbox) Workspace() *workspace.Manager { return e.workspace }
 

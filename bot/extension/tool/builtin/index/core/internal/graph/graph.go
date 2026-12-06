@@ -59,8 +59,9 @@ type FileInfo struct {
 
 // Graph is the in-memory code knowledge graph.
 type Graph struct {
-	Nodes map[int64]*Node
-	Edges map[int64]*Edge
+	ModulePath string // Go module declared at the index root, when known.
+	Nodes      map[int64]*Node
+	Edges      map[int64]*Edge
 
 	// Indexes for fast lookup
 	nodesByName map[string][]*Node   // name → nodes

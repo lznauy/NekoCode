@@ -230,7 +230,7 @@ func TestExecutorCapabilitiesRequireTrustedRegistration(t *testing.T) {
 			t.Fatalf("missing executor capability %q in %v", name, allowed)
 		}
 	}
-	for _, name := range []string{"task", "task_submit", "task_cancel", "task_list", "question", "todo_write"} {
+	for _, name := range []string{"task", "task_submit", "task_cancel", "task_list", "question", "todo_create", "todo_update"} {
 		if slices.Contains(allowed, name) {
 			t.Fatalf("executor inherited control tool %q", name)
 		}

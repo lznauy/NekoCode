@@ -81,7 +81,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		if err != nil {
 			return nil, err
 		}
-		if !metadata.AllowsRole(protocol.TaskRoleFromContext(ctx)) {
+		if !metadata.AllowsBackgroundResume(protocol.TaskRoleFromContext(ctx)) {
 			return nil, fmt.Errorf("task unavailable in the current role")
 		}
 		if metadata.Profile == "" && metadata.LatestAttempt == nil {
@@ -219,7 +219,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	}
 	instructions := b.promptBuilder.BuildProjectInstructions()
 	parentOutputs := ag.ToolExecutionState().OutputStore
-	// A detached authority retains live permission revocation without retaining
+	// A detached authority follows its session's approval mode without retaining
 	// main-turn callbacks, caches, usage counters or the conversation manager.
 	authority := runner.NewExecutor(b.toolbox.Registry)
 	ag.Executor().ConfigureChildPermissions(authority)
@@ -227,7 +227,6 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	permissionAuthority := b.permissionAuthority
 	b.mu.Unlock()
 	permissionAuthority.ConfigureChildPermissionMode(authority)
-	authority.LimitPermissionMode()
 
 	// Capture only a service binding; all Agent/toolbox state stays independent.
 	mcpScope := b.ext.CaptureDelegatedMCP()
@@ -324,6 +323,20 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 		return "worker-workspace/v2:" + digest
 	}
+	// Reproduce older bindings byte-for-byte, varying only approval mode.
+	// Workspace, grants, rules, tools, providers and MCP bindings stay pinned.
+	lowerBindings := func(access protocol.AccessObservation) []string {
+		var compatible []string
+		for _, mode := range []string{"manual", "auto", "full"} {
+			if mode == access.Mode {
+				return compatible
+			}
+			lower := access
+			lower.Mode = mode
+			compatible = append(compatible, currentBinding(lower))
+		}
+		return nil
+	}
 	if spec.ResumeID != "" {
 		target := cwd
 		if spec.Isolation == "worktree" {
@@ -344,7 +357,8 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 		check := runner.NewExecutor(probe.Registry)
 		configureWorker(check, target)
-		if err := savedTask.CheckExecutionBinding(currentBinding(check.AccessObservation()), inputRefs); err != nil {
+		access := check.AccessObservation()
+		if err := savedTask.CheckExecutionBinding(currentBinding(access), inputRefs, lowerBindings(access)...); err != nil {
 			return nil, err
 		}
 	}
@@ -403,8 +417,6 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			return protocol.BackgroundResult{}, err
 		}
 		defer child.Close()
-		// Keep live permission revocations effective even while this worker is queued.
-		authority.LimitPermissionMode()
 		taskGroup := protocol.CoordinationFromContext(taskCtx).GroupID
 		if taskGroup == "" {
 			taskGroup = group
@@ -473,17 +485,41 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 			box.Registry.RegisterWithOptions(capability.New(mcpScope), tools.RegistrationOptions{ResolveTarget: capability.ResolveTarget, DelegationAllowed: true})
 		}
 		box.SetSessionID(id)
+		source := &processSource{parent: parentID, worker: id, shell: box.Shell()}
+		source.shell.RecordProcess = func(_ string, row protocol.ShellProcess) { row.Actor = id; session.SaveShellProcess(parentID, row) }
+		b.workerProcesses.Store(source, struct{}{})
+		defer b.workerProcesses.Delete(source)
 		box.WireInteraction(background.Ask, nil)
 		local.ConfirmFn = background.Confirm
-		local.ConfigurePermissions = func(e *runner.Executor) {
-			configureWorker(e, target)
-			box.SetSandboxEngine(e.SandboxEngine())
-		}
 		worker := runner.NewExecutor(box.Registry)
 		configureWorker(worker, target)
-		access := worker.AccessObservation()
+		var access protocol.AccessObservation
+		var bindingMu sync.Mutex
+		// Permission changes and workspace grants can come from parallel calls.
+		// Commit both dimensions together before releasing the new authority.
+		expand := func(mode, workspaceHash string) error {
+			bindingMu.Lock()
+			defer bindingMu.Unlock()
+			next := access
+			if mode != "" {
+				next.Mode = mode
+			}
+			if workspaceHash != "" {
+				next.WorkspaceHash = workspaceHash
+			}
+			if err := child.ExpandExecutionBinding(currentBinding(next)); err != nil {
+				return err
+			}
+			access = next
+			return nil
+		}
+		access = worker.TrackWorkerPermissionMode(func(mode string) error { return expand(mode, "") })
+		local.ConfigurePermissions = func(e *runner.Executor) {
+			worker.ConfigureChildPermissions(e)
+			box.SetSandboxEngine(e.SandboxEngine())
+		}
 		current := currentBinding(access)
-		if err := child.BindExecution(current, taskRole, taskRefs); err != nil {
+		if err := child.BindBackgroundExecution(current, taskRole, taskRefs, lowerBindings(access)); err != nil {
 			return protocol.BackgroundResult{}, err
 		}
 		if err := child.SetGroupID(taskGroup); err != nil {
@@ -491,9 +527,7 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 		}
 		if local.IsolatedWorkspace && current != "" {
 			manager.BindAdditionalGrants(func(hash string) error {
-				expanded := access
-				expanded.WorkspaceHash = hash
-				return child.ExpandExecutionBinding(currentBinding(expanded))
+				return expand("", hash)
 			})
 		}
 		if spec.ResumeID != "" {
@@ -642,12 +676,12 @@ func (b *Bot) submitBackgroundTask(ctx context.Context, spec taskbridge.TaskSpec
 	if spec.Isolation == "worktree" {
 		workspaceNote += " Results stay in the task worktree; review and apply explicitly with /worktree before claiming integration."
 	}
-	return &taskbridge.TaskResult{ID: receipt.ID, Status: taskbridge.TaskStatusAccepted, Content: "[Background task accepted] plan_id=" + receipt.GroupID + ". Status: " + receipt.Status + "." + workspaceNote + " This task retains its plan_id across resumes. A successful resume also activates this plan for checklist updates and new follow-up tasks. To continue a different saved demand without resuming a task, select its saved plan using todo_write with plan_id and no todos. This is an acceptance receipt, not completion. The runtime will deliver the result in a later coordinator turn. Do not wait or poll."}, nil
+	return &taskbridge.TaskResult{ID: receipt.ID, Status: taskbridge.TaskStatusAccepted, Content: "[Background task accepted] plan_id=" + receipt.GroupID + ". Status: " + receipt.Status + "." + workspaceNote + " This task retains its plan_id across resumes. A successful resume also activates this plan for checklist updates and new follow-up tasks. To continue a different saved demand without resuming a task, select its saved plan using todo_update with plan_id alone. This is an acceptance receipt, not completion. The runtime will deliver the result in a later coordinator turn. Do not wait or poll."}, nil
 }
 
 // BackgroundStatePath returns a trusted per-session sidecar location.
 func (b *Bot) BackgroundStatePath(sessionID string) string {
-	if sessionID == "" || filepath.Base(sessionID) != sessionID || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, "/\\") {
+	if fs.ValidateSessionID(sessionID) != nil {
 		return ""
 	}
 	if b.home == "" {

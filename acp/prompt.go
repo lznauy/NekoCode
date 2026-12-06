@@ -100,6 +100,7 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 		permissionRPCs.Wait()
 	}()
 	var updatesForTurn turnUpdates
+	var summaryReason string
 	for {
 		select {
 		case <-ctx.Done():
@@ -133,6 +134,8 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 				}
 			}
 			switch event.Type {
+			case controlruntime.EventRunSummary:
+				summaryReason = event.Payload.(controlruntime.RunSummary).StopReason
 			case controlruntime.EventApprovalRequested:
 				view := event.Payload.(controlruntime.ApprovalView)
 				if pending[view.ID] == nil && turnCtx.Err() == nil {
@@ -151,26 +154,26 @@ func (s *server) prompt(ctx context.Context, params json.RawMessage) (response a
 				if ok {
 					_ = s.backend.AnswerQuestion(ctx, view.ID, controlruntime.QuestionReply{Rejected: true})
 				}
-			case controlruntime.EventRunDone:
+			case controlruntime.EventRunDone, controlruntime.EventRunCancelled, controlruntime.EventRunFailed:
 				if err := s.backend.WaitRun(ctx, runID); err != nil {
 					return nil, backendError("settle prompt", err)
 				}
 				settled = true
 				result, _ := event.Payload.(controlruntime.RunResult)
-				return terminalPromptResult("end_turn", result), nil
-			case controlruntime.EventRunCancelled:
-				if err := s.backend.WaitRun(ctx, runID); err != nil {
-					return nil, backendError("settle prompt", err)
+				if event.Type == controlruntime.EventRunDone {
+					if summaryReason == "step_limit" || summaryReason == "call_budget" {
+						return terminalPromptResult("max_turn_requests", result), nil
+					}
+					return terminalPromptResult("end_turn", result), nil
 				}
-				settled = true
-				result, _ := event.Payload.(controlruntime.RunResult)
-				return terminalPromptResult("cancelled", result), nil
-			case controlruntime.EventRunFailed:
-				if err := s.backend.WaitRun(ctx, runID); err != nil {
-					return nil, backendError("settle prompt", err)
+				if event.Type == controlruntime.EventRunCancelled {
+					return terminalPromptResult("cancelled", result), nil
 				}
-				settled = true
-				result, _ := event.Payload.(controlruntime.RunResult)
+				// The runtime only sets call_budget for an isolated admission
+				// limit. A simultaneous persistence/runner failure remains an RPC error.
+				if result.StopReason == "call_budget" {
+					return terminalPromptResult("max_turn_requests", result), nil
+				}
 				if result.Error == "" {
 					result.Error = "prompt failed"
 				}

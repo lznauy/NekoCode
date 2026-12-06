@@ -2,6 +2,7 @@ package db
 
 import (
 	"context"
+
 	"zombiezen.com/go/sqlite"
 	"zombiezen.com/go/sqlite/sqlitex"
 )
@@ -15,23 +16,35 @@ type Status struct {
 // IndexVersion records the semantics used to produce the persisted graph.
 // A missing or empty value denotes an old or incomplete build.
 func (d *DB) IndexVersion() (string, error) {
+	return d.Metadata("index_version")
+}
+
+func (d *DB) Metadata(key string) (string, error) {
 	conn, err := d.pool.Take(context.Background())
 	if err != nil {
 		return "", err
 	}
 	defer d.pool.Put(conn)
-	var version string
-	err = sqlitex.Execute(conn, `SELECT value FROM index_metadata WHERE key='index_version'`, &sqlitex.ExecOptions{ResultFunc: func(stmt *sqlite.Stmt) error { version = stmt.ColumnText(0); return nil }})
-	return version, err
+	var value string
+	err = sqlitex.Execute(conn, `SELECT value FROM index_metadata WHERE key=?`, &sqlitex.ExecOptions{Args: []any{key}, ResultFunc: func(stmt *sqlite.Stmt) error { value = stmt.ColumnText(0); return nil }})
+	return value, err
 }
 
 func (d *DB) SetIndexVersion(version string) error {
+	return d.SetMetadata("index_version", version)
+}
+
+func (d *DB) SetMetadata(key, value string) error {
 	conn, err := d.pool.Take(context.Background())
 	if err != nil {
 		return err
 	}
 	defer d.pool.Put(conn)
-	return sqlitex.Execute(conn, `INSERT INTO index_metadata(key,value) VALUES ('index_version',?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, &sqlitex.ExecOptions{Args: []any{version}})
+	return setMetadata(conn, key, value)
+}
+
+func setMetadata(conn *sqlite.Conn, key, value string) error {
+	return sqlitex.Execute(conn, `INSERT INTO index_metadata(key,value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, &sqlitex.ExecOptions{Args: []any{key, value}})
 }
 
 func (d *DB) RecordSync() error {

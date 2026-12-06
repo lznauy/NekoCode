@@ -306,6 +306,10 @@ func (m *Manager) TruncateTo(n int) {
 func (m *Manager) RemoveMessages(startIdx, endIdx int) {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
+	m.removeMessagesLocked(startIdx, endIdx)
+}
+
+func (m *Manager) removeMessagesLocked(startIdx, endIdx int) {
 	if startIdx < 0 || endIdx >= len(m.state.ctx.Messages) || startIdx > endIdx {
 		return
 	}
@@ -322,4 +326,5 @@ func (m *Manager) clearLocked() {
 	m.state.ctx.TodoItems = nil
 	m.state.ctx.TodoGroup = ""
 	m.state.ctx.TodoPlans = nil
+	m.state.ctx.SequentialPlans = nil
 }

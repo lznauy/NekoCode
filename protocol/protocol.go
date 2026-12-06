@@ -206,6 +206,7 @@ func (a CommandMenuAction) Item() CommandMenuItem {
 }
 
 type TodoItem struct {
+	Step    int    `json:"step,omitempty"`
 	ID      string `json:"id,omitempty"`
 	Result  string `json:"result,omitempty"`
 	Reason  string `json:"reason,omitempty"`
@@ -215,14 +216,16 @@ type TodoItem struct {
 
 // TodoUpdate selects a saved plan, replaces its list, or patches named steps.
 type TodoUpdate struct {
+	Sequential *bool // Set by todo_create; fixed for the lifetime of a plan.
 	Patch      bool
 	PlanID     string
 	Items      []TodoItem
 	SelectOnly bool
 }
 type TodoPlan struct {
-	ID    string     `json:"plan_id"`
-	Items []TodoItem `json:"todos"`
+	Sequential bool       `json:"sequential,omitempty"`
+	ID         string     `json:"plan_id"`
+	Items      []TodoItem `json:"todos"`
 }
 type TodoUpdateFunc func(TodoUpdate) (TodoPlan, error)
 
@@ -517,6 +520,9 @@ type FileDeliverer interface {
 	// DeliverFile sends a local file to the connector's paired chats.
 	DeliverFile(ctx context.Context, path string) error
 }
+
+// SubagentOutputPageBytes is the maximum source span of one tool output page.
+const SubagentOutputPageBytes = 64 << 10
 
 // ToolOutputArtifact references framework-preserved tool output. Incomplete
 // means the producer stopped before its full result was captured.

@@ -3,23 +3,27 @@ package components
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 
 	"nekocode/interaction"
 	"nekocode/interaction/tui/styles"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/util/i18n"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 )
 
 type ConfirmBar struct {
-	req      *controlruntime.ConfirmRequest
-	action   *actionConfirmation
-	sty      *styles.Styles
-	selected int
-	respond  func(ok bool, remember bool) bool
+	Language                i18n.Language
+	req                     *controlruntime.ConfirmRequest
+	action                  *actionConfirmation
+	sty                     *styles.Styles
+	selected                int
+	detailPage, detailPages int
+	respond                 func(ok bool, remember bool) bool
 }
 
 type actionConfirmation struct {
@@ -46,6 +50,7 @@ func (c *ConfirmBar) SetRequestWithResult(req *controlruntime.ConfirmRequest, re
 	c.req = req
 	c.action = nil
 	c.selected = 0
+	c.detailPage, c.detailPages = 0, 0
 	c.respond = respond
 }
 
@@ -54,6 +59,7 @@ func (c *ConfirmBar) SetRequestWithResult(req *controlruntime.ConfirmRequest, re
 // Cancel is selected by default; options use a row when space permits.
 func (c *ConfirmBar) SetDestructive(title, description, acceptLabel string, respond func(ok bool)) {
 	c.req = nil
+	c.detailPage, c.detailPages = 0, 0
 	c.action = &actionConfirmation{title: title, description: description, acceptLabel: acceptLabel}
 	c.selected = 0 // Default to the safe choice: cancel.
 	if respond == nil {
@@ -128,12 +134,12 @@ func (c *ConfirmBar) options() []confirmOption {
 	if c.action != nil {
 		acceptLabel := c.action.acceptLabel
 		if acceptLabel == "" {
-			acceptLabel = "确认"
+			acceptLabel = c.Language.Text("确认", "Confirm")
 		}
 		// Cancel first: the safe default sits at index 0 and the destructive
 		// accept action renders last, in the danger palette.
 		return []confirmOption{
-			{Label: "取消"},
+			{Label: c.Language.Text("取消", "Cancel")},
 			{Label: acceptLabel, Danger: true, Allowed: true},
 		}
 	}
@@ -142,7 +148,7 @@ func (c *ConfirmBar) options() []confirmOption {
 	}
 	var opts []confirmOption
 	for _, option := range c.req.Approval.DecisionOptions() {
-		opts = append(opts, confirmOption{Label: option.Label, Allowed: option.Allowed, Remember: option.Remember})
+		opts = append(opts, confirmOption{Label: c.decisionLabel(option.Label), Allowed: option.Allowed, Remember: option.Remember})
 	}
 	return opts
 }
@@ -172,160 +178,240 @@ func (c *ConfirmBar) View(width, termHeight int) string {
 	if c.req == nil && c.action == nil {
 		return ""
 	}
-	inset := 2
-	if width < 16 {
-		inset = 0
+	// Leave a small gutter on both sides and keep prose readable on wide terminals.
+	if width < 3 {
+		return ansi.Truncate(c.titleText(), max(0, width), "")
 	}
-	barW := max(8, min(108, width-2*inset))
-	contentW := barW - 6
+	inset := min(2, (width-3)/2)
+	frameW := min(104, width-2*inset)
+	padding := ""
+	if frameW >= 8 {
+		padding = " "
+	}
+	contentW := frameW - 2 - 2*len(padding)
 	indent := strings.Repeat(" ", inset)
-	edge := c.sty.Border.Render(styles.Vertical)
+	border := lipgloss.RoundedBorder()
+	if styles.Horizontal == "-" {
+		border = lipgloss.ASCIIBorder()
+	}
+	frame := c.sty.Subtle
+	edge := frame.Render(border.Left)
 	row := func(text string) string {
 		text = ansi.Truncate(text, contentW, "…")
-		return indent + edge + "  " + text + strings.Repeat(" ", max(0, contentW-lipgloss.Width(text))) + "  " + edge
+		return indent + edge + padding + text + strings.Repeat(" ", contentW-lipgloss.Width(text)) + padding + edge
 	}
-	titleStyle := c.sty.Primary.Bold(true)
+	titleStyle := c.sty.Base.Bold(true)
 	if c.action != nil {
 		titleStyle = c.sty.Red.Bold(true)
 	}
-	title := ansi.Truncate(c.titleText(), max(1, barW-6), "…")
-	left, right, bottomLeft, bottomRight := "╭", "╮", "╰", "╯"
-	if styles.Horizontal == "-" {
-		left, right, bottomLeft, bottomRight = "+", "+", "+", "+"
-	}
-	header := c.sty.Border.Render(left+styles.Horizontal+" ") + titleStyle.Render(title) + " "
-	header += c.sty.Border.Render(strings.Repeat(styles.Horizontal, max(0, barW-lipgloss.Width(header)-1)) + right)
-	lines := []string{indent + header}
-	if termHeight >= 32 {
-		lines = append(lines, row(""))
-	}
-	for _, line := range c.descriptionRows(contentW, confirmMaxLines(termHeight)) {
-		lines = append(lines, row(line))
-	}
-	lines = append(lines, row(""))
-	opts := c.options()
-	if c.action != nil && lipgloss.Width(c.horizontalOptions(opts)) <= contentW {
-		lines = append(lines, row(c.horizontalOptions(opts)))
+	title := c.titleText()
+	var lines []string
+	if lipgloss.Width(title)+6 <= frameW {
+		prefix := border.TopLeft + border.Top + " "
+		ruleW := frameW - lipgloss.Width(prefix) - lipgloss.Width(title) - 2
+		lines = append(lines, indent+frame.Render(prefix)+titleStyle.Render(title)+" "+
+			frame.Render(strings.Repeat(border.Top, ruleW)+border.TopRight))
 	} else {
-		for i, opt := range opts {
-			for j, line := range wrapText(opt.Label, max(1, contentW-4)) {
-				prefix := "  "
-				if i == c.selected && j == 0 {
-					prefix = "▸ "
-				}
-				text := prefix + line
-				if i == c.selected {
-					bg := styles.BtnYesBg
-					style := c.sty.Primary.Bold(true)
-					if opt.Danger {
-						bg = styles.BtnNoBg
-						style = c.sty.Red.Bold(true)
-					}
-					text = ansi.Truncate(text, contentW, "…")
-					text = style.Background(lipgloss.Color(bg)).Render(text + strings.Repeat(" ", max(0, contentW-lipgloss.Width(text))))
-				} else {
-					text = c.sty.Muted.Render(text)
-				}
-				lines = append(lines, row(text))
+		lines = append(lines, indent+frame.Render(border.TopLeft+strings.Repeat(border.Top, frameW-2)+border.TopRight))
+		for _, line := range wrapText(title, contentW) {
+			lines = append(lines, row(titleStyle.Render(line)))
+		}
+	}
+	pageSize := confirmMaxLines(termHeight)
+	details := c.descriptionRows(contentW, pageSize)
+	c.detailPages = max(1, (len(details)+pageSize-1)/pageSize)
+	c.detailPage = min(c.detailPage, c.detailPages-1)
+	if len(details) > 0 {
+		if termHeight >= 30 {
+			lines = append(lines, row(""))
+		}
+		start := c.detailPage * pageSize
+		page := details[start:min(start+pageSize, len(details))]
+		for _, line := range page {
+			lines = append(lines, row(line))
+		}
+		if c.detailPages > 1 {
+			for i := len(page); i < pageSize; i++ {
+				lines = append(lines, row(""))
 			}
 		}
 	}
-	if termHeight >= 32 {
+	lines = append(lines, row(""))
+	opts := c.options()
+	var buttons []string
+	if c.action != nil {
+		for i, opt := range opts {
+			buttons = append(buttons, c.optionLine(opt, i == c.selected, true, opt.Label))
+		}
+	}
+	inline := strings.Join(buttons, "  ")
+	navigation := "↑↓"
+	if inline != "" && lipgloss.Width(inline) <= contentW {
+		navigation = "←→"
+		lines = append(lines, row(inline))
+	} else {
+		for i, opt := range opts {
+			for j, line := range wrapText(opt.Label, max(1, contentW-2)) {
+				lines = append(lines, row(c.optionLine(opt, i == c.selected, j == 0, line)))
+			}
+		}
+	}
+	if termHeight >= 30 {
 		lines = append(lines, row(""))
 	}
-	hint := "↑↓ 选择   Enter 确认   Esc 拒绝"
+	escape := c.Language.Text("拒绝", "deny")
 	if c.action != nil {
-		hint = "↑↓ 选择   Enter 确认   Esc 取消"
+		escape = c.Language.Text("取消", "cancel")
 	}
-	for _, line := range wrapText(hint, contentW) {
-		lines = append(lines, row(c.sty.Muted.Render(line)))
+	actions := [][2]string{
+		{navigation, c.Language.Text("选择", "select")},
+		{"Enter", c.Language.Text("确认", "confirm")},
+		{"Esc", escape},
 	}
-	lines = append(lines, indent+c.sty.Border.Render(bottomLeft+strings.Repeat(styles.Horizontal, barW-2)+bottomRight))
+	if c.detailPages > 1 {
+		actions = append(actions, [2]string{"Tab", fmt.Sprintf(c.Language.Text("详情 %d/%d", "details %d/%d"), c.detailPage+1, c.detailPages)})
+	}
+	var hints string
+	for _, action := range actions {
+		key := c.sty.Muted.Render(action[0])
+		hint := key + " " + c.sty.Subtle.Render(action[1])
+		if lipgloss.Width(hint) > contentW {
+			hint = key
+		}
+		if hints != "" && lipgloss.Width(hints)+2+lipgloss.Width(hint) > contentW {
+			lines = append(lines, row(hints))
+			hints = ""
+		}
+		if hints != "" {
+			hints += "  "
+		}
+		hints += hint
+	}
+	lines = append(lines, row(hints))
+	lines = append(lines, indent+frame.Render(border.BottomLeft+strings.Repeat(border.Bottom, frameW-2)+border.BottomRight))
+
 	// This spacing belongs to the card and is included in Height, so history
 	// keeps its distance without pushing the input beyond the terminal frame.
 	return "\n" + strings.Join(lines, "\n") + "\n"
 }
 
+// NextDetails cycles through the available rows without changing the decision.
+func (c *ConfirmBar) NextDetails() {
+	if c.detailPages > 1 {
+		c.detailPage = (c.detailPage + 1) % c.detailPages
+	}
+}
+
 func (c *ConfirmBar) descriptionRows(width, maxLines int) []string {
+	if !c.isPermissionConfirm() {
+		return wrapText(c.formatDesc(), width)
+	}
+	// Align permission details with the option text after its selection pointer.
+	inset := strings.Repeat(" ", min(2, max(0, width-2)))
+	metadata := c.permissionRows(width - len(inset))
+	for i := range metadata {
+		metadata[i] = inset + metadata[i]
+	}
+	command, _ := c.req.Args["command"].(string)
+	if !c.isExecutionApproval() || command == "" {
+		return metadata
+	}
+	budget := max(2, maxLines-len(metadata)-1)
+	commandLines := formatCommandLines(formatCommandPreview(command, 600), max(1, width-2), budget)
+	if len(commandLines) > budget {
+		commandLines = append(commandLines[:budget-1], c.Language.Text("… 命令较长，预览已省略", "… Long command preview truncated"))
+	}
 	var rows []string
-	if c.action == nil && c.isExecutionApproval() {
-		command, _ := c.req.Args["command"].(string)
-		metadata := wrapText(c.formatPermissionFields(false), width)
-		if command != "" {
-			commandLines := wrapText(formatCommandPreview(command, 600), max(1, width-2))
-			budget := max(2, maxLines-len(metadata)-1)
-			if len(commandLines) > budget {
-				commandLines = append(commandLines[:budget-1], "… 命令较长，预览已省略")
-			}
-			for i, line := range commandLines {
-				prefix := "  "
-				if i == 0 {
-					prefix = "$ "
-				}
-				rows = append(rows, c.sty.Base.Render(prefix+line))
-			}
-			rows = append(rows, "")
-		}
-		for _, line := range metadata {
-			rows = append(rows, c.sty.Muted.Render(line))
-		}
-	} else {
-		for _, line := range wrapText(c.formatDesc(), width) {
-			rows = append(rows, c.sty.Base.Render(line))
+	for i, line := range commandLines {
+		if i == 0 {
+			rows = append(rows, c.sty.Muted.Render("$ ")+c.sty.Base.Render(line))
+		} else if op, rest, ok := cutChainOperator(line); ok {
+			rows = append(rows, "  "+c.sty.Yellow.Render(op)+c.sty.Base.Render(rest))
+		} else {
+			rows = append(rows, c.sty.Base.Render("  "+line))
 		}
 	}
-	if len(rows) > maxLines {
-		rows = append(rows[:max(0, maxLines-1)], c.sty.Muted.Render("… 更多信息已省略"))
+	if len(metadata) > 0 && len(rows) > 0 {
+		rows = append(rows, "")
+	}
+	return append(rows, metadata...)
+}
+
+// Short labels share a column. A long label gets its own row rather than
+// squeezing the value into an unreadable column on a narrow terminal.
+func (c *ConfirmBar) permissionRows(width int) []string {
+	fields := c.permissionFields()
+	column := 0
+	for _, field := range fields {
+		if w := lipgloss.Width(field.label); w <= min(16, width/3) {
+			column = max(column, w)
+		}
+	}
+	var rows []string
+	for _, field := range fields {
+		indent := column + 2
+		prefix := c.sty.Muted.Render(field.label)
+		if w := lipgloss.Width(field.label); w <= column {
+			prefix += strings.Repeat(" ", indent-w)
+		} else {
+			for _, part := range wrapText(field.label, width) {
+				rows = append(rows, c.sty.Muted.Render(part))
+			}
+			indent = min(2, width-1)
+			prefix = strings.Repeat(" ", indent)
+		}
+		for _, line := range wrapText(field.value, max(1, width-indent)) {
+			rows = append(rows, prefix+c.sty.Base.Render(line))
+			prefix = strings.Repeat(" ", indent)
+		}
 	}
 	return rows
 }
 
-// horizontalOptions renders decisions inline. Danger follows the action flag,
-// independently of its position in the list.
-func (c *ConfirmBar) horizontalOptions(opts []confirmOption) string {
-	parts := make([]string, 0, len(opts))
-	for i, opt := range opts {
-		danger := opt.Danger
-		switch {
-		case i == c.selected:
-			bg := styles.BtnYesBg
-			fg := lipgloss.Style(c.sty.Primary)
-			if danger {
-				bg = styles.BtnNoBg
-				fg = c.sty.Red
-			}
-			parts = append(parts, fg.Bold(true).
-				Background(lipgloss.Color(bg)).
-				Padding(0, 1).
-				Render("▸ "+opt.Label))
-		case danger:
-			parts = append(parts, c.sty.Red.Render(opt.Label))
-		default:
-			parts = append(parts, c.sty.Muted.Render(opt.Label))
+// Reserve the pointer column even on unfocused options and continuation lines.
+func (c *ConfirmBar) optionLine(opt confirmOption, focused, first bool, label string) string {
+	pointer := "  "
+	style := c.sty.Base
+	if focused {
+		style = c.sty.Primary.Bold(true)
+		if first {
+			pointer = "▸ "
 		}
 	}
-	return " " + strings.Join(parts, "  ")
+	if opt.Danger {
+		style = c.sty.Red.Bold(focused)
+	}
+	return style.Render(pointer + label)
 }
 
 func (c *ConfirmBar) titleText() string {
 	if c.action != nil {
 		return c.action.title
 	}
-	if c.isExecutionApproval() {
-		return "执行确认"
+	tool := c.req.ToolName
+	if c.networkQuestion() {
+		return fmt.Sprintf(c.Language.Text("允许 %s 访问网络？", "Allow %s to access the network?"), tool)
 	}
-	if c.isPermissionConfirm() {
-		return "权限确认"
+	if cmd, _ := c.req.Args["command"].(string); cmd != "" && c.isExecutionApproval() {
+		return c.Language.Text("允许执行这条命令？", "Allow this command to run?")
 	}
-	return "Confirm"
+	if tool != "" {
+		return fmt.Sprintf(c.Language.Text("允许运行 %s？", "Allow %s to run?"), tool)
+	}
+	return c.Language.Text("是否允许本次操作？", "Allow this action?")
+}
+
+func (c *ConfirmBar) networkQuestion() bool {
+	a := c.req.Approval
+	cmd, _ := c.req.Args["command"].(string)
+	return a != nil && c.req.ToolName != "" && cmd == "" && len(a.Structures) == 0 &&
+		len(a.Capabilities) == 1 && a.Capabilities[0] == "net.outbound" &&
+		(a.OutboundDomains == nil || len(a.OutboundDomains) > 0)
 }
 
 func (c *ConfirmBar) formatDesc() string {
 	if c.action != nil {
 		return c.action.description
-	}
-	if c.isPermissionConfirm() {
-		return c.formatPermissionDesc()
 	}
 	switch c.req.ToolName {
 	case "shell":
@@ -360,80 +446,84 @@ func (c *ConfirmBar) isExecutionApproval() bool {
 		(c.req != nil && c.req.Approval != nil && len(c.req.Approval.Structures) > 0)
 }
 
-// formatPermissionDesc renders the body of a permission card. Callers reach it
-// only through isPermissionConfirm, which guarantees a non-nil approval, so the
-// card always has at least one field to show.
-func (c *ConfirmBar) formatPermissionDesc() string {
-	return c.formatPermissionFields(true)
-}
+type permissionField struct{ label, value string }
 
-func (c *ConfirmBar) formatPermissionFields(includeCommand bool) string {
+func (c *ConfirmBar) permissionFields() []permissionField {
 	approval := c.req.Approval
-	// The title bar already says what kind of confirmation this is, so the
-	// body carries fields only, all in one shape: "标签: 值".
-	var lines []string
+	var fields []permissionField
+	add := func(label, value string) { fields = append(fields, permissionField{label, value}) }
 	approvalReason := approval.Risk
 	if approvalReason == "" {
 		approvalReason = approval.Reason
 	}
-	if approval.Rule != "" {
-		lines = append(lines, "触发规则: "+approval.Rule)
-	} else if label := permissionReasonLabel(approvalReason); label != "" {
-		lines = append(lines, "原因: "+label)
+	network := c.networkQuestion()
+	if approval.Rule != "" && !(network && approval.Rule == c.req.ToolName+"()") {
+		add(c.Language.Text("触发规则", "Rule"), approval.Rule)
 	}
-	if includeCommand && c.isExecutionApproval() {
-		if command, ok := c.req.Args["command"].(string); ok && command != "" {
-			lines = append(lines, formatCommandPreview(command, 600))
-		}
+	if label := c.permissionReasonLabel(approvalReason); label != "" {
+		add(c.Language.Text("原因", "Reason"), label)
 	}
 	if reason := approval.Reason; reason != "" && reason != approvalReason {
-		lines = append(lines, "原因: "+friendlyPermissionReason(reason))
+		add(c.Language.Text("原因", "Reason"), c.friendlyPermissionReason(reason))
 	}
 	if path, ok := c.req.Args["path"].(string); ok && path != "" {
-		lines = append(lines, "路径: "+path)
+		add(c.Language.Text("路径", "Path"), path)
 	}
 	reqPath, _ := c.req.Args["requested_path"].(string)
 	if reqPath != "" && reqPath != c.req.Args["path"] {
-		lines = append(lines, "请求: "+reqPath)
+		add(c.Language.Text("请求", "Requested"), reqPath)
 	}
-	if len(approval.Capabilities) > 0 {
-		lines = append(lines, "权限: "+friendlyCapabilities(strings.Join(approval.Capabilities, ", ")))
+	if len(approval.Capabilities) > 0 && !network {
+		add(c.Language.Text("权限", "Permissions"), c.friendlyCapabilities(strings.Join(approval.Capabilities, ", ")))
 	}
-	if approval.Scope != "" {
-		lines = append(lines, "范围: "+friendlyPermissionScope(string(approval.Scope)))
-	}
-	if approval.Workspace != "" {
-		lines = append(lines, interaction.WorkspaceApprovalLabel(approval.WorkspaceTarget)+": "+approval.Workspace)
+	opts := approval.DecisionOptions()
+	onceLabeled := approval.Scope == protocol.ApprovalScopeOnce && len(opts) == 2 && opts[0].Label == "仅本次允许" && opts[0].Scope == "once" && !opts[1].Allowed
+	if approval.Scope != "" && !onceLabeled {
+		add(c.Language.Text("范围", "Scope"), c.friendlyPermissionScope(string(approval.Scope)))
 	}
 	if approval.OutboundDomains != nil {
-		domains := strings.Join(approval.OutboundDomains, "、")
+		domains := strings.Join(approval.OutboundDomains, c.Language.Text("、", ", "))
 		if domains == "" {
-			domains = "禁止联网"
+			domains = c.Language.Text("禁止联网", "Network blocked")
 		}
-		lines = append(lines, "网络域名: "+domains)
+		add(c.Language.Text("网络域名", "Network domains"), domains)
 	}
 	if len(approval.WritePaths) > 0 {
-		lines = append(lines, "可写路径: "+strings.Join(approval.WritePaths, "、"))
+		add(c.Language.Text("可写路径", "Writable paths"), strings.Join(approval.WritePaths, c.Language.Text("、", ", ")))
+	}
+	if approval.Workspace != "" {
+		label := interaction.WorkspaceApprovalLabel(approval.WorkspaceTarget)
+		if c.Language != i18n.Chinese {
+			switch approval.WorkspaceTarget {
+			case "file":
+				label = "This file only"
+			case "directory":
+				label = "Directory and contents"
+			default:
+				label = "Workspace"
+			}
+		}
+		add(label, approval.Workspace)
 	}
 	// Decisions come first: what the user has to decide is the only part that
 	// changes the outcome. Reusable grants are grouped behind it as context.
 	persistent, session := splitRememberRules(approval.RememberRules)
 	if len(persistent) > 0 {
-		lines = append(lines, "待确认: "+formatRuleList(persistent))
+		add(c.Language.Text("待确认", "Pending"), c.formatRuleList(persistent))
 	}
 	if len(session) > 0 {
-		lines = append(lines, "本会话: "+formatRuleList(session)+"（会话结束后失效）")
+		add(c.Language.Text("本会话", "This session"), c.formatRuleList(session)+c.Language.Text("（会话结束后失效）", " (expires with this session)"))
 	}
 	if len(approval.ApprovedRules) > 0 {
-		lines = append(lines, "通过: "+formatRuleList(approval.ApprovedRules))
+		add(c.Language.Text("通过", "Approved"), c.formatRuleList(approval.ApprovedRules))
 	}
 	if approval.CanRemember() && (len(persistent) > 0 || len(approval.Capabilities) > 0 || approval.Source == "workspace") && approval.RememberWorkspace != "" {
-		lines = append(lines, "长期授权生效项目: "+approval.RememberWorkspace)
+		add(c.Language.Text("长期授权生效项目", "Project for persistent grants"), approval.RememberWorkspace)
 	}
 	if approval.CanRemember() && len(approval.Capabilities) > 0 {
-		lines = append(lines, "同时记住: 目录与网络范围")
+		add(c.Language.Text("同时记住", "Also remember"), c.Language.Text("目录与网络范围", "directory and network scopes"))
 	}
-	return strings.Join(lines, "\n")
+	return fields
 }
 
 // splitRememberRules separates grants that will be written to the project
@@ -458,7 +548,7 @@ const maxListedSpecs = 3
 // share one pair of parentheses, exact statements collapse to a short summary
 // (the full script is already shown as the command preview above), and long
 // lists collapse into a count.
-func formatRuleList(rules []protocol.ApprovalRememberRule) string {
+func (c *ConfirmBar) formatRuleList(rules []protocol.ApprovalRememberRule) string {
 	if len(rules) == 0 {
 		return ""
 	}
@@ -492,19 +582,19 @@ func formatRuleList(rules []protocol.ApprovalRememberRule) string {
 	}
 	flush()
 	if exact == 1 {
-		parts = append(parts, "整段脚本")
+		parts = append(parts, c.Language.Text("整段脚本", "full script"))
 	} else if exact > 1 {
-		parts = append(parts, fmt.Sprintf("%d 段脚本", exact))
+		parts = append(parts, fmt.Sprintf(c.Language.Text("%d 段脚本", "%d scripts"), exact))
 	}
 	if len(parts) > maxListedSpecs {
 		omitted += len(parts) - maxListedSpecs
 		parts = parts[:maxListedSpecs]
 	}
-	out := strings.Join(parts, "、")
+	out := strings.Join(parts, c.Language.Text("、", ", "))
 	if omitted > 0 {
 		// The count names the whole set, matching the "N 条" wording used on
 		// the remember button for the same rules.
-		out += fmt.Sprintf(" 等 %d 项", omitted+shownSpecs(parts))
+		out += fmt.Sprintf(c.Language.Text(" 等 %d 项", " (%d items total)"), omitted+shownSpecs(parts))
 	}
 	return out
 }
@@ -523,37 +613,42 @@ func shownSpecs(parts []string) int {
 	return count
 }
 
-func friendlyPermissionReason(reason string) string {
+func (c *ConfirmBar) friendlyPermissionReason(reason string) string {
+	if paths, ok := strings.CutPrefix(reason, "send local images "); ok {
+		if i := strings.LastIndex(paths, " to "); i > 0 {
+			return fmt.Sprintf(c.Language.Text("将本地图片 %s 发送到 %s", "Send local images %s to %s"), paths[:i], paths[i+4:])
+		}
+	}
 	switch strings.TrimSpace(reason) {
 	case "command contains dynamic shell syntax that cannot be safely persisted":
-		return "运行时生成内容，无法记住"
+		return c.Language.Text("运行时生成内容，无法记住", "Generated at runtime; cannot be remembered")
 	case "dynamic shell execution":
-		return "运行时生成内容"
+		return c.Language.Text("运行时生成内容", "Generated at runtime")
 	case "explicit ask rule requires approval on every call":
-		return "你要求每次确认"
+		return c.Language.Text("你要求每次确认", "You requested approval for every call")
 	case "command requires public network access":
-		return "需要访问公网"
+		return c.Language.Text("需要访问公网", "Public network access required")
 	case "jev: judged dangerous":
-		return "风险判定不安全"
+		return c.Language.Text("风险判定不安全", "Risk check flagged this action")
 	case "jev: judgment failed":
-		return "风险判定失败"
+		return c.Language.Text("风险判定失败", "Risk check failed")
 	case "jev: URL judged risky by the risk judge":
-		return "网址风险判定不安全"
+		return c.Language.Text("网址风险判定不安全", "Risk check flagged this URL")
 	}
 	return reason
 }
 
 // permissionReasonLabel renders a reason as a short field value. It returns
 // an empty string for reasons that carry no information a user can act on.
-func permissionReasonLabel(reason string) string {
+func (c *ConfirmBar) permissionReasonLabel(reason string) string {
 	reason = strings.TrimSpace(reason)
 	if reason == "" {
 		return ""
 	}
-	return friendlyPermissionReason(reason)
+	return c.friendlyPermissionReason(reason)
 }
 
-func friendlyCapabilities(caps string) string {
+func (c *ConfirmBar) friendlyCapabilities(caps string) string {
 	parts := strings.Split(caps, ",")
 	var out []string
 	for _, part := range parts {
@@ -563,26 +658,26 @@ func friendlyCapabilities(caps string) string {
 		}
 		switch cap {
 		case "net.outbound":
-			out = append(out, "出站网络")
+			out = append(out, c.Language.Text("出站网络", "Outbound network"))
 		case "fs.write.cache":
-			out = append(out, "写入缓存")
+			out = append(out, c.Language.Text("写入缓存", "Write cache"))
 		case "fs.write.path":
-			out = append(out, "写入外部目录")
+			out = append(out, c.Language.Text("写入外部目录", "Write external directories"))
 		case "process.host":
-			out = append(out, "主机执行")
+			out = append(out, c.Language.Text("主机执行", "Execute on host"))
 		default:
 			out = append(out, cap)
 		}
 	}
-	return strings.Join(out, "、")
+	return strings.Join(out, c.Language.Text("、", ", "))
 }
 
-func friendlyPermissionScope(scope string) string {
+func (c *ConfirmBar) friendlyPermissionScope(scope string) string {
 	switch strings.TrimSpace(scope) {
 	case "once":
-		return "仅本次，不会记住"
+		return c.Language.Text("仅本次，不会记住", "This action only")
 	case "project":
-		return "当前工作区，可选择记住"
+		return c.Language.Text("当前工作区，可选择记住", "Current workspace; may be remembered")
 	case "":
 		return ""
 	}
@@ -637,4 +732,119 @@ func wrapText(text string, maxW int) []string {
 		}
 	}
 	return lines
+}
+
+func formatCommandLines(preview string, width, budget int) []string {
+	if preview == "" || width <= 0 {
+		return nil
+	}
+	if lipgloss.Width(preview) <= width {
+		return []string{preview}
+	}
+	if strings.Contains(preview, " && ") {
+		parts := strings.Split(preview, " && ")
+		var structured []string
+		for i, part := range parts {
+			if i > 0 {
+				part = "&& " + part
+			}
+			structured = append(structured, wrapCommandLine(part, width)...)
+		}
+		if len(structured) <= budget {
+			return structured
+		}
+	}
+	return wrapCommandLine(preview, width)
+}
+
+func cutChainOperator(line string) (string, string, bool) {
+	for _, op := range []string{"&& ", "|| "} {
+		if strings.HasPrefix(line, op) {
+			return op, strings.TrimPrefix(line, op), true
+		}
+	}
+	return "", "", false
+}
+
+// wrapCommandLine wraps shell commands while avoiding orphan short prefixes
+// (such as "$ cd" alone before a long path) by breaking long tokens at '/'.
+func wrapCommandLine(text string, maxW int) []string {
+	if text == "" || maxW <= 0 {
+		return nil
+	}
+	var lines []string
+	remaining := []rune(text)
+	for len(remaining) > 0 {
+		if lipgloss.Width(string(remaining)) <= maxW {
+			lines = append(lines, string(remaining))
+			break
+		}
+		cut, w, lastSpace, lastSlash := 0, 0, -1, -1
+		for i, r := range remaining {
+			rw := lipgloss.Width(string(r))
+			if w+rw > maxW {
+				break
+			}
+			w += rw
+			cut = i + 1
+			if r == ' ' {
+				lastSpace = i
+			} else if r == '/' {
+				lastSlash = i + 1
+			}
+		}
+		if lastSpace > 0 && lastSpace < cut && lastSpace > 4 {
+			cut = lastSpace
+		} else if lastSlash > 0 && lastSlash < cut {
+			cut = lastSlash
+		} else if lastSpace > 0 && lastSpace < cut {
+			cut = lastSpace
+		}
+		if cut == 0 {
+			cut = 1
+		}
+		lines = append(lines, strings.TrimRight(string(remaining[:cut]), " "))
+		remaining = remaining[cut:]
+		if len(remaining) > 0 && remaining[0] == ' ' {
+			remaining = remaining[1:]
+		}
+	}
+	return lines
+}
+
+// Translate only labels generated by the built-in approval UI. A host can
+// supply its own decision text and the rule specifier can contain any command.
+func (c *ConfirmBar) decisionLabel(label string) string {
+	if c.Language == i18n.Chinese {
+		return label
+	}
+	switch label {
+	case "仅本次允许":
+		return "Allow once"
+	case "本次会话允许":
+		return "Allow for this session"
+	case "拒绝":
+		return "Deny"
+	case "审批请求缺少选项，拒绝":
+		return "Missing approval options; deny"
+	}
+	base, mixed := strings.CutSuffix(label, "，并在本会话允许精确脚本")
+	result := "Always allow"
+	if base != "始终允许" {
+		rules, ok := strings.CutPrefix(base, "始终允许（记住 ")
+		if !ok || !strings.HasSuffix(rules, "）") {
+			return label
+		}
+		rules = strings.TrimSuffix(rules, "）")
+		if count, ok := strings.CutSuffix(rules, " 条规则"); ok {
+			if _, err := strconv.Atoi(count); err == nil {
+				rules = count + " rules"
+			}
+		}
+		result += " (remember " + rules + ")"
+	}
+	if mixed {
+		result += ", and allow exact scripts for this session"
+	}
+	return result
 }

@@ -184,3 +184,27 @@ func TestSummarizeAllowsInputWithinSummarizerWindow(t *testing.T) {
 		t.Fatal("no recent messages kept")
 	}
 }
+
+func TestSummarizeKeepsArchiveWhenPrefixContainsOnlyRuntimeData(t *testing.T) {
+	history := []types.Message{{Role: "user", Source: types.MessageSourceRuntimeContext, Content: "old environment"}}
+	for _, text := range []string{"first", "second", "third"} {
+		history = append(history, types.Message{Role: "user", Content: text})
+	}
+	calls := 0
+	c := New(func([]types.Message, string) (string, error) {
+		calls++
+		return "<summary>replacement</summary>", nil
+	}, 80)
+	archive, recent, trimmed, err := c.Summarize(history, "original archive", 64000, nil, nil)
+	if err != nil || archive != "original archive" || calls != 0 || trimmed != 1 || len(recent) != 3 {
+		t.Fatalf("archive=%q calls=%d trimmed=%d recent=%d err=%v", archive, calls, trimmed, len(recent), err)
+	}
+}
+
+func TestAutoCompactionThresholdForLargeWindow(t *testing.T) {
+	maxInt := int(^uint(0) >> 1)
+	// Half of any positive window is representable.
+	if got := New(nil, 50).Threshold(maxInt); got != maxInt/2 {
+		t.Errorf("threshold=%d, want %d", got, maxInt/2)
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"nekocode/bot/extension/tool/runtime/workspace"
 	"nekocode/bot/session"
 	"nekocode/protocol"
+	"nekocode/util/i18n"
 )
 
 func TestGoalCommandPersistsAndPreservesObjective(t *testing.T) {
@@ -40,6 +41,10 @@ func TestGoalCommandPersistsAndPreservesObjective(t *testing.T) {
 	const objective = "让  搜索\n快一点"
 	if r := cmd("/goal " + objective); r.Action != protocol.CommandContinue {
 		t.Fatal(r)
+	}
+	menu, ok := b.CommandMenu(i18n.WithLanguage(t.Context(), i18n.English), "/goal")
+	if !ok || menu.Title != "Session goal · active" || menu.Items[0].Description != objective {
+		t.Fatalf("English goal menu = %+v", menu)
 	}
 	id := b.sess.CurrentID()
 	saved, err := b.sess.Load(id)
@@ -181,6 +186,7 @@ func TestGoalProposalNeedsConfirmation(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	b := &Bot{sess: session.New(t.TempDir()), ctxMgr: contextmgr.New(contextmgr.Config{})}
 	b.cmd = command.New(command.Deps{CtxMgr: b.ctxMgr})
+	b.registerSessionCommands(b.cmd.Parser())
 	g := &session.Goal{Objective: "improve performance", Status: "review", Proposal: "first search below 1 second"}
 	if err := b.saveGoal(g); err != nil {
 		t.Fatal(err)
@@ -307,7 +313,8 @@ func TestGoalProgressExcludesBookkeepingAndEmptyPolls(t *testing.T) {
 		process  protocol.ProcessObservation
 		progress bool
 	}{
-		{"todo_write", protocol.ProcessObservation{}, false},
+		{"todo_create", protocol.ProcessObservation{}, false},
+		{"todo_update", protocol.ProcessObservation{}, false},
 		{"process", protocol.ProcessObservation{State: "running", UnchangedWaits: 2}, false},
 		{"process", protocol.ProcessObservation{State: "running", NewOutputBytes: 10}, true},
 		{"shell", protocol.ProcessObservation{State: "exited", ExitCodeKnown: true, ExitCode: 1}, true},

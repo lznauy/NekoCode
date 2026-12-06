@@ -42,6 +42,8 @@ const (
 	IntentPreview IntentKind = "preview"
 	// IntentPreviewReset retracts the current model response from a preview.
 	IntentPreviewReset IntentKind = "preview_reset"
+	// IntentPreviewEnd closes a preview when a successful run has no final text.
+	IntentPreviewEnd IntentKind = "preview_end"
 	// IntentResult is the final output of a finished run.
 	IntentResult IntentKind = "result"
 	// IntentSystem is a command/system reply (e.g. /connect, /model) that
@@ -232,7 +234,7 @@ func (b *Base) StartDispatch(caller context.Context, sink Sink) (context.Context
 // edits, streaming degrades into a flood of standalone messages, which is
 // strictly worse than receiving just the final result.
 func deliverable(in Intent, caps Capabilities) bool {
-	if in.Kind == IntentPreview || in.Kind == IntentPreviewReset {
+	if in.Kind == IntentPreview || in.Kind == IntentPreviewReset || in.Kind == IntentPreviewEnd {
 		return caps.EditMessages
 	}
 	return true

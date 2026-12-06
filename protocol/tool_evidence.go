@@ -60,6 +60,7 @@ type ToolEvidence struct {
 	Normalized         bool               `json:"normalized,omitempty"`
 	Bounded            bool               `json:"bounded,omitempty"`
 	PreservationFailed bool               `json:"preservation_failed,omitempty"`
+	FileChanged        bool               `json:"file_changed,omitempty"`
 	Admission          string             `json:"admission,omitempty"`
 }
 

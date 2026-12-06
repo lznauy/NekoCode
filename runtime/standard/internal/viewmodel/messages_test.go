@@ -1,6 +1,9 @@
 package viewmodel
 
 import (
+	"encoding/base64"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -10,6 +13,15 @@ import (
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 )
+
+func TestDisplayMessagesPreservesAssistantMarkdownWhitespace(t *testing.T) {
+	const code = "    first line\n    second line  \n"
+	input := []types.Message{{Role: "assistant", Content: code}}
+	page, err := DisplayMessagesPage(input, 0, 1)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].Content != code {
+		t.Fatalf("history changed indented code: %+v, %v", page, err)
+	}
+}
 
 func TestDisplayMessagesKeepsPersistentToolBlocks(t *testing.T) {
 	msgs := []types.Message{
@@ -21,14 +33,36 @@ func TestDisplayMessagesKeepsPersistentToolBlocks(t *testing.T) {
 			},
 		},
 		{Role: "tool", ToolCallID: "read-call", Content: "read output"},
-		{Role: "tool", ToolCallID: "edit-call", Content: "edit output"},
+		{Role: "tool", ToolCallID: "edit-call", Content: "edit output", ToolEvidence: protocol.ToolEvidence{Schema: 1, FileChanged: true}},
 	}
 	got := DisplayMessages(msgs)
-	if len(got) != 1 || got[0].Content != "I will check both options." || got[0].Reasoning != "" {
+	if len(got) != 1 || got[0].Content != "" || got[0].Reasoning != "" {
 		t.Fatalf("display messages = %+v, want one assistant tool block message", got)
 	}
-	if len(got[0].Blocks) != 1 || got[0].Blocks[0].CallID != "edit-call" || got[0].Blocks[0].ToolName != "edit" || got[0].Blocks[0].Content != "edit output" {
+	if len(got[0].Blocks) != 1 || got[0].Blocks[0].CallID != "edit-call" || got[0].Blocks[0].ToolName != "edit" || got[0].Blocks[0].Content != "edit output" || !got[0].Blocks[0].FileChanged {
 		t.Fatalf("display messages = %+v, want edit block", got)
+	}
+}
+
+func TestReportPagingCommentaryIsNotPartOfFinalReply(t *testing.T) {
+	history := []types.Message{
+		{Role: "assistant", Content: "继续读取报告。", ToolCalls: []types.ToolCall{{ID: "page", Function: types.FunctionCall{Name: "task_result"}}}},
+		{Role: "tool", ToolCallID: "page", Content: "last page"},
+		{Role: "assistant", Content: "更新待办。", ToolCalls: []types.ToolCall{{ID: "todos", Function: types.FunctionCall{Name: "todo_write"}}}},
+		{Role: "tool", ToolCallID: "todos", Content: "ok"},
+		{Role: "assistant", Content: "按模块汇总如下。"},
+	}
+	window := DisplayMessagesWindow(history, len(history))
+	if len(window) != 1 || window[0].Content != history[4].Content || window[0].Sequence != len(history) {
+		t.Fatalf("grouped answer = %+v", window)
+	}
+	page, err := DisplayMessagesPage(history[:4], 0, 1)
+	if err != nil || page.Total != 0 || len(page.Messages) != 0 {
+		t.Fatalf("page of progress updates produced a reply: %+v, %v", page, err)
+	}
+	replay := ReplayMessages(history)
+	if len(replay) != 3 || replay[0].Content != history[0].Content || replay[1].Content != history[2].Content || replay[2].Content != history[4].Content {
+		t.Fatalf("ordered replay = %+v", replay)
 	}
 }
 
@@ -62,6 +96,21 @@ func TestDisplayMessagesHidesImageAttachmentMetadata(t *testing.T) {
 	got := DisplayMessages(msgs)
 	if len(got) != 1 || got[0].Content != "分析图片 [Image #1]" {
 		t.Fatalf("display messages = %#v", got)
+	}
+}
+
+func TestReplayUserAttachments(t *testing.T) {
+	history := []types.Message{
+		{Role: "user", Content: "caption", Images: []types.MessageImage{{Path: "photo.png", Width: 32, Height: 48}}},
+		{Role: "user", Content: "steering", ToolImagePaths: []string{"diagram.jpg"}},
+	}
+	got := ReplayMessages(history)
+	if len(got) != 2 || len(got[0].Images) != 1 || len(got[1].Images) != 1 {
+		t.Fatalf("replayed messages = %+v", got)
+	}
+	if got[0].Images[0] != (controlruntime.ImageRef{Path: "photo.png", Width: 32, Height: 48}) ||
+		got[1].Images[0].Path != "diagram.jpg" {
+		t.Fatalf("replayed attachments = %+v, %+v", got[0].Images, got[1].Images)
 	}
 }
 
@@ -315,6 +364,34 @@ func TestBatchTranscriptRendersArtifactReferenceOnce(t *testing.T) {
 	}
 }
 
+func TestShellPreviewShowsBodyForLiveAndRestoredOutput(t *testing.T) {
+	const body = "607\n M README.md"
+	artifact := protocol.ToolOutputArtifact{Path: "/sessions/example/role-results/digest/result-1.txt"}
+	for _, incomplete := range []bool{false, true} {
+		artifact.Incomplete = incomplete
+		call := core.ToolCallResult{Name: "shell", ID: "call", Artifact: artifact, Output: body}
+		if incomplete {
+			call.Output, call.Error = "", body
+		}
+		if call.EventOutput() != body {
+			t.Fatalf("live output = %q", call.EventOutput())
+		}
+		msg := types.Message{Role: "tool", ToolCallID: call.ID, ToolOutput: artifact, Content: call.EffectiveOutput(), IsError: incomplete}
+		history := []types.Message{{Role: "assistant", ToolCalls: []types.ToolCall{{ID: call.ID, Function: types.FunctionCall{Name: "shell"}}}}, msg}
+		for _, display := range []func([]types.Message) []controlruntime.DisplayMessage{DisplayMessages, ReplayMessages} {
+			items := display(history)
+			if len(items) != 1 || len(items[0].Blocks) != 1 || items[0].Blocks[0].Content != body {
+				t.Fatalf("restored preview = %+v", items)
+			}
+		}
+		// A command can print a lookalike header; strip it only with matching metadata.
+		msg.ToolOutput.Path = "/a/different/result"
+		if ToolResultBody(msg) != msg.Content {
+			t.Fatal("literal output was stripped")
+		}
+	}
+}
+
 func TestDisplayMessagesUsesProvenance(t *testing.T) {
 	msgs := []types.Message{
 		{Role: "user", Content: "What does Current working directory mean?"},
@@ -341,5 +418,62 @@ func TestIndependentTaskFailuresWithReusedCallID(t *testing.T) {
 	got := DisplayMessages([]types.Message{call, failure, call, failure})
 	if len(got) != 1 || len(got[0].Blocks) != 3 || got[0].Blocks[2].Content != "失败 2" {
 		t.Fatalf("independent task attempts collapsed: %+v", got)
+	}
+}
+
+func TestHistoryKeepsToolResultsAcrossRuntimeEvent(t *testing.T) {
+	msgs := []types.Message{
+		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "a", Function: types.FunctionCall{Name: "shell"}}, {ID: "b", Function: types.FunctionCall{Name: "edit"}}}},
+		{Role: "tool", ToolCallID: "a", Content: "shell result"},
+		{Role: "user", Source: types.MessageSourceRuntimeEvent, Content: "notice"},
+		{Role: "tool", ToolCallID: "b", Content: "edit failed", IsError: true},
+	}
+	got := DisplayMessages(msgs)
+	if len(got) != 1 || len(got[0].Blocks) != 2 || !got[0].Blocks[1].IsError {
+		t.Fatalf("displayed messages = %+v", got)
+	}
+	replay := ReplayMessages(msgs)
+	if len(replay) != 2 || replay[1].Blocks[0].CallID != "b" {
+		t.Fatalf("replayed messages = %+v", replay)
+	}
+}
+
+func TestFailedTransientToolSurvivesHistoryReload(t *testing.T) {
+	history := []types.Message{
+		{Role: "user", Content: "inspect"},
+		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "r", Function: types.FunctionCall{Name: "read"}}}},
+		{Role: "tool", ToolCallID: "r", IsError: true, Content: "file not found"},
+	}
+	first, err := DisplayMessagesPage(history, 0, 1)
+	if err != nil || first.Total != 2 || !first.HasMore {
+		t.Fatalf("failed read missing from page count: %+v, %v", first, err)
+	}
+	next, err := DisplayMessagesPage(history, first.NextOffset, 1)
+	if err != nil || len(next.Messages) != 1 || len(next.Messages[0].Blocks) != 1 {
+		t.Fatalf("failed read missing from page: %+v, %v", next, err)
+	}
+	block := next.Messages[0].Blocks[0]
+	if block.ToolName != "read" || !block.IsError || block.Content != "file not found" {
+		t.Fatalf("unexpected restored block: %+v", block)
+	}
+}
+
+func TestDisplayMessagesRestoresGeneratedWebPOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "result.webp")
+	data, err := base64.StdEncoding.DecodeString("UklGRh4AAABXRUJQVlA4TBEAAAAvAkAAAAfQ//73v/+BiOh/AAA=")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	msgs := []types.Message{
+		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "a", Function: types.FunctionCall{Name: "image_gen"}}, {ID: "b", Function: types.FunctionCall{Name: "image_gen"}}}},
+		{Role: "tool", ToolCallID: "a", Content: "=> " + path + "\n" + path},
+		{Role: "tool", ToolCallID: "b", Content: path},
+	}
+	got := DisplayMessages(msgs)
+	if len(got) != 1 || len(got[0].Images) != 1 || got[0].Images[0] != (controlruntime.ImageRef{Path: path, Width: 3, Height: 2}) {
+		t.Fatalf("images after reopening: %+v", got)
 	}
 }

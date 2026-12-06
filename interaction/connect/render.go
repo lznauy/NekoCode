@@ -74,7 +74,6 @@ func ApprovalText(p controlruntime.ApprovalView) string {
 	for _, detail := range ApprovalDetails(p) {
 		fmt.Fprintf(&b, "\n%s: %s", detail.Label, detail.Value)
 	}
-	var parts []string
 	for _, option := range p.Approval.DecisionOptions() {
 		command := "/reject"
 		if option.Allowed {
@@ -83,10 +82,9 @@ func ApprovalText(p controlruntime.ApprovalView) string {
 				command = "/always"
 			}
 		}
-		parts = append(parts, fmt.Sprintf("%s %s %s", command, p.ID, option.Label))
+		fmt.Fprintf(&b, "\n%s：%s %s", option.Label, command, p.ID)
 	}
 
-	fmt.Fprintf(&b, "\n回复 %s", strings.Join(parts, ", "))
 	return b.String()
 }
 
@@ -144,18 +142,24 @@ func QuestionText(p controlruntime.QuestionView) string {
 			fmt.Fprintf(&b, "\n    · %s", opt.Label)
 		}
 	}
-	b.WriteString("\n回复 /answer <回答内容> 作答")
+	if len(p.Questions) > 1 {
+		b.WriteString("\n请用 | 分隔各题答案。")
+	}
+	fmt.Fprintf(&b, "\n回复 /answer %s <回答内容>", p.ID)
 	return b.String()
 }
 
 // TruncateRunes shortens s to at most n runes, appending an ellipsis when
 // truncated.
 func TruncateRunes(s string, n int) string {
+	if n <= 0 {
+		return ""
+	}
 	r := []rune(s)
 	if len(r) <= n {
 		return s
 	}
-	return string(r[:n]) + "…"
+	return string(r[:n-1]) + "…"
 }
 
 // StatusView builds the baseline connector status view (running/stopped)

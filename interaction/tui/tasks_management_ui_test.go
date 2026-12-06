@@ -11,13 +11,14 @@ import (
 
 func TestAllTasksViewLabelsSessionAndManagementKeys(t *testing.T) {
 	m := openedTaskModel(t)
+	m.Runtime = &taskDeleteIdentityRuntime{}
 	m.tasks.detail = nil
 	m.tasks.allSessions = true
 	m.tasks.items = []controlruntime.SubagentSummary{
 		{ID: "A", SessionID: "parent-A", Title: "task A", Status: "completed"},
 		{ID: "B", SessionID: "parent-B", Title: "task B", Status: "completed"},
 	}
-	m.tasks.selected = "A"
+	m.tasks.selected = m.tasks.selectionKey(m.tasks.items[0])
 	m.tasks.listPage.Total = 2
 	view := ansi.Strip(m.taskPanelView(120, 24))
 	for _, want := range []string{"全部会话", "[parent-A]", "[parent-B]", "a 范围", "d 删除"} {
@@ -29,7 +30,7 @@ func TestAllTasksViewLabelsSessionAndManagementKeys(t *testing.T) {
 
 func TestDependencyTaskStatusesHaveHumanReadableLabels(t *testing.T) {
 	for status, want := range map[string]string{"waiting_dependencies": "等待上游", "blocked": "上游未成功"} {
-		if got := taskStatus(status); !strings.Contains(got, want) {
+		if got := (&Model{language: "zh"}).taskStatus(status); !strings.Contains(got, want) {
 			t.Fatalf("status %s = %s", status, got)
 		}
 	}

@@ -2,6 +2,7 @@ package session
 
 import (
 	"encoding/json"
+	"maps"
 	"reflect"
 	"slices"
 
@@ -29,6 +30,7 @@ func (s *Snapshot) Clone() *Snapshot {
 	out := *s
 	out.Goal = s.Goal.clone()
 	out.Todos = append([]protocol.TodoItem(nil), s.Todos...)
+	out.SequentialPlans = maps.Clone(s.SequentialPlans)
 	out.TodoPlans = s.TodoPlans.Clone()
 	out.RoleTodos = s.RoleTodos.Clone()
 	if s.Subagent != nil {

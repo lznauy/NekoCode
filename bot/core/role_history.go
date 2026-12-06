@@ -5,6 +5,8 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
+	"hash"
+	"io"
 	"slices"
 
 	"nekocode/bot/contextmgr"
@@ -22,9 +24,24 @@ func (b *Bot) historyRole() types.RoleIdentity {
 }
 
 func (b *Bot) historyRoleWithPermission(access permission.Mode) types.RoleIdentity {
-	id := b.role.HistoryID()
-	hash := sha256.New()
-	enc := json.NewEncoder(hash)
+	return b.historyScope(access, false).Role
+}
+
+// Capture the role configuration once. Each revision uses the historical byte
+// layout so existing receipts can be checked without rewriting their owners.
+func (b *Bot) historyScope(access permission.Mode, includeReports bool) protocol.TaskRoleScope {
+	current := sha256.New()
+	var lower [2]hash.Hash
+	var sink io.Writer = current
+	if includeReports && access > permission.ModeManual {
+		writers := []io.Writer{current}
+		for mode := permission.ModeManual; mode < access; mode++ {
+			lower[mode] = sha256.New()
+			writers = append(writers, lower[mode])
+		}
+		sink = io.MultiWriter(writers...)
+	}
+	enc := json.NewEncoder(sink)
 	if b.role != nil {
 		profile := *b.role
 		if profile.Package != nil {
@@ -48,7 +65,12 @@ func (b *Bot) historyRoleWithPermission(access permission.Mode) types.RoleIdenti
 		_ = enc.Encode(b.cfg.Permissions)
 		_ = enc.Encode(b.configuredWorkspaceRoots(persisted))
 	}
-	_ = enc.Encode(access)
+	_ = json.NewEncoder(current).Encode(access)
+	for mode, h := range lower {
+		if h != nil {
+			_ = json.NewEncoder(h).Encode(permission.Mode(mode))
+		}
+	}
 	if grants != "" {
 		_ = enc.Encode(grants)
 	}
@@ -77,7 +99,13 @@ func (b *Bot) historyRoleWithPermission(access permission.Mode) types.RoleIdenti
 			}
 		}
 	}
-	return types.RoleIdentity{ID: id, Revision: fmt.Sprintf("%x", hash.Sum(nil))}
+	scope := protocol.TaskRoleScope{Role: types.RoleIdentity{ID: b.role.HistoryID(), Revision: fmt.Sprintf("%x", current.Sum(nil))}}
+	for mode, h := range lower {
+		if h != nil {
+			scope.ReportRevisions[mode] = fmt.Sprintf("%x", h.Sum(nil))
+		}
+	}
+	return scope
 }
 
 // prepareRoleHistory rebuilds just the working history when the actor or its
@@ -154,9 +182,13 @@ func (b *Bot) TaskRoleScope() protocol.TaskRoleScope {
 
 func (b *Bot) taskRoleScopeLocked() protocol.TaskRoleScope {
 	actor, mixed := b.ctxMgr.RoleState()
-	if actor.RunID != "" || b.ext == nil || b.ag == nil {
+	if b.ext == nil || b.ag == nil {
 		return protocol.TaskRoleScope{Role: actor.RoleIdentity, Mixed: mixed}
 	}
-	role := b.historyRole()
-	return protocol.TaskRoleScope{Role: role, Mixed: mixed || actor.ID != "" && actor.RoleIdentity != role}
+	scope := b.historyScope(permission.Mode(b.permissionMode.Load()), true)
+	if actor.RunID != "" && actor.RoleIdentity != scope.Role {
+		return protocol.TaskRoleScope{Role: actor.RoleIdentity, Mixed: mixed}
+	}
+	scope.Mixed = mixed || actor.ID != "" && actor.RoleIdentity != scope.Role
+	return scope
 }

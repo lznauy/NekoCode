@@ -1,136 +1,138 @@
 # NekoCode
 
 <p align="center">
-  <b>你的猫娘 AI 编程助手 &nbsp;·&nbsp; MIT 开源 &nbsp;·&nbsp; 一个文件就能跑</b>
+  <b>Your catgirl AI coding assistant &nbsp;·&nbsp; Open source under MIT &nbsp;·&nbsp; Runs from a single file</b>
 </p>
 
 <p align="center">
-  <sub>顺手的终端交互 · 缓存复用省成本 · 并行子任务 · 长会话恢复 · 按需扩展</sub>
+  <sub>Keyboard-friendly TUI · Cache reuse for lower costs · Parallel subtasks · Resumable sessions · On-demand extensions</sub>
 </p>
 
 <p align="center">
-  <img src="docs/images/demo.gif" width="90%" alt="NekoCode 演示">
+  <img src="docs/images/demo.gif" width="90%" alt="NekoCode demo">
 </p>
 
 <p align="center">
-  <b>简体中文</b> · <a href="README.en.md">English</a>
+  <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
 </p>
 
 ---
 
-NekoCode 是一个开源的 **AI 编程工作台**。你可以直接描述需求，让它阅读项目、修改代码、运行命令和验证结果；较大的任务可以交给多个子 Agent 并行推进，过程、用量和文件改动都能查看。
+NekoCode is an open-source **AI coding workspace**. Describe a task, then let it read your project, edit code, run commands, and verify results. Larger tasks can use parallel subagents, with progress, usage, and file changes available for inspection.
 
-日常使用从一个终端程序和一份模型配置开始。需要更多能力时，可以逐步加入 Skill、MCP 和自定义角色，也可以把同一个 Agent 底座接入编辑器、IM 或自己的应用。
+Start with a terminal executable and a model configuration. Add skills, MCP services, and custom roles as needed, or connect the same agent core to an editor, IM platform, or your own application.
 
-## 为什么好用
+## Why use NekoCode?
 
-### 交互顺手，过程看得清
+### Follow the work without losing your place
 
-TUI 支持流式回答、Markdown 展示、命令补全和菜单选择。运行状态、工具活动、文件改动和任务进度集中展示，审批与提问在当前界面处理。上翻阅读历史时保留位置，按 `End` 回到最新内容；需要调整方向时，可以中断或在运行中补充指示。
+The TUI provides streaming answers, Markdown rendering, command completion, and menus. You can inspect tool activity, file changes, and task progress while handling approvals and questions in the same interface. Scrolling back preserves your reading position; `End` returns to the latest output. You can cancel a run or add instructions while it works.
 
-按 `Ctrl+G` 或输入 `/tasks` 打开子任务中心，查看执行状态、历史轮次、最终结果和可分页的大输出。主对话保留进度摘要，详细过程按需展开，多个任务同时运行时也便于跟进。
+Press `Ctrl+G` or enter `/tasks` to inspect subtasks, past attempts, final results, and paged tool output. The main conversation keeps a progress summary, with details available when you need them.
 
-### 安装轻，配置从模型开始
+Use `Alt+T` or `/turns` to browse the main agent’s turns. Select a turn and press Enter to read the question and final answer. Press `p` to browse the calls, then Enter to inspect a call’s arguments and result.
 
-TUI 以单个可执行文件发布，基础使用无需部署前端或数据库服务。安装后填入 API Key、模型 ID 和服务地址即可开始，模型切换、会话选择、权限和扩展管理都有命令入口。
+### Install one executable and configure your model
 
-项目规范写进 `NEKOCODE.md`，项目与用户级扩展分开管理。同名 Skill 按明确优先级选择，项目定制可以随项目使用。MCP 服务、语言服务器和图片模型按需要另行配置。
+The TUI ships as a single executable. Basic use requires no frontend deployment or database server. Configure an API key, model ID, and endpoint, then use commands to switch models, select sessions, manage permissions, and inspect extensions.
 
-### 长会话按需加载，控制内存增长
+Put project instructions in `NEKOCODE.md`. Project and user extensions have separate locations, and skill names follow a defined precedence order. Configure MCP services, language servers, and image models when you need them.
 
-当前上下文与完整对话历史分开保存：历史追加落盘，查看时按索引分页，恢复会话时读取当前所需上下文。运行记录和历史缓存设有预算，大工具输出通过文件引用和分页读取，减少长期使用中反复把全部历史装进内存的压力。
+### Load long sessions on demand
 
-自动摘要和 `/compact` 缩减发送给模型的活动上下文，完整历史仍可查看和导出。实际内存占用取决于上下文规模、启用的扩展和外部工具进程；这些机制侧重控制长会话的资源增长。
+Active model context and complete conversation history are stored separately. History is appended to disk and paged through an index; session restore reads the active context it needs. Run records and history caches have budgets, while large tool results use file references and paged reads. These mechanisms reduce the need to keep loading complete histories into memory.
 
-### 提示词集中，工作流按需加载
+Automatic summaries and `/compact` reduce active model context while preserving history for browsing and export. Actual memory use depends on context size, enabled extensions, and external tool processes; the design focuses on controlling resource growth during long sessions.
 
-[核心提示词](bot/prompt/system_zh.md) 集中定义通用协作规则，便于阅读和修改；项目约定通过 `NEKOCODE.md` 提供。排障、规划、审查等专门流程放在 Skill 中，需要时才加载完整正文，也可以用 `$技能名` 明确指定。
+### Keep core instructions readable and workflows on demand
 
-### 围绕高缓存命中设计，节省输入成本
+The [core prompt](bot/prompt/system_zh.md) keeps general collaboration rules in one place. `NEKOCODE.md` supplies project instructions, while skills hold workflows for debugging, planning, review, and other tasks. Full skill instructions load when needed, and `$skill-name` lets you request a workflow explicitly.
 
-多轮编程任务会反复携带项目指令、工具定义和历史上下文，这部分往往占据输入的大头。NekoCode 将稳定指令与动态运行信息分开组装，把易变内容放在消息流尾部，保持技能目录和工具定义的稳定；技能名单在会话内冻结，中途加载技能不会让已有前缀失效。MCP 通过固定结构的代理工具接入，减少服务上下线引起的工具列表变化，让相同请求前缀更容易被模型服务复用。
+### Designed for cache hits and lower input costs
 
-在支持缓存优惠的模型服务上，命中的输入 token 按缓存价格计费，任务轮次越多、上下文越长，省下的重复输入费用越多。`/context` 和 TUI 顶栏展示整场会话及最近一轮的缓存命中率与用量，命中偏低时还会给出异常归因，方便检查实际效果；命中情况和节省幅度取决于服务商、模型、缓存有效期及请求内容。
+Multi-turn coding tasks repeatedly include project instructions, tool definitions, and conversation history. NekoCode assembles stable instructions separately from runtime metadata and keeps skill catalogs and tool definitions stable. MCP uses a proxy tool with a fixed schema, reducing tool-list changes as services connect or disconnect so providers can reuse matching request prefixes.
 
-### 内置代码索引，查符号和调用关系不靠猜
+With a model service that offers cache discounts, cached input tokens use the provider's cache pricing, reducing repeated input costs during long conversations and tool loops. `/context` shows session and last-turn cache hit rates and usage so you can inspect the results. Actual hits and savings depend on the provider, model, cache lifetime, and request content.
 
-`index` 工具基于内置的 tree-sitter 解析和本地 SQLite 索引，覆盖 Go、JavaScript/JSX、TypeScript/TSX、Python 和 Rust：可以查符号定义、谁在调用它、它调用了谁、包依赖和全文检索。索引在打开项目时构建并持久化到 `.nekocode/index.db`，之后由文件监听按内容哈希增量更新；启动时还会把项目骨架注入提示词，让模型先有整体结构再动手。
+### Built-in code index for symbols and call relationships
 
-这些能力都在同一个二进制里，不需要额外启动语言服务或外部索引 MCP；需要类型级跳转时可以再用 LSP 辅助。适用的语言范围和索引结果以实际解析能力为准。
+The `index` tool combines a bundled tree-sitter parser with a local SQLite index for Go, JavaScript/JSX, TypeScript/TSX, Python, and Rust. It answers symbol lookups, who calls a symbol and what it calls, package dependencies, and full-text search. The index is built when you open a project, persisted to `.nekocode/index.db`, and kept current by a file watcher that skips unchanged files by content hash. A project skeleton is added to the prompt at startup so the model sees the overall structure before it starts.
 
-### 沙箱随二进制一起交付，环境不满足时自动降级
+All of this ships in the same executable, with no language server or external indexing MCP required; configure LSP when you also need type-level navigation. Language coverage and index results depend on the parser support actually implemented.
 
-Shell 命令默认在隔离的 `workspace-write` 沙箱中运行：主机文件系统只读可见，工作区和获批目录可写；也可以按命令或权限规则选用 `read-only`，或在明确授权后改用 `host`。网络访问和额外写目录作为能力单独授予，与命令审批合并展示，不会连续追问。
+### A sandbox that ships with the binary and degrades gracefully
 
-Linux 优先使用内置的用户命名空间与挂载隔离，不依赖 bubblewrap 等外部组件；该路径不可用时自动退回 Landlock，并显式放行 `/nix/store` 等运行依赖，兼顾 NixOS 和受限容器。具体的隔离强度取决于内核能力和所选后端。
+Shell commands run in an isolated `workspace-write` sandbox by default: the host filesystem is read-only, while the workspace and authorized directories are writable. Commands or permission rules can select `read-only`, or `host` after explicit approval. Network access and extra writable directories are granted as separate capabilities and shown together with the command approval instead of prompting twice.
 
-### 同一个底座，既能进终端也能进 IM
+On Linux, NekoCode prefers its built-in user-namespace and mount isolation and does not need external components such as bubblewrap. When that path is unavailable it falls back to Landlock and explicitly exposes runtime dependencies such as `/nix/store`, which helps on NixOS and in restricted containers. Actual isolation strength depends on kernel support and the backend in use.
 
-TUI、编辑器 ACP、Headless、HTTP/SSE 和 Telegram、飞书、QQ、企业微信共用同一套 Agent 能力，不是给 CLI 套一层转发脚本。IM 侧支持在会话中审批、回答提问、中断和补充指示，任务中心可以查看子任务；模型也能通过 `deliver` 工具主动把工作区产物发回当前渠道。讨论与执行可以在同一处完成，适合需要在手机上跟进长任务或公司内网协作的场景。
+### One agent core for the terminal and for chat apps
 
-### 工具齐全，执行有控制点
+The TUI, editor ACP, Headless, HTTP/SSE, and the Telegram, Feishu, QQ, and WeCom connectors all share the same agent capabilities rather than wrapping a CLI in a relay script. From chat you can approve actions, answer questions, cancel a run, and send more instructions, and the task center shows subtasks. The model can also use the `deliver` tool to send workspace artifacts back to the current channel, so discussion and execution happen in one place, whether you are following a long task from a phone or collaborating inside a company network.
 
-从文件搜索、代码阅读、编辑，到 Shell、进程管理、网页调研和结果验证，常用工具已内置。Plan Mode 支持先审方案再动手，权限规则与沙箱控制执行范围，文件修改前检查读取依据，检查点支持按用户消息回退已记录的文件状态。
+### Use built-in tools with execution controls
 
-模型可以选择已实现的 OpenAI 或 Anthropic 协议能力接入服务，并通过 `/model` 切换。会话、检查点和运行记录保存在本机，方便备份、排查和接入自己的工具。
+Built-in tools cover file search, code reading, editing, shell commands, process management, and web research. Plan Mode supports reviewing an approach before implementation. Permission rules and sandboxing constrain execution, file guards check read evidence before changes, and checkpoints restore recorded file state by user message.
 
-### 扩展和二次开发有明确入口
+Connect model services through the implemented OpenAI or Anthropic protocol features and switch with `/model`. Sessions, checkpoints, and run records stay on your machine for backup, investigation, and integration with your own tools.
 
-用一份 `role.yaml` 为主 Agent 或受托子 Agent 选择内置工具、Skill 和 MCP 方法。角色包可随附自己的 Skill 和 MCP 服务，也可引用用户或项目共享的定义。Go 宿主可另外注册生命周期 Hook。
+### Extend the workflow or build your own application
 
-在源码仓库根目录运行 `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml`，即可用示例角色做只读审查。要在自己的项目中按 ID 委托它，见[审查员示例](examples/subagent-demo/README.md)。
+Use the same `role.yaml` to select built-in tools, skills, and MCP methods for a main or delegated agent. A role package can include private skills and MCP services or reference user and project definitions. Go hosts can also register lifecycle hooks.
 
-Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消息渠道。`bot → runtime → interaction` 分层让推理、运行管理和交互入口各自维护，公开协议与教程也随代码提供。
+From the repository root, run `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml` to start the read-only reviewer. To delegate to the same role by ID in your own project, see the [reviewer example](examples/subagent-demo/README.md).
 
-## 主要功能
+Go developers can register tools, assemble a Runtime, or add interfaces and message channels. The `bot → runtime → interaction` layers separate inference, run management, and interaction code, with protocol references and tutorials in the repository.
 
-| 功能 | 可以怎样用 |
+## Main Features
+
+| Feature | What you can do |
 | --- | --- |
-| 文件与代码操作 | 文件及 PDF 读取、写入、精确编辑、差异预览、目录树和内容搜索；代码索引与 LSP 辅助定位，语言服务按环境配置 |
-| Shell 与进程管理 | 运行构建、测试和开发命令，查看并管理工具启动的进程 |
-| 网页调研 | Web 搜索、网页抓取和正文提取，结合本地代码处理任务 |
-| 并行子 Agent | 独立工具范围和上下文，支持并发、排队、逐轮结果查看及续跑 |
-| 任务清单与交互提问 | 跟踪待办与完成状态，在需要澄清时通过界面回答问题 |
-| 长会话与项目规范 | 自动或手动摘要、历史分页、会话恢复、`NEKOCODE.md` 和项目记忆 |
-| 文件回退与导出 | 检查点回退、对话导出、本地会话与运行记录 |
-| 图片理解与生成 | 分析截图和图片；通过已配置模型生成图片，能力取决于模型和入口 |
-| 结果文件交付 | 通过支持文件发送的 IM 渠道交付工作区产物 |
-| 规划、审批与沙箱 | 先规划、按规则审批、限制工作区访问，并支持取消和追加指示 |
-| 模型、缓存与用量 | 多模型配置、模型切换、推理强度设置、稳定前缀复用，以及 token 和缓存命中统计 |
-| 扩展系统 | 角色包、Skill、MCP 和宿主 Hook；可选 Jev 辅助判断与摘要相关性预筛 |
-| 代码索引 | 内置 tree-sitter 索引：符号、调用关系、包依赖和全文搜索，按文件变更增量更新 |
-| 多端交互 | 终端 TUI、编辑器 ACP、Headless、HTTP/SSE、Telegram、飞书、QQ 和企业微信 |
-| 嵌入与观测 | Runtime Go API、自定义工具和渠道接入，结构化运行事件、诊断日志与 Hook 只读检查 |
+| Files and code | Read files and PDFs, write and edit files, preview diffs, browse trees, and search content; use code indexing and LSP with configured language services |
+| Shell and processes | Run builds, tests, and development commands; inspect and manage processes started by tools |
+| Web research | Search the web, fetch pages, and extract content alongside local code work |
+| Parallel subagents | Delegate with separate tool scopes and contexts, queue work, inspect attempts, and resume saved tasks |
+| Task lists and questions | Track pending and completed work, and answer clarification questions in the interface |
+| Long sessions and project rules | Automatic or manual summaries, paged history, session restore, `NEKOCODE.md`, and project memory |
+| Rewind and export | Restore recorded file checkpoints, export conversations, and retain local sessions and run records |
+| Image understanding and generation | Analyze screenshots and images, or generate images through configured models; support varies by model and interface |
+| File delivery | Send workspace artifacts through IM channels that support file delivery |
+| Planning, approvals, and sandboxing | Review plans, approve operations, constrain workspace access, cancel runs, and add instructions |
+| Models, caching, and usage | Configure and switch models, select supported reasoning levels, reuse stable prefixes, and inspect token usage and cache hits |
+| Extensions | Role packages, skills, MCP, and host hooks; optional Jev-assisted decisions and summary relevance filtering |
+| Code index | Built-in tree-sitter index for symbols, call relationships, package dependencies, and full-text search, updated incrementally on file changes |
+| Multiple interfaces | Terminal TUI, editor ACP, Headless, HTTP/SSE, Telegram, Feishu, QQ, and WeCom |
+| Embedding and observation | Runtime Go API, custom tools and channels, structured run events, diagnostic logs, and read-only hook inspection |
 
-## 选择你的使用方式
+## Choose Your Interface
 
-| 场景 | 入口 |
+| Scenario | Entry point |
 | --- | --- |
-| 在终端开发 | `nekocode-tui`，键盘操作、流式输出和任务中心 |
-| 在编辑器工作 | ACP v1，通过 stdio 连接支持该协议的客户端 |
-| 通过 IM 派发和跟进任务 | Telegram、飞书、QQ、企业微信连接器，按平台支持的能力交互 |
-| 脚本或子进程调用 | Headless 双向 NDJSON 协议，支持审批、提问、会话与运行控制 |
-| 自有应用、UI 或服务 | Runtime Go API 与 HTTP/SSE |
-| 桌面窗口 | GUI 正在开发，暂未随 Release 发布 |
+| Terminal development | `nekocode-tui`, with keyboard controls, streaming output, and a task center |
+| Editor workflows | ACP v1 over stdio with a compatible client |
+| Dispatch and follow tasks through IM | Telegram, Feishu, QQ, and WeCom connectors, within each platform's supported capabilities |
+| Scripts and subprocess hosts | Headless bidirectional NDJSON with approvals, questions, session management, and run controls |
+| Custom applications, interfaces, and services | Runtime Go API and HTTP/SSE |
+| Desktop window | GUI in development, not yet included in releases |
 
-## 快速开始
+## Quick Start
 
-### 第一步：一键安装
+### Step 1: One-line install
 
 ```bash
 curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/lznauy/NekoCode/master/scripts/install.sh | sh
 ```
 
-> 脚本自动识别系统（Linux / macOS）和架构，安装到 `~/.local/bin`。
-> 脚本会用 Release 中的 `SHA256SUMS` 校验下载的二进制；v0.4.2 没有对应的校验文件，使用安装器内置的已核验 SHA-256。
-> Windows 用户请通过 [WSL](https://learn.microsoft.com/windows/wsl/install) 运行。
+> The script auto-detects your OS (Linux / macOS) and architecture, and installs to `~/.local/bin`.
+> It verifies the binary against the release `SHA256SUMS` file. For v0.4.2, it uses vetted SHA-256 values bundled with the installer.
+> Windows users: run via [WSL](https://learn.microsoft.com/windows/wsl/install).
 
 <details>
-<summary>其他安装方式（手动下载 / 源码编译）</summary>
+<summary>Other installation methods (manual download / build from source)</summary>
 
-从 [Releases 页面](https://github.com/lznauy/NekoCode/releases) 下载对应平台的二进制，加执行权限直接运行。
+Download the binary for your platform from the [Releases page](https://github.com/lznauy/NekoCode/releases), add execute permission, and run it.
 
-或源码编译（需要 [Go 1.26.10+](https://go.dev/dl/)）：
+Or build from source (requires [Go 1.26.10+](https://go.dev/dl/)):
 
 ```bash
 git clone https://github.com/lznauy/NekoCode.git
@@ -140,7 +142,7 @@ go build -o nekocode-tui ./cmd/tui
 
 </details>
 
-### 第二步：配置 API Key
+### Step 2: Configure your API key
 
 ```bash
 mkdir -p ~/.nekocode
@@ -151,7 +153,7 @@ cat > ~/.nekocode/config.json << 'EOF'
     {
       "name": "deepseek",
       "base_url": "https://api.deepseek.com/v1",
-      "api_key": "sk-你的Key写这里",
+      "api_key": "sk-put-your-key-here",
       "protocol": "openai",
       "models": ["deepseek-v4-flash"]
     }
@@ -160,86 +162,90 @@ cat > ~/.nekocode/config.json << 'EOF'
 EOF
 ```
 
-### 第三步：开聊
+### Step 3: Start chatting
 
 ```bash
 nekocode-tui
 ```
 
-配置完成后即可开始使用。常用入口：`/plan <任务>` 先审方案、`/tasks` 查看子任务、`/compact` 压缩上下文、`/rewind` 回退文件改动、`/sessions` 恢复会话、`/context` 查看上下文和缓存用量。
+The terminal starts in English by default. Enter `/language` to choose English or Simplified Chinese, or switch directly with `/language en` or `/language zh`. The terminal remembers your choice on this device.
 
-在标准模式输入 `/goal 让首次搜索更快` 可启动会话目标。`/goal` 查看原目标、进度和验收方式。模型提出的验收条件可用 `/goal confirm` 确认。模糊目标默认等待你验收，可用 `/goal accept` 接受结果，或用 `/goal refine <条件>` 补充要求。用 `/goal check <命令>` 指定以该命令成功退出作为验收条件，或用 `/goal delegate` 把验收判断交给模型。直接运行 `go test` 时，如果完整的文本或 JSON 报告明确显示所有包均未运行测试，目标会等待复核。可修正测试筛选条件后重新验收；如果本意只是检查编译，可用 `/goal accept` 确认。需要指定用例通过时，使用 `/goal check --test TestPaymentRetry ./payment`。它运行 `go test -json -count=1 ./payment`，按完整用例名匹配（支持 `TestName/subtest`）；省略包路径时使用当前包。目标用例跳过、缺失或结果无法核实时，目标等待复核。每次启动或恢复最多自动续做三次。`/goal pause`、`/goal resume` 和 `/goal clear` 管理目标。
+After configuration, start the TUI and enter a request. Common commands: `/plan <task>` to review an approach, `/tasks` to inspect subtasks, `/compact` to compact context, `/rewind` to restore file changes, `/sessions` to resume a session, and `/context` to inspect context and cache usage.
 
-### 作为 ACP Agent 使用
+In standard mode, start a session goal with `/goal Make the first search faster`. Use `/goal` to inspect it. Use `/goal confirm` to adopt a proposed criterion. Goals await your review by default. Use `/goal accept` to accept the result, `/goal refine <criterion>` to clarify it, `/goal check <command>` to accept a verified zero exit, or `/goal delegate` to delegate acceptance to the model. If a direct `go test` command reports that every package ran zero tests in a complete, recognized text or JSON report, the goal awaits review. Correct the selector and repeat the check, or use `/goal accept` if you intended a compile-only check. Use `/goal check --test TestPaymentRetry ./payment` to require an exact test name (including names like `TestName/subtest`). This runs `go test -json -count=1 ./payment`; omitting the package uses the current package. A skipped, missing or unverified target awaits review. Each start or resume allows up to three automatic continuations. Manage the goal with `/goal pause`, `/goal resume`, and `/goal clear`.
 
-NekoCode 支持稳定版 Agent Client Protocol v1。让编辑器以项目目录为工作目录启动：
+### Use as an ACP agent
+
+NekoCode supports the stable Agent Client Protocol v1. Configure your editor to launch it with the project directory as its working directory:
 
 ```bash
 nekocode-tui --acp
 ```
 
-ACP 使用 stdio 通信，因此该模式不会启动 TUI。会话配置仅在当前 ACP 连接内生效，不会覆盖用户的全局配置。出于安全考虑，客户端提供的 stdio MCP 进程默认禁用；仅在完全信任客户端及其工作区配置时使用 `nekocode-tui --acp --allow-client-mcp`。能力清单与限制见 [docs/developers/ACP.md](docs/developers/ACP.md)。
+ACP mode communicates over stdio and does not start the TUI. Session configuration is scoped to the current ACP connection and never overwrites global user configuration. Client-supplied stdio MCP processes are disabled by default; use `nekocode-tui --acp --allow-client-mcp` only when the client and its workspace configuration are fully trusted. See [ACP.md](docs/developers/ACP.md) for capabilities and limits.
 
-### 作为 Stream JSON 子进程使用
+### Use as a Stream JSON subprocess
 
 ```bash
-nekocode-tui -p "解释这个项目" --output-format stream-json
+nekocode-tui -p "Explain this project" --output-format stream-json
 nekocode-tui --headless
 ```
 
-使用自有 `nekocode-headless/2` 协议，支持 NDJSON 多轮输入、工具与子代理事件、审批、
-会话管理、模型选择、检查点回滚和运行控制。接入开发指南见 [headless/README.md](headless/README.md)，
-完整消息契约见 [STREAM_JSON.md](docs/developers/STREAM_JSON.md)。
+Supports NDJSON turns, tool events, approvals, questions, and cancellation. This is the
+NekoCode-owned `nekocode-headless/2` protocol with session management, model selection,
+checkpoint rewind, subagent output, steering, and graceful shutdown.
+See [STREAM_JSON.md](docs/developers/STREAM_JSON.md) for the supported contract (Chinese).
 
-### 通过 A2A 协作
+### Work with other agents over A2A
 
-在用户配置 `~/.nekocode/.a2a.json` 中登记外部 Agent 后，NekoCode 可通过 JSON-RPC、HTTP+JSON 或 gRPC 派发文本、结构化 JSON 或文件，查询结果、转交追问或取消。输入 `/a2a` 查看配置示例、检查连接或找回本会话的最近任务。配置示例见 [A2A 使用指南](docs/users/integrations/A2A_GUIDE.md)。
+Register agents in `~/.nekocode/.a2a.json` to send text, JSON, or files over JSON-RPC, HTTP+JSON, or gRPC. Use `/a2a` to inspect the configuration, check connections, and revisit recent tasks. You can also retrieve results, relay follow-up questions, and cancel tasks.
 
-daemon 可通过 `-a2a` 显式启用 A2A 1.0 HTTP+JSON 接口；默认关闭，不改变已有 HTTP API 的行为。
+To expose the daemon’s A2A 1.0 HTTP+JSON endpoint, start it with `-a2a` and fetch the agent card:
 
 ```bash
 NEKOCODE_DAEMON_TOKEN=change-me go run ./cmd/daemon -a2a
 curl http://127.0.0.1:8765/.well-known/agent-card.json
 ```
 
-支持文本任务、流式输出、任务查询与取消、审批和问题回答。启动与部署见 [A2A 使用指南](docs/users/integrations/A2A_GUIDE.md)，编写客户端见 [A2A 接入协议](docs/developers/A2A.md)。
+The endpoint supports text tasks, streaming, status queries, cancellation, approvals, and answers to questions. See the [A2A user guide](docs/users/integrations/A2A_GUIDE.md) and [client protocol](docs/developers/A2A.md).
 
-## 文档与教程
+## Documentation and Tutorials
 
-从 [文档目录](docs/README.md) 按角色选择入口：
+Use the [documentation index](docs/README.md) to choose a reading path. Detailed guides are currently maintained in Chinese.
 
-| 读者 | 建议阅读 |
+| Reader | Suggested guides |
 | --- | --- |
-| 使用者 | [安装与使用](docs/users/USER_GUIDE.md)、[故障排查](docs/users/support/TROUBLESHOOTING.md)、[会话恢复与备份](docs/users/daily/SESSION_GUIDE.md)、[版本变化](docs/users/releases/CHANGELOG.md) |
-| 扩展作者 | [Skill](docs/developers/SKILL_GUIDE.md)、[自定义 Agent](docs/developers/AGENT_GUIDE.md)、[Hook](docs/developers/HOOK_GUIDE.md) |
-| 二次开发者 | [工具开发](docs/developers/TOOL_GUIDE.md)、[Runtime 应用](docs/developers/RUNTIME_APP_GUIDE.md)、[HTTP API](docs/developers/RUNTIME_HTTP_API.md)、[Headless 接入](headless/README.md) |
-| 项目开发维护者 | [贡献指南](docs/policy/CONTRIBUTING.md)、[架构](docs/maintainers/ARCHITECTURE.md)、[架构边界](docs/maintainers/ARCHITECTURE_BOUNDARIES.md)、[CI/CD](docs/maintainers/CI_CD.md)、[官方发布](docs/maintainers/RELEASING.md) |
+| Users | [Installation and use](docs/users/USER_GUIDE.md), [troubleshooting](docs/users/support/TROUBLESHOOTING.md), [session recovery and backups](docs/users/daily/SESSION_GUIDE.md), [release history](docs/users/releases/CHANGELOG.md) |
+| Extension authors | [Skills](docs/developers/SKILL_GUIDE.md), [custom agents](docs/developers/AGENT_GUIDE.md), [hooks](docs/developers/HOOK_GUIDE.md) |
+| Application developers | [Custom tools](docs/developers/TOOL_GUIDE.md), [Runtime applications](docs/developers/RUNTIME_APP_GUIDE.md), [HTTP API](docs/developers/RUNTIME_HTTP_API.md), [Headless integration](headless/README.md) |
+| Project contributors and maintainers | [Contributing](docs/policy/CONTRIBUTING.en.md), [architecture](docs/maintainers/ARCHITECTURE.md), [module boundaries](docs/maintainers/ARCHITECTURE_BOUNDARIES.md), [CI/CD](docs/maintainers/CI_CD.md), [official releases](docs/maintainers/RELEASING.md) |
 
-## 当前边界
+## Current Scope
 
-Release 提供 Linux、macOS 的 amd64/arm64 TUI 二进制；Linux 需要兼容的 glibc 环境，Windows 通过 WSL 使用。GUI 仍在开发。项目处于持续迭代阶段，尚未经过大规模生产验证。
+Releases provide Linux and macOS TUI binaries for amd64 and arm64. Linux requires a compatible glibc environment; Windows runs through WSL. The GUI remains in development. NekoCode is actively evolving and has not been validated for large production deployments.
 
-任务中心目前在 TUI 中提供，默认查看当前父会话的任务；已保存的任务可随会话查看和续跑，尚未开始的内存队列不会跨进程恢复。检查点覆盖受支持写入链路记录的文件，不是整个工作区或外部服务的事务回滚。
+The task center is currently available in the TUI and defaults to the current parent session. Saved tasks can be inspected and resumed with their session; waiting work held in memory is not restored across processes. Checkpoints cover files recorded by supported write paths, rather than a transaction across the whole workspace or external services.
 
-模型、MCP、图片和各接入端的能力以实际配置和已实现协议为准。数据位置与管理方式见 [数据目录](docs/users/support/DATA_DIRECTORY.md)，图片能力见 [图片支持](docs/users/daily/IMAGES.md)；后续方向集中记录在 [规划目录](docs/plan/README.md)。
+Model, MCP, image, and interface capabilities depend on configuration and implemented protocol features. See [data storage](docs/users/support/DATA_DIRECTORY.md) and [image support](docs/users/daily/IMAGES.md); future directions are collected in the [plan directory](docs/plan/README.md).
 
-## 开源
+## Contributing
 
-- [贡献指南](docs/policy/CONTRIBUTING.md)
-- [行为准则](docs/policy/CODE_OF_CONDUCT.md)
-- [项目治理](docs/policy/GOVERNANCE.md)
-- [安全策略](docs/policy/SECURITY.md)
-- [支持范围](docs/policy/SUPPORT.md)
+- [CONTRIBUTING.en.md](docs/policy/CONTRIBUTING.en.md): contribution guide, coding standards, and test requirements
+- [CODE_OF_CONDUCT.md](docs/policy/CODE_OF_CONDUCT.md): community conduct expectations
+- [GOVERNANCE.md](docs/policy/GOVERNANCE.md): maintainer and release responsibilities
+- [SECURITY.md](docs/policy/SECURITY.md): how to report security vulnerabilities
+- [SUPPORT.md](docs/policy/SUPPORT.md): supported environments and help channels
 
-NekoCode 使用 [MIT License](LICENSE)，可以按许可证条款使用、修改和分发。
+## License
 
+NekoCode is available under the [MIT License](LICENSE).
 
-## Star 趋势
+## Star History
 
 <a href="https://www.star-history.com/?repos=lznauy%2FNekoCode&type=date&legend=top-left">
  <picture>
    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/lznauy/NekoCode/star-history/assets/star-history/star-history-dark.svg" />
    <source media="(prefers-color-scheme: light)" srcset="https://raw.githubusercontent.com/lznauy/NekoCode/star-history/assets/star-history/star-history-light.svg" />
-   <img alt="NekoCode Star 趋势图" src="https://raw.githubusercontent.com/lznauy/NekoCode/star-history/assets/star-history/star-history-light.svg" />
+   <img alt="NekoCode Star History Chart" src="https://raw.githubusercontent.com/lznauy/NekoCode/star-history/assets/star-history/star-history-light.svg" />
  </picture>
 </a>

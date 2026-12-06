@@ -110,6 +110,14 @@ describe('ConfigPanel', () => {
     else expect(screen.queryByLabelText('MCP URL')).toBeNull()
   })
 
+  it('keeps the remote editor open when its saved URL is cleared', async () => {
+    vi.mocked(GetConfig).mockResolvedValueOnce({ ...config, mcp_servers: { notes: { url: 'https://notes.example/mcp', command: '' } } } as never)
+    render(<ConfigPanel open initialTab="mcp" onClose={vi.fn()} onSaved={vi.fn()} />)
+    fireEvent.change(await screen.findByLabelText('MCP URL'), { target: { value: '' } })
+    expect(screen.getByLabelText('连接方式')).toHaveValue('http')
+    expect(screen.getByLabelText('MCP URL')).toHaveValue('')
+  })
+
   it('saves the HTTP opt-in for an internal MCP hostname', async () => {
     const user = userEvent.setup()
     render(<ConfigPanel open initialTab="mcp" onClose={vi.fn()} onSaved={vi.fn()} />)
@@ -132,6 +140,19 @@ describe('ConfigPanel', () => {
     fireEvent.click(screen.getByRole('button', { name: '保存配置' }))
     await waitFor(() => expect(SaveConfig).toHaveBeenCalled())
     expect(vi.mocked(SaveConfig).mock.calls[0][0].mcp_servers?.docs).toEqual(docs)
+  })
+
+  it('accepts multiline arguments and environment variables as typed', async () => {
+    const user = userEvent.setup()
+    vi.mocked(GetConfig).mockResolvedValueOnce({ ...config, mcp_servers: { docs: { command: 'docs', enabled: true } } } as never)
+    render(<ConfigPanel open initialTab="mcp" onClose={vi.fn()} onSaved={vi.fn()} />)
+    await user.type(await screen.findByLabelText('Args（每行一个）'), 'first option{Enter}second')
+    await user.type(screen.getByLabelText('Env（每行 KEY=VALUE）'), 'TEAM=one two{Enter}__proto__= value ')
+    await user.click(screen.getByRole('button', { name: '保存配置' }))
+    await waitFor(() => expect(SaveConfig).toHaveBeenCalled())
+    const server = vi.mocked(SaveConfig).mock.calls[0][0].mcp_servers?.docs
+    expect(server?.args).toEqual(['first option', 'second'])
+    expect(Object.entries(server?.env ?? {})).toEqual([['TEAM', 'one two'], ['__proto__', ' value ']])
   })
 
   it('preserves configured request headers when saving an existing MCP server', async () => {

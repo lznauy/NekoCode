@@ -6,7 +6,7 @@ const active = (task: BackgroundTask) => ['queued', 'running', 'waiting_approval
 const labels: Record<string, string> = { waiting_dependencies: '等待上游', blocked: '上游未成功', queued: '排队中', running: '运行中', waiting_approval: '等待审批', waiting_question: '等待回答', completed: '已完成', partial: '部分完成', failed: '失败', interrupted: '已中断' }
 
 export function BackgroundTasks({ sessionID, busy }: { sessionID: string; busy: boolean }) {
-  const [totalTokens,setTotalTokens]=useState(0)
+  const [totalTokens, setTotalTokens] = useState<number | null>(null)
   const [tasks, setTasks] = useState<BackgroundTask[]>([])
   const [demands, setDemands] = useState<BackgroundDemand[]>([])
   const [open, setOpen] = useState(false)
@@ -21,17 +21,26 @@ export function BackgroundTasks({ sessionID, busy }: { sessionID: string; busy: 
   const sessionGeneration = useRef(0)
   const refresh = useCallback(async () => {
     const version = ++request.current
-    try {
-      const [rows, inbox, usage] = await Promise.all([safeBackgroundTasks(), safeBackgroundDemands(sessionID), safeBackgroundUsage(sessionID)])
-      if (mounted.current && version === request.current) { setTotalTokens(usage.total_tokens);setTasks(rows.filter(task => task.session_id === sessionID)); setDemands(inbox.filter(item => item.session_id === sessionID)); setLoadError('') }
-    } catch (err) {
-      if (mounted.current && version === request.current) setLoadError(String(err))
+    const [rows, inbox, usage] = await Promise.allSettled([
+      safeBackgroundTasks(), safeBackgroundDemands(sessionID), safeBackgroundUsage(sessionID),
+    ])
+    if (!mounted.current || version !== request.current) return
+    const errors: string[] = []
+    if (rows.status === 'fulfilled') setTasks(rows.value.filter(task => task.session_id === sessionID))
+    else errors.push(`任务列表加载失败：${rows.reason}`)
+    if (inbox.status === 'fulfilled') setDemands(inbox.value.filter(item => item.session_id === sessionID))
+    else errors.push(`需求收件箱加载失败：${inbox.reason}`)
+    if (usage.status === 'fulfilled') setTotalTokens(usage.value.total_tokens)
+    else {
+      setTotalTokens(null)
+      errors.push(`用量加载失败：${usage.reason}`)
     }
+    setLoadError(errors.join('；'))
   }, [sessionID])
   useEffect(() => {
     const generation = ++sessionGeneration.current
     mounted.current = true
-    setTasks([]);setTotalTokens(0);setDemands([]);setTarget('');setError('');setNotice('');setPending(false)
+    setTasks([]);setTotalTokens(null);setDemands([]);setTarget('');setError('');setLoadError('');setNotice('');setPending(false)
     let timer: ReturnType<typeof setTimeout>
     let disposed = false
     const poll = async () => {
@@ -79,7 +88,7 @@ export function BackgroundTasks({ sessionID, busy }: { sessionID: string; busy: 
   return <section aria-label="后台任务" className="border-t border-border bg-surface-2 px-5 py-2 text-xs">
     <div className="flex items-center justify-between gap-3">
       <button type="button" aria-expanded={open} onClick={() => setOpen(!open)} className="rounded-md px-2 py-1 text-text-2 hover:bg-surface-3 active:scale-95 focus-visible:outline focus-visible:outline-primary">
-        {open ? '▾' : '▸'} 后台任务 · {running} 项进行中 · {totalTokens} tokens{busy ? ' · 协调者处理中' : ''}{unread > 0 ? ` · ${unread} 条未读追加` : ''}{inbox.length > 0 ? ` · ${inbox.length} 条需求` : ''}
+        {open ? '▾' : '▸'} 后台任务 · {running} 项进行中{totalTokens !== null && ` · ${totalTokens} tokens`}{busy ? ' · 协调者处理中' : ''}{unread > 0 ? ` · ${unread} 条未读追加` : ''}{inbox.length > 0 ? ` · ${inbox.length} 条需求` : ''}
       </button>
       <div className="flex shrink-0 items-center gap-2">
         <button type="button" onClick={() => { setTarget(''); setOpen(true) }} className="rounded-md px-2 py-1 text-primary hover:bg-surface-3 active:scale-95">新需求</button>

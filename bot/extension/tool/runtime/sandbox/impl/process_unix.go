@@ -8,7 +8,9 @@ import (
 )
 
 func hostProcessAttributes() *syscall.SysProcAttr {
-	return &syscall.SysProcAttr{Setpgid: true}
+	// A new session also creates the process group used by signalProcessTree.
+	// Interactive prompts must not open the terminal driving the chat UI.
+	return &syscall.SysProcAttr{Setsid: true}
 }
 
 func signalProcessTree(process *os.Process, force bool) error {

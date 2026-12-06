@@ -1,6 +1,8 @@
 package runtime
 
 import (
+	"errors"
+
 	"nekocode/runtime/api"
 )
 
@@ -68,6 +70,15 @@ type SubagentSummary = api.SubagentSummary
 type SubagentAttemptSummary = api.SubagentAttemptSummary
 type SubagentFilter = api.SubagentFilter
 type SubagentPage = api.SubagentPage
+
+// TaskPageForDisplay lets a paged view recover after another window deletes
+// tasks. The empty page carries the current count for choosing a valid offset.
+func TaskPageForDisplay(page SubagentPage, err error) (SubagentPage, error) {
+	if errors.Is(err, api.ErrTaskPagePastEnd) {
+		return page, nil
+	}
+	return page, err
+}
 
 type SubagentAttemptPage = api.SubagentAttemptPage
 type SubagentToolCall = api.SubagentToolCall

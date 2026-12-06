@@ -152,7 +152,7 @@ func setupInstructions() string {
 2. Create a bot with /newbot.
 3. Paste the token here:
 
-/connect telegram add <bot-token>
+/im connect telegram add <bot-token>
 
 Config path: %s`, configPath())
 }

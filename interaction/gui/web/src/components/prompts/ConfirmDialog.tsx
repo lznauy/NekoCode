@@ -60,6 +60,8 @@ function ConfirmDialogRequest({
   }, [selected, options, handle, dialog, inFlight])
 
   const isEdit = entry.toolName === 'edit'
+  const hasEditDiff = isEdit && Boolean(entry.preview && isUnifiedDiffContent(entry.preview))
+  const footer = footerCopy(entry, hasEditDiff)
   const path = typeof entry.args.path === 'string' ? entry.args.path : ''
   const subject = path
   const visibleArgs = Object.entries(entry.args).filter(([k]) => showArg(entry, k))
@@ -109,8 +111,10 @@ function ConfirmDialogRequest({
               {entry.args.replaceAll === true && (
                 <ReplaceAllNotice count={replacementCount} />
               )}
-              {entry.preview && isUnifiedDiffContent(entry.preview) ? (
+              {entry.preview && hasEditDiff ? (
                 <UnifiedDiff content={entry.preview} filePath={path} defaultCollapsed={false} skipHeader />
+              ) : entry.preview?.trim() ? (
+                <PrimaryPreview entry={entry} />
               ) : (
                 <div className="border-b border-border/30 px-4 py-3 text-[12px] text-warning">
                   未收到 edit diff 预览，将只显示调用参数。
@@ -146,7 +150,7 @@ function ConfirmDialogRequest({
           {missingOptions && <p role="alert" className="text-[12px] text-warning">审批请求缺少可用选项，请拒绝此请求。</p>}
           {submitError && <p role="alert" className="text-[12px] text-warning">{submitError}</p>}
           {submitting && <p role="status" className="text-[12px] text-text-2">正在提交决定…</p>}
-          {footerCopy(entry) && <p className="min-w-0 text-[12px] text-text-3">{footerCopy(entry)}</p>}
+          {footer && <p className="min-w-0 text-[12px] text-text-3">{footer}</p>}
           <div ref={decisionButtons} className="flex shrink-0 flex-col gap-2">
             {options.map((opt, i) => (
               <button
@@ -302,10 +306,10 @@ function titleFor(entry: ConfirmEntry): string {
   }
 }
 
-function footerCopy(entry: ConfirmEntry): string {
+function footerCopy(entry: ConfirmEntry, hasEditDiff: boolean): string {
   if (entry.approval?.combined && (entry.approval.capabilities?.length ?? 0) > 0) return '本次决定同时适用于命令和所列权限。'
   if (entry.toolName === 'edit' && entry.args.replaceAll === true) return 'replaceAll 会替换所有精确匹配，请确认替换范围。'
-  if (entry.toolName === 'edit' && entry.preview) return '上方差异是本次 edit 将应用的内容。'
+  if (hasEditDiff) return '上方差异是本次 edit 将应用的内容。'
   return ''
 }
 

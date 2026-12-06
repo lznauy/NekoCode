@@ -3,12 +3,15 @@ package tui
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"strings"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
 	controlruntime "nekocode/runtime"
 	"nekocode/util/attachment"
+	"nekocode/util/i18n"
 
 	tea "charm.land/bubbletea/v2"
 )
@@ -258,5 +261,121 @@ func TestRunPathCommandRejectedWhileBusy(t *testing.T) {
 	m.transitionTo(stateReady)
 	if handled, _ := m.tryLocalCommand("/run"); handled {
 		t.Fatal("idle run-path command should fall through to StartRun")
+	}
+}
+
+type todoReportBot struct {
+	localFakeBot
+	report string
+}
+
+func (b *todoReportBot) ExecuteLocalCommand(ctx context.Context, input string) (string, controlruntime.LocalCommandResult) {
+	if input == "/todos" {
+		return b.report, controlruntime.LocalCommandExecuted
+	}
+	return b.localFakeBot.ExecuteLocalCommand(ctx, input)
+}
+
+func TestTodoPanelUpdatesDuringWork(t *testing.T) {
+	bot := &todoReportBot{report: "已完成 0/2\n▸ 1. 检查\n· 2. 验证"}
+	m, err := NewModel(bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.transitionTo(stateProcessing)
+	m.Input.SetValue("/todos")
+	m.handleProcessingKey(tea.KeyPressMsg{Code: tea.KeyEnter})
+	p := m.panel
+	if p == nil || p.title != "/todos" || p.copyText != bot.report || m.state != stateProcessing {
+		t.Fatal("could not inspect active plan during processing")
+	}
+	bot.report = "已完成 2/2\n✓ 1. 检查\n✓ 2. 验证"
+	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventTodosUpdated, Payload: []controlruntime.TodoItem{
+		{Content: "检查", Status: "completed"}, {Content: "验证", Status: "completed"},
+	}})
+	if m.panel != p || p.copyText != bot.report || bot.runs != 0 {
+		t.Fatal("open panel did not refresh in place")
+	}
+	m.handlePanelKey(tea.KeyPressMsg{Code: tea.KeyEsc})
+	if m.panel != nil || m.state != stateProcessing {
+		t.Fatal("closing checklist interrupted the run")
+	}
+}
+
+func TestTodoShortcutPreservesDraft(t *testing.T) {
+	bot := &todoReportBot{report: "Completed 0/1\n· 1. Verify"}
+	m, err := NewModel(bot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	key := tea.KeyPressMsg{Code: 'p', Mod: tea.ModAlt}
+	for _, state := range []chatState{stateReady, stateProcessing} {
+		m.transitionTo(state)
+		m.Input.SetValue("draft")
+		m.Update(key)
+		if m.panel == nil || m.panel.copyText != bot.report {
+			t.Fatal("shortcut did not open the current checklist")
+		}
+		m.Update(key)
+		if m.panel != nil || m.Input.Value() != "draft" || m.state != state || bot.runs != 0 {
+			t.Fatal("toggling the checklist changed the draft or run")
+		}
+	}
+}
+
+func TestTodoPanelLayout(t *testing.T) {
+	const report = "已完成 2/4\n✓ 1. 测试待办 1\n    测试待办 1 已完成\n✓ 2. 校验配置\n    8 项检查通过\n▸ 10. 验证终端清单在较窄窗口的中文换行效果\n! 11. 发布\n    正在等待审批"
+	m, err := NewModel(&localFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setLanguage(i18n.Chinese)
+	m.showCommandResult("/todos", report)
+	for _, w := range []int{100, 24, 70} {
+		m.Update(tea.WindowSizeMsg{Width: w, Height: 35})
+		frame := ansi.Strip(m.View().Content)
+		for _, want := range []string{"当前待办  已完成 2/4", "✓  1. 测试待办 1", "      8 项检查通过", "▸ 10. 验证", "! 11. 发布", "      正在等待审批"} {
+			if !strings.Contains(frame, want) {
+				t.Fatalf("width=%d missing %q:\n%s", w, want, frame)
+			}
+		}
+		if strings.Contains(frame, "测试待办 1 已完成") || m.panel.copyText != report {
+			t.Fatal("redundant detail visible or full copy lost")
+		}
+		for _, line := range strings.Split(frame, "\n") {
+			if ansi.StringWidth(line) > w {
+				t.Fatalf("width=%d overflow %q", w, line)
+			}
+		}
+	}
+}
+
+func TestLongTodoPopupScrollsWithoutMovingConversation(t *testing.T) {
+	m, err := NewModel(&localFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 50, Height: 16})
+	m.Input.SetValue("saved draft")
+	beforeItem, beforeLine := m.Messages.ViewportAnchor()
+	var report strings.Builder
+	report.WriteString("已完成 0/40")
+	for i := 1; i <= 40; i++ {
+		fmt.Fprintf(&report, "\n· %d. Check %d", i, i)
+	}
+	m.showCommandResult("/todos", report.String())
+	if view := m.View().Content; strings.Contains(view, "Check 40") || !strings.Contains(view, "Check 1") {
+		t.Fatal("long checklist did not open at the first item")
+	}
+	for range 8 {
+		m.Update(tea.KeyPressMsg{Code: tea.KeyPgDown})
+	}
+	if view := m.View().Content; !strings.Contains(view, "Check 40") {
+		t.Fatal("last item is unreachable in the popup")
+	}
+	m.Update(tea.KeyPressMsg{Code: tea.KeyEscape})
+	item, line := m.Messages.ViewportAnchor()
+	if m.panel != nil || m.Input.Value() != "saved draft" || item != beforeItem || line != beforeLine {
+		t.Fatal("closing the checklist lost the conversation position or draft")
 	}
 }

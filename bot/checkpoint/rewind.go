@@ -148,7 +148,7 @@ func (m *Manager) RewindWithWriter(session, target string, reserve func([]string
 	// rewind durable even if saving the updated session index later fails: old
 	// persisted indexes will reconcile the now-missing turn directories. The
 	// moves are reversible until the workspace commit succeeds.
-	stageDir, err := os.MkdirTemp(filepath.Join(m.root, session), ".rewind-")
+	stageDir, err := os.MkdirTemp(m.sessionDir(session), ".rewind-")
 	if err != nil {
 		return result, fmt.Errorf("checkpoint: create rewind staging area: %w", err)
 	}
@@ -227,7 +227,7 @@ func (m *Manager) RewindWithWriter(session, target string, reserve func([]string
 	if err := syncPath(stageDir); err != nil {
 		return result, errors.Join(fmt.Errorf("checkpoint: sync staged turn destination: %w", err), restoreStagedTurns())
 	}
-	if err := syncPath(filepath.Join(m.root, session)); err != nil {
+	if err := syncPath(m.sessionDir(session)); err != nil {
 		return result, errors.Join(fmt.Errorf("checkpoint: sync staged turns: %w", err), restoreStagedTurns())
 	}
 	// A Git deletion can remove the last file and its directory. Bind the

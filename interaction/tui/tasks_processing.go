@@ -2,6 +2,7 @@ package tui
 
 import (
 	"encoding/json"
+	"nekocode/protocol"
 
 	"nekocode/interaction/tui/components/processing"
 	controlruntime "nekocode/runtime"
@@ -37,7 +38,15 @@ func taskProcessingTodos(records []controlruntime.SubagentRecord, results map[st
 	for _, record := range records {
 		for _, call := range record.ToolCalls {
 			result, done := results[call.ID]
-			if call.Name != "todo_write" || !done || result.IsError {
+			if !done || result.IsError {
+				continue
+			}
+			if protocol.IsTodoTool(call.Name) {
+				// The persisted receipt includes total progress even for partial updates.
+				text = result.Content
+				continue
+			}
+			if call.Name != "todo_write" {
 				continue
 			}
 			var args struct {
@@ -57,7 +66,7 @@ func (d *taskDetail) processingToolCalls(records []controlruntime.SubagentRecord
 	var calls []controlruntime.SubagentToolCall
 	positions := make(map[string]int)
 	appendCall := func(call controlruntime.SubagentToolCall) {
-		if call.ID == "" {
+		if call.ID == "" || call.Name == "nekocode_submit_result" {
 			return
 		}
 		if i, ok := positions[call.ID]; ok {

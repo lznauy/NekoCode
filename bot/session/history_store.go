@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
@@ -14,11 +15,12 @@ import (
 
 	"nekocode/bot/extension/tool/runtime/refbridge"
 	"nekocode/bot/provider/types"
+	"nekocode/util/fs"
 )
 
 const historyHeaderSize = 64
 const historyEntrySize = 40
-const historyIndexMagic = 0x324958484f4b454e // v2: reference links and per-entry CRC
+const historyIndexMagic = 0x344958484f4b454e // v4 binds the index to the transcript identity and revision
 const HistoryPageBytes = 1 << 20
 
 // HistoryStore keeps only index metadata in memory. Contents remain in JSONL;
@@ -27,7 +29,19 @@ type HistoryStore struct {
 	mu  sync.Mutex
 	dir string
 }
-type historyMeta struct{ size, mtime, count, owner, reference int64 }
+type historyMeta struct{ size, revision, count, owner, reference, identity int64 }
+
+// Both tokens fit in the fixed-size index header. The identity stays stable on
+// append, while the revision also changes on a same-length in-place restore.
+func historyFileTokens(f *os.File) (identity, revision int64) {
+	id, version := fs.FileRevision(f)
+	if version == "" {
+		return 0, 0
+	}
+	idHash, versionHash := sha256.Sum256([]byte(id)), sha256.Sum256([]byte(version))
+	return int64(binary.LittleEndian.Uint64(idHash[:8])), int64(binary.LittleEndian.Uint64(versionHash[:8]))
+}
+
 type historyEntry struct {
 	offset, length, owner int64
 	crc                   uint32
@@ -51,7 +65,14 @@ func readHistoryMeta(f *os.File) (historyMeta, error) {
 	if binary.LittleEndian.Uint64(b[:8]) != historyIndexMagic || crc32.ChecksumIEEE(b[:56]) != binary.LittleEndian.Uint32(b[56:60]) {
 		return historyMeta{}, errors.New("invalid history index")
 	}
-	m := historyMeta{int64(binary.LittleEndian.Uint64(b[8:16])), int64(binary.LittleEndian.Uint64(b[16:24])), int64(binary.LittleEndian.Uint64(b[24:32])), int64(binary.LittleEndian.Uint64(b[32:40])), int64(binary.LittleEndian.Uint64(b[40:48]))}
+	m := historyMeta{
+		size:      int64(binary.LittleEndian.Uint64(b[8:16])),
+		revision:  int64(binary.LittleEndian.Uint64(b[16:24])),
+		count:     int64(binary.LittleEndian.Uint64(b[24:32])),
+		owner:     int64(binary.LittleEndian.Uint64(b[32:40])),
+		reference: int64(binary.LittleEndian.Uint64(b[40:48])),
+		identity:  int64(binary.LittleEndian.Uint64(b[48:56])),
+	}
 	if m.size < 0 || m.count < 0 || m.count > m.size || m.owner < 0 || m.owner > m.count || m.reference < 0 || m.reference > m.count {
 		return historyMeta{}, errors.New("invalid history index bounds")
 	}
@@ -67,7 +88,7 @@ func readHistoryMeta(f *os.File) (historyMeta, error) {
 func writeHistoryMeta(f *os.File, m historyMeta) error {
 	var b [historyHeaderSize]byte
 	binary.LittleEndian.PutUint64(b[:8], historyIndexMagic)
-	for i, n := range []int64{m.size, m.mtime, m.count, m.owner, m.reference} {
+	for i, n := range []int64{m.size, m.revision, m.count, m.owner, m.reference, m.identity} {
 		binary.LittleEndian.PutUint64(b[8+i*8:16+i*8], uint64(n))
 	}
 	binary.LittleEndian.PutUint32(b[56:60], crc32.ChecksumIEEE(b[:56]))
@@ -118,7 +139,7 @@ func (s *HistoryStore) ensureContext(ctx context.Context, confirmed int, repair 
 		return historyMeta{}, err
 	}
 	path := filepath.Join(s.dir, transcriptFileName)
-	source, err := os.Open(path)
+	source, err := fs.OpenRegularFile(path)
 	if os.IsNotExist(err) {
 		if confirmed > 0 {
 			return historyMeta{}, errors.New("transcript missing with confirmed messages")
@@ -133,20 +154,22 @@ func (s *HistoryStore) ensureContext(ctx context.Context, confirmed int, repair 
 	if err != nil {
 		return historyMeta{}, err
 	}
-	idx, err := os.OpenFile(filepath.Join(s.dir, "transcript.idx"), os.O_CREATE|os.O_RDWR, 0600)
+	idx, err := fs.OpenRegularFileWithFlags(filepath.Join(s.dir, "transcript.idx"), os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return historyMeta{}, err
 	}
 	defer idx.Close()
 	m, indexErr := readHistoryMeta(idx)
-	if indexErr == nil && m.size == info.Size() && m.mtime == info.ModTime().UnixNano() {
+	identity, revision := historyFileTokens(source)
+	sameFile := indexErr == nil && identity != 0 && m.identity == identity
+	if sameFile && m.size == info.Size() && m.revision == revision {
 		if m.count < int64(confirmed) {
 			return m, errors.New("transcript watermark exceeds records")
 		}
 		return m, nil
 	}
 	appendable := false
-	if indexErr == nil && m.size < info.Size() && m.count > 0 {
+	if sameFile && m.size < info.Size() && m.count > 0 {
 		e, eerr := readHistoryEntry(idx, m.count)
 		if eerr == nil && e.offset+e.length == m.size {
 			_, eerr = readHistoryRecord(source, e, m.count)
@@ -179,21 +202,12 @@ func (s *HistoryStore) ensureContext(ctx context.Context, confirmed int, repair 
 			}
 			break
 		}
-		if r.Message.Role == "assistant" {
+		if r.Message.Role == "assistant" && len(r.Message.ToolCalls) != 0 {
 			m.owner = m.count + 1
-		} else if r.Message.Role != "tool" {
+		} else if !r.Message.ContinuesToolBatch() {
 			m.owner = 0
 		}
 		length := int64(len(data)) + 1
-		// A valid last record without a newline is repaired on resume.
-		if m.size+length > info.Size() {
-			if !repair {
-				return m, io.ErrUnexpectedEOF
-			}
-			if err := appendNewline(path); err != nil {
-				return m, err
-			}
-		}
 		if refbridge.HasReference(r.Message, r.Seq) {
 			m.reference = m.count + 1
 		}
@@ -218,23 +232,37 @@ func (s *HistoryStore) ensureContext(ctx context.Context, confirmed int, repair 
 	if m.count < int64(confirmed) {
 		return m, errors.New("transcript watermark exceeds records")
 	}
-	info, err = os.Stat(path)
+	atPath, err := os.Lstat(path)
 	if err != nil {
+		return m, err
+	}
+	_, currentRevision := historyFileTokens(source)
+	if !os.SameFile(info, atPath) || currentRevision != revision || atPath.Size() != info.Size() {
+		return m, errors.New("transcript changed while indexing")
+	}
+	if err := ctx.Err(); err != nil {
 		return m, err
 	}
 	if info.Size() != m.size {
 		if !repair {
 			return m, io.ErrUnexpectedEOF
 		}
-		if err := os.Truncate(path, m.size); err != nil {
-			return m, err
+		// Repair only after verifying the entire confirmed prefix. The
+		// index counts a newline for every successfully decoded record.
+		switch {
+		case info.Size() == m.size-1:
+			err = appendNewline(path)
+		case info.Size() > m.size:
+			err = os.Truncate(path, m.size)
+		default:
+			return m, io.ErrUnexpectedEOF
 		}
-		info, err = os.Stat(path)
 		if err != nil {
 			return m, err
 		}
+		identity, revision = historyFileTokens(source)
 	}
-	m.mtime = info.ModTime().UnixNano()
+	m.identity, m.revision = identity, revision
 	if err := writeHistoryMeta(idx, m); err != nil {
 		return m, err
 	}
@@ -251,30 +279,35 @@ func (s *HistoryStore) countContext(ctx context.Context, confirmed int, repair b
 	return int(m.count), err
 }
 func (s *HistoryStore) ReadRange(first, last int) ([]types.Message, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	m, err := s.ensure(last, false)
-	if err != nil {
-		return nil, err
-	}
-	if first < 1 || last < first-1 || int64(last) > m.count {
+	if first < 1 || last < first-1 {
 		return nil, errors.New("invalid history range")
 	}
-	if last < first {
+	return s.readRecords(last, last-first+1, func(i int) int { return first + i })
+}
+
+// Read the requested positions with one index check and one pair of open files.
+func (s *HistoryStore) readRecords(through, count int, sequenceAt func(int) int) ([]types.Message, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, err := s.ensure(through, false); err != nil {
+		return nil, err
+	}
+	if count == 0 {
 		return nil, nil
 	}
-	source, err := os.Open(filepath.Join(s.dir, transcriptFileName))
+	source, err := fs.OpenRegularFile(filepath.Join(s.dir, transcriptFileName))
 	if err != nil {
 		return nil, err
 	}
 	defer source.Close()
-	idx, err := os.Open(filepath.Join(s.dir, "transcript.idx"))
+	idx, err := fs.OpenRegularFile(filepath.Join(s.dir, "transcript.idx"))
 	if err != nil {
 		return nil, err
 	}
 	defer idx.Close()
-	out := make([]types.Message, 0, last-first+1)
-	for seq := first; seq <= last; seq++ {
+	out := make([]types.Message, 0, count)
+	for i := range count {
+		seq := sequenceAt(i)
 		e, err := readHistoryEntry(idx, int64(seq))
 		if err != nil {
 			return nil, err
@@ -291,6 +324,10 @@ func (s *HistoryStore) ReadRange(first, last int) ([]types.Message, error) {
 // Page reads older raw records up to a count and byte budget. If a page starts
 // inside a tool batch, its owning assistant header is replayed for projection.
 func (s *HistoryStore) Page(before, limit, maxBytes, through int) (HistoryPage, error) {
+	return s.page(before, limit, maxBytes, through, true)
+}
+
+func (s *HistoryStore) page(before, limit, maxBytes, through int, allowOversizedFirst bool) (HistoryPage, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if limit < 1 || limit > 1000 || maxBytes < 1 || before < 0 {
@@ -311,33 +348,35 @@ func (s *HistoryStore) Page(before, limit, maxBytes, through int) (HistoryPage, 
 	if end < 1 {
 		return HistoryPage{Total: total}, nil
 	}
-	source, err := os.Open(filepath.Join(s.dir, transcriptFileName))
+	source, err := fs.OpenRegularFile(filepath.Join(s.dir, transcriptFileName))
 	if err != nil {
 		return HistoryPage{}, err
 	}
 	defer source.Close()
-	idx, err := os.Open(filepath.Join(s.dir, "transcript.idx"))
+	idx, err := fs.OpenRegularFile(filepath.Join(s.dir, "transcript.idx"))
 	if err != nil {
 		return HistoryPage{}, err
 	}
 	defer idx.Close()
-	first, bytes := end, 0
+	var entries []historyEntry
+	bytes := 0
 	for seq := end; seq >= 1 && end-seq < limit; seq-- {
 		e, err := readHistoryEntry(idx, int64(seq))
 		if err != nil {
 			return HistoryPage{}, err
 		}
-		if bytes > 0 && bytes+int(e.length) > maxBytes {
+		if e.length > int64(maxBytes-bytes) && (!allowOversizedFirst || bytes > 0) {
 			break
 		}
 		bytes += int(e.length)
-		first = seq
+		entries = append(entries, e)
 	}
+	if bytes == 0 {
+		return HistoryPage{Total: total, HasMore: true}, nil
+	}
+	first := end - len(entries) + 1
 	page := HistoryPage{End: end, Before: first, HasMore: first > 1, Total: total}
-	e, err := readHistoryEntry(idx, int64(first))
-	if err != nil {
-		return page, err
-	}
+	e := entries[len(entries)-1]
 	if e.owner > 0 && e.owner < int64(first) {
 		owner, err := readHistoryEntry(idx, e.owner)
 		if err != nil {
@@ -347,15 +386,10 @@ func (s *HistoryStore) Page(before, limit, maxBytes, through int) (HistoryPage, 
 		if err != nil {
 			return page, err
 		}
-		header.Content = ""
-		page.Messages = append(page.Messages, header)
+		page.Messages = append(page.Messages, header.ToolCallHeader())
 	}
-	for seq := first; seq <= end; seq++ {
-		e, err := readHistoryEntry(idx, int64(seq))
-		if err != nil {
-			return page, err
-		}
-		msg, err := readHistoryRecord(source, e, int64(seq))
+	for i := len(entries) - 1; i >= 0; i-- {
+		msg, err := readHistoryRecord(source, entries[i], int64(end-i))
 		if err != nil {
 			return page, err
 		}
@@ -380,12 +414,12 @@ func (s *HistoryStore) Append(base int, messages []types.Message) (int, error) {
 		return base, fmt.Errorf("%w: history changed outside pending append", ErrSessionConflict)
 	}
 	if int(m.count) > base {
-		source, err := os.Open(filepath.Join(s.dir, transcriptFileName))
+		source, err := fs.OpenRegularFile(filepath.Join(s.dir, transcriptFileName))
 		if err != nil {
 			return base, err
 		}
 		defer source.Close()
-		idx, err := os.Open(filepath.Join(s.dir, "transcript.idx"))
+		idx, err := fs.OpenRegularFile(filepath.Join(s.dir, "transcript.idx"))
 		if err != nil {
 			return base, err
 		}
@@ -433,12 +467,22 @@ func (m *Manager) lockedHistory(ctx context.Context) (*HistoryStore, func(), err
 }
 
 func (m *Manager) HistoryPage(before, limit, maxBytes, through int) (HistoryPage, error) {
+	return m.historyPage(before, limit, maxBytes, through, true)
+}
+
+// HistoryPageWithinBudget fills the remaining space in an already nonempty
+// page. An oversized newest record stays available for the next page.
+func (m *Manager) HistoryPageWithinBudget(before, limit, maxBytes, through int) (HistoryPage, error) {
+	return m.historyPage(before, limit, maxBytes, through, false)
+}
+
+func (m *Manager) historyPage(before, limit, maxBytes, through int, allowOversizedFirst bool) (HistoryPage, error) {
 	s, unlock, err := m.lockedHistory(context.Background())
 	if s == nil || err != nil {
 		return HistoryPage{}, err
 	}
 	defer unlock()
-	return s.Page(before, limit, maxBytes, through)
+	return s.page(before, limit, maxBytes, through, allowOversizedFirst)
 }
 func (m *Manager) HistoryRange(first, last int) ([]types.Message, error) {
 	s, unlock, err := m.lockedHistory(context.Background())
@@ -447,6 +491,24 @@ func (m *Manager) HistoryRange(first, last int) ([]types.Message, error) {
 	}
 	defer unlock()
 	return s.ReadRange(first, last)
+}
+
+// HistoryRecords reads exact positions within the confirmed disk prefix.
+func (m *Manager) HistoryRecords(sequences []int, through int) ([]types.Message, error) {
+	for _, seq := range sequences {
+		if seq < 1 || seq > through {
+			return nil, errors.New("invalid transcript position")
+		}
+	}
+	store, unlock, err := m.lockedHistory(context.Background())
+	if err != nil {
+		return nil, err
+	}
+	if store == nil {
+		return nil, errors.New("session history unavailable")
+	}
+	defer unlock()
+	return store.readRecords(through, len(sequences), func(i int) int { return sequences[i] })
 }
 
 // WalkHistory streams chronological raw records without injecting page headers.
@@ -477,12 +539,17 @@ func (store *HistoryStore) walk(ctx context.Context, through int, visit func(typ
 	if store == nil {
 		return errors.New("no session history")
 	}
-	f, err := store.openPrefix(ctx, through)
+	f, err := store.openPrefix(ctx)
 	if err != nil {
 		return err
 	}
 	defer f.Close()
-	scanner := transcriptScanner(f)
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	remaining := info.Size()
+	scanner := transcriptScanner(io.LimitReader(f, remaining))
 	for seq := 1; seq <= through; seq++ {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -491,6 +558,11 @@ func (store *HistoryStore) walk(ctx context.Context, through int, visit func(typ
 			if scanner.Err() != nil {
 				return scanner.Err()
 			}
+			return io.ErrUnexpectedEOF
+		}
+		// Each durable record includes its terminating newline.
+		remaining -= int64(len(scanner.Bytes())) + 1
+		if remaining < 0 {
 			return io.ErrUnexpectedEOF
 		}
 		var r transcriptRecord
@@ -509,7 +581,7 @@ func (store *HistoryStore) walk(ctx context.Context, through int, visit func(typ
 
 // An open descriptor pins the immutable prefix across later appends or
 // deletion. Release the locks before invoking the supplied visitor.
-func (store *HistoryStore) openPrefix(ctx context.Context, through int) (*os.File, error) {
+func (store *HistoryStore) openPrefix(ctx context.Context) (*os.File, error) {
 	unlock, err := lockSessionContext(ctx, filepath.Base(store.dir))
 	if err != nil {
 		return nil, err
@@ -517,13 +589,20 @@ func (store *HistoryStore) openPrefix(ctx context.Context, through int) (*os.Fil
 	defer unlock()
 	store.mu.Lock()
 	defer store.mu.Unlock()
-	if _, err := store.ensureContext(ctx, through, false); err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	return os.Open(filepath.Join(store.dir, transcriptFileName))
+	return fs.OpenRegularFile(filepath.Join(store.dir, transcriptFileName))
 }
 
 func (m *Manager) ExportHistory(through int, tail []types.Message, path string) (string, int, error) {
+	return m.ExportHistoryContext(context.Background(), through, tail, path)
+}
+
+func (m *Manager) ExportHistoryContext(ctx context.Context, through int, tail []types.Message, path string) (string, int, error) {
+	if err := ctx.Err(); err != nil {
+		return "", 0, err
+	}
 	path, err := resolveExportPath(path)
 	if err != nil {
 		return "", 0, err
@@ -558,10 +637,13 @@ func (m *Manager) ExportHistory(through int, tail []types.Message, path string) 
 		count++
 		return nil
 	}
-	if err := m.WalkHistory(through, visit); err != nil {
+	if err := m.WalkHistoryContext(ctx, through, visit); err != nil {
 		return "", 0, err
 	}
 	for _, msg := range tail {
+		if err := ctx.Err(); err != nil {
+			return "", 0, err
+		}
 		if err := visit(msg); err != nil {
 			return "", 0, err
 		}
@@ -573,6 +655,9 @@ func (m *Manager) ExportHistory(through int, tail []types.Message, path string) 
 		return "", 0, err
 	}
 	if err := f.Close(); err != nil {
+		return "", 0, err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", 0, err
 	}
 	if err := os.Rename(tmp, path); err != nil {
