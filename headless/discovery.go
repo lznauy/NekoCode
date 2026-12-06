@@ -8,9 +8,19 @@ import (
 
 // Discovery projects backend capabilities and safe metadata onto the wire.
 func (s *server) capabilities() []string {
+	return s.methods(s.manifest())
+}
+
+func (s *server) manifest() rt.CapabilityManifest {
+	if m, ok := s.backend.(interface{ Capabilities() rt.CapabilityManifest }); ok {
+		return m.Capabilities()
+	}
+	return rt.CapabilityManifest{}
+}
+
+func (s *server) methods(c rt.CapabilityManifest) []string {
 	capabilities := append(capabilities(), "server.info", "shutdown")
-	if m, ok := s.backend.(Management); ok {
-		c := m.Capabilities()
+	if _, ok := s.backend.(managementServices); ok {
 		if c.ModelCatalog {
 			capabilities = append(capabilities, "models.list")
 		}
@@ -47,27 +57,27 @@ func (s *server) capabilities() []string {
 		if c.Steering {
 			capabilities = append(capabilities, "run.steer")
 		}
-		// Observation is backed by the runtime's run store, which every
-		// Runtime instance provides, so it follows the Context capability.
-		if c.Context {
-			capabilities = append(capabilities, "context.snapshot",
-				"observe.overview", "observe.runs", "observe.run")
-		}
+	}
+	if _, ok := s.backend.(contextReader); ok && c.Context {
+		capabilities = append(capabilities, "context.snapshot")
+	}
+	if _, ok := s.backend.(runObserver); ok {
+		capabilities = append(capabilities, "observe.overview", "observe.runs", "observe.run")
 	}
 	return capabilities
 }
 
 func (s *server) metadata(ctx context.Context) map[string]any {
-	info := map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.capabilities(), "cwd": s.cwd, "session_id": s.sessionID, "model": s.backend.CurrentModel(), "permission_mode": s.backend.PermissionMode()}
+	c := s.manifest()
+	info := map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.methods(c), "cwd": s.cwd, "session_id": s.sessionID, "model": s.backend.CurrentModel(), "permission_mode": s.backend.PermissionMode()}
 	if s.callBudget != nil {
 		info["execution_budget"] = s.callBudget.Snapshot()
 	}
-	if m, ok := s.backend.(Management); ok {
-		c := m.Capabilities()
+	if m, ok := s.backend.(managementServices); ok {
 		if c.ToolCatalog {
 			info["tools"] = m.ToolNames()
 		}
-		if c.Commands {
+		if c.CommandMenu {
 			if menu, ok := m.CommandMenu(ctx, "/"); ok {
 				info["commands"] = menu.Items
 			}

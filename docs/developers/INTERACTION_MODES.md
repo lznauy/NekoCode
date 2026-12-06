@@ -8,7 +8,7 @@
 
 ```mermaid
 flowchart TD
-    UI["TUI / GUI / HTTP / 命令"] --> Selection["Bot：会话模式选择"]
+    UI["TUI / HTTP / 命令"] --> Selection["Bot：会话模式选择"]
     Registry["mode：模式定义注册表"] --> Selection
     Selection --> Snapshot["Runtime：捕获单轮 Snapshot"]
     Snapshot --> Host["Bot：校验快照并绑定策略"]
@@ -115,6 +115,8 @@ Plan 提示词要求先调查、给出实施步骤、风险和验收方法。它
 
 空白草稿有独立处理：保存模式不应丢弃当前草稿身份，也不应让空会话进入已保存列表。恢复到未知模式时仍保留其 ID，允许查看历史，但执行前必须显式选回受支持的模式。
 
+自定义 Go 宿主可以只实现 `Modes.Resolve` 来执行单次 Plan。Super Agent 协调还需要 `Modes.Current` 确认当前会话选中了该模式。只读宿主查看后台结果时，待复核回执会保留，具备协调能力的宿主随后可以接手。[Runtime 可选能力](RUNTIME_APP_GUIDE.md#6-可选能力)
+
 ### 提示词放在哪里
 
 Plan 和 Super Agent 的文本分别维护在独立 Markdown 文件中，通过 `go:embed` 加载。运行时调用 `SetRuntimePolicy(definition.Prompt)`，上下文管理器把它放入动态状态：
@@ -205,11 +207,11 @@ TUI 子任务浮层使用独立、按浮层 generation 隔离的 100 ms 动画�
 
 `Runtime.StopBackgroundTasks` 在同一 mutation 锁下取消当前 Super Agent 轮次、已预留的协调轮次、当前会话排队需求与后台执行，并将该批通知标记 stopped。提交在队列锁内重查取消，`StartRun` 获得 mutation 锁后也重查取消，防止停止后迟到的提交或通知重启任务。新需求可重新开始；普通 `CancelRun` 仍只取消当前轮次。
 
-GUI 后台面板通过 Wails 绑定调用同一组 Runtime 接口，按会话 ID 过滤状态，追加和取消携带明确的任务与会话身份；新需求通过 `SubmitBackgroundDemand` 在 admission 锁内验证提交时的会话和 Super Agent 模式。前端只在收到 `gui_queue` 受理事件时创建对应对话轮次，不提前更换当前回复的缓冲区。面板监听 `background:changed`（150ms 合并刷新），每 5 秒完整重同步，即使主对话空闲也持续更新。审批和提问共用 FIFO，按请求 ID 消费并显示 SubAgentID。
+后台管理接口见 [Runtime HTTP API](RUNTIME_HTTP_API.md)。独立桌面客户端按 [Headless 协议](STREAM_JSON.md) 获取任务事件。
 
-两个文件之间不使用事务，而通过递增序号保证追加文本去重：Runtime 为任务维护 UpdateSequence，子任务通过 AddTaskUpdate 将文本与接收序号一起加入上下文，ManagerSnapshot 和 session.json 保存 TaskUpdateSequence，消息本身也保存该序号。恢复时同时扫描有效用户消息，因此 transcript 已追加、manifest 尚未提交的尾部也能恢复接收标记。压缩不会重置标记。Runtime 历史已清理时，从子会话的规范元数据恢复序号起点；不会从观察缓存推断接收状态。旧版本没有序号的历史不能追溯证明过去是否重复投递。任务最后一轮期间到达的追加保留为未读，恢复同一任务时继承；历史清理不会淘汰有未读追加的条目。GUI 后端与 TUI 命令共用上述 Runtime 接口，界面不直接改队列。状态文件保存和读取均受 32 MiB 上限限制。
+两个文件之间不使用事务，而通过递增序号保证追加文本去重：Runtime 为任务维护 UpdateSequence，子任务通过 AddTaskUpdate 将文本与接收序号一起加入上下文，ManagerSnapshot 和 session.json 保存 TaskUpdateSequence，消息本身也保存该序号。恢复时同时扫描有效用户消息，因此 transcript 已追加、manifest 尚未提交的尾部也能恢复接收标记。压缩不会重置标记。Runtime 历史已清理时，从子会话的规范元数据恢复序号起点；不会从观察缓存推断接收状态。旧版本没有序号的历史不能追溯证明过去是否重复投递。任务最后一轮期间到达的追加保留为未读，恢复同一任务时继承；历史清理不会淘汰有未读追加的条目。TUI 命令通过上述 Runtime 接口维护队列。状态文件保存和读取均受 32 MiB 上限限制。
 
-需求收件箱每会话最多保留 256 条，正文最多 64 KiB，活动队列最多 128 条。容量不足时只淘汰 done/cancelled 回执，不丢弃尚未处理或中断的需求。序列化后仍受统一 32 MiB 上限约束，避免转义膨胀后写出无法读取的状态。停止全部同步标记排队、已认领及恢复待处理需求为 cancelled。GUI 的 queued 受理标识按 RunID 投影，不依赖最初来自哪个客户端，保留原 Source 和 Sender。
+需求收件箱每会话最多保留 256 条，正文最多 64 KiB，活动队列最多 128 条。容量不足时只淘汰 done/cancelled 回执，不丢弃尚未处理或中断的需求。序列化后仍受统一 32 MiB 上限约束，避免转义膨胀后写出无法读取的状态。停止全部同步标记排队、已认领及恢复待处理需求为 cancelled。
 
 前台空闲时可切换会话、模式、模型和推理深度。资源快照变更不替换旧 worker 的捕获值，全量配置更新、扩展重载和 MCP 替换受后台活动限制。删除会话时检查目标会话的活动状态，其他空闲会话仍可删除。协调者启动 context 绑定父会话，在 admission 前若会话或模式变化，则保留未启动回执，切回后处理。审批 authority 按父会话 ID 保存，生命周期不随 Agent 重建而变化；同一会话内的手动/AUTO/FULL 调整实时传给已派发 worker，epoch 只用于使旧审批快照失效，不冻结审批模式。会话切换选择各自的 authority，其他会话的权限变化不会提升或收紧原任务的模式。后台 Profile 只绑定可信的独立工具能力，不复用可能捕获父状态的扩展闭包。
 
@@ -259,7 +261,7 @@ worktree 的 `executor` 排除 MCP。宿主不能保证原服务随 worktree 改
 4. 若会创建子任务，分别定义协调者与执行者的职责，保留 Profile 和权限边界，不能照搬协调者限制，也不能默认放开执行者。
 5. 验证会话保存与恢复、未知版本拒绝、FULL 下的模式限制、伪造调用、取消与清理，以及现有模式兼容性。
 
-TUI、GUI 和命令菜单从同一注册表获取选项，不需要为新模式各写一套枚举。角色、模型配置、技能和任务调度也不需要为了新增模式复制一份。
+TUI 和命令菜单从同一注册表获取选项，不需要为新模式各写一套枚举。角色、模型配置、技能和任务调度也不需要为了新增模式复制一份。
 
 对外接入沿用 [Runtime HTTP API](RUNTIME_HTTP_API.md)：`GET /mode` 返回 `{selected, options}`，`POST /mode` 接受 `{"mode":"plan"}` 等请求，运行中修改返回冲突。模式变化通过 `interaction_mode_changed` 事件通知；它与既有 permission Mode 字段分开。`AccessObservation.PlanMode` 是兼容观察字段，并非第二份模式状态。
 
@@ -290,11 +292,11 @@ TUI、GUI 和命令菜单从同一注册表获取选项，不需要为新模式�
 
 `BackgroundUsageSink` 在规范子任务 checkpoint 后保存累计样本，Runtime 以同 attempt 的差值更新总量。恢复时由 Sessions.SubagentUsage 对账；retired_usage 保留删除/淘汰任务的消耗。统计在同一任务锁内读取，避免与退休迁移重复计算。原始主会话轮次指标不混入 worker 事件。
 
-后台公共事件仍使用 task_<id>，录制 sink 将实际执行映射到 task_scope_<uuid>，并固定原父会话。仅受理未执行的任务不创建执行归档；执行结束关闭文件与归档租约。TUI/GUI 将后台事件与主回复投影分开，审批/问题仍由全局请求 FIFO 路由。
+后台公共事件仍使用 task_<id>，录制 sink 将实际执行映射到 task_scope_<uuid>，并固定原父会话。仅受理未执行的任务不创建执行归档；执行结束关闭文件与归档租约。TUI 将后台事件与主回复投影分开，审批/问题仍由全局请求 FIFO 路由。
 
 `Subagents(AllSessions:true)` 跨父会话分页并标记归属，详情读取始终携带父会话 ID。`DeleteSubagent` 使用 Runtime admission 门及父目录管理锁→任务活动 OS 锁的顺序，先验证活动/依赖状态，再删除任务和输出 namespace。存储通过 os.Root 限定父会话路径，拒绝中间符号链接；删除标记阻止旧事件与同 ID 续跑复活。
 
-`SearchSubagentOutputs` 按提交水位流式扫描工具输出，以 message sequence 翻页，保留跨 64 KiB 输出页的匹配边界。`ExportSubagentOutputs` 面向 io.Writer 流式写出各轮工具输出；缺失或未保存完整的工件明确报告，不返回空成功。对应 HTTP 与 Wails 入口见 Runtime HTTP API。
+`SearchSubagentOutputs` 按提交水位流式扫描工具输出，以 message sequence 翻页，保留跨 64 KiB 输出页的匹配边界。`ExportSubagentOutputs` 面向 io.Writer 流式写出各轮工具输出；缺失或未保存完整的工件明确报告，不返回空成功。对应 HTTP 入口见 Runtime HTTP API。
 
 执行闭包还持有 Bot 的后台资源计数租约。受理失败由提交方归还；正常执行、排队取消、停止全部、依赖阻断与关闭均由 Runtime 在任务锁内恰好归还一次。存在租约时，会话切换只恢复稳定指令，不隐式刷新项目扩展或 MCP；最后一个使用者结束后，显式项目刷新可应用新的定义。
 
@@ -316,4 +318,4 @@ TUI、GUI 和命令菜单从同一注册表获取选项，不需要为新模式�
 
 复核冲突结论必须保留原始事件时序和代码版本。简化时序下通过的测试不能反驳更复杂时序中的失败；断言应检查实际可见状态，并排除其他守卫造成的同样现象。验证修复优先提供修前失败、修后通过的对照；无法做到时明确限制，日志和恒真断言只算观察。相同环境阻塞最多进行两次有证据支持的修复尝试，仍失败则交接 blocked 与原因，由主 Agent 选择改变条件、缩小验证范围或报告缺口；该规则是委托流程约束，不靠解析 shell 命令强行拦截安装。
 
-GUI 将尚未受理的本地输入与当前回复分开记录：旧轮次的 Done 不清除其归属，旧回复结算后也不能被后续受理或迟到的 RPC 失败删除。普通 GUI 输入以 InputAccepted 确认受理，控制命令允许直接结束；其他客户端的排队输入不会消耗本地请求的占位。Runtime 排队 demand 的 ID 在受理执行时可以直接成为 currentRun；生命周期和停止清理应通过真实入口测试，不能仅凭 run_/queued_ 前缀推断。
+Runtime 排队 demand 的 ID 在受理执行时可以直接成为 currentRun；生命周期和停止清理应通过真实入口测试，不能仅凭 run_/queued_ 前缀推断。

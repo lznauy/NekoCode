@@ -20,7 +20,7 @@ func (r *Runtime) ApplySessionSettings(next SessionSettings) error {
 	supported := s.Models.ModelOptions != nil && s.Models.CurrentModel != nil &&
 		s.Permissions.PermissionMode != nil && s.Models.SwitchSessionModel != nil &&
 		s.Models.SetSessionReasoning != nil && s.Permissions.SetFullAccess != nil
-	return r.mutation("apply_session_settings", supported, func() error {
+	return r.mutation("apply_session_settings", allowBackgroundWork, supported, func() error {
 		options, model := s.Models.ModelOptions()
 		previous := SessionSettings{Model: model, ReasoningEffort: s.Models.CurrentModel().ReasoningEffort,
 			FullAccess: s.Permissions.PermissionMode() == "full"}

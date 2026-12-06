@@ -209,7 +209,7 @@ func (s *Server) handleModel(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCommands(w http.ResponseWriter, _ *http.Request) {
-	if !s.rt.Capabilities().Commands {
+	if !s.rt.Capabilities().CommandMenu {
 		writeError(w, http.StatusNotImplemented, "command capability unavailable")
 		return
 	}
@@ -217,7 +217,7 @@ func (s *Server) handleCommands(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleCommandMenu(w http.ResponseWriter, r *http.Request) {
-	if !s.rt.Capabilities().Commands {
+	if !s.rt.Capabilities().CommandMenu {
 		writeError(w, http.StatusNotImplemented, "command capability unavailable")
 		return
 	}
@@ -246,8 +246,8 @@ func (s *Server) handleContext(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleMemory(w http.ResponseWriter, r *http.Request) {
-	if !s.rt.Capabilities().Context {
-		writeError(w, http.StatusNotImplemented, "context capability unavailable")
+	if !s.rt.Capabilities().Memory {
+		writeError(w, http.StatusNotImplemented, "memory capability unavailable")
 		return
 	}
 	writeJSON(w, http.StatusOK, s.rt.MemoryView(controlruntime.MemoryScope(r.URL.Query().Get("scope"))))
@@ -262,7 +262,7 @@ func (s *Server) handleSessions(w http.ResponseWriter, _ *http.Request) {
 }
 
 func (s *Server) handleSessionMessages(w http.ResponseWriter, _ *http.Request) {
-	if !s.rt.Capabilities().Sessions {
+	if !s.rt.Capabilities().SessionMessages {
 		writeError(w, http.StatusNotImplemented, "session capability unavailable")
 		return
 	}

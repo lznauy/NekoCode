@@ -63,10 +63,6 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 		s.shuttingDown = true
 		return s.respond(f.RequestID, map[string]any{"state": "shutting_down", "cancelled_message_uuids": cancelled}, nil)
 	}
-	m, ok := s.backend.(Management)
-	if !ok {
-		return s.respond(f.RequestID, nil, errors.New("backend does not support management"))
-	}
 	if !slices.Contains(s.capabilities(), method) {
 		return s.respond(f.RequestID, nil, fmt.Errorf("unsupported method %q", method))
 	}
@@ -76,7 +72,7 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 	// than through the state-mutating commands below.
 	switch method {
 	case "context.snapshot":
-		body := map[string]any{"session_id": s.sessionID, "context": m.ContextSnapshot()}
+		body := map[string]any{"session_id": s.sessionID, "context": s.backend.(contextReader).ContextSnapshot()}
 		if s.callBudget != nil {
 			body["execution_budget"] = s.callBudget.Snapshot()
 		}
@@ -86,10 +82,10 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 		}
 		return s.respond(f.RequestID, body, nil)
 	case "observe.overview":
-		return s.respond(f.RequestID, m.ObservedOverview(), nil)
+		return s.respond(f.RequestID, s.backend.(runObserver).ObservedOverview(), nil)
 	case "observe.runs":
 		return s.respond(f.RequestID, map[string]any{
-			"runs": m.ObservedRuns(rt.ObservedRunFilter{
+			"runs": s.backend.(runObserver).ObservedRuns(rt.ObservedRunFilter{
 				Limit: request.Limit, State: rt.ObservedRunState(request.State),
 				Source: request.Source,
 			}),
@@ -98,11 +94,15 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 		if request.RunID == "" {
 			return s.respond(f.RequestID, nil, errors.New("run_id is required"))
 		}
-		detail, ok := m.ObservedRun(rt.RunID(request.RunID))
+		detail, ok := s.backend.(runObserver).ObservedRun(rt.RunID(request.RunID))
 		if !ok {
 			return s.respond(f.RequestID, nil, errors.New("run not found"))
 		}
 		return s.respond(f.RequestID, detail, nil)
+	}
+	m, ok := s.backend.(managementServices)
+	if !ok {
+		return s.respond(f.RequestID, nil, errors.New("backend does not support management"))
 	}
 	var result any
 	var err error

@@ -2,7 +2,7 @@
 
 > **主要读者：** NekoCode 项目开发者与维护者。理解和修改内部架构、模块职责及实现。
 
-> **本文档职责**: 描述项目架构——目录结构、包依赖、模块实现、代码层面的机制。不包含 UI 设计、交互设计、设计原则等属于 DESIGN.md 的内容。
+> 本文介绍仓库目录、包之间的依赖，以及主要模块的实现机制。
 
 ## 项目概述
 
@@ -71,43 +71,23 @@ bot/
 
 ```
 nekocode/
-├── main.go                         # Wails GUI 入口 + interaction/gui/web/dist embed
-├── wails.json                      # Wails 构建配置
 ├── cmd/
+│   ├── headless/                  # 桌面等外部宿主使用的 NDJSON 入口
 │   ├── tui/
 │   │   └── main.go                 # TUI 程序入口
 │   └── daemon/
 │       └── main.go                 # HTTP API daemon 入口
-├── interaction/gui/app/            # Wails 后端桥接实现
-│   ├── app.go                      #   App 结构体 + 事件推送
-│   ├── appicon.icns                #   macOS 应用图标（多分辨率）
-│   └── appicon.ico                 #   Windows 应用图标（多分辨率）
-├── interaction/gui/web/            #   Wails 前端（React + Vite）
-│   ├── index.html
-│   ├── src/
-│   │   └── components/
-│   │       ├── chat/、run/、session/ #   对话、执行卡片、会话导航
-│   │       ├── prompts/、tasks/、settings/ #   审批与提问、后台任务、设置
-│   │       └── layout/、shared/     #   应用布局与跨模块展示组件
-│   └── public/
-│       └── logo/                   #   品牌资产源文件
-│           ├── logo.svg             #     完整品牌版（含 NEKOCODE 字）
-│           ├── logo-icon.svg        #     纯图标源
-│           ├── logo-icon-app.svg    #     favicon
-│           ├── appicon.icns         #     macOS 导出
-│           ├── appicon.ico          #     Windows 导出
-│           ├── icon_16..1024.png    #     中间产物
-│           └── build_icns.js        #     任意平台生成 ICNS 的脚本
 ├── protocol/                       # Bot/runtime 共用的中立运行契约
 ├── acp/                            # ACP v1 stdio/JSON-RPC 适配与 runtime 事件投影
 ├── headless/                       # NekoCode 双向 NDJSON 基础协议，独立适配 runtime
 ├── logger/                         # 项目诊断日志
 ├── scripts/                        # 维护脚本、ACP 协议探针与 TUI 快照工具
 ├── util/                           # 通用工具包（duration / fs / http / registry / sse / text / url / yaml / version）
-├── runtime/                        # 交互控制层（TUI/GUI/HTTP/connector 的统一入口）
+├── runtime/                        # 交互控制层（TUI/Headless/HTTP/connector 的统一入口）
 │   ├── runtime.go                  #   公共入口 New、前后台装配
 │   ├── api/                        #   Runner、RunHost、领域服务契约与应用 DTO
-│   ├── services.go、protocol.go     #   对外服务类型、事件和错误码
+│   ├── services.go                #   对外服务类型
+│   ├── protocol.go                #   事件和错误码
 │   ├── agentrunner/                #   通用 Agent 到 Runner 的适配
 │   ├── standard/                   #   标准应用 runtime 组装
 │   │   ├── adapter.go              #   Bot 领域对象 → runtime 协议
@@ -196,8 +176,8 @@ nekocode/
 │   │   ├── types/                  #     核心类型定义（Message/Response/ToolDef + HTTP 客户端）
 │   │   ├── anthropic/              #     Anthropic Messages API 兼容实现
 │   │   ├── openai/                 #     OpenAI Chat Completions 兼容实现（DeepSeek / MiniMax 等）
-│   │   ├── provider.go             #     入口：LLM 接口、Config 与 New 工厂
-│   │   └── retry.go                #     指数退避重试
+│   │   └── provider.go             #     入口：LLM 接口、Config 与 New 工厂
+│   ├── internal/modelretry/        #   模型请求重试与退避
 │   ├── policy/                    #   确定性治理引擎
 │   │   ├── policy.go              #     唯一入口：Policy 构造、生命周期、快照
 │   │   ├── policy_tools.go        #     BeforeTool / RecordTool(s)
@@ -267,8 +247,9 @@ nekocode/
 │   │   └── snapshot.go             #     Snapshot / Meta 持久化与 context 映射
 ├── interaction/connect/            # 外部 IM connector
 │   ├── connect.go                  #   入口：connector 基座和事件分发
-│   ├── pairing.go/store.go         #   配对状态与 connect.json 分段配置
-│   ├── commands.go/stream.go       #   共享指令与流式节流
+│   ├── pairing.go                  #   配对状态
+│   ├── store.go                    #   connect.json 分段配置
+│   ├── commands.go                 #   多个 IM 渠道共用的指令处理
 │   ├── telegram/                   #   Telegram connector（polling + pairing + taskview 渲染）
 │   ├── feishu/                     #   飞书 connector（Lark SDK WS 长连接 + DM 配对，MVP）
 │   ├── qqbot/                      #   QQ connector（腾讯官方机器人平台：Gateway WS + v2 消息 API，纯文本）
@@ -279,10 +260,9 @@ nekocode/
 │   ├── internal/clipboard/         #   剪贴板子进程、WSL 读取与大小限制
 │   ├── model_agent.go              #   runtime 事件到 TUI 消息的投影
 │   ├── model.go                    #   Model 结构体
-│   ├── update.go                   #   Update() 消息分发
-│   ├── view.go                     #   View() 视图布局组装
-│   ├── handlers.go                 #   按键处理
-│   ├── helpers.go                  #   token 统计文案
+│   ├── model_update.go             #   Update() 消息分发
+│   ├── model_view.go               #   View() 视图布局组装
+│   ├── model_handlers.go           #   按键处理
 │   ├── types.go                    #   状态枚举 + 消息类型
 │   ├── components/                 #   UI 组件
 │   │   ├── block/                  #     内容块渲染
@@ -306,7 +286,7 @@ nekocode/
 │   │   ├── header.go               #     顶部状态栏
 │   │   ├── splash.go               #     启动页
 │   │   ├── confirm_bar.go          #     确认栏
-│   │   ├── list_widget.go          #     列表组件
+│   │   ├── list.go                 #     列表组件
 │   │   ├── suggestions.go          #     一级命令补全 + 动态分级命令菜单
 │   │   └── scrollbar.go            #     滚动指示器
 │   └── styles/                     #   样式
@@ -547,7 +527,7 @@ type Tool interface {
 
 `Registry` 除了保存 `Tool`，还集中保存 preview 与 delegated-call target 等执行元数据。模型侧名称仍是固定的 `capability`，但解析后的 canonical identity 会随 `ToolCallItem` 贯穿权限、Pre/Post Hook、Ledger、audit、结果和 UI 回调。canonical identity 会转义 server/tool 名称中的 `%` 和 `__`，避免不同 server.tool 组合碰撞到同一条权限规则。Runner 和 Policy 都不通过 optional interface 或硬编码 MCP 参数来推断行为。
 
-TUI 与 GUI 的图片粘贴统一使用 runtime `Input.Images` 附件字段。交互层通过中立的 `util/attachment` 将剪贴板图片写入 `~/.nekocode/tmp/images/<session-id>/`，输入框仅显示可原子删除的 `[Image #N]`；runtime 在送入 Agent 前追加模型可见、UI 不展示的附件路径元数据，引导 Agent 调用条件注册的 `image_understand`。未发送附件由输入组件清理，已发送附件在删除会话时清理。`image_understand` 默认采用 `fast` 模式（优先选择名为 `fast` 的配置、将大尺寸 PNG/JPEG 长边缩至 1280px、最大输出 1024 Token）；GIF/WebP 保持原文件，`accurate` 模式选择同名配置并保留原图。两种模式均默认最多输出 1024 Token，`max_tokens` 可调整至 1–4096；按模型能力关闭推理。工具支持 `path` 单图或 `paths` 一批 1–4 张图，整批原图合计上限 20 MiB；所有路径在授权规划前通过工作区检查，授权摘要绑定整批图片。OpenAI 兼容请求使用 SSE 流式聚合并兼容 JSON 返回。显式 `model` 参数可覆盖模式的模型选择。
+TUI 的图片粘贴使用 runtime `Input.Images` 附件字段。交互层通过中立的 `util/attachment` 将剪贴板图片写入 `~/.nekocode/tmp/images/<session-id>/`，输入框仅显示可原子删除的 `[Image #N]`；runtime 在送入 Agent 前追加模型可见、UI 不展示的附件路径元数据，视觉模型可直接接收图片，其他模型通过当前角色可用的 `image_understand` 读取。未发送附件由输入组件清理，已发送附件在删除会话时清理。`image_understand` 默认采用 `fast` 模式（优先选择名为 `fast` 的配置、将大尺寸 PNG/JPEG 长边缩至 1280px、最大输出 1024 Token）；GIF/WebP 保持原文件，`accurate` 模式选择同名配置并保留原图。两种模式均默认最多输出 1024 Token，`max_tokens` 可调整至 1–4096；按模型能力关闭推理。工具支持 `path` 单图或 `paths` 一批 1–4 张图，整批原图合计上限 20 MiB；所有路径在授权规划前通过工作区检查，授权摘要绑定整批图片。OpenAI 兼容请求使用 SSE 流式聚合并兼容 JSON 返回。显式 `model` 参数可覆盖模式的模型选择。
 
 ### 内置工具
 
@@ -682,7 +662,7 @@ Hook 的计数器和去重标记按 hook 名隔离；候选状态通过校验，
 - 内置技能通过 `bundled/` go:embed
 - `skill` 工具动态注册到 toolRegistry
 - 默认会话通过 `Load()` / `Reload()` 按项目、用户、内置的优先级发现技能。角色包按显式来源绑定技能。
-- 不依赖 Runtime DTO：GUI/API 管理快照由 `runtime/standard` 使用
+- 不依赖 Runtime DTO：API 管理快照由 `runtime/standard` 使用
   `Manager.Snapshot()` 投影
 - 核心 system prompt 只保留全局授权、安全、信任与证据边界；诊断、设计和交付审查流程按需从 Skill 注入，避免每轮重复携带
 
@@ -753,7 +733,7 @@ Ledger 不解析 shell 命令来推断读取、修改或验证；命令文本只
 
 ### ResponseGate（响应门控）
 
-`bot/agent/internal/kernel/gate.go`：防止治理内部信号泄漏到模型可见输出。默认最多 2 次重试。
+最终答复被策略拒绝时，`bot/agent/agent_turn.go` 丢弃本次答复，并通过 `bot/agent/internal/kernel/kernel.go` 的 Gate 计数。默认最多重试两次，仍被拒绝时以 `policy_blocked` 结束。
 
 ## TUI 组件树
 
@@ -771,7 +751,7 @@ Model
 
 命令菜单沿用命令注册链路：命令所属模块向 `command.Parser` 注册命令说明与动态有限候选，`protocol.CommandMenu` 经 standard adapter/runtime 投影给所有交互端。查询 `/` 或 `$` 得到根菜单，查询完整命令得到下一级菜单；`CommandCatalog` 仅由根菜单派生，用于旧 HTTP 客户端兼容，不再保存第二份命令列表。
 
-TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台原生命令列表，飞书渲染交互卡片，QQ 等文本渠道渲染编号选择。`interaction/connect.CommandMenus` 只保存有界、短期的回调 ID 映射，完整命令不会进入外部平台回调。所有叶子选择最终仍作为普通命令提交给 Runtime，不绕过命令解析、权限、session 或 checkpoint。自由文本参数不会强制菜单化；runtime 注册单个 `/im` 命令，`/im connect` 和 `/im disconnect` 根据渠道状态生成后续选项。
+TUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台原生命令列表，飞书渲染交互卡片，QQ 等文本渠道渲染编号选择。`interaction/connect.CommandMenus` 只保存有界、短期的回调 ID 映射，完整命令不会进入外部平台回调。所有叶子选择最终仍作为普通命令提交给 Runtime，不绕过命令解析、权限、session 或 checkpoint。自由文本参数不会强制菜单化；runtime 注册单个 `/im` 命令，`/im connect` 和 `/im disconnect` 根据渠道状态生成后续选项。
 
 ## 模块职责
 
@@ -797,16 +777,6 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 | 文件系统工具 | `bot/extension/tool/builtin/filesystem/` | read/write/edit/list/tree/glob/grep |
 | Shell/Process 工具 | `bot/extension/tool/builtin/shell/` | Shell 执行、托管进程与风险分级 |
 | Web 工具 | `bot/extension/tool/builtin/web/` | web_search/web_fetch/web_extract/html2md |
-
-`web_fetch` 只做直抓：本地校验目标 URL（拒绝私网/回环/非 http(s)）→ `fetchPageDirect` → `html2md`，
-**不接触任何第三方**。它的客户端刻意忽略代理环境变量，并用加固 DialContext 逐 IP 校验、固定目标地址。
-
-`web_extract` 才用托管抽取：对用户 URL 做同样的本地校验，再把包含 scheme 的完整 URL 追加到 `defuddleBaseURL`
-（默认 `defuddle.md`，12s 超时、1MB 上限）取回正文 Markdown；非 200、空正文、返回 HTML 或传输错误都
-回退到与 `web_fetch` 相同的自抓链路。抽取跳的目的地是常量 host（用户 URL 只作为已校验的 path），因此
-允许走环境代理（`HTTPS_PROXY`/`http_proxy` 等），加固 DialContext 仅对用户配置的那个代理地址放行；
-回退那一跳与 `web_fetch` 一致：忽略代理、拒绝私网。是否把 URL 交给第三方由 Agent 选择工具决定，
-不再有全局开关。
 | 媒体工具 | `bot/extension/tool/builtin/media/` | image_gen、image_understand |
 | 任务工具 | `bot/extension/tool/builtin/task/`, `bot/extension/tool/builtin/todo/` | sub-agent task 与 todo_create / todo_update |
 | 代码索引工具 | `bot/extension/tool/builtin/index/` | 代码索引（条件注册） |
@@ -824,6 +794,12 @@ TUI 和 GUI 直接渲染菜单；Telegram 渲染 inline keyboard 并同步平台
 | Session 持久化 | `bot/session/` | Manager、Snapshot 与 JSON 存取 |
 | TUI | `interaction/tui/` | Bubble Tea v2 组件化 |
 | Connector | `interaction/connect/` | Telegram 等外部 IM 接入 |
+
+### 网页获取与正文提取
+
+`web_fetch` 校验目标地址后直连来源站点，将 HTML 转为 Markdown。直连客户端忽略环境代理，并在拨号时检查解析出的 IP 地址。
+
+`web_extract` 默认先从 Jina Reader 获取 HTML 并在本地转换，失败后尝试 Defuddle 的 Markdown，再失败则使用直连。两个托管服务都会收到目标网址，构造请求时会滤掉已识别的敏感查询参数，因此只应传入公开网页。提取结果标明实际使用的来源与降级情况。[用户侧网页读取说明](../users/daily/CONVERSATION_GUIDE.md#网页检索与正文读取)
 
 ### 索引维护命令
 

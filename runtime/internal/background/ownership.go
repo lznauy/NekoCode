@@ -26,13 +26,15 @@ func (b *Service) markDirtyLocked(id string) {
 // acquire owns recovery and every persistent scheduler mutation. An executor,
 // pending input or coordinator keeps the lease after its submitting call ends.
 func (b *Service) Acquire(id string) (func(), error) {
-	if id == "" {
-		return func() {}, nil
-	}
 	b.mu.Lock()
 	if b.closed {
 		b.mu.Unlock()
 		return nil, fmt.Errorf("task service closed")
+	}
+	b.initMapsLocked()
+	if id == "" {
+		b.mu.Unlock()
+		return func() {}, nil
 	}
 	if owner := b.owners[id]; owner != nil {
 		owner.Pin()

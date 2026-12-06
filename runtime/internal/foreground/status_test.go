@@ -146,17 +146,25 @@ func TestOptionalServicesRequireExplicitComposition(t *testing.T) {
 	}
 }
 
-func TestNewRejectsIncompleteServiceGroups(t *testing.T) {
-	defer func() {
-		if recover() == nil {
-			t.Fatal("New accepted an incomplete context service group")
-		}
-	}()
-	New(&modelServiceRunner{}, api.ServiceGroups{
-		Context: api.ContextServices{
-			ContextSnapshot: func() protocol.ContextSnapshot { return protocol.ContextSnapshot{} },
-		},
+func TestReadOnlyHostCanSupplyIndividualServices(t *testing.T) {
+	rt := New(&modelServiceRunner{}, api.ServiceGroups{
+		Context:  api.ContextServices{ContextSnapshot: func() protocol.ContextSnapshot { return protocol.ContextSnapshot{Budget: 42} }},
+		Config:   api.ConfigServices{ConfigView: func() api.ConfigView { return api.ConfigView{Active: "local"} }},
+		Sessions: api.SessionsServices{ListSessions: func() []api.SessionMeta { return []api.SessionMeta{{ID: "saved"}} }},
 	})
+	defer rt.Close()
+	c := rt.Capabilities()
+	if !c.Context || c.Memory || !c.Configuration || !c.Sessions || c.SessionMessages || c.SessionHistory {
+		t.Fatalf("capabilities = %+v", c)
+	}
+	if rt.ContextSnapshot().Budget != 42 || rt.ConfigView().Active != "local" || rt.ListSessions()[0].ID != "saved" {
+		t.Fatal("read-only services were not used")
+	}
+	_, err := rt.ApplyConfig(api.ConfigView{})
+	var failure *api.ProtocolError
+	if !errors.As(err, &failure) || failure.Code != api.ErrorUnsupported {
+		t.Fatalf("write through read-only config: %v", err)
+	}
 }
 
 type reentrantModelMutator struct {

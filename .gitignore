@@ -8,16 +8,7 @@
 # Local research notes (not published)
 /research/
 
-# GUI build artifacts
-/.build/
-/.flatpak-builder/
-/node_modules/
 node_modules/
-gui/dist/
-!gui/dist/
-!gui/dist/embed.txt
-gui/node_modules/
-interaction/gui/web/node_modules/
 
 # Official website build artifacts
 official/.next/
@@ -28,21 +19,12 @@ official/dist/
 official/next-env.d.ts
 official/*.tsbuildinfo
 
-build/libsigwrap.so
-build-flatpak/
-nekocode.flatpak
-flatpak/.work/
-flatpak/.flatpak-builder/
-packaging/flatpak/.work/
-packaging/flatpak/.flatpak-builder/
-
 # nix build symlinks
 result
 result-dev
 
 # Go
 /nekocode
-/nekocode-gui
 /nekocode-tui
 *.exe
 *.test

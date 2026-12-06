@@ -30,6 +30,10 @@ type SenderRef struct {
 }
 
 type Input struct {
+	// ScheduleGoalContinuations allows another foreground run after a goal yields.
+	ScheduleGoalContinuations bool `json:"schedule_goal_continuations,omitempty"`
+	// EnsureSessionIdentity binds a new session ID before the admitted run starts.
+	EnsureSessionIdentity bool `json:"ensure_session_identity,omitempty"`
 	// ModelPromptSuffix is applied after local command dispatch and survives queued execution.
 	ModelPromptSuffix string            `json:"model_prompt_suffix,omitempty"`
 	Source            SourceRef         `json:"source"`

@@ -3,7 +3,7 @@
 import { motion, useReducedMotion } from "motion/react";
 
 const layers = [
-  { name: "TUI / GUI", desc: "Bubble Tea · Wails v2 · React 18", color: "var(--accent-cyan)" },
+  { name: "TUI / Headless", desc: "Bubble Tea · NDJSON over stdio", color: "var(--accent-cyan)" },
   { name: "Bot Engine", desc: "Agent Loop · Tools · Hooks · Policy", color: "var(--accent)" },
   { name: "Extension", desc: "Role · MCP · Skill · A2A", color: "var(--accent-warm)" },
   { name: "Infrastructure", desc: "SQLite · Tree-sitter · LRU · Config", color: "var(--muted)" },
@@ -72,7 +72,7 @@ export function Architecture() {
           transition={{ duration: 0.6, delay: 0.4 }}
           className="mt-12 flex flex-wrap justify-center gap-3"
         >
-          {["Go 1.26.11+", "SQLite (zero CGO)", "Tree-sitter", "Bubble Tea", "Wails v2", "React 18", "Tailwind CSS 4"].map(
+          {["Go 1.26.11+", "SQLite (zero CGO)", "Tree-sitter", "Bubble Tea", "React 18", "Tailwind CSS 4"].map(
             (tech) => (
               <span
                 key={tech}

@@ -120,12 +120,11 @@ the daemon's HTTP management API and is not needed by IM connectors.
 | GET | `/sessions` | List sessions |
 | GET | `/sessions/current/messages` | Read current session messages |
 
+The command catalog and menu require `command_menu`. The context, memory, session list, and current-session messages endpoints each check their own capability (`context`, `memory`, `sessions`, and `session_messages`, respectively). Each returns `501` when its capability is unavailable.
+
 ## Work modes
 
-`GET /mode` returns `selected` and `options`. `POST /mode` accepts
-`{"mode":"standard"}` or `{"mode":"plan"}`. Discover support with
-`interaction_modes` in `/capabilities`. Unknown IDs are rejected; changes
-while running or waiting for approval/answers return `409 Conflict`.
+`GET /mode` returns `selected` and `options` and can be used with a read-only mode service. To change modes, check `interaction_modes` in `/capabilities`, then send a mode ID from `options` to `POST /mode`, for example `{"mode":"super-agent"}`. The standard runtime offers `standard`, `plan`, and `super-agent`. Changes while running or waiting for approval or answers return `409 Conflict`.
 
 Selection persists per session. A run captures its own `interaction_mode`
 policy snapshot in `input_accepted` and the run view. A later selection never
@@ -148,7 +147,7 @@ read-only under full access.
 ```
 
 The response is `202 Accepted` with `{"run_id":"run_1"}`. A blank
-`source.kind` defaults to `http`.
+`source.kind` defaults to `http`. This field labels the input source. Setting it to `tui` or `gui` does not enable Goal continuation or early session ID allocation. The optional `images` field carries local image attachments. See the [attachment contract](IMAGE_ATTACHMENTS.md).
 
 Input admission keeps the request's cancellation and deadline, capped at 30
 seconds. Cancelled admission returns 408; an expired admission deadline returns
@@ -218,27 +217,16 @@ Every path except `/health` requires the bearer token when one is configured.
 
 ### Data boundary
 
-Two limits shape what an observer can see, and both are deliberate:
+Run listings merge live snapshots with the bounded index of recorded runs. With recording enabled, the standard runtime indexes up to 100 recent journals under `~/.nekocode/sessions/<session>/runs/<run>/events.jsonl` at startup. It restores the newest eligible journal immediately and reads other indexed runs on demand.
 
-- **Retention.** Run snapshots live in the runtime's in-memory store, which
-  holds the most recent 100 runs (`runstore.DefaultLimit`) in FIFO order. A new
-  run evicts the oldest, so the run counters in the overview describe that
-  retained window, not the whole session history.
-- **Query cap.** `/observe/runs` accepts `limit` up to 1000, but no more rows
-  exist than the store retains; the effective ceiling is the retention.
-
-Per-run events are also written to `~/.nekocode/sessions/<session>/runs/<run>/events.jsonl`
-and replayed at startup: the newest runs decode synchronously, the rest stream
-in from a background goroutine, and the in-memory store keeps the most recent
-100. Older runs stay on disk and are not served by `/observe/*`.
+`/observe/runs` filters the retained runs before applying `limit` (maximum 1000). A larger limit does not extend retention. Overview counters describe the same retained window.
 
 ### What is deliberately absent
 
-These projections are safe to hand to a third party:
+The run-detail endpoint returns a reduced view of activity:
 
-- No prompt text, tool arguments, tool output, or model output.
-- No file contents or command lines.
-- Tool activity is limited to name, status, start/finish time and duration.
+- Tool entries include identifiers, name, status and timing. Arguments and output are omitted.
+- Sub-agent entries include identifiers, profile, status and summary. Review free-text summaries before sharing them.
 - Todos are exposed as a count, and free-text run errors are omitted. Use the
   authenticated run API for full diagnostic details.
 
@@ -318,7 +306,7 @@ using the same identifiers as the HTTP paths:
 | `observe.overview` | `GET /observe/overview` |
 | `observe.runs` | `GET /observe/runs` |
 | `observe.run` | `GET /observe/runs/{runID}` |
-| `context.snapshot` | Live context composition (no HTTP equivalent) |
+| `context.snapshot` | Context composition from `GET /context`, plus the Headless turn binding |
 
 Request and response envelope:
 
@@ -338,11 +326,10 @@ tick. They are transient observations and are not persisted in run recordings:
 {"type":"control_response","response":{"subtype":"success","request_id":"ctx-1","response":{"session_id":"s1","run_id":"run_1","user_message_uuid":"u1","context":{}}}}
 ```
 
-A host must check the advertised capabilities before calling these. The init
-frame lists them; observation requires `context.snapshot`, `observe.overview`,
-`observe.runs` and `observe.run`, all of which follow the runtime's Context
-capability. An unsupported method answers with a `control_response` of subtype
-`error`.
+Check the init frame for the method you need. The three `observe.*` methods
+are available when the backend implements run observation. The `Context`
+capability controls `context.snapshot` independently. An unsupported method
+returns a `control_response` with subtype `error`.
 
 For live per-event activity without polling, consume `system/nekocode_event`
 frames (`phase_changed`, `todos_updated`, `subagent_*`, `context_updated`) and

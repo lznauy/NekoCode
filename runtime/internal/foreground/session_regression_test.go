@@ -2,7 +2,7 @@ package foreground
 
 import (
 	"context"
-	"strings"
+	"errors"
 	"testing"
 
 	"nekocode/mode"
@@ -136,7 +136,9 @@ func TestSessionRunRejectsCommandsThatChangeContextOwnership(t *testing.T) {
 			}
 			r := New(runner, sessionRunnerServices(runner))
 			defer r.Close()
-			if _, _, err := r.StartRunInSession(t.Context(), "context_session", core.Input{Text: input}); err == nil || !strings.Contains(err.Error(), "contextId") {
+			_, _, err := r.StartRunInSession(t.Context(), "context_session", core.Input{Text: input})
+			var failure *api.ProtocolError
+			if !errors.As(err, &failure) || failure.Code != api.ErrorUnsupported || failure.Operation != api.OpScopedSessionNavigation {
 				t.Fatalf("unsupported session command: %v", err)
 			}
 			if calls != 0 || runner.current != "main" {

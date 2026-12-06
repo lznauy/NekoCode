@@ -50,7 +50,7 @@ func TestGoalStartsWhileAnotherWindowOwnsAnExternalRoot(t *testing.T) {
 	defer lease.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
-	id, err := engine.StartRun(ctx, rt.Input{Text: "/goal replacement", Source: rt.SourceRef{Kind: "gui"}})
+	id, err := engine.StartRun(ctx, rt.Input{Text: "/goal replacement", ScheduleGoalContinuations: true})
 	if err != nil {
 		t.Fatal(err)
 	}

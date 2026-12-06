@@ -6,7 +6,7 @@
 
 - Go 1.26.11（版本以 `go.mod` 为准）
 - 可选：Zig（交叉编译 CGO 依赖时使用，见 CI 的 Zig CC wrapper）
-- 可选：Node.js 20+（GUI 前端和 `official` 官网需要）
+- 可选：Node.js 20.9.0 或更高版本（`official` 官网需要）
 
 常用命令：
 
@@ -34,7 +34,7 @@ NEKOCODE_TASK_INTERACTIVE=1 NEKOCODE_TASK_PREVIEW_HUNDRED=1 /tmp/nekocode-tui-pr
 
 ## 代码规范
 
-- 遵循仓库既有分层：`bot`（核心）→ `runtime`（适配）→ `interaction`（界面/连接器）；不要跨层绕行。
+- 交互端通过 `runtime` 调用应用能力。`runtime/standard` 负责接入 `bot`，核心包保持独立。
 - 保持**最小充分改动**：不添加未请求的功能、配置、抽象；也不顺手重构、重命名或修改无关注释。
 - 错误处理保留真实失败语义：不吞错、不伪造成功、不加无操作回退。
 - 注释解释非显而易见的意图、约束和取舍，不复述代码。
@@ -61,16 +61,7 @@ NEKOCODE_TASK_INTERACTIVE=1 NEKOCODE_TASK_PREVIEW_HUNDRED=1 /tmp/nekocode-tui-pr
 
 ## CI 约定
 
-合并前必须通过 `.github/workflows/go.yml` 的全部步骤：
-
-1. `gofmt` 和 `go build ./...`
-2. `go test ./...`
-3. `go vet`
-4. `go test -race`（并发核心）
-5. `govulncheck`（依赖漏洞扫描）
-6. GUI 的 Vitest 与 TypeScript/Vite 构建
-7. 官网的 ESLint 与 Next.js 构建
-8. ShellCheck 和文档链接检查
+合并前由 `CI / gate` 汇总本次改动触发的检查。Go 代码、官网、仓库脚本和文档各自触发对应工作流。修改 HTTP API 文档也会运行 Go 路由契约测试。[CI/CD 触发条件与检查项目](../maintainers/CI_CD.md#分支与触发条件)
 
 ## 文档
 
@@ -85,12 +76,7 @@ NEKOCODE_TASK_INTERACTIVE=1 NEKOCODE_TASK_PREVIEW_HUNDRED=1 /tmp/nekocode-tui-pr
 - 涉及权限、命令执行、文件写、凭据、隐私日志的改动需要格外谨慎，先说明威胁模型。
 - 依赖新增时确认维护状态；CI 的 govulncheck 是底线，不是全部。
 
-## 前端（GUI）
-
-`interaction/gui/web` 目前仍在开发期，未随 Release 发布：
-
-- 前端改动请本地跑 `npm test`（vitest）与 `npm run build`（tsc 类型检查）。
-- CI 会运行 Vitest 和 TypeScript/Vite 构建。Wails 桌面打包仍需按关键路径手动验证。
+桌面 GUI 由独立项目 `nekocode-desktop` 维护。本仓库负责 [Headless 协议](../../headless/README.md)。
 
 ## 社区规范
 

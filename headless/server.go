@@ -257,11 +257,12 @@ func (s *server) start(ctx context.Context, input userInput) error {
 	t.cancel = cancel
 	// Snapshot configuration before starting the runner, then publish init with
 	// the allocated ID before consuming any of its buffered events.
+	info := s.metadata(ctx)
 	init := map[string]any{
 		"subtype": "init", "protocol_version": ProtocolVersion,
 		"nekocode_version": version.Version, "cwd": s.cwd,
 		"model": s.backend.CurrentModel().Model, "permissionMode": s.backend.PermissionMode(),
-		"capabilities": s.capabilities(), "server": s.metadata(ctx),
+		"capabilities": info["capabilities"], "server": info,
 	}
 	reject := func(err error) error {
 		cancel()

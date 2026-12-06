@@ -172,12 +172,13 @@ type ErrorCode = api.ErrorCode
 type ProtocolError = api.ProtocolError
 
 const (
-	ErrorInvalidInput = api.ErrorInvalidInput
-	ErrorClosed       = api.ErrorClosed
-	ErrorBusy         = api.ErrorBusy
-	ErrorNotFound     = api.ErrorNotFound
-	ErrorConflict     = api.ErrorConflict
-	ErrorUnsupported  = api.ErrorUnsupported
+	OpScopedSessionNavigation = api.OpScopedSessionNavigation
+	ErrorInvalidInput         = api.ErrorInvalidInput
+	ErrorClosed               = api.ErrorClosed
+	ErrorBusy                 = api.ErrorBusy
+	ErrorNotFound             = api.ErrorNotFound
+	ErrorConflict             = api.ErrorConflict
+	ErrorUnsupported          = api.ErrorUnsupported
 )
 
 type RunSummary = protocol.RunSummary

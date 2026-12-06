@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"nekocode/runtime/api"
@@ -15,6 +16,43 @@ import (
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
+
+func TestRestoredReviewWaitsForCapableHost(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		services := testsupport.Services(t.TempDir())
+		services.Sessions.ResumeSession = func(string) error { return nil }
+		path := services.Sessions.BackgroundStatePath("session")
+		state := backgroundstate.Snapshot{Tasks: []backgroundstate.Task{{
+			ID: "done", SessionID: "session", Status: "completed", ResultVersion: 1, Result: "ready",
+		}}}
+		if err := state.Save(path); err != nil {
+			t.Fatal(err)
+		}
+		restore := func(services api.ServiceGroups, want string, attempts int) {
+			t.Helper()
+			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+				return "reviewed", nil
+			}), services)
+			defer rt.Close()
+			if err := rt.ResumeSession("session"); err != nil {
+				t.Fatal(err)
+			}
+			synctest.Wait()
+			saved, err := backgroundstate.Load(path, "session", backgroundstate.Recovery{})
+			if err != nil || len(saved.Tasks) != 1 {
+				t.Fatalf("load review: %v (%d tasks)", err, len(saved.Tasks))
+			}
+			task := saved.Tasks[0]
+			if task.DeliveryStatus() != want || task.DeliveryAttempts != attempts {
+				t.Fatalf("delivery = %s after %d attempts, want %s after %d", task.DeliveryStatus(), task.DeliveryAttempts, want, attempts)
+			}
+		}
+		readOnly := services
+		readOnly.Modes.Resolve = nil
+		restore(readOnly, "pending", 0)
+		restore(services, "delivered", 1)
+	})
+}
 
 func TestBackgroundQueryDoesNotWakeCoordinator(t *testing.T) {
 	ran := make(chan struct{}, 1)

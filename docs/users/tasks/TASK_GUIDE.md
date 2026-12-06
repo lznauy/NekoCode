@@ -70,4 +70,4 @@ Super Agent 派出任务后，前台空闲时可切换会话、模式或模型�
 
 找不到某个隔离任务的修改时，用 `/worktree list --all` 查所属会话和任务 ID。回到该会话，用 `/worktree diff <任务 ID>` 查看改动，确认后用 `/worktree apply <任务 ID>` 应用到主工作区。应用遇到冲突会保留副本，方便继续检查。[工作树操作](../../developers/AGENT_GUIDE.md#独立工作副本)
 
-在 TUI 的 `/tasks` 列表按 `a` 查看全部会话，按 `d` 进入所选任务的删除确认。`/task-review <id>` 重试验收；`/task-find <id> [--after=N] <关键词>` 搜索输出；`/task-export <id> <新路径>` 流式导出。GUI 各模式下的“任务档案”提供分页查询、轮次、完整输出、搜索、导出及确认删除。后台面板的“重试验收”不会重新执行任务。完整流程见 [工作模式教学](INTERACTION_MODES.md#后台汇总任务档案与失败验收)。
+在 TUI 的 `/tasks` 列表按 `a` 查看全部会话，按 `d` 进入所选任务的删除确认。`/task-review <id>` 重试验收；`/task-find <id> [--after=N] <关键词>` 搜索输出；`/task-export <id> <新路径>` 流式导出。完整流程见 [工作模式教学](INTERACTION_MODES.md#后台汇总任务档案与失败验收)。

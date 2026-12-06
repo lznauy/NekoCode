@@ -113,7 +113,7 @@ Go developers can register tools, assemble a Runtime, or add interfaces and mess
 | Dispatch and follow tasks through IM | Telegram, Feishu, QQ, and WeCom connectors, within each platform's supported capabilities |
 | Scripts and subprocess hosts | Headless bidirectional NDJSON with approvals, questions, session management, and run controls |
 | Custom applications, interfaces, and services | Runtime Go API and HTTP/SSE |
-| Desktop window | GUI in development, not yet included in releases |
+| Desktop window | Maintained separately in `nekocode-desktop`, using the Headless protocol |
 
 ## Quick Start
 
@@ -222,7 +222,7 @@ Use the [documentation index](docs/README.md) to choose a reading path. Detailed
 
 ## Current Scope
 
-Releases provide Linux and macOS TUI binaries for amd64 and arm64. Linux requires a compatible glibc environment; Windows runs through WSL. The GUI remains in development. NekoCode is actively evolving and has not been validated for large production deployments.
+Releases provide Linux and macOS TUI binaries for amd64 and arm64. Linux requires a compatible glibc environment; Windows runs through WSL. NekoCode is actively evolving and has not been validated for large production deployments.
 
 The task center is currently available in the TUI and defaults to the current parent session. Saved tasks can be inspected and resumed with their session; waiting work held in memory is not restored across processes. Checkpoints cover files recorded by supported write paths, rather than a transaction across the whole workspace or external services.
 

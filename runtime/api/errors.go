@@ -4,6 +4,9 @@ import (
 	"fmt"
 )
 
+// OpScopedSessionNavigation identifies a rejected change to the bound session.
+const OpScopedSessionNavigation = "navigate_scoped_session"
+
 type ErrorCode string
 
 const (

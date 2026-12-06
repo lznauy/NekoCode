@@ -68,7 +68,7 @@ func (r *Runtime) SubmitBackgroundDemand(ctx context.Context, sessionID string, 
 
 func (h runHost) SubmitBackground(ctx context.Context, work protocol.BackgroundWork) (protocol.BackgroundReceipt, error) {
 	snapshot, ok := mode.FromContext(ctx)
-	if !ok || snapshot.ID != mode.SuperAgent {
+	if !ok || snapshot.ID != mode.SuperAgent || !h.runtime.superAgent() {
 		return protocol.BackgroundReceipt{}, fmt.Errorf("background tasks require Super Agent mode")
 	}
 	if _, err := mode.Validate(snapshot); err != nil {
@@ -159,5 +159,6 @@ func (r *Runtime) stopForegroundForTasks(session string) (core.RunID, func(), er
 }
 
 func (r *Runtime) superAgent() bool {
-	return r.services.Modes.Current != nil && r.services.Modes.Current() == mode.SuperAgent
+	modes := r.services.Modes
+	return modes.Resolve != nil && modes.Current != nil && modes.Current() == mode.SuperAgent
 }

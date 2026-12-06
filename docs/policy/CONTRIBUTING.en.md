@@ -9,7 +9,7 @@ undecided feature.
 
 - Go 1.26.11, as declared in `go.mod`
 - Zig for CI-compatible CGO builds
-- Node.js 20 or later for `interaction/gui/web` and `official`
+- Node.js 20.9.0 or later for the `official` website
 
 Run these checks before opening a pull request:
 
@@ -19,16 +19,11 @@ go test ./...
 go vet ./...
 go test -race ./bot/... ./runtime/...
 govulncheck ./...
-
-cd interaction/gui/web
-npm ci
-npm test
-npm run build
 ```
 
 ## Code and tests
 
-- Keep dependencies flowing from `bot` to `runtime` to `interaction`.
+- Use `runtime` from interaction clients. Wire the `bot` core into the standard application in `runtime/standard`.
 - Limit each change to the requested behavior. Avoid unrelated renames and
   refactors.
 - Preserve real error semantics. Do not turn an unknown or failed state into a
@@ -46,8 +41,7 @@ task when one exists. Update `docs/users/releases/CHANGELOG.md` for user-visible
 and do not rewrite entries for released versions.
 
 Use the pull request template and report the exact commands or manual paths you
-tested. CI checks Go formatting, builds, tests, races, reachable vulnerabilities,
-the GUI frontend, the project website, shell scripts, and documentation links.
+tested. CI selects Go, website, repository, and documentation checks by changed path. The `CI / gate` job reports their combined result. [CI workflow](../../.github/workflows/ci.yml)
 
 ## Documentation
 

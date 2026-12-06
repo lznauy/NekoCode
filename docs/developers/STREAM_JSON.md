@@ -151,8 +151,7 @@ runtime 的运行统计，Context 字段表示上下文占用。它不是 Anthro
 
 成功响应的 `response.response` 包含 `protocol_version`、`capabilities` 和 `server`。
 版本可省略；显式传入不支持的版本会返回关联的 control error，可以修正后重试。
-`server` 包含 cwd、session_id、model、permission_mode、实际支持的 tools/commands。
-每轮 `system/init` 也携带此元数据。工具清单是配置的工具目录，具体调用仍需通过权限检查。
+`server` 包含 `cwd`、`session_id`、`model` 和 `permission_mode`。每轮 `system/init` 与 `server.info` 也提供这些元数据。实现管理服务的后端声明 `ToolCatalog` 时返回 `tools`，声明 `CommandMenu` 且能解析 `/` 根菜单时返回 `commands`。客户端应按字段是否存在来展示清单，工具调用仍需通过权限检查。
 
 所有控制请求统一使用 `request.subtype`，成功数据位于 `response.response`，
 错误位于 `response.error`，均回显 `request_id`。以返回的 capabilities 判断后端可用能力。
@@ -177,7 +176,7 @@ runtime 的运行统计，Context 字段表示上下文占用。它不是 Anthro
 | `Steering` | `run.steer` |
 | `Context` | `context.snapshot` |
 
-标准 runtime 根据已配置服务填充这些标志；自定义 Management 后端须如实声明。
+标准 Runtime 根据已配置服务填充这些标志。自定义后端可单独提供 `Capabilities` 和 `ContextSnapshot` 以开放快照。实现 `ObservedOverview`、`ObservedRuns`、`ObservedRun` 即可开放三个 `observe.*` 方法。
 检查点查询直接读取结构化数据，不解析命令菜单；读取失败返回 control error，
 只有成功查询且无检查点时才返回空数组。查询与回滚能力分别声明。
 `server.info` 和 `shutdown` 由适配层提供。
@@ -289,7 +288,7 @@ reasoning_delta 是独立的思考预览，不保证后续有 message 与之配�
 - 最多 32 个排队 turn，排队正文合计最多 16 MiB；每个连接最多保留 10000 个输入 ID。
 - 输出队列最多 128 帧、合计 16 MiB。输出拥堵会明确终止连接，不静默丢帧。
 - runtime 使用 `EventFilter{Reliable:true}` 订阅，订阅积压超限后关闭；适配层将其视为
-  连接失败并取消运行。默认 GUI/ACP 等订阅的原有丢弃策略不受影响。
+  连接失败并取消运行。使用 Headless 的桌面客户端也遵循此交付规则。
 - 部分写入或输出错误属于连接故障；正常退出前会等待输出队列排空。
 
 Go 宿主可调用 `headless.Serve`，传入独占使用的 Backend 与可关闭流。

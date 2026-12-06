@@ -18,7 +18,7 @@ Or regenerate without networking from a previously downloaded provider catalog:
 go run ./scripts/update-model-catalog -input /path/to/models-dev.json
 ```
 
-Real GUI, TUI, headless and daemon executables check for a cache refresh in the
+The TUI, headless and daemon executables check for a cache refresh in the
 background at startup, at most once per 24 hours per fresh cache. The fixed
 request is `GET https://models.dev/api.json`; no model credentials, configured
 model IDs, or conversation content are included. Requests time out after ten
@@ -66,7 +66,7 @@ Conflicting author records are omitted. Current-service reasoning metadata,
 including an explicit unsupported result, always wins. Missing service
 reasoning metadata may use the origin's same-ID capability as an unconfirmed
 reference. This index has no token limits or routing data, so it cannot change
-context budgets, generation limits, URLs or credentials. Menus and the GUI
+context budgets, generation limits, URLs or credentials. Model menus
 label the reference source and warn that the current service is unconfirmed.
 Caches from versions 1/2 fall back to the bundled snapshot until refreshed;
 running configurations keep their original snapshot. Service rejections remain

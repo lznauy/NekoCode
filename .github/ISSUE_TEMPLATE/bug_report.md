@@ -29,7 +29,7 @@ assignees: ''
 - OS: <!-- e.g. Linux, macOS -->
 - Architecture: <!-- e.g. amd64, arm64 -->
 - NekoCode version: <!-- e.g. v0.4.2 or git commit -->
-- Interface: <!-- TUI, GUI, Feishu, Telegram, QQ -->
+- Interface: <!-- TUI, Headless, Feishu, Telegram, QQ -->
 - Install method: <!-- release binary, source build -->
 - LLM provider/model: <!-- Do not include API keys or credentials. -->
 

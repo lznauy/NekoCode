@@ -335,13 +335,6 @@ func (b *Bot) todos(items []protocol.TodoItem) {
 	}
 }
 
-func (b *Bot) confirm(request protocol.ConfirmRequest) protocol.ConfirmReply {
-	if host := b.currentHost(); host != nil {
-		return host.Confirm(request)
-	}
-	return protocol.ConfirmReply{Allowed: false}
-}
-
 func (b *Bot) ask(request protocol.QuestionRequest) protocol.QuestionReply {
 	if host := b.currentHost(); host != nil {
 		return host.Ask(request)

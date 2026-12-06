@@ -172,7 +172,7 @@ func TestRetentionNotifiesSessionListObserversOnlyAfterDeletion(t *testing.T) {
 				return
 			}
 			want := core.SessionPayload{ID: "main", ChangedID: "expired", Reason: "delete"}
-			if len(events) != 1 || events[0].Payload != want || rt.SessionSelectionSequence() != 0 {
+			if len(events) != 1 || events[0].Payload != want || rt.CurrentSessionID() != "main" {
 				t.Fatalf("deleted session missing from change stream or selection changed: %+v", events)
 			}
 		})

@@ -23,9 +23,10 @@ func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) erro
 			if s.active.started.IsZero() {
 				s.active.started = time.Now()
 			}
+			info := s.metadata(ctx)
 			return s.sendTurn("system", map[string]any{"subtype": "init", "protocol_version": ProtocolVersion,
 				"nekocode_version": version.Version, "cwd": s.cwd, "model": s.backend.CurrentModel().Model, "permissionMode": s.backend.PermissionMode(),
-				"capabilities": s.capabilities(), "server": s.metadata(ctx), "nekocode_source": event.Source})
+				"capabilities": info["capabilities"], "server": info, "nekocode_source": event.Source})
 		}
 	case rt.EventApprovalResolved:
 		if p, ok := event.Payload.(rt.ApprovalView); ok {

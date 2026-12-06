@@ -32,7 +32,6 @@ type fakeRuntime struct {
 	questionID      string
 	question        controlruntime.QuestionReply
 	waited          []controlruntime.RunID
-	resumeSessions  []string
 	liveEvents      chan controlruntime.Event
 	replayStarted   chan struct{}
 	replayOnce      sync.Once
@@ -607,4 +606,26 @@ func (f *fakeRuntime) EventHistory(filter controlruntime.EventFilter) []controlr
 		}
 	}
 	return events
+}
+
+func TestScopedNavigationReturnsA2AContextHint(t *testing.T) {
+	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) { return "", nil }), controlruntime.ServiceGroups{})
+	defer rt.Close()
+	for _, tc := range []struct {
+		input    string
+		wantHint bool
+	}{{"/new", true}, {"/mode super-agent", false}, {"hello", false}} {
+		events := executeEvents(t, newExecutor(rt), &a2asrv.ExecutorContext{
+			TaskID: "task", ContextID: "context",
+			Message: a2a.NewMessage(a2a.MessageRoleUser, a2a.NewTextPart(tc.input)),
+		})
+		update := events[len(events)-1].(*a2a.TaskStatusUpdateEvent)
+		if update.Status.State != a2a.TaskStateFailed {
+			t.Fatalf("%s: got status %s", tc.input, update.Status.State)
+		}
+		text := string(update.Status.Message.Parts[0].Content.(a2a.Text))
+		if strings.Contains(text, "contextId") != tc.wantHint {
+			t.Errorf("%s: unexpected error %q", tc.input, text)
+		}
+	}
 }

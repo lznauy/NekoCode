@@ -113,7 +113,7 @@ Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消�
 | 通过 IM 派发和跟进任务 | Telegram、飞书、QQ、企业微信连接器，按平台支持的能力交互 |
 | 脚本或子进程调用 | Headless 双向 NDJSON 协议，支持审批、提问、会话与运行控制 |
 | 自有应用、UI 或服务 | Runtime Go API 与 HTTP/SSE |
-| 桌面窗口 | GUI 正在开发，暂未随 Release 发布 |
+| 桌面窗口 | 由独立项目 `nekocode-desktop` 维护，通过 Headless 协议接入 |
 
 ## 快速开始
 
@@ -221,7 +221,7 @@ curl http://127.0.0.1:8765/.well-known/agent-card.json
 
 ## 当前边界
 
-Release 提供 Linux、macOS 的 amd64/arm64 TUI 二进制；Linux 需要兼容的 glibc 环境，Windows 通过 WSL 使用。GUI 仍在开发。项目处于持续迭代阶段，尚未经过大规模生产验证。
+Release 提供 Linux、macOS 的 amd64/arm64 TUI 二进制；Linux 需要兼容的 glibc 环境，Windows 通过 WSL 使用。项目处于持续迭代阶段，尚未经过大规模生产验证。
 
 任务中心目前在 TUI 中提供，默认查看当前父会话的任务；已保存的任务可随会话查看和续跑，尚未开始的内存队列不会跨进程恢复。检查点覆盖受支持写入链路记录的文件，不是整个工作区或外部服务的事务回滚。
 

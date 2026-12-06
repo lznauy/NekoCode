@@ -107,20 +107,6 @@ func NekocodeDirsAt(root, subdir string) []string {
 	return dirs
 }
 
-// WriteFileWithDir creates parent directories and writes data to path.
-//
-// Deprecated: Create the parent directory and choose the permissions and write
-// operation appropriate to the file. Use WritePrivateAtomic for private state.
-func WriteFileWithDir(path string, data []byte, perm os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(path, data, perm); err != nil {
-		return err
-	}
-	return os.Chmod(path, perm)
-}
-
 // WritePrivateAtomic replaces path with a complete 0600 file. The parent
 // directory must already exist. Readers opening path see either version.
 func WritePrivateAtomic(path string, data []byte) error {

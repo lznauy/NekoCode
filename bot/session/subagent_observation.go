@@ -202,7 +202,7 @@ func ListSubagents(parentID string) ([]SubagentInfo, error) {
 }
 
 // ListSubagentsForAuthorization reads canonical attempt owners and reports
-// together. The disposable GUI observation cache cannot authorize model access.
+// together. The disposable observation cache cannot authorize model access.
 func ListSubagentsForAuthorization(parentID string) ([]SubagentInfo, error) {
 	return listSubagents(parentID, false)
 }

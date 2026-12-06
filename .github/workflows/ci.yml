@@ -28,7 +28,6 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       go: ${{ steps.classify.outputs.go }}
-      frontend: ${{ steps.classify.outputs.frontend }}
       website: ${{ steps.classify.outputs.website }}
       repository: ${{ steps.classify.outputs.repository }}
       docs: ${{ steps.classify.outputs.docs }}
@@ -49,7 +48,7 @@ jobs:
           set -euo pipefail
 
           emit_all() {
-            printf '%s\n' 'go=true' 'frontend=true' 'website=true' 'repository=true' 'docs=true' >> "$GITHUB_OUTPUT"
+            printf '%s\n' 'go=true' 'website=true' 'repository=true' 'docs=true' >> "$GITHUB_OUTPUT"
           }
 
           if [[ "$FORCE_ALL" == "true" ]]; then
@@ -82,13 +81,6 @@ jobs:
     with:
       checkout_ref: ${{ inputs.checkout_ref }}
 
-  frontend:
-    needs: changes
-    if: needs.changes.outputs.frontend == 'true'
-    uses: ./.github/workflows/frontend.yml
-    with:
-      checkout_ref: ${{ inputs.checkout_ref }}
-
   website:
     needs: changes
     if: needs.changes.outputs.website == 'true'
@@ -112,17 +104,15 @@ jobs:
 
   gate:
     if: always()
-    needs: [changes, go, frontend, website, repository, docs]
+    needs: [changes, go, website, repository, docs]
     runs-on: ubuntu-latest
     env:
       CHANGES_RESULT: ${{ needs.changes.result }}
       GO_RESULT: ${{ needs.go.result }}
-      FRONTEND_RESULT: ${{ needs.frontend.result }}
       WEBSITE_RESULT: ${{ needs.website.result }}
       REPOSITORY_RESULT: ${{ needs.repository.result }}
       DOCS_RESULT: ${{ needs.docs.result }}
       GO_SELECTED: ${{ needs.changes.outputs.go }}
-      FRONTEND_SELECTED: ${{ needs.changes.outputs.frontend }}
       WEBSITE_SELECTED: ${{ needs.changes.outputs.website }}
       REPOSITORY_SELECTED: ${{ needs.changes.outputs.repository }}
       DOCS_SELECTED: ${{ needs.changes.outputs.docs }}
@@ -151,7 +141,6 @@ jobs:
           }
 
           require_selected go "$GO_SELECTED" "$GO_RESULT"
-          require_selected frontend "$FRONTEND_SELECTED" "$FRONTEND_RESULT"
           require_selected website "$WEBSITE_SELECTED" "$WEBSITE_RESULT"
           require_selected repository "$REPOSITORY_SELECTED" "$REPOSITORY_RESULT"
           require_selected docs "$DOCS_SELECTED" "$DOCS_RESULT"

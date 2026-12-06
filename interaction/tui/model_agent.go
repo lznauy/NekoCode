@@ -84,9 +84,11 @@ func (m *Model) beginChat(value string, images []controlruntime.ImageAttachment,
 		source.ID = queuedSourceID
 	}
 	input := controlruntime.Input{
-		Source: source,
-		Text:   value,
-		Images: images,
+		ScheduleGoalContinuations: true,
+		EnsureSessionIdentity:     true,
+		Source:                    source,
+		Text:                      value,
+		Images:                    images,
 	}
 	commandInput := m.Runtime.IsSlashCommand(value) || strings.HasPrefix(strings.TrimSpace(value), "$")
 	ctx := protocol.WithCommandStatusDisplay(i18n.WithLanguage(context.Background(), m.language))

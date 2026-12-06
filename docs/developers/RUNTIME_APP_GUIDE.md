@@ -35,7 +35,7 @@
 ## 2. 分层
 
 ```text
-TUI / GUI / HTTP / Connector / 自定义 UI
+TUI / Headless / HTTP / Connector / 自定义 UI
                     |
           runtime.Runtime + Event
                     |
@@ -136,7 +136,9 @@ func main() {
 `Input` 的字段很少：
 
 - `Text`：执行内容；空白输入返回 `ErrorInvalidInput`。
-- `Source.Kind`：入口类型，例如 `tui`、`gui`、`http`、`feishu`。
+- `Source.Kind`：入口类型，例如 `tui`、`headless`、`http`、`feishu`。
+- `EnsureSessionIdentity`：宿主需要在运行开始前获得会话 ID 时设为 `true`。
+- `ScheduleGoalContinuations`：宿主能接收后续运行时设为 `true`，允许 Runtime 为尚未完成的 Goal 发起下一轮。两个选项默认关闭，由宿主提交输入时选择。
 - `Source.ID`：具体连接或会话标识，可空。
 - `Sender`：展示和审计用的用户身份，可空。
 
@@ -271,9 +273,10 @@ if caps.Models {
     _ = model
 }
 if caps.Context {
-    snapshot := rt.ContextSnapshot()
-    memory := rt.MemoryView(runtime.MemoryScopeProject)
-    _, _ = snapshot, memory
+    _ = rt.ContextSnapshot()
+}
+if caps.Memory {
+    _ = rt.MemoryView(runtime.MemoryScopeProject)
 }
 ```
 
@@ -285,20 +288,27 @@ Runtime 的可选只读方法：
 | ModelCatalog | `ModelOptions` |
 | ToolCatalog | `ToolNames` |
 | Checkpoints | `Checkpoints`（返回结构化恢复点及查询错误） |
-| Context | `ContextSnapshot`、`MemoryView` |
+| Context | `ContextSnapshot` |
+| Memory | `MemoryView` |
 | Extension | `SkillManagementView` |
 | Configuration | `ConfigView` |
-| Session | `CurrentSessionID`、`ListSessions`、`SessionMessages` |
+| Sessions | `ListSessions` |
+| SessionMessages | `SessionMessages` |
+| SessionHistory | `SessionMessagesPage` |
 | Metrics | `Metrics` |
-| Commands | `CommandMenu`（`/` 查询根命令，完整命令查询下一级候选） |
+| CommandMenu | `CommandMenu`（`/` 查询根命令，完整命令查询下一级候选） |
 
 先用 `Capabilities()` 决定页面和控件是否存在。能力不存在或 Runtime 已关闭时，
 多数只读方法返回对应零值；`Checkpoints()` 返回 `unsupported` 或 `closed` 协议错误。
 
 `Models` 仅表示当前模型查询，模型列表和切换分别检查 `ModelCatalog`、`ModelSelection`。
-`Sessions` 表示会话查询，创建、恢复、删除分别检查 `SessionCreate`、`SessionResume`、
+`Sessions` 表示会话列表查询，创建、恢复、删除分别检查 `SessionCreate`、`SessionResume`、
 `SessionDelete`。权限修改检查 `PermissionControl`，检查点查询和回滚分别检查
 `Checkpoints`、`Rewind`。不要从只读能力推断写操作可用。
+
+只读宿主可以单独提供 `ContextSnapshot` 或 `ConfigView`。后台任务首次提交时会启动调度器。提供后台状态存储的宿主也会在收到唤醒信号后检查可恢复的任务。
+
+宿主可通过 `Modes.Current` 和 `Modes.Options` 展示模式。启用模式切换需要同时提供 `Current`、`Set` 和 `Resolve`，由 `Resolve` 为每轮执行生成模式快照。单次 Plan 运行可只提供 `Resolve`。Super Agent 还依赖 `Current` 确认当前会话选中了该模式，以便在后台任务结束后接手复核。
 
 写能力同样通过 `ServiceGroups` 中的函数显式提供：
 
@@ -649,7 +659,7 @@ func (a *limitedAssistant) Run(
 - 交互层设置视图见 [`runtime/api/config.go`](../../runtime/api/config.go)。
 - Agent 适配：[`runtime/agentrunner/agentrunner.go`](../../runtime/agentrunner/agentrunner.go)
 - TUI：[`interaction/tui/model.go`](../../interaction/tui/model.go)
-- GUI：[`interaction/gui/app/app.go`](../../interaction/gui/app/app.go)
+- 独立桌面客户端：以子进程方式使用 [Headless 接入协议](../../headless/README.md)。
 - HTTP：[`runtime/httpapi/httpapi.go`](../../runtime/httpapi/httpapi.go)
 - Connector：[`interaction/connect/connect.go`](../../interaction/connect/connect.go)
 
@@ -685,10 +695,10 @@ TUI 已接入上述接口：浮层关闭时不轮询，打开后只订阅所选�
 
 TUI 主窗口按任务 ID 汇总当前父 run 的状态，成功的 `task` 调用不单独展开，失败结果仍显示。浮层列表根据生命周期和审批/问题事件标记更新，最多每 500 ms 合并查询一次；无事件时运行中每 5 秒、空闲时每 30 秒兜底同步。详情只在未读过历史或摘要水位前进时读取，不因摘要暂时落后、空历史或读取失败而每次 tick 重试；失败后可按 `r` 重试。
 
-任务摘要中的 `Title` 是独立显示名称，prompt 仅作为委派内容。可选的 `SubagentAttemptReader.SubagentAttempts(sessionID, id, before, limit)` 按 attempt 序号分页读取单任务轮次摘要，主列表的 `LatestAttempt` 不携带完整历史。attempt 摘要同时携带本轮缓存 token、工具调用次数、上下文 token 和窗口，供列表展示指标。摘要中的 Result 是有界预览，完整最终结果应从对应 attempt 的 transcript 中 `nekocode_submit_result` 调用读取，不能把预览当作完整回复。可选的 `SubagentOutputReader.SubagentToolOutput(sessionID, id, sequence, offset)` 按已提交工具结果的序号读取原始输出，每页最多 64 KiB，不接受文件路径。`SubagentObservationAvailable()` 可判断 Runtime 是否配置了列表和历史服务。这些接口及任务管理能力已通过 HTTP 和 Wails 暴露，见 [HTTP 任务接口](RUNTIME_HTTP_API.md#任务与后台管理)。
+任务摘要中的 `Title` 是独立显示名称，prompt 仅作为委派内容。可选的 `SubagentAttemptReader.SubagentAttempts(sessionID, id, before, limit)` 按 attempt 序号分页读取单任务轮次摘要，主列表的 `LatestAttempt` 不携带完整历史。attempt 摘要同时携带本轮缓存 token、工具调用次数、上下文 token 和窗口，供列表展示指标。摘要中的 Result 是有界预览，完整最终结果应从对应 attempt 的 transcript 中 `nekocode_submit_result` 调用读取，不能把预览当作完整回复。可选的 `SubagentOutputReader.SubagentToolOutput(sessionID, id, sequence, offset)` 按已提交工具结果的序号读取原始输出，每页最多 64 KiB，不接受文件路径。`SubagentObservationAvailable()` 可判断 Runtime 是否配置了列表和历史服务。这些接口及任务管理能力已通过 HTTP 暴露，见 [HTTP 任务接口](RUNTIME_HTTP_API.md#任务与后台管理)。
 
 ### 后台任务与跨会话管理
 
-Runtime 支持 `Subagents(SubagentFilter{AllSessions:true,...})`、`DeleteSubagent(ctx,parent,id)`、`SearchSubagentOutputs(ctx,parent,id,query,after,limit)` 和 `ExportSubagentOutputs(ctx,parent,id,writer)`。跨会话视图按父会话分组；删除与恢复不得依赖 UI 的状态缓存。`BackgroundTasks` 提供状态与验收诊断，`BackgroundUsage` 提供含已删除任务的父会话汇总；`RetryBackgroundNotification` 只重试验收，不重新执行操作。TUI/GUI 及 HTTP 共享这些 Runtime DTO。
+Runtime 支持 `Subagents(SubagentFilter{AllSessions:true,...})`、`DeleteSubagent(ctx,parent,id)`、`SearchSubagentOutputs(ctx,parent,id,query,after,limit)` 和 `ExportSubagentOutputs(ctx,parent,id,writer)`。跨会话视图按父会话分组；删除与恢复不得依赖 UI 的状态缓存。`BackgroundTasks` 提供状态与验收诊断，`BackgroundUsage` 提供含已删除任务的父会话汇总；`RetryBackgroundNotification` 只重试验收，不重新执行操作。TUI 和 HTTP 接口共享这些 Runtime DTO。
 
 前台空闲可切换会话、模式和模型。旧 worker 的执行资源、结果、用量与归档保持原归属；未开始的协调轮次绑定原会话和 Super Agent 模式，切走后等待返回。共享工作区的内置文件编辑按目标路径互斥，破坏性资源重配置须等持有资源的后台任务结束。

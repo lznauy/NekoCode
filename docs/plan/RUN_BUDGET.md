@@ -2,7 +2,7 @@
 
 > **主要读者：** NekoCode 项目开发者与维护者。本文规划累计 token 预算、步数预算、逐轮提醒和预算耗尽后的收尾行为。
 >
-> 更新日期：2026-10-26。本文只描述尚未实现的能力；完成后同步用户指南、Agent 指南、架构和宿主协议，再从规划目录移除对应内容。
+> Headless 已支持连接级 `model_call_budget`，可用 `external_token_limit` 提示由宿主执行的 token 截止值。本文规划的是按主 Agent 的单次 run 和子任务的单次 attempt 计量、由执行层实施的预算。[现行 Headless 协议](../developers/STREAM_JSON.md)
 
 ## 目标
 
@@ -185,7 +185,7 @@ Provider 未返回 usage 时不得按 0 处理并变相无限执行：使用现�
 
 1. 在运行摘要中暴露真实步数、token 用量、预算来源和终止原因。
 2. 更新用户指南、Agent 指南、架构和正式流式协议。
-3. 完成验收后移除本文对应条目，并同步收窄 STREAM_JSON_GAPS.md 中“可配置运行预算”的剩余范围。
+3. 完成验收后移除本文对应条目，并同步收窄 [Headless 协议剩余差距](STREAM_JSON_GAPS.md) 中“单次运行预算”的剩余范围。
 
 ## 验收与测试
 

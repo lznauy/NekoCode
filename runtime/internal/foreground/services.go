@@ -29,8 +29,17 @@ func (r *Runtime) VisionEnabled() bool {
 	return !closed && service != nil && service()
 }
 
-func (r *Runtime) mutation(op string, supported bool, fn func() error) error {
-	return r.mutationForSession(context.Background(), nil, op, supported, fn)
+type mutationPolicy uint8
+
+const (
+	requireBackgroundIdle mutationPolicy = iota
+	allowBackgroundWork
+	// Session switches wake the scheduler after publishing the committed selection.
+	signalAfterSessionChange
+)
+
+func (r *Runtime) mutation(op string, policy mutationPolicy, supported bool, fn func() error) error {
+	return r.mutationForSession(context.Background(), nil, op, policy, supported, fn)
 }
 
 // Caller holds mutationMu through the session-specific operation.
@@ -50,7 +59,7 @@ func (r *Runtime) checkDisplayedSession(expected *string, op string) error {
 	return nil
 }
 
-func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op string, supported bool, fn func() error) error {
+func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op string, policy mutationPolicy, supported bool, fn func() error) error {
 	if err := r.mutationMu.LockContext(ctx); err != nil {
 		return err
 	}
@@ -73,7 +82,7 @@ func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op s
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, fmt.Sprintf("run %s is %s", id, status))
 	}
-	if op != "delete_session" && op != "delete_inactive_session" && op != "rewind" && !backgroundSnapshotMutation(op) && r.background.Busy() {
+	if policy == requireBackgroundIdle && r.background.Busy() {
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, "background tasks are active; finish or cancel them before changing execution resources")
 	}
@@ -84,25 +93,15 @@ func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op s
 		r.mu.Lock()
 		r.mutating = false
 		r.mu.Unlock()
-		if op != "resume_session" && op != "new_session" {
+		if policy != signalAfterSessionChange {
 			r.background.Signal()
 		}
 	}()
 	return fn()
 }
 
-// These operations replace foreground selections only. Destructive resource
-// mutations retain their barrier while any captured execution holds a lease.
-func backgroundSnapshotMutation(op string) bool {
-	switch op {
-	case "set_full_access", "resume_session", "new_session", "set_interaction_mode", "switch_model", "switch_session_model", "set_reasoning_effort", "set_session_reasoning", "apply_session_settings", "select_skill", "clear_selected_skill":
-		return true
-	}
-	return false
-}
-
 func (r *Runtime) SwitchModel(name string) (selection api.ModelSelection, err error) {
-	err = r.mutation("switch_model", r.services.Models.SwitchModel != nil, func() error {
+	err = r.mutation("switch_model", allowBackgroundWork, r.services.Models.SwitchModel != nil, func() error {
 		selection, err = r.services.Models.SwitchModel(name)
 		return err
 	})
@@ -112,7 +111,7 @@ func (r *Runtime) SwitchModel(name string) (selection api.ModelSelection, err er
 // SwitchSessionModel changes the active model without persisting a global
 // preference. Session-aware transports own restoring it at session switches.
 func (r *Runtime) SwitchSessionModel(name string) (selection api.ModelSelection, err error) {
-	err = r.mutation("switch_session_model", r.services.Models.SwitchSessionModel != nil, func() error {
+	err = r.mutation("switch_session_model", allowBackgroundWork, r.services.Models.SwitchSessionModel != nil, func() error {
 		selection, err = r.services.Models.SwitchSessionModel(name)
 		return err
 	})
@@ -134,14 +133,14 @@ func (r *Runtime) ModelOptions() ([]api.ModelOption, string) {
 // SetReasoningEffort changes the active model's reasoning effort. It is
 // rejected while a run is active.
 func (r *Runtime) SetReasoningEffort(effort string) error {
-	return r.mutation("set_reasoning_effort", r.services.Models.SetReasoningEffort != nil, func() error {
+	return r.mutation("set_reasoning_effort", allowBackgroundWork, r.services.Models.SetReasoningEffort != nil, func() error {
 		return r.services.Models.SetReasoningEffort(effort)
 	})
 }
 
 // SetSessionReasoning changes reasoning depth without persisting it globally.
 func (r *Runtime) SetSessionReasoning(effort string) error {
-	return r.mutation("set_session_reasoning", r.services.Models.SetSessionReasoning != nil, func() error {
+	return r.mutation("set_session_reasoning", allowBackgroundWork, r.services.Models.SetSessionReasoning != nil, func() error {
 		return r.services.Models.SetSessionReasoning(effort)
 	})
 }
@@ -149,42 +148,27 @@ func (r *Runtime) SetSessionReasoning(effort string) error {
 // SetFullAccess toggles the full-takeover permission mode. It is rejected
 // while a run is active.
 func (r *Runtime) SetFullAccess(on bool) error {
-	return r.mutation("set_full_access", r.services.Permissions.SetFullAccess != nil, func() error {
+	return r.mutation("set_full_access", allowBackgroundWork, r.services.Permissions.SetFullAccess != nil, func() error {
 		r.services.Permissions.SetFullAccess(on)
 		return nil
 	})
 }
 
 func (r *Runtime) SelectSkill(name string) error {
-	return r.changeSelectedSkill(nil, &name)
+	return r.mutation("select_skill", allowBackgroundWork, r.services.Skills.SelectSkill != nil, func() error {
+		return r.services.Skills.SelectSkill(name)
+	})
 }
 
 func (r *Runtime) ClearSelectedSkill() error {
-	return r.changeSelectedSkill(nil, nil)
-}
-
-// SetSelectedSkillIfCurrent applies the displayed selection. An empty name clears it.
-func (r *Runtime) SetSelectedSkillIfCurrent(sessionID, name string) error {
-	if name == "" {
-		return r.changeSelectedSkill(&sessionID, nil)
-	}
-	return r.changeSelectedSkill(&sessionID, &name)
-}
-
-func (r *Runtime) changeSelectedSkill(expected, name *string) error {
-	if name != nil {
-		return r.mutationForSession(context.Background(), expected, "select_skill", r.services.Skills.SelectSkill != nil, func() error {
-			return r.services.Skills.SelectSkill(*name)
-		})
-	}
-	return r.mutationForSession(context.Background(), expected, "clear_selected_skill", r.services.Skills.ClearSelectedSkill != nil, func() error {
+	return r.mutation("clear_selected_skill", allowBackgroundWork, r.services.Skills.ClearSelectedSkill != nil, func() error {
 		r.services.Skills.ClearSelectedSkill()
 		return nil
 	})
 }
 
 func (r *Runtime) RefreshSkillManagement() (view api.SkillManagementView, err error) {
-	err = r.mutation("refresh_extensions", r.services.Skills.RefreshSkillManagement != nil, func() error {
+	err = r.mutation("refresh_extensions", requireBackgroundIdle, r.services.Skills.RefreshSkillManagement != nil, func() error {
 		view = r.services.Skills.RefreshSkillManagement()
 		return nil
 	})
@@ -192,7 +176,7 @@ func (r *Runtime) RefreshSkillManagement() (view api.SkillManagementView, err er
 }
 
 func (r *Runtime) ApplyConfig(config api.ConfigView) (view api.ConfigView, err error) {
-	err = r.mutation("apply_config", r.services.Config.ApplyConfig != nil, func() error {
+	err = r.mutation("apply_config", requireBackgroundIdle, r.services.Config.ApplyConfig != nil, func() error {
 		view, err = r.services.Config.ApplyConfig(config)
 		return err
 	})
@@ -202,7 +186,7 @@ func (r *Runtime) ApplyConfig(config api.ConfigView) (view api.ConfigView, err e
 // ApplyConfigChanges merges a settings form under the same admission lock as model switches.
 func (r *Runtime) ApplyConfigChanges(base, draft api.ConfigView) (view api.ConfigView, err error) {
 	apply := r.services.Config.ApplyConfigChanges
-	err = r.mutation("apply_config", apply != nil, func() error {
+	err = r.mutation("apply_config", requireBackgroundIdle, apply != nil, func() error {
 		view, err = apply(base, draft)
 		return err
 	})
@@ -210,16 +194,7 @@ func (r *Runtime) ApplyConfigChanges(base, draft api.ConfigView) (view api.Confi
 }
 
 func (r *Runtime) ResumeSession(id string) error {
-	return r.resumeSession(nil, id)
-}
-
-// ResumeSessionIfCurrent changes the selection only while its original owner still matches.
-func (r *Runtime) ResumeSessionIfCurrent(expected, id string) error {
-	return r.resumeSession(&expected, id)
-}
-
-func (r *Runtime) resumeSession(expected *string, id string) error {
-	err := r.mutationForSession(context.Background(), expected, "resume_session", r.services.Sessions.ResumeSession != nil, func() error {
+	err := r.mutation("resume_session", signalAfterSessionChange, r.services.Sessions.ResumeSession != nil, func() error {
 		return r.services.Sessions.ResumeSession(id)
 	})
 	if err == nil || mutationCommitted(err) {
@@ -233,7 +208,7 @@ func (r *Runtime) resumeSession(expected *string, id string) error {
 }
 
 func (r *Runtime) NewSession() (session api.SessionMeta, err error) {
-	err = r.mutation("new_session", r.services.Sessions.NewSession != nil, func() error {
+	err = r.mutation("new_session", signalAfterSessionChange, r.services.Sessions.NewSession != nil, func() error {
 		session, err = r.services.Sessions.NewSession()
 		return err
 	})
@@ -249,7 +224,7 @@ func (r *Runtime) NewSession() (session api.SessionMeta, err error) {
 
 func (r *Runtime) DeleteSession(id string) error {
 	previousID := ""
-	err := r.mutation("delete_session", r.services.Sessions.DeleteSession != nil, func() error {
+	err := r.mutation("delete_session", allowBackgroundWork, r.services.Sessions.DeleteSession != nil, func() error {
 		if r.services.Sessions.CurrentSessionID != nil {
 			previousID = r.services.Sessions.CurrentSessionID()
 		}
@@ -282,7 +257,7 @@ func (r *Runtime) deleteSessionLocked(id, op string) error {
 // ReplaceMCPServers atomically replaces transport-supplied MCP servers owned
 // by source. The request context cancels process startup and discovery.
 func (r *Runtime) ReplaceMCPServers(ctx context.Context, source string, servers []api.MCPServerSpec) error {
-	return r.mutationForSession(ctx, nil, "replace_mcp_servers", r.services.MCP.ReplaceMCPServers != nil, func() error {
+	return r.mutationForSession(ctx, nil, "replace_mcp_servers", requireBackgroundIdle, r.services.MCP.ReplaceMCPServers != nil, func() error {
 		return r.services.MCP.ReplaceMCPServers(ctx, source, servers)
 	})
 }
@@ -314,7 +289,7 @@ func mutationCommitted(err error) bool {
 
 // Rewind restores checkpointed workspace files while the runtime is idle.
 func (r *Runtime) Rewind(ctx context.Context, id string) (message string, err error) {
-	err = r.mutationForSession(ctx, nil, "rewind", r.services.Tools.Rewind != nil, func() error {
+	err = r.mutationForSession(ctx, nil, "rewind", allowBackgroundWork, r.services.Tools.Rewind != nil, func() error {
 		message, err = r.services.Tools.Rewind(ctx, id)
 		return err
 	})

@@ -115,26 +115,6 @@ func NormalizeToLF(text string) string {
 	return text
 }
 
-// DetectLineEnding returns CRLF if present and LF otherwise.
-//
-// Deprecated: Preserve line endings at the edited location when handling mixed files.
-func DetectLineEnding(text string) string {
-	if strings.Contains(text, "\r\n") {
-		return "\r\n"
-	}
-	return "\n"
-}
-
-// RestoreLineEndings converts normalized text to a single line ending style.
-//
-// Deprecated: Preserve unchanged file bytes when applying text edits.
-func RestoreLineEndings(text, lineEnding string) string {
-	if lineEnding == "\n" {
-		return text
-	}
-	return strings.ReplaceAll(NormalizeToLF(text), "\n", lineEnding)
-}
-
 // ComputeFileHash returns an 8-char uppercase hex tag from normalized text.
 // The hash is stable across CRLF/LF differences and trailing whitespace.
 // Uses full 32-bit FNV-1a (4 billion possible values) to minimize collision risk.

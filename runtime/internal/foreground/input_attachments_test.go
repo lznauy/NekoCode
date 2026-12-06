@@ -2,9 +2,6 @@ package foreground
 
 import (
 	"context"
-	"os"
-	"regexp"
-	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -13,24 +10,6 @@ import (
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
-
-func TestGUIImageAttachmentLimitMatchesRuntime(t *testing.T) {
-	source, err := os.ReadFile("../../../interaction/gui/web/src/hooks/useChat.ts")
-	if err != nil {
-		t.Fatal(err)
-	}
-	match := regexp.MustCompile(`const MAX_IMAGE_ATTACHMENTS = (\d+)`).FindSubmatch(source)
-	if len(match) != 2 {
-		t.Fatal("GUI must declare MAX_IMAGE_ATTACHMENTS for protocol consistency")
-	}
-	limit, err := strconv.Atoi(string(match[1]))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if limit != MaxImageAttachments {
-		t.Fatalf("GUI image limit = %d, runtime limit = %d", limit, MaxImageAttachments)
-	}
-}
 
 func TestRuntimeRejectsAttachmentsWithoutImageToolCapability(t *testing.T) {
 	rt := New(&testBot{}, api.ServiceGroups{})

@@ -1,8 +1,0 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="NekoCode">
-  <rect x="32" y="32" width="448" height="448" rx="108" fill="#111214"/>
-  <rect x="32" y="32" width="448" height="448" rx="108" fill="none" stroke="#343941" stroke-width="10"/>
-  <path d="M256 140 199 90c-6-5-16-1-16 8l8 76c-39 24-63 65-63 112 0 74 55 122 128 122s128-48 128-122c0-47-24-88-63-112l8-76c0-9-10-13-16-8l-57 50Z" fill="#E8A84F"/>
-  <rect x="214" y="264" width="28" height="46" rx="14" fill="#111214"/>
-  <rect x="270" y="264" width="28" height="46" rx="14" fill="#111214"/>
-  <rect x="234" y="334" width="44" height="18" rx="9" fill="#111214"/>
-</svg>

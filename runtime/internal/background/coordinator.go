@@ -457,7 +457,7 @@ func (b *Service) QueueInput(ctx context.Context, input core.Input) (core.RunID,
 	b.inputs = append(b.inputs, in)
 	b.pending[id] = in
 	b.unlockMutation()
-	b.Signal()
+	b.signalScheduler(true)
 	return id, nil
 }
 

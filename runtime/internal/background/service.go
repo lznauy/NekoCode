@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 	"unicode/utf8"
@@ -21,8 +23,6 @@ import (
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/sessionlease"
 	"nekocode/util/modelbudget"
-	"path/filepath"
-	"strings"
 )
 
 const backgroundQueueLimit = 128
@@ -67,6 +67,7 @@ type Service struct {
 	mutationMu         sync.Mutex // ordered persistent mutations, including rollback
 	ctx                context.Context
 	cancel             context.CancelFunc
+	schedulerMu        sync.Mutex // orders scheduler startup and cancellation
 	wake               chan struct{}
 	wg                 sync.WaitGroup
 	closed             bool
@@ -88,30 +89,48 @@ type Service struct {
 
 func New(rt coordination.Host) *Service {
 	ctx, cancel := context.WithCancel(context.Background())
-	b := &Service{
-		host: rt, ctx: ctx, cancel: cancel,
-		wake:          make(chan struct{}, 1),
-		entries:       make(map[string]*backgroundEntry),
-		owners:        make(map[string]*sessionlease.Lease),
-		pending:       make(map[core.RunID]*backgroundInput),
-		demands:       make(map[core.RunID]*backgroundstate.Demand),
-		retired:       make(map[string]api.BackgroundUsage),
-		retiredByTask: make(map[string]map[string]api.BackgroundUsage),
-	}
-	b.wg.Add(1)
-	go func() {
-		defer b.wg.Done()
-		scheduler.Run(ctx, b.wake, b.schedule, func(err error) {
-			rt.Notify("Cannot persist background scheduling; retrying: " + err.Error())
-		})
-	}()
-	return b
+	return &Service{host: rt, ctx: ctx, cancel: cancel}
 }
-func (b *Service) Signal() {
+
+// Acquire initializes shared state before an admission or recovery can write it.
+func (b *Service) initMapsLocked() {
+	if b.entries != nil {
+		return
+	}
+	b.entries = make(map[string]*backgroundEntry)
+	b.owners = make(map[string]*sessionlease.Lease)
+	b.pending = make(map[core.RunID]*backgroundInput)
+	b.demands = make(map[core.RunID]*backgroundstate.Demand)
+	b.retired = make(map[string]api.BackgroundUsage)
+	b.retiredByTask = make(map[string]map[string]api.BackgroundUsage)
+}
+
+// Local admissions and durable state changes can both supply the first work.
+func (b *Service) signalScheduler(activate bool) {
+	b.schedulerMu.Lock()
+	defer b.schedulerMu.Unlock()
+	if b.wake == nil {
+		if !activate || b.ctx == nil || b.ctx.Err() != nil {
+			return
+		}
+		b.wake = make(chan struct{}, 1)
+		b.wg.Add(1)
+		go func() {
+			defer b.wg.Done()
+			scheduler.Run(b.ctx, b.wake, b.schedule, func(err error) {
+				b.host.Notify("Cannot persist background scheduling; retrying: " + err.Error())
+			})
+		}()
+	}
 	select {
 	case b.wake <- struct{}{}:
 	default:
 	}
+}
+
+func (b *Service) Signal() {
+	// Durable hosts can discover another window's receipts on a session or mode change.
+	b.signalScheduler(b.host.Storage.StatePath != nil)
 }
 
 // Busy reports work this runtime is executing or can dispatch. An omitted
@@ -359,7 +378,7 @@ func (b *Service) Submit(ctx context.Context, work protocol.BackgroundWork) (pro
 	}
 	b.unlockMutation()
 	b.host.PublishStep("", protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: work.ID, SubAgentProfile: work.Profile, SubAgentStatus: "queued", SubAgentPrompt: protocol.SubagentTextPreview(work.Prompt, 1024)}, work.SessionID)
-	b.Signal()
+	b.signalScheduler(true)
 	return protocol.BackgroundReceipt{ID: work.ID, GroupID: work.GroupID, Status: "queued"}, nil
 }
 
@@ -646,7 +665,9 @@ func (b *Service) CancelBackgroundTask(ctx context.Context, sessionID, id string
 
 func (b *Service) Close() {
 	// Cancellation does not wait for pending storage commits.
+	b.schedulerMu.Lock()
 	b.cancel()
+	b.schedulerMu.Unlock()
 	b.lockMutation()
 	b.closed = true
 	for _, e := range b.entries {
@@ -668,7 +689,7 @@ func (b *Service) Close() {
 		in.cancel()
 		in.finish()
 	}
-	b.pending = map[core.RunID]*backgroundInput{}
+	b.pending = nil
 	b.inputs = nil
 	for sessionID := range b.owners {
 		if err := b.saveLocked(sessionID); err != nil {

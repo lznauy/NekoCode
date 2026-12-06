@@ -132,6 +132,12 @@ func (f frame) user() (userInput, error) {
 // Management is optional for embedded backends. Runtime implements it and
 // reports the actually configured services through its capability manifest.
 type Management interface {
+	managementServices
+	contextReader
+	runObserver
+}
+
+type managementServices interface {
 	Checkpoints() ([]rt.CheckpointInfo, error)
 	Capabilities() rt.CapabilityManifest
 	ModelOptions() ([]rt.ModelOption, string)
@@ -146,9 +152,17 @@ type Management interface {
 	WorkspaceChanges() rt.WorkspaceChanges
 	Rewind(context.Context, string) (string, error)
 	SteerRun(context.Context, rt.RunID, rt.Input) error
+}
+
+// contextReader declares whether a runtime-backed snapshot is configured.
+type contextReader interface {
+	Capabilities() rt.CapabilityManifest
 	// ContextSnapshot reports the active context window's composition. It is
 	// read-only, so hosts may poll it while the turn is running.
 	ContextSnapshot() rt.ContextSnapshot
+}
+
+type runObserver interface {
 	// Observation projections shared with the HTTP /observe/* surface. They
 	// are read-only and safe during an active run.
 	ObservedOverview() rt.ObserveOverview

@@ -259,7 +259,7 @@ func TestStartRunInSessionFallsBackWhenRestoreFails(t *testing.T) {
 	}
 	changes := runtime.EventHistory(core.EventFilter{Types: []core.EventType{core.EventSessionChanged}})
 	wantChange := core.SessionPayload{ID: current, Reason: "new", ChangedID: current, CurrentChanged: true}
-	if len(changes) != 1 || changes[0].Payload != wantChange || runtime.SessionSelectionSequence() != changes[0].Sequence {
+	if len(changes) != 1 || changes[0].Payload != wantChange {
 		t.Fatalf("fallback selection missing from change stream: %+v", changes)
 	}
 	runs, err := recording.ScanRecordedRuns(root, 0)

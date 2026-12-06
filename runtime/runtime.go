@@ -15,6 +15,25 @@ import (
 	"nekocode/runtime/internal/observation"
 )
 
+type runs = foreground.Runtime
+type observations = observation.Reader
+type tasks = coordination.TaskControl
+
+// Runtime is the shared entry point for run control, task management and observation.
+type Runtime struct {
+	*runs
+	tasks
+	observations
+}
+
+// New wires the run controller, task scheduler and observation reader to one application.
+func New(runner Runner, services ServiceGroups) *Runtime {
+	rt := &Runtime{}
+	rt.runs, rt.tasks = foreground.Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(rt), background.New)
+	rt.observations = observation.New(rt.runs)
+	return rt
+}
+
 type CancellationState = foreground.CancellationState
 type CapabilityManifest = core.CapabilityManifest
 type Connector = foreground.Connector
@@ -27,16 +46,6 @@ type ObservedRunState = observation.ObservedRunState
 type ObservedRunSummary = observation.ObservedRunSummary
 type RunCancellation = foreground.RunCancellation
 type RunStats = observation.RunStats
-type runs = foreground.Runtime
-type observations = observation.Reader
-type tasks = coordination.TaskControl
-
-// Runtime is the shared entry point for run control, task management and observation.
-type Runtime struct {
-	*runs
-	tasks
-	observations
-}
 type RuntimeState = core.RuntimeState
 type RuntimeStatus = core.RuntimeStatus
 type SessionSettings = foreground.SessionSettings
@@ -65,14 +74,6 @@ const (
 	RuntimeClosed        = core.RuntimeClosed
 )
 
-// New wires the run controller, task scheduler and observation reader to one application.
-func New(runner Runner, services ServiceGroups) *Runtime {
-	rt := &Runtime{}
-	rt.runs, rt.tasks = foreground.Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(rt), background.New)
-	rt.observations = observation.New(rt.runs)
-	return rt
-}
-
 // BindRecordedSession also accepts an absent runtime during session setup.
 func (r *Runtime) BindRecordedSession(sessionID string) {
 	if r != nil {
@@ -83,11 +84,7 @@ func (r *Runtime) BindRecordedSession(sessionID string) {
 func InputWithImageAttachments(text string, images []ImageAttachment, vision bool) string {
 	return protocol.InputWithImageAttachments(text, images, vision)
 }
-func ValidImageAttachments(text string, images []ImageAttachment) []ImageAttachment {
-	return protocol.ValidImageAttachments(text, images)
-}
-func VisibleInputText(text string) string          { return protocol.VisibleInputText(text) }
-func RunStateOf(status RunStatus) ObservedRunState { return observation.RunStateOf(status) }
+func VisibleInputText(text string) string { return protocol.VisibleInputText(text) }
 func SummarizeObservedRun(run RunSnapshot) ObservedRunSummary {
 	return observation.SummarizeObservedRun(run)
 }

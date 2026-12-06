@@ -20,9 +20,7 @@ for private reporting.
 ## Supported environments
 
 Release binaries target Linux and macOS on amd64 and arm64. Linux binaries need
-a compatible glibc environment. Windows is supported through WSL. The desktop
-GUI remains under development and is not part of the supported release
-artifacts.
+a compatible glibc environment. Windows is supported through WSL. The desktop GUI is maintained separately in the `nekocode-desktop` project.
 
 Provider compatibility is limited to the protocol features implemented and
 tested by NekoCode. An OpenAI-compatible or Anthropic-compatible label does not

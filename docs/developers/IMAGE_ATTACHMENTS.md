@@ -23,14 +23,14 @@ provider 层按 EffectiveVision 分流：
    · vision=false → 剥离 Images（防发出模型无法解析的请求），工具兜底
 ```
 
-vision 判定为动态三档：显式 config `vision` 字段 > 内置模型表（`glm-5`/`glm-4v`/`gpt-4*` 等）> false。
+vision 判定为动态三档：显式 config `vision` 字段 > 内置模型表（`glm-5`、`glm-4v`、`gpt-4o` 等）> false。
 切换模型后，下一次请求按新模型的视觉能力和当前角色可用的工具处理图片。
 
 ## 统一约定
 
 | 项 | 值 | 说明 |
 |---|---|---|
-| marker | `[Image #N]` | 必须出现在消息 Text 中，`ValidImageAttachments` 以此校验附件归属；全链路（TUI/GUI/连接器/headless/ACP/HTTP）唯一约定 |
+| marker | `[Image #N]` | 必须出现在消息 Text 中，`ValidImageAttachments` 以此校验附件归属；全链路（TUI/连接器/headless/ACP/HTTP）唯一约定 |
 | 单消息上限 | 8 张 | runtime 统一把关（`MaxImageAttachments`） |
 | 单图上限 | 20 MiB | 附件存储与各连接器下载一致 |
 | 能力门禁 | `ImageAttachmentsEnabled` | 模型支持 vision **或** 当前角色可用 `image_understand` 工具，二者至少其一；否则带图输入被明确拒绝 |
@@ -94,9 +94,7 @@ vision 判定为动态三档：显式 config `vision` 字段 > 内置模型表�
 - **出站**：run 结果文本中引用的本地图片路径由 `connect.LocalImagePaths` 提取进
   `Intent.Images`；`Capabilities.Images` 决定渠道是否发原生图片。wecom/qqbot 不实现
   该能力，文本路径即降级
-- **deliver_file 工具**：模型可主动把工作区文件（≤50 MiB）经 telegram sendDocument /
-  feishu file 消息投递给用户；wecom/qqbot 平台无对应 API。投递目标由 `connector`
-  参数指定（缺省广播所有支持文件的运行中连接器）
+- **文件投递**。`deliver_file` 可通过 Telegram 或飞书投递已获读取授权的工作区文件，单个文件上限为 50 MiB。省略 `connector` 时使用本轮请求的来源连接器。从 TUI 等本地入口调用时，需显式指定已运行且支持文件投递的连接器。只有显式传入 `"connector": "*"` 才会广播。
 
 ## 代码索引
 

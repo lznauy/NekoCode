@@ -138,8 +138,6 @@ MCP 子进程默认以项目根目录为工作目录；可用 `cwd` 指定绝对
 
 ### 远程 MCP 与 OAuth
 
-在 GUI 的「MCP 服务」中选择「远程 URL」，填写 MCP 地址，点击「保存并授权」。需要授权时会打开本机浏览器；完成登录和授权后，NekoCode 接收回调、保存凭据并自动连接、加载工具。不需要授权的远程服务可以直接连接。
-
 全局和项目的 `.mcp.json` 都可以用下面的格式声明远程服务。
 
 ```json
@@ -153,7 +151,7 @@ MCP 子进程默认以项目根目录为工作目录；可用 `cwd` 指定绝对
 }
 ```
 
-TUI 中使用 `/mcp-login documents` 启动后台授权，命令立即返回，授权链接生成后通过系统消息送达；`/mcp` 查看状态和浏览器未打开时的备用链接；`/mcp-cancel documents` 取消等待，`/mcp-logout documents` 删除本机登录凭据。GUI 提供对应操作。手动编辑配置后可执行 `/workspace reload`，GUI 保存时会应用配置。
+TUI 中使用 `/mcp-login documents` 启动后台授权，命令立即返回，授权链接生成后通过系统消息送达；`/mcp` 查看状态和浏览器未打开时的备用链接；`/mcp-cancel documents` 取消等待，`/mcp-logout documents` 删除本机登录凭据。手动编辑配置后可执行 `/workspace reload`。
 
 OAuth 使用授权服务器发现、Authorization Code + PKCE（S256）和一次性 state 校验。支持动态客户端注册；高级设置也可填写 `oauth_client_id`（预注册客户端）、`oauth_client_secret`（机密客户端，如 GitHub 这类不支持动态注册的服务商要求在 token 端点出示 secret）或 `oauth_client_metadata_url`（已发布的 HTTPS 客户端元数据文档）。NekoCode 不替服务商创建预注册应用，也不代为托管客户端元数据文档。
 
@@ -161,6 +159,6 @@ OAuth 使用授权服务器发现、Authorization Code + PKCE（S256）和一次
 
 凭据保存在 `~/.nekocode/credentials/mcp/`，按服务名、工作目录、服务 URL 和客户端配置隔离，不写入项目配置或发送给模型。凭据文件以 `0600` 权限写入私有目录（普通文件存储，并非系统钥匙串加密）。应用重启后会恢复凭据，在请求需要时自动刷新并保存轮换后的 refresh token。服务未签发 refresh token、撤销授权或刷新凭据失效时，需要重新授权；临时网络错误可重试。后台连接不会自行打开浏览器。
 
-远程 MCP 默认使用 HTTPS，本机回环 IP（如 `127.0.0.1`）也可使用 HTTP。连接 `http://mcp.lan:3000/mcp` 等地址时，在该服务的 `url` 旁添加 `"allow_insecure_http": true`，或在 GUI 勾选「允许此服务使用明文 HTTP」。此设置也适用于公网地址。工具参数、结果和自定义请求头会以明文传输。OAuth 仍要求 HTTPS 或本机回环 IP。
+远程 MCP 默认使用 HTTPS，本机回环 IP（如 `127.0.0.1`）也可使用 HTTP。连接 `http://mcp.lan:3000/mcp` 等地址时，在该服务的 `url` 旁添加 `"allow_insecure_http": true`。此设置也适用于公网地址。工具参数、结果和自定义请求头会以明文传输。OAuth 仍要求 HTTPS 或本机回环 IP。
 
 退出登录会清除本机凭据。要撤销账号侧的应用授权，请到服务商处操作。

@@ -31,7 +31,7 @@ const features = [
     icon: "🎨",
     title: "Dual Frontend",
     description:
-      "TUI 终端原生体验 (Bubble Tea) + GUI 桌面窗口 (Wails v2 + React)，共享核心引擎。",
+      "终端使用 Bubble Tea；独立桌面客户端通过 Headless 协议接入。",
   },
   {
     icon: "🔀",

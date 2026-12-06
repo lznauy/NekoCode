@@ -39,24 +39,32 @@ func (r *Runtime) invalidateContext() {
 }
 
 func (r *Runtime) Capabilities() core.CapabilityManifest {
-	r.mu.Lock()
-	hasCommands := r.services.Commands.ExecuteCommand != nil || r.commands.Available()
-	r.mu.Unlock()
+	registeredCommands := r.commands.Available()
 	return core.CapabilityManifest{
-		InteractionModes: r.services.Modes.Set != nil,
-		Checkpoints:      r.services.Tools.Checkpoints != nil,
-		ModelCatalog:     r.services.Models.ModelOptions != nil,
-		SessionHistory:   r.services.Sessions.SessionMessagesPage != nil,
-		SessionCreate:    r.services.Sessions.NewSession != nil,
-		SessionResume:    r.services.Sessions.ResumeSession != nil,
-		SessionDelete:    r.services.Sessions.DeleteSession != nil,
-		ToolCatalog:      r.services.Tools.ToolNames != nil, Rewind: r.services.Tools.Rewind != nil, ModelSelection: r.services.Models.SwitchSessionModel != nil, PermissionControl: r.services.Permissions.SetFullAccess != nil,
-		Protocol: core.ProtocolVersion, Steering: r.services.Commands.Steer != nil,
-		Commands: hasCommands,
-		Metrics:  r.services.Lifecycle.Metrics != nil, Models: r.services.Models.CurrentModel != nil,
-		Context: r.services.Context.ContextSnapshot != nil, Extensions: r.services.Skills.SkillManagementView != nil,
-		Configuration: r.services.Config.ConfigView != nil, Sessions: r.services.Sessions.ListSessions != nil,
-		Connectors: len(r.connectors.View().Connectors) > 0,
+		Protocol:          core.ProtocolVersion,
+		InteractionModes:  r.canSetInteractionMode(),
+		Checkpoints:       r.services.Tools.Checkpoints != nil,
+		Rewind:            r.services.Tools.Rewind != nil,
+		ToolCatalog:       r.services.Tools.ToolNames != nil,
+		Models:            r.services.Models.CurrentModel != nil,
+		ModelCatalog:      r.services.Models.ModelOptions != nil,
+		ModelSelection:    r.services.Models.SwitchSessionModel != nil,
+		PermissionControl: r.services.Permissions.SetFullAccess != nil,
+		Sessions:          r.services.Sessions.ListSessions != nil,
+		SessionMessages:   r.services.Sessions.SessionMessages != nil,
+		SessionHistory:    r.services.Sessions.SessionMessagesPage != nil,
+		SessionCreate:     r.services.Sessions.NewSession != nil,
+		SessionResume:     r.services.Sessions.ResumeSession != nil,
+		SessionDelete:     r.services.Sessions.DeleteSession != nil,
+		Commands:          r.services.Commands.ExecuteCommand != nil || registeredCommands,
+		CommandMenu:       r.services.Commands.CommandMenu != nil || registeredCommands,
+		Steering:          r.services.Commands.Steer != nil,
+		Metrics:           r.services.Lifecycle.Metrics != nil,
+		Context:           r.services.Context.ContextSnapshot != nil,
+		Memory:            r.services.Context.MemoryView != nil,
+		Extensions:        r.services.Skills.SkillManagementView != nil,
+		Configuration:     r.services.Config.ConfigView != nil,
+		Connectors:        len(r.connectors.View().Connectors) > 0,
 	}
 }
 
@@ -389,19 +397,7 @@ func (r *Runtime) publishContext(runID core.RunID) {
 	})
 }
 
-// SessionSelectionSequence is the sequence of the last selection change. It
-// stays stable across unrelated events, including after event history eviction.
-func (r *Runtime) SessionSelectionSequence() uint64 {
-	return r.sessionSelectionSequence.Load()
-}
-
 func (r *Runtime) recordStatus(event core.Event) {
-	if event.Type == core.EventSessionChanged {
-		if change, ok := event.Payload.(core.SessionPayload); ok && change.CurrentChanged {
-			r.sessionSelectionSequence.Store(event.Sequence)
-		}
-		return
-	}
 	if event.Type != core.EventMetricsUpdated {
 		return
 	}

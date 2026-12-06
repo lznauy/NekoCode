@@ -54,7 +54,7 @@ func TestFirstManualSkillReachesModelAfterHostToolRegistration(t *testing.T) {
 	defer engine.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	id, err := engine.StartRun(ctx, rt.Input{Text: "$tracer review the outline", Source: rt.SourceRef{Kind: "tui"}})
+	id, err := engine.StartRun(ctx, rt.Input{Text: "$tracer review the outline", EnsureSessionIdentity: true})
 	if err != nil {
 		t.Fatal(err)
 	}

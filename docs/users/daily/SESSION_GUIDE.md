@@ -99,7 +99,7 @@ nekocode-headless session export SESSION_ID > conversation.json
 
 ## 五、备份哪些内容
 
-先停止使用该用户数据目录的全部 NekoCode 实例，包括 TUI、GUI、daemon 和后台连接器，避免复制到不同提交时刻的文件组合。
+备份前先关闭所有会写入同一用户数据目录的进程，包括 TUI、daemon、后台连接器，以及桌面客户端或编辑器启动的 Headless、ACP 进程，确保复制到的会话文件来自同一时刻。
 
 | 内容 | 为什么保留 |
 | --- | --- |

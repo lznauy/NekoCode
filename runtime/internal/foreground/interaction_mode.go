@@ -12,10 +12,14 @@ type InteractionMode = api.InteractionMode
 
 func (r *Runtime) InteractionMode() InteractionMode {
 	s := r.services.Modes
-	if s.Current == nil {
-		return InteractionMode{Selected: mode.Standard}
+	view := InteractionMode{Selected: mode.Standard}
+	if s.Current != nil {
+		view.Selected = s.Current()
 	}
-	return InteractionMode{Selected: s.Current(), Options: s.Options()}
+	if s.Options != nil {
+		view.Options = s.Options()
+	}
+	return view
 }
 
 func (r *Runtime) SetInteractionMode(id mode.ID) error {
@@ -26,8 +30,13 @@ func (r *Runtime) SetInteractionModeIfCurrent(sessionID string, id mode.ID) erro
 	return r.setInteractionMode(&sessionID, id)
 }
 
+func (r *Runtime) canSetInteractionMode() bool {
+	s := r.services.Modes
+	return s.Current != nil && s.Set != nil && s.Resolve != nil
+}
+
 func (r *Runtime) setInteractionMode(expected *string, id mode.ID) error {
-	return r.mutationForSession(context.Background(), expected, "set_interaction_mode", r.services.Modes.Set != nil, func() error {
+	return r.mutationForSession(context.Background(), expected, "set_interaction_mode", allowBackgroundWork, r.canSetInteractionMode(), func() error {
 		if err := r.services.Modes.Set(id); err != nil {
 			return err
 		}

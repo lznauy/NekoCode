@@ -1085,7 +1085,7 @@ func TestCloseSettlesRunWhileScopedMenuWaitsForIt(t *testing.T) {
 	}
 }
 
-func TestFirstTUIDraftStartsDuringWorkspaceContention(t *testing.T) {
+func TestFirstDraftCanRequestSessionIdentityDuringWorkspaceContention(t *testing.T) {
 	root, project := t.TempDir(), t.TempDir()
 	services := testsupport.Services(root)
 	services.Tools.WorkspaceRoot = func() string { return project }
@@ -1111,7 +1111,7 @@ func TestFirstTUIDraftStartsDuringWorkspaceContention(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer otherWindow.Close()
-	input := core.Input{Text: "draft", Source: core.SourceRef{Kind: "tui"}}
+	input := core.Input{Text: "draft", EnsureSessionIdentity: true}
 	displayed := rt.CurrentSessionID()
 	id, err := rt.StartRunIfCurrent(t.Context(), displayed, input)
 	if err != nil {

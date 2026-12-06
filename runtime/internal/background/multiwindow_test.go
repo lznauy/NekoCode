@@ -1031,7 +1031,7 @@ func TestPartialChildDeletionCannotRestoreOrReviewOldReport(t *testing.T) {
 
 func TestTaskListDistinguishesRemoteAttemptFromLocalForegroundQueue(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
-	services.Modes.Current = func() mode.ID { return mode.Standard }
+	services.Modes = api.ModesServices{Current: func() mode.ID { return mode.Standard }}
 	var saved atomic.Pointer[api.SubagentSummary]
 	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) {
 		if item := saved.Load(); item != nil {

@@ -185,14 +185,15 @@ for line in proc.stdout:                       # 每行一个 JSON 帧
 
 | `type` | 作用 | 关键字段 |
 |--------|------|----------|
-| `user` | 提交一轮输入 | `uuid`（可省略，服务端分配；同一连接内不可重复）、`message.content`（字符串或纯 text 块数组）、`session_id`（若给出必须与当前会话一致） |
+| `user` | 提交一轮输入 | `uuid`（可省略，服务端分配；同一连接内不可重复）、`message.content`（字符串，或由 text 和 image 块组成的数组）、`session_id`（若给出必须与当前会话一致） |
 | `control_request` | 控制指令 | `request_id` + `request.subtype`：`initialize`、`interrupt` 及下文 v2 管理方法 |
 | `control_response` | 回答服务端发起的交互 | `response.request_id`、`response.subtype`、`response.response` |
 | `control_cancel_request` | 撤销宿主自己的请求 | 服务端忽略（不会批准/回答服务端发起的交互） |
 | `keep_alive` | 保活 | 服务端忽略 |
 
 被拒绝的输入回**非 fatal** 的 `system/error`（通常带 `rejected_uuid`），不产生 `result`。
-`message.content` 只接受字符串或**纯 `text` 块**数组；图像/文档/外部 `tool_result`、非 null 的
+`image` 块通过 `path` 引用工作目录内的图片，每条消息最多携带 8 张。详见[图片附件协议](../docs/developers/IMAGE_ATTACHMENTS.md#headlessndjson-over-stdio)。
+文档块、外部 `tool_result`、非 null 的
 `parent_tool_use_id`（包括空字符串）、`shouldQuery:false`、`priority` 非 `next` 都会被明确拒绝。
 
 ### 服务端 → 宿主
@@ -376,6 +377,7 @@ system prompt / JSON Schema / prompt suggestions（带非空值时 `initialize` 
 `workspace.checkpoints/rewind`、`run.steer` 和 `shutdown`。
 嵌入式后端的能力声明按实际服务区分：`ModelCatalog` 控制模型列表，
 `Sessions` 控制会话列表，`SessionHistory` 控制分页历史，`SessionCreate/SessionResume/SessionDelete` 分别控制写操作。
+`CommandMenu` 控制 `server.info.commands`，自定义管理后端提供命令菜单时须在 `Capabilities()` 中声明该标志。
 检查点查询使用 `Checkpoints()`，与 `Rewind()` 分别声明能力，不依赖命令菜单。
 标准 runtime 自动填充这些标志。
 
@@ -423,7 +425,7 @@ system prompt / JSON Schema / prompt suggestions（带非空值时 `initialize` 
 | `observe.runs` | 可选 `limit`、`state`、`source` | `runs`：轻量 run 投影（状态、来源、耗时、工具数/错误数） |
 | `observe.run` | `run_id` | `run` + `tools`（名称/状态/耗时）+ `todos` 数量 + `subagents`；不含任务正文或原始错误文本 |
 
-- 三者都是**只读**，运行中也可调用；需要后端声明 `Context` 能力，因此与 `context.snapshot` 一起出现。
+- 运行中也可调用这三个只读接口。标准 Runtime 自带运行观测，自定义后端实现三个 `Observed*` 方法即可开放观测。上下文快照由 `Context` 能力单独声明。
 - 隐私边界：不含 prompt、工具参数、工具输出、模型输出。
 - run 窗口受 runtime 内存存储限制（默认 100），不是无界历史。
 - 终态数据以 `result` 帧到达后为准；若紧接着调用 `observe.run` 仍为 `running`，宿主应短暂重试。

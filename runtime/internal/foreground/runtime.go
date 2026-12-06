@@ -6,7 +6,6 @@ import (
 	"errors"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"nekocode/protocol"
 	"nekocode/runtime/api"
@@ -50,9 +49,8 @@ type Runtime struct {
 	contextView   contextView
 	history       *history.Archive
 
-	sessionSelectionSequence atomic.Uint64
-	sessionRestoreFailed     bool
-	sessionDrafts            map[string]func() error
+	sessionRestoreFailed bool
+	sessionDrafts        map[string]func() error
 }
 
 var (
@@ -64,7 +62,6 @@ func Assemble[T coordination.Tasks](runner api.Runner, services api.ServiceGroup
 	if runner == nil {
 		panic("runtime: nil runner")
 	}
-	validateServices(services)
 	rt := &Runtime{
 		mutationMu:  runcontrol.NewGate(),
 		recordingMu: runcontrol.NewGate(),
@@ -83,26 +80,6 @@ func Assemble[T coordination.Tasks](runner api.Runner, services api.ServiceGroup
 	background := tasks(rt.taskHost())
 	rt.background = background
 	return rt, background
-}
-
-func validateServices(services api.ServiceGroups) {
-	requireCompleteService("modes", services.Modes.Current != nil, services.Modes.Options != nil, services.Modes.Set != nil, services.Modes.Resolve != nil)
-	requireCompleteService("commands", services.Commands.ExecuteCommand != nil, services.Commands.CommandMenu != nil)
-	requireCompleteService("context", services.Context.ContextSnapshot != nil, services.Context.MemoryView != nil)
-	requireCompleteService("config", services.Config.ConfigView != nil, services.Config.ResolveModelProfile != nil, services.Config.ApplyConfig != nil)
-	requireCompleteService("sessions", services.Sessions.CurrentSessionID != nil, services.Sessions.ListSessions != nil, services.Sessions.SessionMessages != nil)
-}
-
-func requireCompleteService(name string, present ...bool) {
-	count := 0
-	for _, ok := range present {
-		if ok {
-			count++
-		}
-	}
-	if count != 0 && count != len(present) {
-		panic("runtime: incomplete " + name + " services")
-	}
 }
 
 func (r *Runtime) registerConnectorCommands() {

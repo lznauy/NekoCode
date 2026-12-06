@@ -9,7 +9,6 @@ import (
 
 	"github.com/google/uuid"
 
-	"nekocode/mode"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/coordination"
@@ -152,7 +151,7 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 		}
 	}
 	if sessionID, ok := ctx.Value(coordination.DemandSessionKey{}).(string); ok {
-		if sessionID != r.CurrentSessionID() || r.services.Modes.Current == nil || r.services.Modes.Current() != mode.SuperAgent {
+		if sessionID != r.CurrentSessionID() || !r.superAgent() {
 			return "", api.NewError(api.ErrorConflict, "submit_background_demand", "session or mode changed; keep the draft and retry")
 		}
 	}
@@ -182,7 +181,7 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 		runID := r.turn.id
 		status := r.turn.status
 		r.mu.Unlock()
-		if r.services.Modes.Current != nil && r.services.Modes.Current() == mode.SuperAgent && !protocol.CoordinationFromContext(ctx).Notification && ctx.Value(coordination.QueuedRunKey{}) == nil {
+		if r.superAgent() && !protocol.CoordinationFromContext(ctx).Notification && ctx.Value(coordination.QueuedRunKey{}) == nil {
 			return r.background.QueueInput(ctx, input)
 		}
 		return runID, api.NewError(api.ErrorBusy, "start_run", fmt.Sprintf("run %s is %s", runID, status))
@@ -241,9 +240,9 @@ func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSe
 		r.releaseRecordedRun(runID)
 		return "", err
 	}
-	// Allocate the first TUI session only after admission can commit. A recording
-	// failure must leave the displayed draft retryable.
-	if input.Source.Kind == "tui" && sessionID == "" && r.services.Sessions.EnsureSessionIdentity != nil {
+	// Allocate the requested identity after recording succeeds so a failed
+	// admission leaves the draft retryable.
+	if input.EnsureSessionIdentity && sessionID == "" && r.services.Sessions.EnsureSessionIdentity != nil {
 		sessionID = r.services.Sessions.EnsureSessionIdentity()
 		r.bindRecordedRun(runID)
 	}
@@ -315,8 +314,7 @@ func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *stri
 			return api.NewError(api.ErrorNotFound, "steer_run", "no active run")
 		}
 	}
-	super := r.services.Modes.Current != nil && r.services.Modes.Current() == mode.SuperAgent
-	if super && !r.IsSlashCommand(input.Text) {
+	if r.superAgent() && !r.IsSlashCommand(input.Text) {
 		defer r.mutationMu.Unlock()
 		_, err := r.startRunLocked(ctx, input, nil, runID, nil)
 		return err

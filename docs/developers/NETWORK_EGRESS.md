@@ -33,7 +33,7 @@
 
 工具参数中的 null、字符串或混合类型数组会报错。提供域集合后，`network: true` 不能移除域限制；`sandbox_mode: host` 与域集合不能组合。已有广域网络 grant 也不会移除本次限制。
 
-批准前，TUI、GUI、连接渠道的审批卡展示规范化后的域集合。选择“始终允许”只记住这个域集合的授权，后续扩大集合需要重新核验。权限文件 v3 的 `capability_grants` 记录真实能力 `net.outbound` 和显式的 `outbound_domains`。其中 `null` 表示不限域名，`[]` 表示禁止出站，缺失该字段会报错。
+批准前，TUI、连接渠道的审批卡展示规范化后的域集合。选择“始终允许”只记住这个域集合的授权，后续扩大集合需要重新核验。权限文件 v3 的 `capability_grants` 记录真实能力 `net.outbound` 和显式的 `outbound_domains`。其中 `null` 表示不限域名，`[]` 表示禁止出站，缺失该字段会报错。
 
 ## 支持边界与错误
 
@@ -86,6 +86,6 @@ go test -race ./bot/config ./bot/extension/tool/runtime/netpolicy ./bot/extensio
 
 原生集成测试使用本地 HTTP/HTTPS 服务和仅测试代码可替换的解析/拨号函数，不放宽生产路径的私网限制。覆盖允许域、未授权域、混合公私 DNS、直连与 Unix socket 旁路、空集合、并发策略隔离、HTTPS 隧道、异步取消、退出码和禁止降级。user/network namespace 不可用时原生测试会跳过，跳过不能作为此功能的集成验收通过。
 
-GUI 审批卡测试：在 `interaction/gui/web` 运行 `npm test -- src/components/prompts/ConfirmDialog.test.tsx`，并运行 `tsc --noEmit`。
+桌面审批卡测试由独立项目 `nekocode-desktop` 维护。
 
 权限文件版本不符时，备份并移走该项目的权限文件，重新审批所需权限。

@@ -12,13 +12,9 @@ DAEMON_GOARCH ?= $(shell $(GO) env GOARCH)
 
 TUI_BIN    := nekocode
 DAEMON_BIN := nekocode-daemon
-GUI_BIN    := nekocode-gui
 
 TUI_SRC    := ./cmd/tui
 DAEMON_SRC := ./cmd/daemon
-GUI_SRC    := .
-GUI_TAGS   := desktop,production,webkit2_41
-GUI_DIR    := interaction/gui/web
 
 LDFLAGS        := -s -w -X nekocode/util/version.Version=$(VERSION)
 STATIC_LDFLAGS := $(LDFLAGS) -linkmode external -extldflags=-static
@@ -28,7 +24,7 @@ DAEMON_ZIG_TARGET := $(if $(filter amd64,$(DAEMON_GOARCH)),x86_64-linux-musl,$(i
 
 .DEFAULT_GOAL := build
 
-.PHONY: help build tui daemon install test vet gui \
+.PHONY: help build tui daemon install test vet \
 	static static-linux-amd64 static-linux-arm64 check-zig check-daemon-arch clean
 
 help:
@@ -41,7 +37,6 @@ help:
 	@echo "  static-linux-arm64    Cross-compile static Linux arm64 binaries with Zig"
 	@echo "  test                  Run the Go test suite"
 	@echo "  vet                   Run go vet"
-	@echo "  gui                    Build the web frontend and GUI"
 	@echo "  clean                  Remove generated binaries"
 
 build: tui daemon
@@ -64,11 +59,6 @@ test:
 
 vet:
 	$(GO) vet ./cmd/tui ./cmd/daemon ./bot/... ./runtime/... ./protocol/... ./interaction/... ./logger/... ./util/...
-
-# GUI requires Node/npm and Wails-compatible host dependencies.
-gui:
-	cd $(GUI_DIR) && npm run build
-	$(GO) build $(BUILD_FLAGS) -tags='$(GUI_TAGS)' -ldflags='$(LDFLAGS)' -o $(GUI_BIN) $(GUI_SRC)
 
 check-zig:
 	@command -v $(ZIG) >/dev/null 2>&1 || { \
@@ -111,7 +101,7 @@ static-linux-arm64: check-zig
 		-o $(DIST_DIR)/nekocode-daemon-linux-arm64 $(DAEMON_SRC)
 
 clean:
-	rm -f $(TUI_BIN) $(DAEMON_BIN) $(GUI_BIN)
+	rm -f $(TUI_BIN) $(DAEMON_BIN)
 	rm -f $(DIST_DIR)/nekocode-tui-linux-amd64 \
 		$(DIST_DIR)/nekocode-daemon-linux-amd64 \
 		$(DIST_DIR)/nekocode-tui-linux-arm64 \

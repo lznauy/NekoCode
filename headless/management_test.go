@@ -368,7 +368,6 @@ func TestManagementCapabilitiesMatchIndividualServices(t *testing.T) {
 func TestContextSnapshotExposesComposition(t *testing.T) {
 	contexts := rt.ServiceGroups{
 		Context: rt.ContextServices{
-			MemoryView: func(rt.MemoryScope) rt.MemoryView { return rt.MemoryView{} },
 			ContextSnapshot: func() rt.ContextSnapshot {
 				return rt.ContextSnapshot{
 					Budget: 128_000, Used: 62_400, Free: 65_600,
@@ -379,7 +378,12 @@ func TestContextSnapshotExposesComposition(t *testing.T) {
 			},
 		},
 	}
-	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, contexts)
+	h := newHarnessWithBackend(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, contexts, func(r *rt.Runtime) Backend {
+		return struct {
+			Backend
+			contextReader
+		}{r, r}
+	})
 
 	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
 	var methods []string
@@ -416,15 +420,15 @@ func TestContextSnapshotExposesComposition(t *testing.T) {
 }
 
 func TestObserveControlMethods(t *testing.T) {
-	h := newHarnessWithServices(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
+	h := newHarnessWithBackend(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "child", SubAgentPrompt: "Count the examples."})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentID: "child", SubAgentStatus: "completed"})
 		return "ok", nil
-	}, Options{}, rt.ServiceGroups{
-		Context: rt.ContextServices{
-			ContextSnapshot: func() rt.ContextSnapshot { return rt.ContextSnapshot{} },
-			MemoryView:      func(rt.MemoryScope) rt.MemoryView { return rt.MemoryView{} },
-		},
+	}, Options{}, rt.ServiceGroups{}, func(r *rt.Runtime) Backend {
+		return struct {
+			Backend
+			runObserver
+		}{r, r}
 	})
 	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
 	var methods []string
@@ -476,14 +480,14 @@ func TestObserveControlMethods(t *testing.T) {
 	h.finish(t)
 }
 
-func TestObserveUnavailableWithoutContext(t *testing.T) {
-	// Management is only available when the runtime exposes Context; without
-	// it the observation methods must not be advertised either.
-	bare := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{})
+func TestObserveUnavailableWithoutReader(t *testing.T) {
+	bare := newHarnessWithBackend(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{}, func(r *rt.Runtime) Backend {
+		return struct{ Backend }{r}
+	})
 	info := rpc(t, bare, "server.info", nil)["response"].(map[string]any)
 	for _, value := range info["capabilities"].([]any) {
 		if value == "observe.overview" {
-			t.Fatal("observe capability advertised without Context")
+			t.Fatal("observe capability advertised without run observer")
 		}
 	}
 	if f := rpc(t, bare, "observe.overview", nil); f["subtype"] != "error" {

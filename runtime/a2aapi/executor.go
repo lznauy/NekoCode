@@ -216,7 +216,12 @@ func (e *executor) Execute(ctx context.Context, execCtx *a2asrv.ExecutorContext)
 			if reservation.sessionID == "" && sessionID != "" {
 				e.deleteOrQueueSession(sessionID)
 			}
-			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, statusMessage(execCtx, err.Error(), nil)), nil)
+			message := err.Error()
+			var failure *controlruntime.ProtocolError
+			if errors.As(err, &failure) && failure.Operation == controlruntime.OpScopedSessionNavigation {
+				message += ". Start a new A2A context with a new contextId."
+			}
+			yield(a2a.NewStatusUpdateEvent(execCtx, a2a.TaskStateFailed, statusMessage(execCtx, message, nil)), nil)
 			e.deleteBinding(execCtx.TaskID, binding)
 			return
 		}

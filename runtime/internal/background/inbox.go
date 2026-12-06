@@ -151,7 +151,7 @@ func (b *Service) ResumeDemand(ctx context.Context, sessionID string, id core.Ru
 		b.pending[id] = in
 	}
 	b.unlockMutation()
-	b.Signal()
+	b.signalScheduler(true)
 	return nil
 }
 

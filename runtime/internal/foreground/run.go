@@ -43,7 +43,7 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 	stopMetricsUpdates := func() {}
 	withMetrics := false
 	goalHost, supportsGoal := r.runner.(interface{ PendingGoalRun(string) bool })
-	interactiveGoal := supportsGoal && execution.finishSession == nil && (input.Source.Kind == "tui" || input.Source.Kind == "gui") && !protocol.CoordinationFromContext(ctx).Notification
+	interactiveGoal := supportsGoal && execution.finishSession == nil && input.ScheduleGoalContinuations && !protocol.CoordinationFromContext(ctx).Notification
 	var checkGoal bool
 	var goalRole protocol.TaskRoleScope
 	if interactiveGoal {
@@ -164,6 +164,10 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 		}
 		ctx = mode.WithSnapshot(ctx, snapshot)
 		if snapshot.ID == mode.SuperAgent {
+			if !r.superAgent() {
+				finish("", api.NewError(api.ErrorUnsupported, "start_run", "Super Agent execution requires Modes.Current to select Super Agent"), false)
+				return
+			}
 			release, err := r.background.Acquire(r.CurrentSessionID())
 			if release != nil {
 				defer release()
@@ -173,10 +177,17 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 				return
 			}
 		}
+	} else if current := r.services.Modes.Current; current != nil {
+		// A restored selection also needs its execution policy, even when
+		// the host exposes mode selection as read-only.
+		if id := current(); id != "" && id != mode.Standard {
+			finish("", api.NewError(api.ErrorUnsupported, "start_run", fmt.Sprintf("interaction mode %q requires Modes.Resolve", id)), false)
+			return
+		}
 	}
 	if !lease.Guard(func() {
 		// A turn supersedes the waiting foreground goal when it is accepted
-		// in that session. A2A may borrow the runtime for another session.
+		// in that session. A scoped run may temporarily select another session.
 		if foreground, scoped := ctx.Value(sessionRunKey{}).(string); !scoped || sessionID == foreground {
 			r.mu.Lock()
 			r.goalTurn = runID
@@ -389,7 +400,7 @@ func (r *Runtime) continueGoal(ctx context.Context, previous core.RunID, session
 				return api.NewError(api.ErrorBusy, "continue_goal", "another operation is active")
 			}
 			goalCtx := protocol.WithTaskRole(protocol.WithGoalContinuation(ctx), role)
-			_, err = r.startRunLocked(goalCtx, core.Input{Text: "Continue the active session goal from the last verified result.", Source: source}, nil, "", nil)
+			_, err = r.startRunLocked(goalCtx, core.Input{Text: "Continue the active session goal from the last verified result.", Source: source, ScheduleGoalContinuations: true}, nil, "", nil)
 			return err
 		}()
 		if err == nil {

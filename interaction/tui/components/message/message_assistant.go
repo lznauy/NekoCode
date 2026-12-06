@@ -129,7 +129,7 @@ func (m *AssistantMessageItem) Render(width int) string {
 		raw = m.renderedContent
 	}
 	bodyW := max(contentW-4, 10)
-	body := strings.TrimSpace(RenderMarkdown(strings.TrimSpace(raw), bodyW))
+	body := strings.TrimSpace(RenderMarkdown(raw, bodyW))
 	if body != "" {
 		if len(m.blocks) > 0 {
 			msgParts = append(msgParts, "")

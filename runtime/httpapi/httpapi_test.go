@@ -167,9 +167,9 @@ func (f *fakeRuntime) Status() controlruntime.RuntimeStatus {
 func (f *fakeRuntime) Capabilities() controlruntime.CapabilityManifest {
 	return controlruntime.CapabilityManifest{
 		Protocol: controlruntime.ProtocolVersion,
-		Commands: true, Metrics: true, Models: true,
+		Commands: true, CommandMenu: true, Metrics: true, Models: true,
 		ModelCatalog: true, ToolCatalog: true,
-		Context: true, Sessions: true, Connectors: true,
+		Context: true, Memory: true, SessionMessages: true, Sessions: true, Connectors: true,
 	}
 }
 
@@ -806,6 +806,31 @@ func TestHeadEventsReturnsStreamHeadersWithoutSubscribing(t *testing.T) {
 		}
 		if p.filter.Reliable || p.replayed {
 			t.Errorf("HEAD %s opened an event subscription", target)
+		}
+	}
+}
+
+func TestIndependentReadCapabilities(t *testing.T) {
+	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) {
+		return "", nil
+	}), controlruntime.ServiceGroups{
+		Context: controlruntime.ContextServices{MemoryView: func(scope controlruntime.MemoryScope) controlruntime.MemoryView {
+			return controlruntime.MemoryView{Scope: scope}
+		}},
+		Sessions: controlruntime.SessionsServices{SessionMessages: func() []controlruntime.DisplayMessage { return nil }},
+		Commands: controlruntime.CommandsServices{CommandMenu: func(context.Context, string) (controlruntime.CommandMenu, bool) {
+			return controlruntime.CommandMenu{}, true
+		}},
+	})
+	defer rt.Close()
+	h := New(rt).Handler()
+	for path, want := range map[string]int{
+		"/memory": http.StatusOK, "/context": http.StatusNotImplemented,
+		"/sessions/current/messages": http.StatusOK, "/sessions": http.StatusNotImplemented,
+		"/commands": http.StatusOK,
+	} {
+		if got := doGet(t, h, path).Code; got != want {
+			t.Errorf("GET %s: got %d, want %d", path, got, want)
 		}
 	}
 }

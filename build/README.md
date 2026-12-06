@@ -11,7 +11,6 @@ make -f build/makefile help
 - Go 1.26.10 或更高版本
 - GNU Make
 - Zig，构建 daemon 或静态发布产物时需要
-- GUI 构建需要 Node.js 和 npm；Linux 还需要 GTK 3、WebKitGTK 4.1 开发包以及 pkg-config，可使用仓库的 `build/shell.nix` 环境
 
 ## 本机编译
 
@@ -76,12 +75,6 @@ make -f build/makefile static ZIG=/path/to/zig
 ```bash
 make -f build/makefile test
 make -f build/makefile vet
-```
-
-构建 GUI：
-
-```bash
-make -f build/makefile gui
 ```
 
 删除 Makefile 生成的二进制文件：

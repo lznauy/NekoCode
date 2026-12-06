@@ -244,7 +244,11 @@ var (
 	renderMu       sync.Mutex
 	markdownParser = goldmark.New(
 		goldmark.WithExtensions(extension.GFM, extension.DefinitionList),
-		goldmark.WithParserOptions(parser.WithAutoHeadingID()),
+		goldmark.WithParserOptions(
+			parser.WithAutoHeadingID(),
+			parser.WithInlineParsers(util.Prioritized(inlineMathParser{}, 150)),
+			parser.WithBlockParsers(util.Prioritized(displayMathParser{}, 150)),
+		),
 	).Parser()
 	renderers = map[int]renderer.Renderer{}
 )
@@ -268,7 +272,7 @@ func getRenderer(width int) renderer.Renderer {
 }
 
 func RenderMarkdown(content string, width int) string {
-	return strings.TrimSpace(renderMarkdownDocument(strings.TrimSpace(content), width))
+	return strings.TrimSpace(renderMarkdownDocument(content, width))
 }
 
 // Keep the document margins available to callers that supply their own gutter.
@@ -284,13 +288,17 @@ func renderMarkdownDocument(content string, width int) string {
 	defer renderMu.Unlock()
 	source := []byte(content)
 	root := markdownParser.Parse(text.NewReader(source))
+	if strings.ContainsAny(content, "$\\") {
+		source = typesetMath(root, source, max(1, width-3*defaultMargin))
+	}
+	beforeWrap := len(source)
 	source = withChineseBreaks(root, source)
 	var rendered strings.Builder
 	if err := getRenderer(width).Render(&rendered, source, root); err != nil {
 		return content
 	}
 	out := rendered.String()
-	if len(source) > len(content) {
+	if len(source) > beforeWrap {
 		out = strings.ReplaceAll(out, cjkWrapHint, "")
 	}
 	return compactDescriptionTables(out)

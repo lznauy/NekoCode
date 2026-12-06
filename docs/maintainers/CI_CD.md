@@ -2,7 +2,7 @@
 
 > **主要读者：** NekoCode 项目开发者、维护者与发布负责人。维护本仓库的检查和发布流水线。
 
-本文档面向项目维护者，说明代码从分支进入 `master`，再成为 GitHub Release 的完整路径。日常检查由 [ci.yml](../../.github/workflows/ci.yml) 按改动范围编排，可复用检查按 Go、GUI、官网、仓库质量和文档拆分在 [`.github/workflows`](../../.github/workflows) 中；发布编排以 [release.yml](../../.github/workflows/release.yml) 为准。本地发布步骤见 [RELEASING.md](RELEASING.md)。
+本文档面向项目维护者，说明代码从分支进入 `master`，再成为 GitHub Release 的完整路径。日常检查由 [ci.yml](../../.github/workflows/ci.yml) 按改动范围编排，可复用检查按 Go、官网、仓库质量和文档拆分在 [`.github/workflows`](../../.github/workflows) 中；发布编排以 [release.yml](../../.github/workflows/release.yml) 为准。本地发布步骤见 [RELEASING.md](RELEASING.md)。
 
 ## 流程概览
 
@@ -13,7 +13,6 @@
       路径感知 CI
           │
           ├── Go 变化：格式、构建、测试、vet、race、漏洞检查
-          ├── GUI 变化：前端测试、资源一致性、桌面启动
           ├── 官网变化：lint 与构建
           ├── 脚本/CI 变化：ShellCheck、安装器测试
           └── 文档变化：链接与 fragment 检查
@@ -55,25 +54,22 @@ Pull Request 的路径分类器从目标分支对应提交读取，不执行 PR 
 | 变化范围 | 运行的检查 |
 | --- | --- |
 | `*.go`、`go.mod`、`go.sum`、Go 构建配置、`//go:embed` 资源、离线评测代码和题目 | Go core |
-| GUI 前端、Go 绑定、GUI 实现和构建入口 | GUI frontend |
 | `official` 下非 Markdown 文件 | Website |
 | `.github`、`scripts` | Repository quality |
 | 任意 Markdown | Documentation |
 
-一次提交涉及多个范围时，对应工作流会并行运行。修改某个子 workflow 本身会触发该类别及仓库质量检查；普通 Markdown 改动不会启动 Go、GUI 或官网构建。被 `//go:embed` 编译进二进制的提示词和 GUI `dist` 文件属于运行时资源，因此仍会触发 Go 检查。路径分类失败或任何已选择检查失败时，稳定的 `CI / gate` 都会失败。
+一次提交涉及多个范围时，对应工作流会并行运行。修改某个子 workflow 本身会触发该类别及仓库质量检查；普通 Markdown 改动不会启动 Go 或官网构建。嵌入二进制的提示词和模式定义会触发 Go 检查。修改 `docs/developers/RUNTIME_HTTP_API.md` 也会运行 Go 检查，以核对文档与注册路由。路径分类失败或任何已选择检查失败时，稳定的 `CI / gate` 都会失败。
 
 ## 路径感知 CI
 
-CI 包含五类独立检查。日常提交只运行受改动影响的类别；正式 Release 会运行全部类别。任意已触发的检查失败，提交都不应进入发布阶段。
+CI 包含四类独立检查。日常提交只运行受改动影响的类别；正式 Release 会运行全部类别。任意已触发的检查失败，提交都不应进入发布阶段。
 
-| Job | 检查内容 |
+| `ci.yml` Job | 检查内容 |
 | --- | --- |
-| `go` | `gofmt`、`go build`、`go test`、`go vet`、race detector、`govulncheck` |
-| `frontend` | Vitest、TypeScript/Vite、内嵌资源比对、Linux 桌面构建与虚拟显示器启动 |
+| `go` | `gofmt`、`go build`、`go test`、`go vet`、race detector、`govulncheck`、Windows 入口交叉编译、架构边界及离线评测 |
 | `website` | 官网的依赖安装、ESLint、Next.js 构建 |
-| `repository-quality` | Actionlint、ShellCheck、安装器校验测试 |
-| `documentation` | 离线文档链接和 fragment 检查 |
-| `文档内本机路径` | 不检查。指向本机绝对路径或仓库外 checkout 的引用只能写成纯文本，链接检查无法解析 |
+| `repository` | Actionlint、ShellCheck、安装器校验、CI 路径分类和 Star History 生成器测试 |
+| `docs` | 离线文档链接和 fragment 检查 |
 
 ### Go 与 CGO
 
@@ -83,9 +79,9 @@ Go 版本从 [`go.mod`](../../go.mod) 读取，CI 不单独维护版本号。CGO
 
 race detector 覆盖并发密集的 `bot/...` 和 `runtime/...`。`govulncheck` 检查代码可达的漏洞调用链；如果标准库存在可达漏洞，应先升级 `go.mod` 中的补丁版本，再发布。
 
-### GUI、官网与仓库质量
+### 官网与仓库质量
 
-GUI 和官网使用各自的 lockfile 执行 `npm ci`，避免 CI 隐式更新依赖。GUI 使用 Makefile 构建 Linux 桌面程序，在虚拟显示器上确认窗口已打开，并检查前端构建结果与仓库资源一致。官网执行 lint 和生产构建。
+官网通过 `npm ci` 安装依赖，执行 lint 和生产构建。
 
 仓库质量检查覆盖 GitHub Actions 语法、`scripts/` 下的 Shell 脚本和安装器的校验失败路径。文档工作流独立检查 Markdown 内的本地链接、HTML 链接和标题锚点；新增发布入口或改名文档时，不需要运行完整产品构建，也能阻止失效链接进入 `master`。
 
@@ -117,7 +113,7 @@ push `v*` tag 会触发 Release workflow。`validate-tag` 在构建前检查：
 - `docs/users/releases/CHANGELOG.md` 有同名版本章节；
 - 章节日期采用 `YYYY-MM-DD` 格式。
 
-tag 校验通过后，Release workflow 会通过 `workflow_call` 再次调用 Go、GUI、官网、仓库质量和文档五套检查。该调用不受路径过滤影响；master 曾经通过不代表可以跳过这一步，tag 对应的提交必须独立通过全部检查。
+tag 校验通过后，Release workflow 会通过 `workflow_call` 再次调用 Go、官网、仓库质量和文档四套检查。该调用不受路径过滤影响；master 曾经通过不代表可以跳过这一步，tag 对应的提交必须独立通过全部检查。
 
 ## 重跑失败版本的 Release
 
@@ -216,4 +212,4 @@ assets/star-history/star-history-dark.svg
 
 ## 依赖更新
 
-项目不启用 Dependabot 定期更新。Go Modules、GUI npm、官网 npm 和 GitHub Actions 依赖由维护者按需手动升级；升级前检查上游发布说明，升级后通过 Pull Request 运行路径感知 CI。
+项目不启用 Dependabot 定期更新。Go Modules、官网 npm 和 GitHub Actions 依赖由维护者按需手动升级；升级前检查上游发布说明，升级后通过 Pull Request 运行路径感知 CI。

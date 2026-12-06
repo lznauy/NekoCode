@@ -22,6 +22,7 @@
 | 文档 | 内容 |
 | --- | --- |
 | [工作模式框架原理](developers/INTERACTION_MODES.md) | 模式定义、运行快照、提示词、工具限制、子任务与扩展接入 |
+| [Agent 任务执行与交接](developers/AGENT_HARNESS.md) | 任务与 attempt、交接状态、证据和验证范围 |
 | [自定义 Agent](developers/AGENT_GUIDE.md) | 编写角色包，为主 Agent 和受托子 Agent 选择工具、Skill 和 MCP |
 | [自定义 Skill](developers/SKILL_GUIDE.md) | 编写、调用和分享工作流 |
 | [Hook 使用与开发](developers/HOOK_GUIDE.md) | Go 宿主注册回调、加载 JS 和命令动作、查看诊断 |
@@ -59,6 +60,7 @@
 | [对比补齐方向](plan/COMPARISON_GAPS.md) | 相对主流产品的短板与补齐顺序 |
 | [Headless 协议剩余差距](plan/STREAM_JSON_GAPS.md) | `nekocode-headless/2` 尚未暴露的能力与暂缓项 |
 | [后台资源热替换](plan/SUPER_AGENT_ASYNC.md) | 扩展/MCP 破坏性变更的细粒度租约 |
+| [角色组合](plan/ROLE_COMPOSITION.md) | 角色包、扩展作用域与同会话切换角色的分期设计 |
 | [通用运行预算](plan/RUN_BUDGET.md) | 主 Agent 与子任务的步数、累计 token 预算和耗尽后的收尾行为 |
 
 当前行为以对应现状文档为准：Headless 见 [STREAM_JSON.md](developers/STREAM_JSON.md)，子任务见 [任务指南](users/tasks/TASK_GUIDE.md#查看子任务) 和 [数据目录](users/support/DATA_DIRECTORY.md#subagents--子任务会话)。

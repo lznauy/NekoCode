@@ -305,7 +305,7 @@ func TestMCPRepeatedToggleChecksDiskAndOldMenuChecksDefinition(t *testing.T) {
 	}
 }
 
-func TestGUIAuthorizationPinsUserConfigurationAndOwner(t *testing.T) {
+func TestMCPAuthorizationPinsUserConfigurationAndOwner(t *testing.T) {
 	t.Chdir(t.TempDir())
 	b := newPersistTestBot(t)
 	cfg := b.Configuration()
@@ -320,7 +320,7 @@ func TestGUIAuthorizationPinsUserConfigurationAndOwner(t *testing.T) {
 	writeWorkspaceFile(t, config.MCPPath(), `{"mcpServers":{"docs":{"url":"https://127.0.0.1:1/mcp","oauth_client_id":"second"}}}`)
 	b.RefreshExtensions()
 	if err := b.MCPAuthorizationAction("docs", "logout", revision); err == nil || !strings.Contains(err.Error(), "已过期") {
-		t.Fatalf("old GUI action accepted: %v", err)
+		t.Fatalf("stale MCP authorization accepted: %v", err)
 	}
 	newRevision := b.Configuration().UserMCPRevisions()["docs"]
 	if err := b.MCPAuthorizationAction("docs", "logout", newRevision); err != nil {
@@ -329,6 +329,6 @@ func TestGUIAuthorizationPinsUserConfigurationAndOwner(t *testing.T) {
 	writeWorkspaceFile(t, b.project.MCPPath(), `{"mcpServers":{"docs":{"url":"https://127.0.0.1:1/mcp","oauth_client_id":"second"}}}`)
 	b.RefreshExtensions()
 	if err := b.MCPAuthorizationAction("docs", "logout", newRevision); err == nil {
-		t.Fatal("GUI action operated on a project override")
+		t.Fatal("user MCP authorization operated on a project override")
 	}
 }

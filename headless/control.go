@@ -98,7 +98,8 @@ func (s *server) control(ctx context.Context, f frame) error {
 			s.callBudget = budget
 		}
 		s.initialized = true
-		return s.respond(f.RequestID, map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.capabilities(), "server": s.metadata(ctx)}, nil)
+		info := s.metadata(ctx)
+		return s.respond(f.RequestID, map[string]any{"protocol_version": ProtocolVersion, "capabilities": info["capabilities"], "server": info}, nil)
 	case "interrupt":
 		cancelled := []string{}
 		result, err := s.cancelCurrentTurn(ctx, request.CancelQueued)

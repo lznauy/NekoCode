@@ -19,7 +19,7 @@ type sessionRunKey struct{}
 // lifecycle before they can safely be admitted here.
 func validateSessionRunMode(ctx context.Context, id mode.ID) error {
 	if ctx.Value(sessionRunKey{}) != nil && id == mode.SuperAgent {
-		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "A2A session runs do not support Super Agent mode")
+		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "session-scoped runs do not support Super Agent mode")
 	}
 	return nil
 }
@@ -56,10 +56,10 @@ func validateSessionRunInput(ctx context.Context, input core.Input) error {
 	}
 	fields := strings.Fields(input.Text)
 	if selectsSession(fields) {
-		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "A2A sessions are managed by contextId; start a new context instead")
+		return api.NewError(api.ErrorUnsupported, api.OpScopedSessionNavigation, "session navigation is unavailable during a session-scoped run")
 	}
 	if len(fields) == 2 && strings.EqualFold(fields[0], "/mode") && fields[1] == string(mode.SuperAgent) {
-		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "A2A session runs do not support Super Agent mode")
+		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "session-scoped runs do not support Super Agent mode")
 	}
 	return nil
 }
@@ -224,7 +224,7 @@ func (r *Runtime) restoreSessionOrFallback(previousSessionID string) (bool, erro
 // DeleteInactiveSession serializes retention cleanup with all session changes.
 func (r *Runtime) DeleteInactiveSession(id string) error {
 	var current string
-	err := r.mutation("delete_inactive_session", r.services.Sessions.DeleteSession != nil && r.services.Sessions.CurrentSessionID != nil, func() error {
+	err := r.mutation("delete_inactive_session", allowBackgroundWork, r.services.Sessions.DeleteSession != nil && r.services.Sessions.CurrentSessionID != nil, func() error {
 		current = r.services.Sessions.CurrentSessionID()
 		if current == id {
 			return api.NewError(api.ErrorConflict, "delete_inactive_session", "session is currently active")

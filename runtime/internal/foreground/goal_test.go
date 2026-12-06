@@ -89,7 +89,7 @@ func TestScopedRunOnlySupersedesGoalInItsOwnSession(t *testing.T) {
 				runner.writerBusy.Store(true)
 				rt := New(runner, services)
 				defer rt.Close()
-				first, err := rt.StartRun(t.Context(), core.Input{Text: "work toward goal", Source: core.SourceRef{Kind: "gui"}})
+				first, err := rt.StartRun(t.Context(), core.Input{Text: "work toward goal", ScheduleGoalContinuations: true})
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -130,7 +130,7 @@ func TestGoalIdleAdmissionStartsOneContinuation(t *testing.T) {
 	runner := &interactiveGoalRunner{continued: make(chan core.RunID, 2)}
 	rt := New(runner, api.ServiceGroups{})
 	defer rt.Close()
-	first, err := rt.StartRun(t.Context(), core.Input{Text: "work", Source: core.SourceRef{Kind: "tui"}})
+	first, err := rt.StartRun(t.Context(), core.Input{Text: "work", ScheduleGoalContinuations: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,6 +152,33 @@ func TestGoalIdleAdmissionStartsOneContinuation(t *testing.T) {
 	}
 }
 
+func TestSourceLabelDoesNotEnableInteractiveRunOptions(t *testing.T) {
+	for _, source := range []string{"tui", "gui"} {
+		t.Run(source, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				runner := &interactiveGoalRunner{continued: make(chan core.RunID, 1)}
+				services := testsupport.Services("")
+				services.Sessions.CurrentSessionID = func() string { return "" }
+				services.Sessions.EnsureSessionIdentity = func() string {
+					t.Error("source label allocated a session")
+					return "unexpected"
+				}
+				rt := New(runner, services)
+				defer rt.Close()
+				id, err := rt.StartRun(t.Context(), core.Input{Text: "work", Source: core.SourceRef{Kind: source}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitForRun(t, rt, id)
+				synctest.Wait()
+				if runner.calls.Load() != 1 {
+					t.Fatalf("source label scheduled an extra run: %d calls", runner.calls.Load())
+				}
+			})
+		})
+	}
+}
+
 func TestGoalStartsAndContinuesDuringAnotherSessionsWorker(t *testing.T) {
 	runner := &interactiveGoalRunner{continued: make(chan core.RunID, 1)}
 	services := testsupport.Services(t.TempDir())
@@ -160,7 +187,7 @@ func TestGoalStartsAndContinuesDuringAnotherSessionsWorker(t *testing.T) {
 	rt := New(runner, services)
 	defer rt.Close()
 	holdForeignWorker(t, rt)
-	first, err := rt.StartRun(t.Context(), core.Input{Text: "/goal draft", Source: core.SourceRef{Kind: "gui"}})
+	first, err := rt.StartRun(t.Context(), core.Input{Text: "/goal draft", ScheduleGoalContinuations: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -263,7 +290,7 @@ func TestGoalContinuationWaitsForOtherWindowsWorker(t *testing.T) {
 			}
 		}
 	})
-	if _, err := rt.StartRun(t.Context(), core.Input{Text: "work", Source: core.SourceRef{Kind: "gui"}}); err != nil {
+	if _, err := rt.StartRun(t.Context(), core.Input{Text: "work", ScheduleGoalContinuations: true}); err != nil {
 		t.Fatal(err)
 	}
 	testsupport.Await(t, deferred)
@@ -312,7 +339,7 @@ func TestGoalPauseCancelsRunningGoal(t *testing.T) {
 	defer rt.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	id, err := rt.StartRun(ctx, core.Input{Text: "work", Source: core.SourceRef{Kind: "tui"}})
+	id, err := rt.StartRun(ctx, core.Input{Text: "work", ScheduleGoalContinuations: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -350,7 +377,7 @@ func TestGoalAdmissionUsesSessionCreatedByFirstRun(t *testing.T) {
 		return "new-session"
 	}}})
 	defer rt.Close()
-	if _, err := rt.StartRun(t.Context(), core.Input{Text: "/goal work", Source: core.SourceRef{Kind: "gui"}}); err != nil {
+	if _, err := rt.StartRun(t.Context(), core.Input{Text: "/goal work", ScheduleGoalContinuations: true}); err != nil {
 		t.Fatal(err)
 	}
 	select {
@@ -465,7 +492,7 @@ func TestGoalRetriesSessionWriterAndRechecksPersistedState(t *testing.T) {
 					deferred <- struct{}{}
 				}
 			})
-			if _, err := rt.StartRun(ctx, core.Input{Text: "Work on the draft", Source: core.SourceRef{Kind: "tui"}}); err != nil {
+			if _, err := rt.StartRun(ctx, core.Input{Text: "Work on the draft", ScheduleGoalContinuations: true}); err != nil {
 				t.Fatal(err)
 			}
 			var release func()
