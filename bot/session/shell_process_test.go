@@ -56,7 +56,7 @@ func TestShellHistoryPagesMergeLiveAndLegacyRows(t *testing.T) {
 	const parent = "project"
 	var rows []protocol.ShellProcess
 	for n := 0; n < 5; n++ {
-		row := protocol.ShellProcess{ID: uuid.NewString(), Name: fmt.Sprint(n), EndedAt: time.Unix(int64(n), 0), Status: "done", LogTail: "log " + fmt.Sprint(n), OutputPath: "path"}
+		row := protocol.ShellProcess{ID: uuid.NewString(), Name: fmt.Sprint(n), EndedAt: time.Unix(int64(n), 0).UTC(), Status: "done", LogTail: "log " + fmt.Sprint(n), OutputPath: "path"}
 		rows = append(rows, row)
 		if err := writeShellProcess(parent, row); err != nil {
 			t.Fatal(err)

@@ -248,13 +248,13 @@ func TestWriteSingleFileBindMount(t *testing.T) {
 	const childRoot = "NEKOCODE_TEST_BIND_MOUNT_ROOT"
 	if dir := os.Getenv(childRoot); dir != "" {
 		// Keep every mount operation inside this subprocess's private namespace.
-		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); errors.Is(err, unix.EPERM) {
+		if err := unix.Mount("", "/", "", unix.MS_REC|unix.MS_PRIVATE, ""); errors.Is(err, os.ErrPermission) {
 			t.Skipf("cannot make private mount namespace: %v", err)
 		} else if err != nil {
 			t.Fatal(err)
 		}
 		file, target := filepath.Join(dir, "source"), filepath.Join(dir, "target")
-		if err := unix.Mount(file, target, "", unix.MS_BIND, ""); errors.Is(err, unix.EPERM) {
+		if err := unix.Mount(file, target, "", unix.MS_BIND, ""); errors.Is(err, os.ErrPermission) {
 			t.Skipf("bind mounts unavailable in private namespace: %v", err)
 		} else if err != nil {
 			t.Fatal(err)
@@ -280,7 +280,7 @@ func TestWriteSingleFileBindMount(t *testing.T) {
 		GidMappingsEnableSetgroups: false,
 	}
 	out, err := child.CombinedOutput()
-	if errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.EINVAL) {
+	if errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EINVAL) {
 		t.Skipf("private user/mount namespaces unavailable: %v", err)
 	}
 	if err != nil {
