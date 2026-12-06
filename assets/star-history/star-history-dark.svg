@@ -9,27 +9,27 @@
     
       <line x1="76" y1="418.00" x2="926" y2="418.00" stroke="#21262d" stroke-width="1" />
       <text x="64" y="422.00" text-anchor="end" fill="#8b949e" font-size="12">0</text>
-      <line x1="76" y1="350.00" x2="926" y2="350.00" stroke="#21262d" stroke-width="1" />
-      <text x="64" y="354.00" text-anchor="end" fill="#8b949e" font-size="12">1</text>
-      <line x1="76" y1="282.00" x2="926" y2="282.00" stroke="#21262d" stroke-width="1" />
-      <text x="64" y="286.00" text-anchor="end" fill="#8b949e" font-size="12">3</text>
-      <line x1="76" y1="214.00" x2="926" y2="214.00" stroke="#21262d" stroke-width="1" />
-      <text x="64" y="218.00" text-anchor="end" fill="#8b949e" font-size="12">4</text>
-      <line x1="76" y1="146.00" x2="926" y2="146.00" stroke="#21262d" stroke-width="1" />
-      <text x="64" y="150.00" text-anchor="end" fill="#8b949e" font-size="12">6</text>
+      <line x1="76" y1="369.43" x2="926" y2="369.43" stroke="#21262d" stroke-width="1" />
+      <text x="64" y="373.43" text-anchor="end" fill="#8b949e" font-size="12">1</text>
+      <line x1="76" y1="272.29" x2="926" y2="272.29" stroke="#21262d" stroke-width="1" />
+      <text x="64" y="276.29" text-anchor="end" fill="#8b949e" font-size="12">3</text>
+      <line x1="76" y1="223.71" x2="926" y2="223.71" stroke="#21262d" stroke-width="1" />
+      <text x="64" y="227.71" text-anchor="end" fill="#8b949e" font-size="12">4</text>
+      <line x1="76" y1="126.57" x2="926" y2="126.57" stroke="#21262d" stroke-width="1" />
+      <text x="64" y="130.57" text-anchor="end" fill="#8b949e" font-size="12">6</text>
       <line x1="76" y1="78.00" x2="926" y2="78.00" stroke="#21262d" stroke-width="1" />
       <text x="64" y="82.00" text-anchor="end" fill="#8b949e" font-size="12">7</text>
     
       <line x1="76.00" y1="78" x2="76.00" y2="418" stroke="#21262d" stroke-width="1" />
       <text x="76.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">May 9</text>
-      <line x1="246.00" y1="78" x2="246.00" y2="418" stroke="#21262d" stroke-width="1" />
-      <text x="246.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Jun 20</text>
-      <line x1="416.00" y1="78" x2="416.00" y2="418" stroke="#21262d" stroke-width="1" />
-      <text x="416.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Aug 1</text>
-      <line x1="586.00" y1="78" x2="586.00" y2="418" stroke="#21262d" stroke-width="1" />
-      <text x="586.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Sep 12</text>
-      <line x1="756.00" y1="78" x2="756.00" y2="418" stroke="#21262d" stroke-width="1" />
-      <text x="756.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Oct 24</text>
+      <line x1="245.19" y1="78" x2="245.19" y2="418" stroke="#21262d" stroke-width="1" />
+      <text x="245.19" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Jun 20</text>
+      <line x1="414.39" y1="78" x2="414.39" y2="418" stroke="#21262d" stroke-width="1" />
+      <text x="414.39" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Aug 1</text>
+      <line x1="587.61" y1="78" x2="587.61" y2="418" stroke="#21262d" stroke-width="1" />
+      <text x="587.61" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Sep 13</text>
+      <line x1="756.81" y1="78" x2="756.81" y2="418" stroke="#21262d" stroke-width="1" />
+      <text x="756.81" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Oct 25</text>
       <line x1="926.00" y1="78" x2="926.00" y2="418" stroke="#21262d" stroke-width="1" />
       <text x="926.00" y="452" text-anchor="middle" fill="#8b949e" font-size="12">Dec 6</text>
     <path d="M76.00,369.43 L120.31,320.86 L261.31,272.29 L422.45,223.71 L809.18,126.57 L817.23,78.00 L926.00,78.00 L926.00,418.00 L76.00,418.00 Z" fill="#58a6ff" opacity="0.12" />
