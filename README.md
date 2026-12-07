@@ -12,6 +12,21 @@
   <img src="docs/images/demo.gif" width="90%" alt="NekoCode demo">
 </p>
 
+<table width="100%" align="center">
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-conversation.png" width="480" alt="TUI conversation and tool execution"></td>
+    <td width="50%" align="center"><img src="docs/images/tui-question.png" width="480" alt="TUI interactive question"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-history.png" width="480" alt="TUI turn history"></td>
+    <td width="50%" align="center"><img src="docs/images/tui-subtasks.png" width="480" alt="TUI subtask processes"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-approval.png" width="480" alt="TUI command approval"></td>
+    <td width="50%" align="center"><img src="docs/images/nekocode-tui.png" width="480" alt="TUI welcome screen"></td>
+  </tr>
+</table>
+
 <p align="center">
   <b>English</b> · <a href="README.zh-CN.md">简体中文</a>
 </p>

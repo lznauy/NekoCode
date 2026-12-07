@@ -1,53 +1,14 @@
-# 对比补齐方向
+# 待评估的能力差距
 
-> **主要读者：** NekoCode 项目开发者与维护者。记录相对主流产品的短板和补齐顺序，不承诺实现时间。
->
-> 更新日期：2026-10-27。对照基准：Claude Code、Codex CLI、Pi、CodeBuddy Code 的公开文档与仓库（能力以各自最新版本为准）。
-> 本文只写“还差什么、怎么补、怎么验收”。补齐后修改对应现状文档，再从这里移除。
-> 现状基线见 [整体架构](../maintainers/ARCHITECTURE.md)、[用户使用指南](../users/USER_GUIDE.md)、[Hook 指南](../developers/HOOK_GUIDE.md)、[自定义 Agent](../developers/AGENT_GUIDE.md)。
+[English](COMPARISON_GAPS.en.md)
 
-## 一、判断标准
+对照 Claude Code、Codex、Pi 和 CodeBuddy 时，以具体用户任务、当前行为和可复现的验收条件决定优先级。生态差距优先评估兼容路径。
 
-只收三类条目：
+| 方向 | 启动条件与验收 |
+| --- | --- |
+| `CwdChanged` Hook（P2） | 现有项目根在启动时固定。若支持会话内切换项目，先明确所属会话，验证切换成功提交后才触发。 |
+| `acceptEdits` | 先检查已有工作区内编辑、显式 ask/deny、Plan 及工作区外访问的回归覆盖。出现现有规则表达不了的审批需求时再设计。 |
+| 子角色 `permissionMode` | 当前继承父审批。若需父级自动而子级逐次确认，验证子级只收紧授权、撤权立即生效，deny 和工具白名单仍有效。 |
+| 网络出口 | 有具体部署需要后，再分别定义非 Linux 隔离、企业代理链、SSH 或 UDP 的协议和验收范围。[现有网络边界](../developers/NETWORK_EGRESS.md) |
 
-1. **能力缺口**：对手有、NekoCode 没有或有明显表达力差距，且影响日常使用。
-2. **工程差异化未完成**：NekoCode 方向正确，但只做了一半，用户拿不到完整收益。
-3. **生态短板**：短期补不齐，先定“兼容优先，不重复造轮子”的边界。
-
-不收“功能数量对齐”，也不把对手的实验性能力当验收目标。
-
-## 二、优先级与验收
-
-| 优先级 | 条目 | 现状基础 | 还差什么 | 验收方式 |
-| --- | --- | --- | --- | --- |
-| P2 | 中间层 Hook 事件 | 17 个内部触发点、18 个配置事件名。用 `/hooks` 查看注册状态，`FileChanged` 观察主 Agent 和子 Agent 的内置文件写入 | 项目根目录在启动时固定。若将来支持会话内切换项目，再接入 `CwdChanged` | 目录切换需有明确的会话归属和成功提交时机 |
-
-## 三、按需评估，不列入当前补齐队列
-
-### `acceptEdits` 权限模式
-
-当前内置规则已默认允许 `write`、`edit`，文件访问仍受工作区边界限制；Shell 按权限规则放行或审批，Plan Mode 和 deny 规则继续约束执行。基础见 `bot/extension/tool/runtime/permission/builtin.go` 与 `bot/extension/tool/runtime/runner/executor_execute_one.go`。因此，“工作区内编辑免审批、Shell 按规则审批”已与现有行为重叠，不再作为 P0 新模式推进。
-
-尚需澄清的是：是否存在现有模式与规则无法表达的编辑审批需求。先核实现有文档和回归测试是否充分覆盖编辑放行、显式 ask/deny、Plan Mode 与工作区外访问；有遗漏则补对应说明或测试。只有明确了新增模式的独有行为和使用场景，才重新评估实现，不将工作区外写入自动纳入授权。
-
-### 子 Agent 独立 `permissionMode`
-
-当前 Profile 工具白名单限定 Agent 能调用的工具，子 Agent 实时继承父级审批模式和权限规则；父级切回 manual 也会收回子 Agent 的 auto/full。实现见 `bot/extension/tool/runtime/runner/executor.go` 的 `ConfigureChildPermissions`。目前优先使用这两层控制，不新增配置字段；`permissionMode` 仍是不支持的字段。
-
-重新启动此项的条件是出现明确需求，例如“父 Agent 自动审批，但某个有写入或 Shell 工具的子 Agent 仍需逐次确认”。届时先定义子 Agent 只能收紧父级授权的边界，再验证父级撤权即时生效、工具白名单和 deny 不可绕过，并补 Agent 指南。
-
-### 网络出口扩展
-
-候选范围为非 Linux 域名隔离、上游企业代理链以及 SSH/UDP 等协议。出现明确使用需求后，先定义目标平台、协议边界与验收方式，再独立评估，不列入当前补齐队列。现有执行边界见 [Shell 网络域名限制](../developers/NETWORK_EGRESS.md)。
-
-## 四、明确不做的事
-
-- 自建插件市场、云会话协同：扩展组合由 [Role](ROLE_COMPOSITION.md) 直接声明，远程交互沿用已有 IM 渠道。
-- 不为对齐事件数量而堆 Hook 事件；失败过滤已支持，变更与审批事件按实际需求补齐。
-- 不追 Claude Code 的实验性 Agent teams、云端 Cowork 或 Remote Control；NekoCode 的替代路线是 IM 渠道与本地会话恢复。
-- 不在 Pi 的“无内置权限系统”方向上做取舍：NekoCode 继续保留内置沙箱与审批，这是既有差异。
-- 不引入 USD 预算、供应商费用模拟等无法从协议真实获得的数据。
-
-## 五、推进方式
-
-每个条目独立提交：先在本文件补“设计要点”，再改代码与测试，最后修正现状文档并从本表移除。存在共享依赖时，先完成基础能力，后续条目复用；按需评估项满足启动条件后，再进入补齐队列。
+当前范围排除自建插件市场、云端协作、按竞品数量补 Hook、移除内置审批，以及缺少供应商依据的费用模拟。各项独立提交，共享基础先行。

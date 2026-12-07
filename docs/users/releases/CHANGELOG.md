@@ -1,6 +1,6 @@
 # 更新日志
 
-> **主要读者：** 用户及项目开发、维护者。查询版本变化和升级影响。
+[English](CHANGELOG.en.md)
 
 ## Unreleased
 
@@ -8,13 +8,13 @@
 
 ### 终端与桌面
 
-- 终端可以直接排版助手回复中的 LaTeX 公式。行内的 `$x^2$` 会显示为 x²，独立成段的分数可以跨行显示。行内代码和代码块保留 LaTeX 原文。[终端公式示例](../daily/CONVERSATION_GUIDE.md#在终端阅读公式)
+- 终端可以直接排版助手回复中的 LaTeX 公式。行内的 `$x^2$` 会显示为 x²，独立成段的分数可以跨行显示。行内代码和代码块保留 LaTeX 原文。[终端公式示例](../daily/CONVERSATION_GUIDE.md#图片与公式)
 - 桌面 GUI 迁至独立项目 `nekocode-desktop`，通过 Headless 协议提供流式对话、审批和会话恢复。桌面开发和打包请转到该项目。旧版设置编辑器、MCP 授权、技能管理和后台任务中心保存在桌面项目的 `legacy-embedded-gui` 标签中，尚未移植到新客户端。
 
 ### 自定义宿主升级
 
-- Go 宿主可以分别提供上下文、记忆、配置等只读服务。HTTP 自定义宿主按需声明 `memory`、`command_menu` 和 `session_messages`。Headless 后端可单独提供运行观测；要在 `server.info` 返回命令菜单，管理后端需声明 `CommandMenu: true` 并提供根菜单。[HTTP 接口](../../developers/RUNTIME_HTTP_API.md) · [Headless 协议](../../developers/STREAM_JSON.md)
-- 需要自动续跑 Goal 或在运行前分配会话 ID 时，分别设置 `runtime.Input.ScheduleGoalContinuations` 和 `EnsureSessionIdentity`。两项默认关闭；HTTP 输入的 `source.kind` 仅标识来源。只实现 `Modes.Resolve` 的宿主可以执行单次 Plan，Super Agent 的待复核回执会保留给具备协调能力的宿主。[Runtime 输入与能力](../../developers/RUNTIME_APP_GUIDE.md#3-最小应用)
+- Go 宿主可以分别提供上下文、记忆、配置等只读服务。HTTP 自定义宿主按需声明 `memory`、`command_menu` 和 `session_messages`。Headless 后端可单独提供运行观测；要在 `server.info` 返回命令菜单，管理后端需声明 `CommandMenu: true` 并提供根菜单。[HTTP 接口](../../developers/RUNTIME_HTTP_API.zh-CN.md) · [Headless 协议](../../developers/STREAM_JSON.md)
+- 需要自动续跑 Goal 或在运行前分配会话 ID 时，分别设置 `runtime.Input.ScheduleGoalContinuations` 和 `EnsureSessionIdentity`。两项默认关闭；HTTP 输入的 `source.kind` 仅标识来源。只实现 `Modes.Resolve` 的宿主可以执行单次 Plan，Super Agent 的待复核回执会保留给具备协调能力的宿主。[Runtime 输入与能力](../../developers/RUNTIME_APP_GUIDE.md#最小应用)
 - **Go API 不兼容改动。** `runtime.ValidImageAttachments` 移至 `protocol.ValidImageAttachments`。原先用 `runtime.RunStateOf` 读取观测状态的调用方可改用 `runtime.SummarizeObservedRun(snapshot).State`。旧桌面专用方法 `SetSelectedSkillIfCurrent`、`ResumeSessionIfCurrent` 和 `SessionSelectionSequence` 已移除。
 - 清理了四个已弃用的文件函数。使用 `toolutil.GetFileMode` 的调用方可通过 `os.Stat` 读取权限；使用 `DetectLineEnding` 和 `RestoreLineEndings` 的编辑器应保留未修改部分的原始换行。使用 `fs.WriteFileWithDir` 的调用方需显式选择目录及文件权限，写入私有状态可使用 `fs.WritePrivateAtomic`。
 

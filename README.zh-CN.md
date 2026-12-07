@@ -12,6 +12,21 @@
   <img src="docs/images/demo.gif" width="90%" alt="NekoCode 演示">
 </p>
 
+<table width="100%" align="center">
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-conversation.png" width="480" alt="TUI 对话与工具执行界面"></td>
+    <td width="50%" align="center"><img src="docs/images/tui-question.png" width="480" alt="TUI 交互式提问界面"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-history.png" width="480" alt="TUI 轮次历史界面"></td>
+    <td width="50%" align="center"><img src="docs/images/tui-subtasks.png" width="480" alt="TUI 子任务进程界面"></td>
+  </tr>
+  <tr>
+    <td width="50%" align="center"><img src="docs/images/tui-approval.png" width="480" alt="TUI 命令审批界面"></td>
+    <td width="50%" align="center"><img src="docs/images/nekocode-tui.png" width="480" alt="TUI 欢迎界面"></td>
+  </tr>
+</table>
+
 <p align="center">
   <a href="README.md">English</a> · <b>简体中文</b>
 </p>

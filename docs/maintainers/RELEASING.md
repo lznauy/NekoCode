@@ -1,44 +1,11 @@
-# Release Process
+# Release checklist
 
-> **Audience:** NekoCode project maintainers and the release manager. This is the official release process, not an end-user installation guide.
+[简体中文](RELEASING.zh-CN.md)
 
-Only the release manager creates official NekoCode releases.
-For the full pipeline, branch triggers, permissions, and failure handling, see
-[CI_CD.md](CI_CD.md).
+Only the release manager creates official releases. Patch releases deliver compatible fixes. Minor releases may add features and must document migrations. Before 1.0, public Go APIs can change in minor versions. Record each breaking change in the changelog.
 
-## Prepare
-
-1. Start from a clean `master` branch with all required checks passing.
-2. Move the `Unreleased` changelog entries into a versioned section. List
-   breaking changes and required migrations explicitly.
-3. Run the local verification commands from `docs/policy/CONTRIBUTING.md` and test the TUI
-   on at least one supported platform.
-4. Confirm that installer changes work against a temporary installation
-   directory.
-
-## Publish
-
-Create an annotated semantic version tag such as `v0.5.0` and push it. The
-release workflow builds Linux and macOS binaries for amd64 and arm64, then
-publishes:
-
-- Platform binaries
-- `SHA256SUMS`
-- `sbom.spdx.json`
-- GitHub build provenance attestations
-
-The workflow generates release notes from merged pull requests. Review the
-generated notes before announcing the release.
-
-## Verify
-
-1. Verify every binary and the SBOM listed in `SHA256SUMS`.
-2. Run `scripts/install.sh --version <tag> --dir <temporary-directory>` on Linux
-   or macOS.
-3. Start `nekocode-tui` and confirm the displayed version matches the tag.
-4. Keep the release or delete it immediately if any artifact or checksum is
-   wrong. Never replace assets under an existing version tag.
-
-Patch releases contain compatible fixes. Minor releases may add features and
-must document migrations. Until v1.0, public Go APIs can change between minor
-versions, but every breaking change must appear in the changelog.
+1. Select a tested commit on clean `master`. Move `Unreleased` entries into `## vX.Y.Z - YYYY-MM-DD`. List breaking changes and migrations in both languages. [Changelog](../users/releases/CHANGELOG.en.md)
+2. Run the local checks in [Contributing](../policy/CONTRIBUTING.en.md), start the TUI on at least one supported platform and test the installer in a temporary directory.
+3. Create and push an annotated SemVer tag, for example `git tag -a vX.Y.Z -m "vX.Y.Z"` and `git push origin vX.Y.Z`. Wait for the [release pipeline](CI_CD.en.md).
+4. Download the four platform binaries, `sbom.spdx.json` and `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` and check build provenance. Install with `sh scripts/install.sh --version <tag> --dir <temporary-directory>` and check `go version -m` and the version in the TUI. Review generated release notes before announcing.
+5. If a public artifact or checksum is wrong, remove the faulty release immediately and publish a corrected patch version. Never move a published tag or replace assets under it.
