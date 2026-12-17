@@ -1,6 +1,7 @@
 package runstore
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -335,12 +336,12 @@ func TestCountLimitKeepsLiveRuns(t *testing.T) {
 	for _, id := range []core.RunID{"a", "b", "c"} {
 		s.PrepareRun(id, core.SourceRef{}, "")
 	}
-	if len(s.List(0)) != 3 {
+	if len(s.LiveEntries()) != 3 {
 		t.Fatal("lost live run")
 	}
 	s.Record(core.Event{RunID: "b", Type: core.EventRunDone})
 	s.Record(core.Event{RunID: "c", Type: core.EventRunDone})
-	if _, ok := s.Lookup("a"); !ok || len(s.List(0)) != 2 {
+	if _, ok := s.Lookup("a"); !ok || len(s.LiveEntries()) != 2 {
 		t.Fatal("incorrect eviction after completion")
 	}
 }
@@ -389,5 +390,24 @@ func TestOriginEventsPreserveExistingWaitAndTerminalState(t *testing.T) {
 		if run.SessionID != "session" || run.Input != "original" {
 			t.Fatalf("lost origin metadata: %+v", run)
 		}
+	}
+}
+
+func TestDeliveryReplayRetainsChangesWithoutAnswer(t *testing.T) {
+	want := protocol.DeliverySummary{Finalized: true, Partial: true, ChangedToolCalls: 1, Reserved: true}
+	data, err := json.Marshal(protocol.RunSummary{Delivery: want, StopReason: "call_budget"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := core.DecodeEventPayload(core.EventRunSummary, data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store := NewRunStore(0)
+	store.Record(core.Event{RunID: "failed", Type: core.EventRunSummary, Time: time.Now(), Payload: payload})
+	store.Record(core.Event{RunID: "failed", Type: core.EventRunFailed, Time: time.Now()})
+	view, ok := store.Lookup("failed")
+	if !ok || view.Delivery != want {
+		t.Fatalf("got %+v", view.Delivery)
 	}
 }

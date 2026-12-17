@@ -23,32 +23,14 @@ func (f RunnerFunc) Run(ctx context.Context, input string, host RunHost) (string
 	return f(ctx, input, host)
 }
 
-// RunHost is the bot-facing boundary for streaming output and requesting
-// interaction during one run. Confirm and Ask are serialized so interaction
-// surfaces only need to present one pending request at a time.
-type RunHost interface {
-	Text(delta string)
-	Reason(delta string)
-	Step(event protocol.StepEvent)
-	Phase(phase string)
-	Todos(items []protocol.TodoItem)
-	Confirm(request protocol.ConfirmRequest) protocol.ConfirmReply
-	Ask(request protocol.QuestionRequest) protocol.QuestionReply
-}
+type RunHost = protocol.RunHost
+type RunTextResetter = protocol.RunTextResetter
 
 // RunImageSource is an optional RunHost extension implemented by the
 // runtime's own host. Runners that support native image input retrieve this
 // run's attached images through it instead of a Runner signature change.
 type RunImageSource interface {
 	RunImages() []protocol.ImageAttachment
-}
-
-// RunTextResetter is an optional RunHost extension. A runner calls it when
-// text it already streamed for the current turn turned out to be
-// provider-injected (for example the prefix of a retried stream) and must not
-// be committed as part of the answer.
-type RunTextResetter interface {
-	ResetText()
 }
 
 // CommandAction describes what runtime should do after a bot command.

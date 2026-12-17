@@ -2,15 +2,18 @@ package background
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -44,7 +47,7 @@ func TestStopBackgroundTasksStopsWorkersAndQueuedDemands(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	run, err := rt.StartRun(ctx, core.Input{Text: "spawn"})
@@ -73,7 +76,7 @@ func TestStopBackgroundTasksStopsWorkersAndQueuedDemands(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, task := range tasks {
-		if !task.Notified || task.Delivery != "stopped" {
+		if !task.DeliverySettled() || task.Delivery != "stopped" {
 			t.Fatalf("review still eligible: %+v", task)
 		}
 	}
@@ -94,13 +97,13 @@ func TestStopBackgroundTasksKeepsOtherSessionAndReservedTurnCancelled(t *testing
 		t.Error("reserved turn restarted")
 		return "", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	reserved, cancel := context.WithCancel(t.Context())
 	foreign, cancelForeign := context.WithCancel(t.Context())
 	defer cancelForeign()
 	b.mu.Lock()
-	b.coordinatorSession, b.coordinatorCancel = "session", cancel
+	b.coordinator = &coordinatorTurn{sessionID: "session", cancel: cancel}
 	b.entries["foreign"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "foreign", SessionID: "other", Status: "running"}, cancel: cancelForeign}
 	b.order = append(b.order, "foreign")
 	b.mu.Unlock()
@@ -120,7 +123,7 @@ func TestBackgroundDemandRejectsChangedSession(t *testing.T) {
 		t.Error("wrong session ran")
 		return "", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if _, err := rt.SubmitBackgroundDemand(t.Context(), "stale", core.Input{Text: "keep draft"}); err == nil {
 		t.Fatal("stale session admitted")
 	}
@@ -130,7 +133,7 @@ func TestStopReportsSuppressedUnconsumedResults(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	events, err := rt.Events(t.Context(), core.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
@@ -139,7 +142,7 @@ func TestStopReportsSuppressedUnconsumedResults(t *testing.T) {
 	b.mu.Lock()
 	for _, task := range []backgroundstate.Task{
 		{ResultVersion: 1, ID: "unread", SessionID: "session", Status: "completed", Result: "retained evidence"},
-		{ResultVersion: 1, ID: "consumed", SessionID: "session", Status: "completed", Notified: true, Delivery: "delivered"},
+		{ResultVersion: 1, ID: "consumed", SessionID: "session", Status: "completed", Delivery: "delivered"},
 		{ResultVersion: 1, ID: "other", SessionID: "other", Status: "completed"},
 	} {
 		b.entries[task.ID] = &backgroundEntry{Task: task}
@@ -159,7 +162,7 @@ func TestStopReportsSuppressedUnconsumedResults(t *testing.T) {
 			if !ok || !strings.Contains(payload.Content, "1 项已结束但尚未消费") {
 				t.Fatalf("incorrect suppression notice: %+v", ev)
 			}
-			byID := map[string]backgroundstate.Task{}
+			byID := map[string]core.BackgroundTask{}
 			for _, session := range []string{"session", "other"} {
 				tasks, err := rt.BackgroundTasks(session)
 				if err != nil {
@@ -169,7 +172,7 @@ func TestStopReportsSuppressedUnconsumedResults(t *testing.T) {
 					byID[task.ID] = task
 				}
 			}
-			if len(byID) != 3 || byID["consumed"].Delivery != "delivered" || byID["unread"].Delivery != "stopped" || byID["unread"].Result != "retained evidence" || byID["other"].Notified {
+			if len(byID) != 3 || byID["consumed"].Delivery != "delivered" || byID["unread"].Delivery != "stopped" || byID["unread"].Result != "retained evidence" || byID["other"].DeliverySettled() {
 				t.Fatalf("unexpected receipts after stop: %+v", byID)
 			}
 			return
@@ -197,7 +200,7 @@ func TestStopActiveQueuedDemandReleasesItsPendingLifecycle(t *testing.T) {
 		}
 		return input, nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	first, err := rt.StartRun(ctx, core.Input{Text: "first"})
@@ -225,24 +228,8 @@ func TestStopActiveQueuedDemandReleasesItsPendingLifecycle(t *testing.T) {
 	if err := rt.WaitRun(ctx, first); err != nil {
 		t.Fatal(err)
 	}
-	// WaitRun observes execution termination; the coordinator owns final pending
-	// cleanup, so wait for its receipt rather than asserting immediately on done.
-	deadline := time.NewTimer(time.Second)
-	defer deadline.Stop()
-	tick := time.NewTicker(time.Millisecond)
-	defer tick.Stop()
-	for {
-		rt.background.mu.Lock()
-		remaining := len(rt.background.pending)
-		rt.background.mu.Unlock()
-		if remaining == 0 {
-			break
-		}
-		select {
-		case <-tick.C:
-		case <-deadline.C:
-			t.Fatal("stopped queued demand retained pending lifecycle")
-		}
+	if rt.background.DemandDone(queued) != nil {
+		t.Fatal("stopped queued demand retained pending lifecycle")
 	}
 	fresh, err := rt.StartRun(ctx, core.Input{Text: "fresh"})
 	if err != nil {
@@ -250,5 +237,107 @@ func TestStopActiveQueuedDemandReleasesItsPendingLifecycle(t *testing.T) {
 	}
 	if err := rt.WaitRun(ctx, fresh); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBatchStopPreservesAcknowledgementsAndClearsQueueReason(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	services.Modes.Current = func() mode.ID { return mode.Standard }
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+		t.Error("stopped work ran")
+		return "", nil
+	}), services)
+	defer testutil.Cleanup(t, rt.Close)
+	b := rt.background
+	release, err := b.Acquire("session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer release()
+	b.mu.Lock()
+	for _, task := range []backgroundstate.Task{
+		{ResultVersion: 1, ID: "acked", SessionID: "session", Status: "completed", LegacyNotified: true, Delivery: "future-state"},
+		{ResultVersion: 1, ID: "waiting", SessionID: "session", Status: "waiting_dependencies", QueueReason: "waiting_dependencies"},
+	} {
+		b.entries[task.ID] = &backgroundEntry{Task: task}
+		b.order = append(b.order, task.ID)
+	}
+	b.mu.Unlock()
+	if err := rt.StopBackgroundTasks(t.Context(), "session"); err != nil {
+		t.Fatal(err)
+	}
+	file, err := os.Open(b.path("session"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Cleanup(t, file.Close)
+	saved, err := backgroundstate.ReadSnapshot(file, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(source string, tasks []backgroundstate.Task) {
+		t.Helper()
+		if len(tasks) != 2 {
+			t.Fatalf("%s: expected two receipts, got %d", source, len(tasks))
+		}
+		for _, got := range tasks {
+			switch got.ID {
+			case "acked":
+				if got.Delivery != "future-state" || !got.Activity().DeliverySettled() {
+					t.Errorf("%s: acknowledgement lost: delivery=%q notified=%v", source, got.Delivery, got.Activity().DeliverySettled())
+				}
+			case "waiting":
+				if got.Status != "interrupted" || got.QueueReason != "" || got.Delivery != "stopped" {
+					t.Errorf("%s: stale queue: status=%q reason=%q delivery=%q", source, got.Status, got.QueueReason, got.Delivery)
+				}
+			default:
+				t.Fatalf("%s: unexpected task %s", source, got.ID)
+			}
+		}
+	}
+	check("saved", saved.Tasks)
+	b.mu.Lock()
+	live := b.snapshotLocked("session")
+	b.mu.Unlock()
+	check("live", live.Tasks)
+}
+
+func TestFailedCancellationRetainsWorkUntilIrreversibleStop(t *testing.T) {
+	b := manualScheduler(t)
+	defer b.Close()
+	path := filepath.Join(t.TempDir(), "state.json")
+	target := path
+	b.host.Storage.StatePath = func(string) string { return target }
+	releases := 0
+	work := protocol.BackgroundWork{
+		ID: "work", SessionID: "session", Release: func() { releases++ },
+		Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+			t.Fatal("stopped task was replayed")
+			return protocol.BackgroundResult{}, nil
+		},
+	}
+	if _, err := b.Submit(t.Context(), work); err != nil {
+		t.Fatal(err)
+	}
+	target = filepath.Join(path, "unwritable")
+	e, owner := b.entries[work.ID], b.owners[work.SessionID]
+	if err := b.CancelBackgroundTask(t.Context(), work.SessionID, work.ID); err == nil ||
+		e.Status != "queued" || e.run == nil || releases != 0 || owner.Dirty {
+		t.Fatalf("cancel: status=%s releases=%d dirty=%t err=%v", e.Status, releases, owner.Dirty, err)
+	}
+	if err := b.StopBackgroundTasks(t.Context(), work.SessionID); err == nil ||
+		e.Status != "interrupted" || e.run != nil || releases != 1 || !owner.Dirty {
+		t.Fatalf("stop: status=%s releases=%d dirty=%t err=%v", e.Status, releases, owner.Dirty, err)
+	}
+	target = path
+	b.lockMutation()
+	err := b.releaseIdleOwnersLocked("", nil)
+	b.unlockMutation()
+	if err != nil || b.owners[work.SessionID] != nil || b.entries[work.ID] != nil {
+		t.Fatalf("retry retained the session: %v", err)
+	}
+	tasks, err := b.BackgroundTasks(work.SessionID)
+	if err != nil || len(tasks) != 1 || tasks[0].Status != "interrupted" || tasks[0].Delivery != "stopped" || releases != 1 {
+		t.Fatalf("after retry: tasks=%v releases=%d err=%v", tasks, releases, err)
 	}
 }

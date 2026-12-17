@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/bot/provider/types"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
 )
 
@@ -43,14 +43,14 @@ func TestMessagePagesPreserveGroupingVisibilityAndImages(t *testing.T) {
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "missing", Function: types.FunctionCall{Name: "image_gen"}}}},
 		{Role: "tool", ToolCallID: "missing", Content: filepath.Join(t.TempDir(), "missing.png")},
 	}
-	want := DisplayMessages(history)
+	want := projectMessages(history, false)
 	if len(want) != 5 {
 		t.Fatalf("visible groups = %d, want 5", len(want))
 	}
 	for size := 1; size <= 6; size++ {
 		var all []controlruntime.DisplayMessage
 		for offset := 0; offset < len(want); {
-			page, err := DisplayMessagesPage(history, offset, size)
+			page, err := transcriptOf(history).Page(offset, size)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -64,12 +64,12 @@ func TestMessagePagesPreserveGroupingVisibilityAndImages(t *testing.T) {
 			t.Fatalf("page size %d differs from full history", size)
 		}
 	}
-	end, err := DisplayMessagesPage(history, len(want), 1)
+	end, err := transcriptOf(history).Page(len(want), 1)
 	if err != nil || end.HasMore || len(end.Messages) != 0 || end.NextOffset != len(want) {
 		t.Fatalf("end page = %+v, %v", end, err)
 	}
 	for _, args := range [][2]int{{-1, 1}, {0, 0}, {0, 1001}, {len(want) + 1, 1}} {
-		if _, err := DisplayMessagesPage(history, args[0], args[1]); err == nil {
+		if _, err := transcriptOf(history).Page(args[0], args[1]); err == nil {
 			t.Fatalf("accepted invalid page %v", args)
 		}
 	}
@@ -87,12 +87,12 @@ func BenchmarkSessionHistoryPage(b *testing.B) {
 			b.ReportAllocs()
 			for j := 0; j < b.N; j++ {
 				if mode == "full_then_page" {
-					messages := DisplayMessages(history)
+					messages := projectMessages(history, false)
 					if len(messages[1900:2000]) != 100 {
 						b.Fatal("invalid page")
 					}
 				} else {
-					page, err := DisplayMessagesPage(history, 1900, 100)
+					page, err := transcriptOf(history).Page(1900, 100)
 					if err != nil || len(page.Messages) != 100 || page.Total != 2000 {
 						b.Fatalf("invalid page: %+v, %v", page, err)
 					}
@@ -111,7 +111,7 @@ func TestWindowProjectionTracksRawGroupEnds(t *testing.T) {
 	}
 	// The first header can be synthetic; the following raw records still end
 	// at their original sequences rather than at a display-message offset.
-	for _, msg := range DisplayMessages(raw) {
+	for _, msg := range projectMessages(raw, false) {
 		if msg.Sequence != 0 {
 			t.Fatal("legacy projections unexpectedly gained raw coordinates")
 		}
@@ -126,11 +126,11 @@ func TestHistoryBindsReusedToolIDsToTheirBatch(t *testing.T) {
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "1", Function: types.FunctionCall{Name: "shell", Arguments: "{}"}}}},
 		{Role: "tool", ToolCallID: "1", Content: "shell result"},
 	}
-	got := DisplayMessages(history)
+	got := projectMessages(history, false)
 	if len(got) != 2 || got[0].Role != "user" || len(got[1].Blocks) != 1 || got[1].Blocks[0].Content != "shell result" {
 		t.Fatalf("history attributed output to the wrong call: %+v", got)
 	}
-	page, err := DisplayMessagesPage(history, 0, 1)
+	page, err := transcriptOf(history).Page(0, 1)
 	if err != nil || page.Total != len(got) || !reflect.DeepEqual(page.Messages, got[:1]) {
 		t.Fatalf("paged history = %+v, %v", page, err)
 	}

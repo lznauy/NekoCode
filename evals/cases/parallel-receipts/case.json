@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "id": "parallel-receipts",
+  "version": 1,
+  "title": "低调用预算下并发核对三条回执",
+  "tags": ["multi-agent-project", "continuity"],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id": "answer", "required": true, "description": "三个最终编号对应正确"},
+    {"id": "owners", "required": true, "description": "三位不同执行者按顺序只读各自两份文件"},
+    {"id": "parallel", "required": true, "description": "三位执行者的执行区间存在交集"},
+    {"id": "unchanged", "required": true, "description": "工作区未变"}
+  ],
+  "budgets": {"wall_seconds": 200, "model_calls": 24, "total_tokens": 450000, "verifier_seconds": 30},
+  "source": "Synthetic independent handoff receipts"
+}

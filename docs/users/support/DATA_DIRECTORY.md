@@ -2,7 +2,7 @@
 
 [English](DATA_DIRECTORY.en.md)
 
-用户数据位于 `~/.nekocode/`。项目配置读取启动目录中的 `NEKOCODE.md` 和 `.nekocode/`。索引会向上查找项目标记，从子目录启动时，两者可能使用不同的根。路径函数见 [util/fs](../../../util/fs/fs.go)。
+用户数据位于 `~/.nekocode/`。项目配置读取启动目录中的 `NEKOCODE.md` 和 `.nekocode/`。索引会向上查找项目标记，从子目录启动时，两者可能使用不同的根。路径函数见 [internal/fs](../../../internal/fs/fs.go)。
 
 ## 用户级目录
 

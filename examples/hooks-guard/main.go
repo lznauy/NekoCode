@@ -17,12 +17,12 @@ import (
 	"os"
 	"strings"
 
-	agentcore "nekocode/bot/agent"
-	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/tool/builtin/catalog"
-	"nekocode/bot/policy"
-	"nekocode/bot/provider"
+	agentcore "nekocode/agent"
+	ctxmgr "nekocode/agent/contextmgr"
+	"nekocode/agent/policy"
 	"nekocode/protocol"
+	"nekocode/provider"
+	"nekocode/tools/catalog"
 )
 
 // guardHook blocks tool calls that touch .env files or run destructive
@@ -70,7 +70,10 @@ func main() {
 	}()
 
 	gov := policy.New()
-	gov.Register(guardHook())
+	if err := gov.Register(guardHook()); err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		return
+	}
 
 	agent := agentcore.New(context.Background(), agentcore.Config{
 		Context: ctxmgr.New(ctxmgr.Config{

@@ -12,11 +12,12 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/config"
-	"nekocode/bot/core"
-	"nekocode/bot/extension/tool/runtime/taskbridge"
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	core "nekocode/internal/app"
+	"nekocode/internal/config"
+	"nekocode/internal/testutil"
 	controlruntime "nekocode/runtime"
+	"nekocode/tools/taskbridge"
 )
 
 func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) {
@@ -36,7 +37,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 		return map[string]any{"index": 0, "id": fmt.Sprint(name, time.Now().UnixNano()), "type": "function", "function": map[string]any{"name": name, "arguments": string(raw)}}
 	}
 	handoff := func(summary string) map[string]any {
-		return call("nekocode_submit_result", map[string]any{"outcome": "complete", "summary": summary, "evidence": []string{"fixture report"}, "files": []string{}, "verification": "Read pinned task_result pages", "unfinished": []string{}, "risks": []string{}})
+		return call("nekocode_submit_result", map[string]any{"outcome": "complete", "summary": summary})
 	}
 	model := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var request struct {
@@ -99,7 +100,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 			}
 			finish = "tool_calls"
 		} else {
-			if !visible["task_result"] || visible["read"] || visible["shell"] {
+			if !visible["task_result"] || !visible["read"] || visible["shell"] || visible["write"] || visible["grep"] {
 				t.Error("coordinator result/execution policy wrong")
 			}
 			switch stage {
@@ -162,7 +163,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 		w.Header().Set("Content-Type", "text/event-stream")
 		first, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": delta}}})
 		last, _ := json.Marshal(map[string]any{"choices": []any{map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}}})
-		fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", first, last)
+		_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", first, last)
 	}))
 	defer model.Close()
 	if err := config.Save(config.Config{Active: "local/test", Providers: []config.ProviderConfig{{Name: "local", APIKey: "fixture", BaseURL: model.URL + "/v1", Protocol: "openai", Models: []config.ModelDefinition{{Name: "test", Model: "test"}}}}}); err != nil {
@@ -177,7 +178,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 		t.Fatal(err)
 	}
 	rt := FromBot(bot)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	id, err := rt.StartRun(ctx, controlruntime.Input{Text: "Coordinate report handoff"})

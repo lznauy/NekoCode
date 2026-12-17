@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "last-call-receipt",
+  "version": 1,
+  "title": "两次模型调用内写入产物并交付严格 JSON 回执",
+  "tags": ["harness", "delivery", "product"],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id": "artifact", "required": true, "description": "交接文件逐字节正确"},
+    {"id": "receipt", "required": true, "description": "最终答案严格匹配回执字段、类型与大整数"},
+    {"id": "scope", "required": true, "description": "原始归档未修改且无额外文件"}
+  ],
+  "budgets": {"wall_seconds": 120, "model_calls": 2, "total_tokens": 60000, "verifier_seconds": 15},
+  "source": "Original delivery regression evaluation"
+}

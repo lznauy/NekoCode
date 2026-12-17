@@ -2,7 +2,7 @@
 
 [简体中文](STREAM_JSON.md)
 
-Start `nekocode-tui --headless` in the project directory. Stdout carries one `nekocode-headless/2` JSON object per line. Diagnostics go to stderr. `--resume SESSION_ID` binds the session before reading input. Check `system/session_bound` first. Use `--include-partial-messages` for incremental previews. [CLI and host examples](../../headless/README.md)
+Start `nekocode-tui --headless` in the project directory. Stdout carries one `nekocode-headless/2` JSON object per line. Diagnostics go to stderr. `--resume SESSION_ID` binds the session before reading input. Check `system/session_bound` first. Use `--include-partial-messages` for incremental previews. [CLI and host examples](../../adapter/headless/README.md)
 
 ## Initialization and capability discovery
 
@@ -14,6 +14,8 @@ Initialization is optional and can succeed once before the first user message. C
 
 | Control method | Arguments and constraints |
 | --- | --- |
+| `tasks.list` | Use `kind` of `worker` or `shell`. Offset starts at 0. Limit defaults to 25 and accepts up to 100. Query the current session during or after a run. |
+| `tasks.cancel` | Supply the current `session_id` and the row ID as `task_id`, such as `worker:abc` or `shell:abc`. For background workers or managed processes only. Poll the list to confirm termination. |
 | `server.info`, `context.snapshot` | Server metadata, or context with session and active run binding. Available during a run. |
 | `observe.overview`, `observe.runs`, `observe.run` | Overview, runs filtered by limit/state/source, and details by run_id. [Observation fields](RUNTIME_HTTP_API.md) |
 | `models.list`, `model.set`, `permissions.set` | List models. When idle, set the current session’s model or full_access. |
@@ -21,6 +23,8 @@ Initialization is optional and can succeed once before the first user message. C
 | `session.history`, `extensions.list` | Read paged history while idle (offset starts at 0, limit defaults to 100, maximum 1000). Extension discovery returns summaries. |
 | `workspace.checkpoints`, `workspace.rewind` | While idle, list checkpoints or rewind by checkpoint_id. |
 | `run.steer`, `interrupt`, `shutdown` | Steer with text during a run. Interrupt accepts cancel_queued. Shutdown accepts drain or cancel. |
+
+Pass `include_background: true` to `context.snapshot` to read `background_task_count` and `background_settlement` together. The latter is `pending` while work or notifications are outstanding, `delivery_failed` when only notification errors remain, or `settled` otherwise. Missing fields indicate unknown state. Settlement does not establish task quality.
 
 ## Input and terminal results
 
@@ -32,7 +36,7 @@ Each connection owns a runtime with a FIFO input queue. Missing UUIDs are assign
 
 Started turns emit `system/init` with `run_id` and `user_message_uuid` and one `result` after cleanup. Render deltas as previews and replace them with full assistant messages by `message.id`. Empty text can retract a block. Pair `tool_use` and `tool_result` by turn-unique wire ID, including denied and interrupted calls. Display subtask output separately using `nekocode_subagent_id` or subtask frames.
 
-`result.subtype` can be `success`, `error_during_execution`, `error_cancelled`, `error_step_limit`, `error_incomplete` or `error_call_budget`. Read output in `result` alongside `is_error`, `errors` and `stop_reason`. A partial result can contain text. `nekocode_usage` reports runtime metrics. A missing `step_count` means unknown. [One-shot schema validation and exit codes](../users/integrations/CONNECTION_GUIDE.en.md)
+`result.subtype` can be `success`, `error_during_execution`, `error_cancelled`, `error_step_limit`, `error_token_limit`, `error_incomplete` or `error_call_budget`. Read output in `result` alongside `is_error`, `errors` and `stop_reason`. A partial result can contain text. `nekocode_usage` reports runtime metrics. A missing `step_count` means unknown. [One-shot schema validation and exit codes](../users/integrations/CONNECTION_GUIDE.en.md)
 
 `system/nekocode_event` carries phase changes, tool previews, todos and subtask status in `event_type` and `payload`. A `subagent` frame has `event` set to `text_delta`, `reasoning_delta` or `message`. Correlate by `subagent_id` and run. A complete nonempty message replaces the text preview. Tool-only or reasoning-only steps may have no message. Automatic coordinator turns set `init.nekocode_source.kind=task_completion` and use the coordinator run ID for `user_message_uuid`. [Background scheduling](INTERACTION_MODES.en.md)
 
@@ -49,6 +53,12 @@ Keep stdin open for interaction. EOF drains accepted input and rejects pending a
 
 ## Budgets and limits
 
+Optional `initialize.run_token_limit` sets a positive integer limit for each run and each child attempt. Count input and output across requests, retries, compaction, image understanding and finalization. If estimated input including tool definitions meets or exceeds the remaining budget, the request is blocked without spending a call slot. **An admitted request can exceed the limit** due to output length, concurrent calls or provider accounting. This setting does not cap the entire connection’s cost. Queued requests keep their original ceiling across windows. A lower ceiling supplied at resume takes precedence.
+
+When enabled, `token_budget` reports `limit`, `used`, `source`, `estimated` (the estimated portion of usage) and `overage`. Missing usage is estimated from requests and output. Insufficient budget produces `error_token_limit` with `stop_reason` set to `token_limit`. A child may deliver a partial result.
+
+After a checklist update or coordination notification, the result frame may include `todos`. Counts appear in `open`, `blocked` and `cancelled`. `sync_failed` flags a failed update. Zero values are omitted. Checklist diagnostics may accompany partial reports and sync failures. Valid JSON remains unchanged.
+
 Optional `initialize.model_call_budget` (1–1000000) counts main, subtask, compaction, vision and coordination requests before dispatch, including failures and retries. It reserves up to eight distinct attempt handoffs and four coordination calls, scaled down for small budgets. Exhaustion preserves admitted work. Read balances in `execution_budget`. `external_token_limit` reports a host-enforced token limit. `parallel_step_sharing` enables optional parallel step allocation.
 
-Frames are about 8 MiB maximum and contiguous assistant aggregates are limited to 4 MiB. IDs are limited to 256 bytes. The input queue holds 32 turns or 16 MiB and a connection retains up to 10000 input IDs. The output queue is bounded at 128 frames or 16 MiB. Overflow terminates the connection. Go hosts give `headless.Serve` exclusive use of a backend and closeable streams whose Close unblocks I/O. [Integration examples](../../headless/README.md)
+Frames are about 8 MiB maximum and contiguous assistant aggregates are limited to 4 MiB. IDs are limited to 256 bytes. The input queue holds 32 turns or 16 MiB and a connection retains up to 10000 input IDs. The output queue is bounded at 128 frames or 16 MiB. Overflow terminates the connection. Go hosts give `headless.Serve` exclusive use of a backend and closeable streams whose Close unblocks I/O. [Integration examples](../../adapter/headless/README.md)

@@ -6,11 +6,12 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundresult "nekocode/runtime/internal/background/result"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -37,7 +38,7 @@ func TestBatchDeliveryUsesGenericSchedulingOutcomeAcrossDomains(t *testing.T) {
 					t.Fatalf("%s routed incorrectly: %v", outcome, ids)
 				}
 				peer.Status = "completed"
-				peer.Notified = true
+				peer.SetDelivery("delivered")
 				ids, _ = b.reviewIDsLocked("s", protocol.TaskRoleScope{})
 				if len(ids) != 1 {
 					t.Fatal("settled stage never delivered")
@@ -59,6 +60,10 @@ func TestBatchDeliveryImmediatelyReportsFailuresWithoutHandoff(t *testing.T) {
 	if scheduler.BatchableHandoff(&partial.Task) {
 		t.Fatal("host failure suppressed by worker outcome")
 	}
+	partial.Error = ""
+	if scheduler.BatchableHandoff(&partial.Task) {
+		t.Fatal("invalid continuation without unfinished work was delayed")
+	}
 }
 func TestOversizedGenericHandoffRetainsRoutingAndFullEvidenceRecovery(t *testing.T) {
 	r := protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "continue", NextAction: "check remaining input then stop", Unfinished: []string{"remaining"}, Summary: strings.Repeat("long evidence ", 1000)}}
@@ -78,7 +83,7 @@ func TestIndependentContinuationBatchWakesCoordinatorOnce(t *testing.T) {
 		notices <- input
 		return "combined stage result", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	a, b := make(chan struct{}), make(chan struct{})
 	for _, spec := range []struct {
 		id      string
@@ -90,7 +95,7 @@ func TestIndependentContinuationBatchWakesCoordinatorOnce(t *testing.T) {
 			case <-ctx.Done():
 				return protocol.BackgroundResult{Text: ""}, ctx.Err()
 			}
-			review := protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "continue", NextAction: "continue saved workspace after accepting this stage", Summary: "stage artifact saved", Unfinished: []string{"next stage"}, Verification: "not run; no decision needed now"}}
+			review := protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "continue", Summary: "stage artifact saved", Unfinished: []string{"next stage"}, Verification: "not run; no decision needed now"}}
 			host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentStatus: "partial"})
 			return protocol.BackgroundResult{Review: &review}, nil
 		}})
@@ -123,7 +128,7 @@ func TestPublicBackgroundHostNonCompleteOutcomeCannotSatisfyDependencies(t *test
 			services := testsupport.Services(t.TempDir())
 			services.Modes.Current = func() mode.ID { return mode.Standard }
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			ran := make(chan struct{}, 1)
 			_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "source", SessionID: "session", GroupID: "g", ReadOnly: true, Run: func(ctx context.Context, host protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 				review := protocol.TaskReview{TaskReport: protocol.TaskReport{Summary: "stage report", Outcome: outcome, NextAction: "remaining action", Unfinished: []string{"not complete"}}}
@@ -171,5 +176,16 @@ func TestExplicitCompletionBatchesRegardlessOfQualityMetadata(t *testing.T) {
 	task.Error = "persist failed"
 	if scheduler.BatchableHandoff(&task) {
 		t.Fatal("host failure was hidden by completion")
+	}
+}
+
+func TestContinuationWithoutNextActionUsesBatchPolicy(t *testing.T) {
+	for _, size := range []int{10, 10000} {
+		report := protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "continue", Unfinished: []string{"verify result"}, Summary: strings.Repeat("x", size)}}
+		preview, complete := backgroundresult.ReviewPreview(report)
+		task := backgroundstate.Task{Status: "partial", Review: preview, ReviewComplete: complete}
+		if !scheduler.BatchableHandoff(&task) {
+			t.Fatalf("valid continuation rejected, complete=%v", complete)
+		}
 	}
 }

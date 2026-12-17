@@ -3,8 +3,12 @@ package connectors
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"nekocode/runtime/internal/core"
 )
@@ -12,6 +16,106 @@ import (
 type statusConnector struct {
 	name    string
 	stopped bool
+}
+
+func TestConnectorConstructionDoesNotLockStatus(t *testing.T) {
+	m := NewManager(nil)
+	started, release := make(chan struct{}), make(chan struct{})
+	var created atomic.Int32
+	c := &statusConnector{name: "demo"}
+	m.Register(c.name, func(core.ConnectorRuntime) Connector {
+		if created.Add(1) == 1 {
+			close(started)
+			<-release
+		}
+		return c
+	})
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			if conn, err := m.connector(t.Context(), c.name); conn != c || err != nil {
+				t.Errorf("connector = %v, %v", conn, err)
+			}
+		})
+	}
+	<-started
+	pending := make(chan core.ConnectView, 1)
+	go func() { pending <- m.View() }()
+	select {
+	case v := <-pending:
+		if len(v.Connectors) != 1 || v.Connectors[0].Initialized {
+			t.Errorf("view during construction = %+v", v)
+		}
+	case <-time.After(time.Second):
+		t.Error("status blocked by the connector factory")
+	}
+	close(release)
+	wg.Wait()
+	if err := m.Close(); err != nil || created.Load() != 1 || !c.stopped {
+		t.Fatalf("created %d, stopped=%t, close=%v", created.Load(), c.stopped, err)
+	}
+}
+
+func TestShutdownDrainsOnlyStartedFactories(t *testing.T) {
+	m := NewManager(nil)
+	started := make(chan struct{})
+	c := &statusConnector{name: "active"}
+	m.Register("active", func(core.ConnectorRuntime) Connector {
+		close(started)
+		timeout := time.After(2 * time.Second)
+		for m.Available() {
+			select {
+			case <-timeout:
+				t.Error("manager did not close registration during construction")
+				return c
+			default:
+				runtime.Gosched()
+			}
+		}
+		return c
+	})
+	m.Register("unused", func(core.ConnectorRuntime) Connector {
+		t.Error("shutdown constructed unused connector")
+		return nil
+	})
+	result := make(chan error, 1)
+	go func() { _, err := m.connector(t.Context(), "active"); result <- err }()
+	<-started
+	if err := m.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-result; err == nil || !c.stopped {
+		t.Fatalf("pending lookup=%v stopped=%t", err, c.stopped)
+	}
+	m.Register("late", func(core.ConnectorRuntime) Connector { return c })
+	if m.Available() || len(m.View().Connectors) != 0 {
+		t.Fatal("closed manager accepted late registration")
+	}
+}
+
+type countedFileConnector struct {
+	fileConnector
+	views int
+}
+
+func (c *countedFileConnector) ConnectorStatusView() core.ConnectorView {
+	c.views++
+	return core.ConnectorView{Running: true}
+}
+
+func TestNamedDeliveryReadsOnlyTheRecipient(t *testing.T) {
+	m := NewManager(nil)
+	a, b := &countedFileConnector{}, &countedFileConnector{}
+	for name, c := range map[string]*countedFileConnector{"a": a, "b": b} {
+		m.Register(name, func(core.ConnectorRuntime) Connector { return c })
+		if _, err := m.Handle(t.Context(), []string{name}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sent, err := m.DeliverFile(t.Context(), "A", "receipt")
+	if err != nil || len(sent) != 1 || sent[0] != "a" || a.views != 1 || b.views != 0 || len(b.delivered) > 0 {
+		t.Fatalf("targeted delivery sent=%v err=%v status calls=%d,%d", sent, err, a.views, b.views)
+	}
 }
 
 func (c statusConnector) Name() string { return c.name }

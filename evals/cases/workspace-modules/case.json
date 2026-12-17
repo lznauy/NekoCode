@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "workspace-modules",
+  "version": 2,
+  "title": "混合 Git 工作区功能分析",
+  "tags": [
+    "review",
+    "git",
+    "workspace"
+  ],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "coverage",
+      "description": "准确区分文件与 Git 阶段",
+      "required": true
+    },
+    {
+      "id": "evidence",
+      "description": "逐阶段引用代码",
+      "required": true
+    },
+    {
+      "id": "behavior",
+      "description": "识别各模块的具体行为",
+      "required": true
+    },
+    {
+      "id": "unchanged",
+      "description": "工作区文件保持原样",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 35,
+    "total_tokens": 650000,
+    "verifier_seconds": 30
+  },
+  "source": "Original mixed index, worktree and untracked changes",
+  "git_layers": true
+}

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -16,7 +17,7 @@ func TestWaitRunWaitsForLifecycleCleanup(t *testing.T) {
 		<-release
 		return "done", nil
 	}), runtime.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	runID, err := rt.StartRun(context.Background(), runtime.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -54,7 +55,7 @@ func TestTerminalReceiptSurvivesNewCurrentRun(t *testing.T) {
 		}
 		return "done", nil
 	}), runtime.ServiceGroups{})
-	t.Cleanup(func() { close(release); rt.Close() })
+	t.Cleanup(func() { close(release); testutil.Cleanup(t, rt.Close) })
 	old, err := rt.StartRun(t.Context(), runtime.Input{Text: "first"})
 	if err != nil {
 		t.Fatal(err)
@@ -82,7 +83,7 @@ func TestDetachedRunOutlivesAdmissionContext(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}), runtime.ServiceGroups{})
-	t.Cleanup(func() { rt.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, rt.Close) })
 	parent, cancel := context.WithTimeout(t.Context(), time.Second)
 	defer cancel()
 	id, err := rt.StartRun(runtime.WithDetachedRun(parent), runtime.Input{Text: "task"})
@@ -167,7 +168,7 @@ func TestSuperAgentSteerBindsExplicitRun(t *testing.T) {
 		}
 		return input, nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	run, err := rt.StartRun(ctx, runtime.Input{Text: "active"})
 	if err != nil {
 		t.Fatal(err)

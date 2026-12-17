@@ -7,7 +7,8 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
@@ -29,7 +30,7 @@ func TestBackgroundTerminalIsPublishedOnceAfterWorkerSettles(t *testing.T) {
 			services := testsupport.Services(t.TempDir())
 			services.Modes.Current = func() mode.ID { return mode.Standard }
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			journals := t.TempDir()
 			if err := rt.EnableEventRecording(journals); err != nil {
 				t.Fatal(err)
@@ -38,13 +39,16 @@ func TestBackgroundTerminalIsPublishedOnceAfterWorkerSettles(t *testing.T) {
 				publish := rt.background.host.PublishStep
 				rt.background.host.PublishStep = func(recordingID core.RunID, step protocol.StepEvent, sessionID string) {
 					if step.Action == protocol.StepActionSubAgentEnd {
-						// Let the scheduler release the settled receipt before the
-						// recorder receives its final event, as in another window.
-						if err := rt.background.releaseIdleOwners(); err != nil {
+						// Simulate another window taking the session before the
+						// recorder sees the end. No live task mapping is available.
+						rt.background.lockMutation()
+						rt.background.forgetSessionLocked(sessionID)
+						rt.background.unlockMutation()
+						if _, err := rt.background.coordinate(); err != nil {
 							t.Error(err)
 						}
-						if target, _ := rt.background.RecordingTarget(step.SubAgentID); target != "" {
-							t.Error("fixture did not release the scheduler entry")
+						if !recordingID.IsTaskScope() {
+							t.Error("terminal event lost its original recording scope")
 						}
 					}
 					publish(recordingID, step, sessionID)
@@ -108,7 +112,7 @@ func TestBackgroundTerminalIsPublishedOnceAfterWorkerSettles(t *testing.T) {
 				t.Fatal("missing final event")
 			}
 			waitBackgroundStatus(t, rt, "task", tc.want)
-			rt.Close()
+			testutil.Cleanup(t, rt.Close)
 			snapshot, ok := rt.LookupRun("task_task")
 			if !ok || len(snapshot.SubAgents) != 1 || snapshot.SubAgents[0].Active || snapshot.SubAgents[0].AttemptID != expectedAttempt || snapshot.SubAgents[0].Status != tc.want {
 				t.Fatalf("task history did not settle the accepted work: %+v", snapshot.SubAgents)
@@ -124,7 +128,7 @@ func TestBackgroundTerminalIsPublishedOnceAfterWorkerSettles(t *testing.T) {
 				}
 			}
 			restored := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer restored.Close()
+			defer testutil.Cleanup(t, restored.Close)
 			if err := restored.EnableEventRecording(journals); err != nil {
 				t.Fatal(err)
 			}

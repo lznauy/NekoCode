@@ -14,11 +14,16 @@ import (
 
 // These replay tests validate comparison/scoring plumbing, not model behavior.
 func TestBehaviorComparisonIsolation(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { checkComparison(t, "bot/prompt", "bot/extension/skill") })
+	t.Run("current", func(t *testing.T) { checkComparison(t, "agent/prompt", "extension/skills") })
+}
+
+func checkComparison(t *testing.T, prompts, skills string) {
 	root := t.TempDir()
 	files := map[string]string{
-		"bot/prompt/system_zh.md":                    "archived-system",
-		"bot/extension/skill/bundled/hunt/SKILL.md":  "---\nname: hunt\ndescription: archived diagnosis\n---\narchived-hunt",
-		"bot/extension/skill/bundled/check/SKILL.md": "---\nname: check\ndescription: archived review\n---\narchived-check",
+		prompts + "/system_zh.md":          "archived-system",
+		skills + "/bundled/hunt/SKILL.md":  "---\nname: hunt\ndescription: archived diagnosis\n---\narchived-hunt",
+		skills + "/bundled/check/SKILL.md": "---\nname: check\ndescription: archived review\n---\narchived-check",
 	}
 	for name, text := range files {
 		path := filepath.Join(root, name)

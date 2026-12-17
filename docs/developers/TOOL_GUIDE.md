@@ -13,9 +13,9 @@ import (
     "strings"
     "unicode/utf8"
 
-    tools "nekocode/bot/extension/tool"
-    "nekocode/bot/extension/tool/runtime/core"
-    "nekocode/bot/extension/tool/runtime/toolutil"
+    tools "nekocode/tools"
+    "nekocode/tools/core"
+    "nekocode/tools/toolutil"
 )
 
 type UppercaseTool struct {
@@ -72,11 +72,13 @@ func main() {
 
 ## 注册和执行
 
-直接调用 `Execute` 只验证实现。将 registry 传给 `agent.Config.Tools`，或通过 `catalog.ToolboxConfig.ExtraTools` 加入标准工具箱，配置重建时仍会保留。`SafeReadOnlyTool` 提供并行执行方式；仅对实际只读的工具设置 `PlanAllowed`。模型 JSON 整数以 `json.Number` 传入，可用 `toolutil.RequireIntArg` 等解析。
+直接调用 `Execute` 只验证实现。将 registry 传给 `agent.Config.Tools`，或在创建标准工具箱时通过 `catalog.ToolboxConfig.ExtraTools` 注册。更新设置会保留注册表和宿主工具。`SetMediaModels` 只更新内置媒体工具。`SafeReadOnlyTool` 提供并行执行方式。仅对实际只读的工具设置 `PlanAllowed`。模型 JSON 整数以 `json.Number` 传入，可用 `toolutil.RequireIntArg` 等解析。
 
 文件读写使用工作区路径校验；写入接入预览、审批、写前读和检查点。进程用可取消的执行环境；网络调用传递 context，限制超时和正文大小。代理用 `ResolveTarget` 暴露实际目标。验证无效输入、越界、取消、超时、部分失败，以及正常入口的权限和审计。[宿主装配](RUNTIME_APP_GUIDE.md) · [Hook](HOOK_GUIDE.md)
 
 ## 输出、进程与执行记录
+
+在主会话使用 `context_refs(action="history", query="版本号")` 可检索包括压缩前在内的可见对话。query 可省略，按字面匹配，最多 128 字节。每页从新到旧扫描至多 20 条原始消息，空页也要检查 has_more 并用 before 继续。传 `action="history", id="message.17"` 从头读取该条消息，后续把 next_offset 传给 offset。仅返回公开文本，不返回推理、附件或工具正文。原始产物仍通过 list、inspect 和有权限的 read 获取。
 
 用 `ToolOutput.Artifact` 返回已保存在执行者 OutputStore 的结果。`context_refs(action="list")` 列出当前执行者可用的技能和产物引用，`inspect` 校验来源，正文通过获准的 `read` 或 `skill` 获取。`evidence` 是独立的只读权限，`list` 分页扫描原始记录，即使空页也应检查 `has_more`；`inspect` 读取指定调用的摘要。父 Agent 可同时指定 `task_id` 与 `attempt_id`。
 

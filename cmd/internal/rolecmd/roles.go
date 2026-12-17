@@ -12,9 +12,9 @@ import (
 	"slices"
 	"strings"
 
-	"nekocode/bot/core"
-	"nekocode/bot/extension/roles"
-	"nekocode/util/text"
+	"nekocode/extension/roles"
+	core "nekocode/internal/app"
+	"nekocode/internal/text"
 )
 
 func Run(ctx context.Context, args []string, out io.Writer) error {
@@ -41,10 +41,11 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 		opt := core.RoleMCPOptions{Entry: "main"}
 		flags := flag.NewFlagSet(args[0], flag.ContinueOnError)
 		flags.SetOutput(io.Discard)
-		if args[0] == "mcp-approve" {
+		switch args[0] {
+		case "mcp-approve":
 			flags.StringVar(&opt.Entry, "as", opt.Entry, "main or delegated")
 			flags.StringVar(&opt.Fingerprint, "fingerprint", "", "approve this exact launch")
-		} else if args[0] == "mcp-login" {
+		case "mcp-login":
 			flags.StringVar(&opt.Scope, "scope", "", "space-separated OAuth scopes requested by the service")
 			flags.StringVar(&opt.ResourceMetadata, "resource-metadata", "", "protected resource metadata URL from the scope challenge")
 		}
@@ -55,7 +56,7 @@ func Run(ctx context.Context, args []string, out io.Writer) error {
 			return fmt.Errorf("unexpected arguments to %s", args[0])
 		}
 		opt.ShowURL = func(url string) {
-			fmt.Fprintf(out, "Open in browser: %s\n", text.NormalizeTerminalOutput(url))
+			_, _ = fmt.Fprintf(out, "Open in browser: %s\n", text.NormalizeTerminalOutput(url))
 		}
 		result, err := core.RoleMCPAction(ctx, cwd, args[1], args[2], args[0], opt)
 		if err != nil {

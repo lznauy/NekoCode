@@ -34,7 +34,7 @@ function hook(event) {
 }
 ```
 
-默认客户端和 v2 角色不会自动扫描 `hooks.json`。宿主须显式注册，`/hooks active` 或 `/hooks PreToolUse` 可检查实际启用项。Go 宿主也可直接注册 `policy.Hook`。配置事件完整字段见[插件契约](../../bot/policy/plugin/README.md)。
+默认客户端和 v2 角色不会自动扫描 `hooks.json`。宿主须显式注册，`/hooks active` 或 `/hooks PreToolUse` 可检查实际启用项。Go 宿主也可直接注册 `policy.Hook`。配置事件完整字段见[插件契约](../../agent/policy/internal/plugin/README.md)。
 
 ## 事件、决定与状态
 
@@ -52,4 +52,4 @@ function hook(event) {
 
 命令从插件根目录启动，从 stdin 读一个 JSON 事件，stdout 写结果，stderr 写诊断。默认解析 JSON，文本提示设 `output_format: "text"`。非零退出视为失败。JS 和配置各限 1 MiB，默认超时 5000 ms，单动作最长 60000 ms，单事件预算 30 秒。命令输出每流限 4096 字节，结构化结果不能截断。
 
-用 `Policy.Inspect()` 核实注册结果，按 `run_id` 和 `evaluation_id` 关联 `hook_audit`、`hook_command` 和 `hook_resolved`。修改 JS 后重新加载并注册。[可运行的 Go 宿主示例](../../examples/hooks-guard) · [事件和返回类型](../../bot/policy/contract/types.go)
+用 `Policy.Inspect()` 核实注册结果，按 `run_id` 和 `evaluation_id` 关联 `hook_audit`、`hook_command` 和 `hook_resolved`。修改 JS 后重新加载并注册。[可运行的 Go 宿主示例](../../examples/hooks-guard) · [事件和返回类型](../../agent/policy/contract/types.go)

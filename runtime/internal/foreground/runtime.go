@@ -3,51 +3,47 @@ package foreground
 
 import (
 	"context"
-	"errors"
-	"strings"
 	"sync"
 
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/broker"
-	"nekocode/runtime/internal/commands"
 	"nekocode/runtime/internal/connectors"
 	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/eventbus"
 	"nekocode/runtime/internal/history"
+	"nekocode/runtime/internal/observation"
 	"nekocode/runtime/internal/recording"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/runstore"
-	"nekocode/util/i18n"
 )
 
 // Runtime coordinates the foreground lifecycle and exposes application operations.
 type Runtime struct {
 	runner     api.Runner
-	services   api.ServiceGroups
+	services   api.ServiceGroups // fixed at assembly, callbacks run outside mu
 	events     *eventbus.EventBus
 	approvals  *broker.ApprovalBroker
 	questions  *broker.QuestionBroker
 	connectors *connectors.Manager
 	runs       *runstore.RunStore
 	recorder   *recording.EventRecorder
-	commands   commands.Registry
 	background coordination.Tasks
 
-	mu            sync.Mutex
-	mutationMu    runcontrol.Gate
-	recordingMu   runcontrol.Gate
-	mutating      bool
-	turn          foregroundTurn
-	goalTurn      core.RunID // most recent model turn accepted in the foreground session
-	latestMetrics protocol.Metrics
-	nextRun       uint64
-	closed        bool
-	closeOnce     sync.Once
-	closeErr      error
-	contextView   contextView
-	history       *history.Archive
+	mu             sync.Mutex
+	mutationMu     runcontrol.Gate
+	recordingMu    runcontrol.Gate
+	cancelMutation context.CancelFunc // non-nil while a host mutation owns admission
+	turn           foregroundTurn
+	goalTurn       core.RunID // most recent model turn accepted in the foreground session
+	latestMetrics  protocol.Metrics
+	nextRun        uint64
+	closed         bool
+	closeOnce      sync.Once
+	closeErr       error
+	contextView    contextView
+	history        *history.Archive
 
 	sessionRestoreFailed bool
 	sessionDrafts        map[string]func() error
@@ -58,7 +54,7 @@ var (
 )
 
 // Assemble constructs a runtime from a runner and explicit, domain-grouped services.
-func Assemble[T coordination.Tasks](runner api.Runner, services api.ServiceGroups, events *eventbus.EventBus, manager *connectors.Manager, tasks func(coordination.Host) T) (*Runtime, T) {
+func Assemble[T coordination.Tasks](runner api.Runner, services api.ServiceGroups, events *eventbus.EventBus, manager *connectors.Manager, tasks func(coordination.Host) T) (*Runtime, T, observation.Reader) {
 	if runner == nil {
 		panic("runtime: nil runner")
 	}
@@ -79,30 +75,7 @@ func Assemble[T coordination.Tasks](runner api.Runner, services api.ServiceGroup
 	rt.questions = broker.NewQuestionBroker(events, core.SourceRef{Kind: "runtime"}, rt.currentRunID)
 	background := tasks(rt.taskHost())
 	rt.background = background
-	return rt, background
-}
-
-func (r *Runtime) registerConnectorCommands() {
-	r.commands.Register("im", "Manage messaging channels", func(ctx context.Context, args []string) (string, error) {
-		lang := i18n.FromContext(ctx, i18n.English)
-		if len(args) == 0 {
-			return r.connectors.Devices(), nil
-		}
-		switch strings.ToLower(args[0]) {
-		case "connect":
-			return r.connectors.Handle(ctx, args[1:])
-		case "disconnect":
-			if len(args) > 2 {
-				break
-			}
-			if len(args) == 1 {
-				return r.connectors.Disconnect("")
-			}
-			_, err := r.connectors.Disconnect(args[1])
-			return "", err
-		}
-		return "", errors.New(lang.Text("用法：/im connect <渠道> 或 /im disconnect <渠道>", "Usage: /im connect <channel> or /im disconnect <channel>"))
-	})
+	return rt, background, observation.New(rt, rt.history)
 }
 
 func (r *Runtime) currentRunID() core.RunID {
@@ -111,10 +84,14 @@ func (r *Runtime) currentRunID() core.RunID {
 	return r.turn.id
 }
 
-func (r *Runtime) ensureOpen() error {
+func (r *Runtime) isClosed() bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if r.closed {
+	return r.closed
+}
+
+func (r *Runtime) ensureOpen() error {
+	if r.isClosed() {
 		return api.NewError(api.ErrorClosed, "", "closed")
 	}
 	return nil

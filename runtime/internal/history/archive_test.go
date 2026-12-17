@@ -495,8 +495,11 @@ func TestListOneLoadsOnlyRequestedArchiveSnapshot(t *testing.T) {
 	if got := archive.List(1); len(got) != 1 || got[0].ID != "run_12" {
 		t.Fatalf("latest run: %+v", got)
 	}
-	if loaded := len(live.List(0)); loaded != 1 {
-		t.Fatalf("requesting one run loaded %d complete snapshots", loaded)
+	for i := range 12 {
+		id := core.RunID(fmt.Sprintf("run_%d", i+1))
+		if _, cached := live.Lookup(id); cached != (id == "run_12") {
+			t.Fatalf("after listing one run, cached %s = %v", id, cached)
+		}
 	}
 }
 

@@ -13,10 +13,10 @@ DAEMON_GOARCH ?= $(shell $(GO) env GOARCH)
 TUI_BIN    := nekocode
 DAEMON_BIN := nekocode-daemon
 
-TUI_SRC    := ./cmd/tui
+TUI_SRC    := ./cmd/nekocode
 DAEMON_SRC := ./cmd/daemon
 
-LDFLAGS        := -s -w -X nekocode/util/version.Version=$(VERSION)
+LDFLAGS        := -s -w -X nekocode/internal/version.Version=$(VERSION)
 STATIC_LDFLAGS := $(LDFLAGS) -linkmode external -extldflags=-static
 BUILD_FLAGS    := -trimpath
 STATIC_TAGS    := netgo,osusergo
@@ -35,7 +35,7 @@ help:
 	@echo "  static                Cross-compile static Linux amd64 and arm64 binaries"
 	@echo "  static-linux-amd64    Cross-compile static Linux amd64 binaries with Zig"
 	@echo "  static-linux-arm64    Cross-compile static Linux arm64 binaries with Zig"
-	@echo "  test                  Run the Go test suite"
+	@echo "  test                  Test each Go package in a temporary home (TEST_FLAGS=-race for races)"
 	@echo "  vet                   Run go vet"
 	@echo "  clean                  Remove generated binaries"
 
@@ -54,11 +54,13 @@ daemon: check-zig check-daemon-arch
 install:
 	$(GO) install $(BUILD_FLAGS) -ldflags='$(LDFLAGS)' $(TUI_SRC)
 
+# Keep the Go caches for tests that compile subprocesses in temporary homes.
 test:
-	$(GO) test ./...
+	GOCACHE="$$($(GO) env GOCACHE)" GOMODCACHE="$$($(GO) env GOMODCACHE)" \
+		$(GO) test -exec="sh '$$PWD/scripts/test-home.sh'" $(TEST_FLAGS) ./...
 
 vet:
-	$(GO) vet ./cmd/tui ./cmd/daemon ./bot/... ./runtime/... ./protocol/... ./interaction/... ./logger/... ./util/...
+	$(GO) vet ./...
 
 check-zig:
 	@command -v $(ZIG) >/dev/null 2>&1 || { \

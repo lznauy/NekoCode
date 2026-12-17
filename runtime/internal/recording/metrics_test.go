@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 )
@@ -17,7 +18,7 @@ func TestMetricsCoalescingPreservesFinalStateAndOrdering(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer r.Close()
+			defer testutil.Cleanup(t, r.Close)
 			emit := func(seq uint64, typ core.EventType) {
 				ev := core.Event{RunID: "run_1", Sequence: seq, ID: fmt.Sprint(seq), Time: time.Unix(0, int64(seq)), Type: typ}
 				if typ == core.EventMetricsUpdated {
@@ -81,7 +82,7 @@ func TestMetricsHeartbeatPersistsWithoutOtherEvents(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	ev := core.Event{Sequence: 1, RunID: "run_1", Type: core.EventMetricsUpdated, Payload: protocol.Metrics{CompletionTokens: 1}}
 	if err := r.RecordError(ev); err != nil {
 		t.Fatal(err)
@@ -102,7 +103,7 @@ func TestMetricsCadenceReducesRecordedSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	for i := 0; i < 100; i++ {
 		// Simulate 100 samples at 10 Hz without sleeping in the test.
 		if i > 0 && i%10 == 0 {

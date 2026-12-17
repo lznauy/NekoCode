@@ -5,9 +5,10 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -22,7 +23,7 @@ func TestResumedTaskInteractionsSurviveOldAttemptCleanup(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			oldCtx, oldCancel := context.WithCancel(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: "old-attempt"}))
@@ -143,7 +144,7 @@ func TestResumedTaskInteractionsSurviveOldAttemptCleanup(t *testing.T) {
 
 func TestBackgroundTaskWaitsUntilLastInteractionResolves(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	host := backgroundHost{tasks: rt.background, ctx: ctx, id: "worker", sessionID: "session", interactionID: "scope"}

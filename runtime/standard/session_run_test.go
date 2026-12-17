@@ -2,14 +2,15 @@ package standard
 
 import (
 	"errors"
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
 	"os"
 	"strings"
 	"testing"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
+	"nekocode/session"
 )
 
 func TestSessionRunPreservesDraftAndReusesCommandContext(t *testing.T) {
@@ -18,7 +19,7 @@ func TestSessionRunPreservesDraftAndReusesCommandContext(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.SetInteractionMode(mode.Plan); err != nil {
 		t.Fatal(err)
 	}
@@ -63,7 +64,7 @@ func TestDeleteInactiveSessionByCaseAliasPreservesActiveSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.ResumeSession(s.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +86,7 @@ func TestDraftModeChangePreservesRecordedRunsAcrossRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var runs []controlruntime.RunID
 	for _, command := range []string{"/help", "/mode plan"} {
 		id, err := rt.StartRun(t.Context(), controlruntime.Input{Text: command})
@@ -100,12 +101,12 @@ func TestDraftModeChangePreservesRecordedRunsAcrossRestart(t *testing.T) {
 	if rt.InteractionMode().Selected != mode.Plan {
 		t.Fatal("mode selection failed")
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	reopened, err := New()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer reopened.Close()
+	defer testutil.Cleanup(t, reopened.Close)
 	for _, id := range runs {
 		run, found := reopened.LookupRun(id)
 		if !found || run.Status != controlruntime.RunDone {
@@ -132,7 +133,7 @@ func TestRejectedScopedSelectionKeepsForegroundAfterExternalDeletion(t *testing.
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.ResumeSession(saved.ID); err != nil {
 		t.Fatal(err)
 	}

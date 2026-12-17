@@ -3,15 +3,17 @@ package background
 import (
 	"context"
 	"errors"
+	"path/filepath"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
@@ -39,7 +41,7 @@ func stalledBackgroundStorage(t *testing.T) (api.ServiceGroups, *atomic.Bool, <-
 func TestBackgroundSnapshotWriteDoesNotBlockReadsProgressOrCancellation(t *testing.T) {
 	services, armed, entered, unblock := stalledBackgroundStorage(t)
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	defer unblock()
 	b := rt.background
 	if err := b.load("session"); err != nil {
@@ -92,7 +94,7 @@ func TestBackgroundSnapshotWriteDoesNotBlockReadsProgressOrCancellation(t *testi
 func TestBackgroundResultCommitDoesNotBlockAnotherWorkerCancellation(t *testing.T) {
 	services, armed, entered, unblock := stalledBackgroundStorage(t)
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	defer unblock()
 	finish, started, cancelled := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "finishing", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -154,7 +156,7 @@ func TestBackgroundResultCommitDoesNotBlockAnotherWorkerCancellation(t *testing.
 func TestStopSignalsWorkersBeforeWaitingForSnapshotStorage(t *testing.T) {
 	services, armed, entered, unblock := stalledBackgroundStorage(t)
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	defer unblock()
 	b := rt.background
 	if err := b.load("session"); err != nil {
@@ -186,4 +188,115 @@ func TestStopSignalsWorkersBeforeWaitingForSnapshotStorage(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitBackgroundStatus(t, rt, "queued", "interrupted")
+}
+
+func TestTaskReceiptPreservesProgressDuringStorage(t *testing.T) {
+	e := &backgroundEntry{Task: backgroundstate.Task{ID: "worker", SessionID: "session", Status: "running", AttemptSeq: 1, ResultVersion: 1}}
+	b := &Service{entries: map[string]*backgroundEntry{e.ID: e}}
+	b.lockMutation()
+	defer b.unlockMutation()
+	next := e.Task
+	next.UpdateSequence = 1
+	next.PendingUpdates = []string{"more detail"}
+	if err := b.saveTaskLocked(e, next); err == nil || e.UpdateSequence != 0 {
+		t.Fatalf("update silently inserted an existing task missing from history: %v", err)
+	}
+	b.order = []string{e.ID}
+	path := filepath.Join(t.TempDir(), "state.json")
+	b.host.Storage.StatePath = func(string) string {
+		// The storage callback runs with mu released, just like a worker step.
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		if e.UpdateSequence != 0 {
+			t.Error("uncommitted update visible")
+		}
+		e.Status, e.AttemptSeq = "waiting_question", 2
+		return path
+	}
+	if err := b.saveTaskLocked(e, next); err != nil {
+		t.Fatal(err)
+	}
+	if e.Status != "waiting_question" || e.AttemptSeq != 2 || e.UpdateSequence != 1 {
+		t.Fatalf("progress lost: status=%s attempt=%d update=%d", e.Status, e.AttemptSeq, e.UpdateSequence)
+	}
+}
+
+// Host errors can consult the runtime or wait on unrelated application state.
+type workerDiagnostic func() string
+
+func (d workerDiagnostic) Error() string { return d() }
+
+func TestWorkerDiagnosticDoesNotBlockCancellation(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	services.Modes.Current = func() mode.ID { return mode.Standard }
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
+	defer testutil.Cleanup(t, rt.Close)
+	started, formatting, resume := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	unblock := sync.OnceFunc(func() { close(resume) })
+	defer unblock()
+	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "other", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+		close(started)
+		<-ctx.Done()
+		return protocol.BackgroundResult{}, ctx.Err()
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, started)
+	_, err = rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "report", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+		return protocol.BackgroundResult{}, workerDiagnostic(func() string {
+			close(formatting)
+			<-resume
+			return "host diagnostic"
+		})
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	testsupport.Await(t, formatting)
+	done := make(chan error, 1)
+	go func() { done <- rt.CancelBackgroundTask(t.Context(), "session", "other") }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		unblock()
+		t.Fatalf("worker error formatting blocked cancellation (eventual result: %v)", <-done)
+	}
+	unblock()
+	if got := waitBackgroundStatus(t, rt, "report", "failed"); got.Error != "host diagnostic" {
+		t.Fatal(got.Error)
+	}
+	waitBackgroundStatus(t, rt, "other", "interrupted")
+}
+
+func TestShutdownPersistenceErrorIsReportedOutsideStateLocks(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
+	b := rt.background
+	if err := b.load("session"); err != nil {
+		t.Fatal(err)
+	}
+	path := services.Sessions.BackgroundStatePath("session")
+	b.host.Storage.StatePath = func(string) string { return filepath.Join(path, "unwritable") }
+	var notified bool
+	b.host.Notify = func(string) {
+		notified = true
+		if !b.mutationMu.TryLock() {
+			t.Error("shutdown notification held the state writer")
+			return
+		}
+		defer b.mutationMu.Unlock()
+		if !b.mu.TryLock() {
+			t.Error("shutdown notification blocked task status reads")
+			return
+		}
+		b.mu.Unlock()
+	}
+	testutil.Cleanup(t, rt.Close)
+	if !notified {
+		t.Fatal("missing shutdown persistence diagnostic")
+	}
 }

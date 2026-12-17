@@ -45,6 +45,8 @@ TUI 支持流式回答、Markdown 展示、命令补全和菜单选择。运行�
 
 按 `Ctrl+G` 或输入 `/tasks` 打开子任务中心，查看执行状态、历史轮次、最终结果和可分页的大输出。主对话保留进度摘要，详细过程按需展开，多个任务同时运行时也便于跟进。
 
+执行时逐条显示最近的 Shell 命令。回复结束后，主会话汇总 Shell 调用和相关进程状态。按 `Alt+T` 查看每次调用及其输出。
+
 按 `Alt+T` 或输入 `/turns` 查看主 Agent 的轮次。选中一轮按 Enter，查看提问和最终回答。按 `p` 打开调用列表，再按 Enter 查看单次调用的参数和结果。
 
 ### 安装轻，配置从模型开始
@@ -61,7 +63,7 @@ TUI 以单个可执行文件发布，基础使用无需部署前端或数据库�
 
 ### 提示词集中，工作流按需加载
 
-[核心提示词](bot/prompt/system_zh.md) 集中定义通用协作规则，便于阅读和修改；项目约定通过 `NEKOCODE.md` 提供。排障、规划、审查等专门流程放在 Skill 中，需要时才加载完整正文，也可以用 `$技能名` 明确指定。
+[核心提示词](agent/prompt/system_zh.md) 集中定义通用协作规则，便于阅读和修改；项目约定通过 `NEKOCODE.md` 提供。排障、规划、审查等专门流程放在 Skill 中，需要时才加载完整正文，也可以用 `$技能名` 明确指定。
 
 ### 围绕高缓存命中设计，节省输入成本
 
@@ -97,7 +99,7 @@ TUI、编辑器 ACP、Headless、HTTP/SSE 和 Telegram、飞书、QQ、企业微
 
 在源码仓库根目录运行 `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml`，即可用示例角色做只读审查。要在自己的项目中按 ID 委托它，见[审查员示例](examples/subagent-demo/README.md)。
 
-Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消息渠道。`bot → runtime → interaction` 分层让推理、运行管理和交互入口各自维护，公开协议与教程也随代码提供。
+Go 开发者可以注册自己的工具、组装 Runtime、接入新 UI 或消息渠道。`agent → runtime → client / adapter` 分层让推理、运行管理和交互入口各自维护，公开协议与教程也随代码提供。
 
 ## 主要功能
 
@@ -147,12 +149,12 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/lznauy/N
 
 从 [Releases 页面](https://github.com/lznauy/NekoCode/releases) 下载对应平台的二进制，加执行权限直接运行。
 
-或源码编译（需要 [Go 1.26.10+](https://go.dev/dl/)）：
+从源码编译需要 [Go 1.26.12 或更高版本](https://go.dev/dl/)，项目推荐 Go 1.27.5。
 
 ```bash
 git clone https://github.com/lznauy/NekoCode.git
 cd NekoCode
-go build -o nekocode-tui ./cmd/tui
+go build -o nekocode-tui ./cmd/nekocode
 ```
 
 </details>
@@ -207,7 +209,7 @@ nekocode-tui --headless
 ```
 
 使用自有 `nekocode-headless/2` 协议，支持 NDJSON 多轮输入、工具与子代理事件、审批、
-会话管理、模型选择、检查点回滚和运行控制。接入开发指南见 [headless/README.md](headless/README.md)，
+会话管理、模型选择、检查点回滚和运行控制。接入开发指南见 [adapter/headless/README.md](adapter/headless/README.md)，
 完整消息契约见 [STREAM_JSON.md](docs/developers/STREAM_JSON.md)。
 
 ### 通过 A2A 协作
@@ -231,7 +233,7 @@ curl http://127.0.0.1:8765/.well-known/agent-card.json
 | --- | --- |
 | 使用者 | [安装与使用](docs/users/USER_GUIDE.md)、[故障排查](docs/users/support/TROUBLESHOOTING.md)、[会话恢复与备份](docs/users/daily/SESSION_GUIDE.md)、[版本变化](docs/users/releases/CHANGELOG.md) |
 | 扩展作者 | [Skill](docs/developers/SKILL_GUIDE.md)、[自定义 Agent](docs/developers/AGENT_GUIDE.md)、[Hook](docs/developers/HOOK_GUIDE.md) |
-| 二次开发者 | [工具开发](docs/developers/TOOL_GUIDE.md)、[Runtime 应用](docs/developers/RUNTIME_APP_GUIDE.md)、[HTTP API](docs/developers/RUNTIME_HTTP_API.md)、[Headless 接入](headless/README.md) |
+| 二次开发者 | [工具开发](docs/developers/TOOL_GUIDE.md)、[Runtime 应用](docs/developers/RUNTIME_APP_GUIDE.md)、[HTTP API](docs/developers/RUNTIME_HTTP_API.md)、[Headless 接入](adapter/headless/README.md) |
 | 项目开发维护者 | [贡献指南](docs/policy/CONTRIBUTING.md)、[架构](docs/maintainers/ARCHITECTURE.md)、[架构边界](docs/maintainers/ARCHITECTURE_BOUNDARIES.md)、[CI/CD](docs/maintainers/CI_CD.md)、[官方发布](docs/maintainers/RELEASING.md) |
 
 ## 当前边界

@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
@@ -19,7 +20,7 @@ func TestSubagentSummaryRecordingKeepsAttemptIdentity(t *testing.T) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionRunSummary, Summary: &protocol.RunSummary{StepCount: 1, StopReason: "completed"}})
 		return "parent done", nil
 	}), api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -66,7 +67,7 @@ func TestNonExecutionSurvivesExistingEventRecordingCodec(t *testing.T) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionToolBlocked, ToolName: "write", CallID: "call", SubAgentID: "child", SubAgentAttemptID: "attempt", Output: "blocked", NonExecution: decision})
 		return "done", nil
 	}), api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}

@@ -104,7 +104,7 @@ def usage_budget_stop(cost, budgets, native_budget):
     return None
 
 
-def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout):
+def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout, *, additional_prompts=()):
     """Drive the public protocol and collect execution evidence before verification."""
     trace = layout.trace("protocol.jsonl").open("w", encoding="utf-8")
     errors = layout.trace("stderr.log").open("w")
@@ -118,6 +118,10 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
     started = time.monotonic()
     proc = None
     final_text, final_visible, task_result_seen = "", False, False
+    empty_scheduler = False
+    submitted = {"task": prompt}
+    submitted.update({f"task-{i}": text for i, text in enumerate(additional_prompts, 2)})
+    pending_inputs = set(submitted)
     coordinator_turns = set()
     stop, failure = "harness_error", None
     server_info = None
@@ -126,8 +130,10 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
     interactions = {"allowed": 0, "denied": 0, "questions_rejected": 0, "host_requests": 0}
     last_poll, last_budget_check, pending_poll, quiet_since = 0, 0, False, None
     poll_interval = CONTEXT_SNAPSHOT_INTERVAL
+    submitted_at = answer_at = None
     task_sent = False
     native_budget = None
+    delivery = None
     mode_ok = False
     def send(frame):
         record("host", frame)
@@ -165,11 +171,14 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
             options["parallel_step_sharing"] = True
         control("initialize", "initialize", **options)
         user("setup-mode", "/mode " + mode)
+        role_mismatch = False
         while True:
             telemetry_updated = False
             elapsed = time.monotonic() - started
             if budgets["wall_seconds"] is not None and elapsed >= budgets["wall_seconds"]:
                 stop = "wall_budget"
+                if role_mismatch:
+                    failure = "Last snapshot: a pending report belongs to a different role configuration"
                 break
             if reader_error:
                 failure = "protocol reader: " + reader_error[0]
@@ -218,7 +227,9 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     control("setup-extensions", "extensions.list")
                 elif uid == "setup-extensions":
                     config_observed = response.get("response")
-                    user("task", prompt)
+                    submitted_at = time.monotonic()
+                    for message_id, text in submitted.items():
+                        user(message_id, text)
                     task_sent = True
                 elif uid == "poll":
                     pending_poll = False
@@ -234,21 +245,17 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     native_budget = view.get("execution_budget", native_budget)
                     telemetry.refresh(live=True)
                     telemetry_updated = True
-                    background = telemetry.background()
-                    tasks = (background or {}).get("tasks", [])
-                    active = any(t.get("status") in {"queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question"} for t in tasks)
-                    terminal_deliveries = {"delivered", "failed", "stopped"}
-                    waiting = any(not t.get("notified") and t.get("delivery") not in terminal_deliveries for t in tasks)
-                    failed_deliveries = [t for t in tasks if not t.get("notified") and t.get("delivery") == "failed"]
-                    # Standard-mode runs settle by their public result; Super also
-                    # needs background deliveries and the coordinator to settle.
-                    state_known = mode != "super-agent" or background is not None
-                    if state_known and not turn_active and not active and not waiting and failed_deliveries:
-                        failed = failed_deliveries[0]
+                    role_mismatch = view.get("background_role_mismatch") is True
+                    count = view.get("background_task_count")
+                    if "background_task_count" in view and (type(count) is not int or count < 0):
+                        raise RuntimeError("invalid scheduler task count")
+                    empty_scheduler = mode == "super-agent" and count == 0
+                    settlement = telemetry.settlement(view, mode)
+                    if not turn_active and settlement == "delivery_failed":
                         stop = "delivery_failed"
-                        failure = "background result notification failed for task " + str(failed.get("id", "unknown")) + ": " + str(failed.get("delivery_error", "unknown delivery error"))
+                        failure = "background result notification failed"
                         break
-                    settled = state_known and task_result_seen and not turn_active and not active and not waiting
+                    settled = settlement == "settled" and task_result_seen and not pending_inputs and not turn_active
                     if settled:
                         quiet_since = quiet_since or time.monotonic()
                         if time.monotonic() - quiet_since >= 3:
@@ -273,22 +280,28 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     interactions["questions_rejected"] += 1
                     answer = {"rejected": True}
                 send({"type": "control_response", "response": {"subtype": "success", "request_id": frame["request_id"], "response": answer}})
-            if frame.get("type") == "result" and (frame.get("user_message_uuid") == "task" or
+            if frame.get("type") == "result" and (frame.get("user_message_uuid") in submitted or
                                                   frame.get("user_message_uuid") in coordinator_turns):
                 result = frame.get("result", "")
                 if not isinstance(result, str):
                     raise ValueError("protocol result must be a string")
+                pending_inputs.discard(frame.get("user_message_uuid"))
                 task_result_seen = True
+                # Match the public answer to its own turn, including missing metadata.
+                delivery = frame.get("delivery") if isinstance(frame.get("delivery"), dict) else None
                 # Keep final delivery settlement responsive even after a long
                 # background wait has increased the status-poll interval.
                 poll_interval = CONTEXT_SNAPSHOT_INTERVAL
                 final_text = result
+                answer_at = time.monotonic() if result.strip() and not frame.get("is_error") else None
                 if frame.get("user_message_uuid") == "task":
                     final_visible = bool(final_text.strip())
                 if frame.get("is_error"):
                     if frame.get("stop_reason") == "call_budget" and frame.get("subtype") == "error_call_budget":
                         stop = "call_budget"
                         native_budget = frame.get("execution_budget", native_budget)
+                    elif frame.get("stop_reason") == "token_limit" and frame.get("subtype") == "error_token_limit":
+                        stop = "token_budget"
                     elif frame.get("stop_reason") in ("step_limit", "incomplete") and frame.get("subtype") == "error_" + frame["stop_reason"]:
                         stop = frame["stop_reason"]
                     else:
@@ -305,7 +318,7 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                     break
 
             if task_sent and not pending_poll and time.monotonic() - last_poll >= poll_interval:
-                control("poll", "context.snapshot")
+                control("poll", "context.snapshot", **({"include_background": True} if mode == "super-agent" else {}))
                 last_poll, pending_poll = time.monotonic(), True
     except Exception as exc:
         failure = f"{type(exc).__name__}: {exc}"
@@ -326,8 +339,38 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
                 proc.stdout.close()
         trace.close()
         errors.close()
-    execution_elapsed = time.monotonic() - started
-    return {'final_text': final_text, 'final_visible': final_visible, 'task_result_seen': task_result_seen, 'stop': stop, 'failure': failure, 'execution_elapsed': execution_elapsed, 'model_selection': model_selection, 'server_info': server_info, 'config_observed': config_observed, 'native_budget': native_budget, 'interactions': interactions}
+    ended = time.monotonic()
+    execution_elapsed = ended - started
+    # A progress reply before a timeout is not the settled answer.
+    answered = stop == "settled" and answer_at is not None and submitted_at is not None
+    return {'delivery': delivery, 'empty_scheduler': empty_scheduler, 'final_text': final_text, 'final_visible': final_visible, 'task_result_seen': task_result_seen, 'stop': stop, 'failure': failure, 'execution_elapsed': execution_elapsed,
+            'response_s': round(answer_at - submitted_at, 3) if answered else None,
+            'settlement_s': round(ended - answer_at, 3) if answered else None,
+            'model_selection': model_selection, 'server_info': server_info, 'config_observed': config_observed, 'native_budget': native_budget, 'interactions': interactions}
+
+
+def prepare_git_workspace(case, workspace, log):
+    """Seed a clean checkout or reproduce distinct HEAD, index and disk contents."""
+    fixture = case['paths']['fixture']
+    layered = case['manifest'].get('git_layers')
+    if fixture is not None:
+        copy_tree(fixture / 'worktree' if layered else fixture, workspace)
+
+    def git(*args):
+        run_git('-C', str(workspace), *args, log=log)
+
+    def stage(layer):
+        # Read a frozen tree directly without executing fixture setup scripts.
+        git('--work-tree=' + str((fixture / layer).resolve()), 'add', '-f', '-A', '--', ':/')
+
+    git('init', '-q')
+    if layered:
+        stage('head')
+    else:
+        git('add', '-f', '.')
+    git('-c', 'user.name=Eval', '-c', 'user.email=eval@localhost', 'commit', '--allow-empty', '-qm', 'eval seed')
+    if layered:
+        stage('index')
 
 
 def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, config_fingerprint, workspace, parallel_step_sharing=False, no_execution_budget=False):
@@ -359,11 +402,8 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
         verifier_sandbox.preflight(case)
         if repository:
             receipt['repository'] = prepare_repository(case, workspace, layout.trace('preparation.log'))
-        else:
-            copy_tree(case['paths']['fixture'], workspace)
         with layout.trace('preparation.log').open('a') as log:
-            for args in [['init', '-q'], ['add', '-f', '.'], ['-c', 'user.name=Eval', '-c', 'user.email=eval@localhost', 'commit', '--allow-empty', '-qm', 'eval seed']]:
-                run_git('-C', str(workspace), *args, log=log)
+            prepare_git_workspace(case, workspace, log)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         return _preparation_failed(case, directory, receipt, telemetry, preparation_started, exc)
     receipt['preparation_elapsed_s'] = round(time.monotonic() - preparation_started, 3)
@@ -403,17 +443,18 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
         verification = verify(case, directory / 'product', layout.verification, execution['final_text'],
                               events_path=layout.trace('events.jsonl'), original_workspace=workspace,
                               workspace_change_ns=receipt.get("workspace_change_ns"))
-    background_snapshot = telemetry.background()
+    background_snapshot = telemetry.background(scheduler_empty=execution["empty_scheduler"] and execution["stop"] == "settled")
     write_json(layout.trace("tasks.json"), background_snapshot if background_snapshot is not None else {"available": False})
     coordination = coordination_audit(telemetry.event_rows(), background_snapshot)
     cost = telemetry.cost()
+    cost["all_runtime_tool_errors"] = coordination["all_runtime_tool_errors"]
     if execution['stop'] == "settled":
         execution['stop'] = usage_budget_stop(cost, receipt["budgets"], execution['native_budget']) or "settled"
     cost.update(protocol_tool_cost(layout.trace("protocol.jsonl"), telemetry.session))
     completeness = {"calls_observed": bool(telemetry.calls), "events_observed": cost["tool_started"] is not None,
                     "public_task_result": execution['task_result_seen'], "background_state_observed": background_snapshot is not None,
                     "all_call_ids_present": telemetry.all_call_ids_present,
-                    "tool_counter_scope": {"repeated_tool_requests": "same name and JSON arguments with a distinct call ID in the same root run; includes legitimate rechecks", "tool_requests": "root task protocol, unique run/call IDs", "tool_result_errors": "root task protocol is_error results", "tool_started": "local session runtime events", "tool_blocked": "local session runtime events"},
+                    "tool_counter_scope": {"repeated_tool_requests": "same name and JSON arguments with a distinct call ID in the same root run; includes legitimate rechecks", "tool_requests": "root task protocol, unique run/call IDs", "tool_result_errors": "root task protocol is_error results", "all_runtime_tool_errors": "session tool_completed errors including workers", "tool_started": "local session runtime events", "tool_blocked": "local session runtime events"},
                     "limitations": ["image_understand attempts are logged; providers can omit usage. Unknown usage is not zero, and token caps use the observed subtotal as a lower bound. Other uninstrumented model tools may still be absent.", "Local journal/calllog adapter; rotating or disabled logs can undercount.",
                                     ("Usage observed without execution cutoffs." if no_execution_budget else "Native model admission counts in-flight requests; admitted work settles under the wall-clock budget. Token cap still polls observed usage and can overshoot." if execution['native_budget'] else "Call/token caps are checked after completed physical calls; in-flight calls can overshoot."),
                                     "External configuration is not isolated; an explicit config fingerprint is required for strict comparison.",
@@ -422,9 +463,11 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
         completeness["telemetry_read_errors"] = dict(telemetry.read_errors)
         completeness["limitations"].append("Unreadable telemetry files can leave observed counts incomplete.")
     outcome = {"schema_version": 1, "layout_version": 2, "trial_id": directory.name, "session": telemetry.session, "stop_reason": execution['stop'],
+               "response_s": execution["response_s"], "settlement_s": execution["settlement_s"],
                "error": execution['failure'], "elapsed_s": round(execution['execution_elapsed'], 3), "verification_elapsed_s": round(time.monotonic() - verification_started, 3), "cost": cost,
                "verification": verification, "success": execution['stop'] == "settled" and verification["product_passed"] and not execution['failure'],
                "coordination": coordination, "execution_budget": execution['native_budget'], "interactions": execution['interactions'], "integrity": completeness, "product_sha256": product_hash, "product_retained": not bool(repository),
+               "delivery": execution.get("delivery"),
                "public_initial_answer_present": execution['final_visible'], "public_final_answer_present": bool(execution['final_text'].strip()),
                "failed_runtime_runs": failed_runs}
     write_json(directory / "outcome.json", outcome)
@@ -434,6 +477,9 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
               f"- Model calls: {cost['model_calls']}; total tokens: {cost['total_tokens']}; fresh: {cost['fresh_tokens']}",
               f"- Tool model calls: {cost['tool_model_calls']}; calls with unknown usage: {cost['usage_unknown_calls']}; observed token subtotal (lower bound): {cost['observed_total_tokens']}",
               f"- Tool requests (root wire): {cost['tool_requests']}; started (session runtime): {cost['tool_started']}; blocked: {cost['tool_blocked']}; error results (root wire): {cost['tool_result_errors']}",
+              f"- Tool errors across session (includes workers): {cost['all_runtime_tool_errors']}",
+              f"- Submission to final answer (seconds): {outcome['response_s']}",
+              f"- After answer through shutdown (seconds): {outcome['settlement_s']}",
               f"- Root tool-call rounds: {cost['tool_rounds']}",
               f"- Root tool-call rounds before first successful read: {cost['tool_rounds_before_first_read']}",
               f"- Repeated root requests (same tool and arguments, includes legitimate rechecks): {cost['repeated_tool_requests']}",
@@ -441,6 +487,10 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
               f"- Context snapshot polls (harness control traffic): {cost['context_snapshot_polls']}",
               f"- Execution seconds (including shutdown, excluding verification): {outcome['elapsed_s']}",
               f"- Host-mode requests denied: {execution['interactions']['host_requests']}"]
+    calls = coordination['coordinator_tool_calls']
+    if calls and any(calls.values()):
+        report.append("- Coordinator tool completions (includes errors and legitimate lookups): " +
+                      ", ".join(f"{name}={count}" for name, count in calls.items()))
     if execution["stop"] == "call_budget" and execution["native_budget"]:
         b = execution["native_budget"]
         report.append(f"- Call budget: {b['admitted']}/{b['limit']} admitted; remaining ordinary {b['work_remaining']}, worker handoff {b['handoff_remaining']}, coordinator {b['coordinator_remaining']}")

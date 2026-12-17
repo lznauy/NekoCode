@@ -11,7 +11,7 @@ Telegram and Feishu can receive images and deliver images or files. WeCom and QQ
 ## Model settings
 
 - `providers[].models[].vision` overrides vision detection for the main model. A vision-capable model receives images directly. Compaction uses text. The TUI scales the long side to at most 1568 pixels, stores opaque images as JPEG and transparent ones as PNG, and preserves GIFs.
-- `image_understand_models` configures a separate vision model using `openai` or `anthropic`. The default `fast` mode scales PNG/JPEG to at most 1280 pixels on the long side. `accurate` uses the original for tasks such as OCR. The role needs access to `image_understand`.
+- `image_understand_models` configures a separate vision model using `openai` or `anthropic`. One model supports both modes. The default `fast` mode scales PNG/JPEG to at most 1280 pixels on the long side. `accurate` uses the original for tasks such as OCR. The first entry is the default in both modes. Set `model` to another configured name to switch models. The role needs access to `image_understand`.
 - `image_gen_models` configures image generation. See the [configuration example](../configuration/CONFIGURATION_GUIDE.en.md). When the same role switches models, historical images follow the new model’s vision capabilities.
 
 To add an image during a run, the executor needs `image_understand`. If only the main model supports vision, attach it to the next new message. Reattach an earlier image when asking a different role to inspect it.

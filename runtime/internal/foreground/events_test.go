@@ -10,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/connectors"
 	"nekocode/runtime/internal/core"
@@ -396,7 +397,7 @@ func TestBindRecordedSessionAppendsToExistingBatch(t *testing.T) {
 func TestSteeringPreservesRunOrigin(t *testing.T) {
 	bot := &testBot{}
 	rt := newTestRuntime(bot)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	started, release := make(chan struct{}), make(chan struct{})
 	defer close(release)
 	bot.run = func(string, api.RunHost) (string, error) { close(started); <-release; return "ok", nil }

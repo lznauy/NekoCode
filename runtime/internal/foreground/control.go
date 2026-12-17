@@ -9,22 +9,29 @@ import (
 
 	"github.com/google/uuid"
 
+	"nekocode/internal/filelock"
+	"nekocode/internal/slash"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
-	"nekocode/util/filelock"
 )
 
 const redactedSecret = "[redacted]"
 
 // RedactInputText masks connector credentials before persistence or display.
 func RedactInputText(input string) string {
-	fields := strings.Fields(strings.TrimSpace(input))
-	if len(fields) >= 3 &&
-		strings.EqualFold(strings.TrimPrefix(fields[0], "/"), "plugin") &&
-		strings.EqualFold(fields[1], "install") {
+	// History normalization calls this for every prompt, including large pastes.
+	// Bare verbs are accepted by connector clients as well as slash commands.
+	head, _ := slash.CutWord(input)
+	name := strings.TrimPrefix(head, "/")
+	plugin := strings.EqualFold(name, "plugin")
+	if !plugin && !strings.EqualFold(name, "connect") && !strings.EqualFold(head, "/im") {
+		return input
+	}
+	fields := strings.Fields(input)
+	if plugin && len(fields) >= 3 && strings.EqualFold(fields[1], "install") {
 		if parsed, err := url.Parse(fields[2]); err == nil {
 			if parsed.User != nil {
 				parsed.User = nil
@@ -71,34 +78,37 @@ func WithDetachedRun(ctx context.Context) context.Context {
 }
 
 func (r *Runtime) StartRun(ctx context.Context, input core.Input) (core.RunID, error) {
-	return r.startCurrentRun(ctx, input, nil, nil)
+	turn, err := r.startCurrentRun(ctx, input, nil, nil)
+	return turn.id, err
 }
 
 // StartRunIfCurrent admits a queued message only in the session that owns it.
 func (r *Runtime) StartRunIfCurrent(ctx context.Context, sessionID string, input core.Input) (core.RunID, error) {
-	return r.startCurrentRun(ctx, input, func() error { return r.checkQueuedSessionLocked(sessionID) }, nil)
+	turn, err := r.startCurrentRun(ctx, input, func() error { return r.checkQueuedSessionLocked(sessionID) }, nil)
+	return turn.id, err
 }
 
 // StartConnectorRun binds an incoming message to its receiving session while
 // preserving normal Super Agent inbox admission during an active turn.
 func (r *Runtime) StartConnectorRun(ctx context.Context, sessionID string, input core.Input) (core.RunID, error) {
-	return r.startCurrentRun(ctx, input, func() error { return r.checkDisplayedSession(&sessionID, "connector_input") }, nil)
+	turn, err := r.startCurrentRun(ctx, input, func() error { return r.checkDisplayedSession(&sessionID, "connector_input") }, nil)
+	return turn.id, err
 }
 
-func (r *Runtime) startCurrentRun(ctx context.Context, input core.Input, checkSession, claim func() error) (core.RunID, error) {
+func (r *Runtime) startCurrentRun(ctx context.Context, input core.Input, checkSession func() error, admission *coordination.Admission) (foregroundTurn, error) {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return foregroundTurn{}, err
 	}
 	if err := r.mutationMu.LockContext(ctx); err != nil {
-		return "", err
+		return foregroundTurn{}, err
 	}
 	defer r.mutationMu.Unlock()
 	if checkSession != nil {
 		if err := checkSession(); err != nil {
-			return "", err
+			return foregroundTurn{}, err
 		}
 	}
-	return r.startRunLocked(ctx, input, nil, "", claim)
+	return r.startRunLocked(ctx, input, nil, "", admission)
 }
 
 // ExecuteLocalCommandIfCurrent keeps queued local commands inside the same
@@ -111,8 +121,13 @@ func (r *Runtime) ExecuteLocalCommandIfCurrent(ctx context.Context, sessionID, i
 	if err := r.checkQueuedSessionLocked(sessionID); err != nil {
 		return "", protocol.LocalCommandNotCommand, err
 	}
-	out, status := r.ExecuteLocalCommand(ctx, input)
-	return out, status, nil
+	// Only idle turns reach the queue. Pausing a live goal belongs to
+	// ExecuteInteractiveCommandIfCurrent, outside the selection gate.
+	if execute := r.services.Commands.ExecuteLocalCommand; execute != nil {
+		out, status := execute(ctx, input)
+		return out, status, nil
+	}
+	return "", protocol.LocalCommandNotCommand, nil
 }
 
 // Caller owns mutationMu. A competing run must never absorb queued input
@@ -130,150 +145,169 @@ func (r *Runtime) checkQueuedSessionLocked(sessionID string) error {
 	return r.checkDisplayedSession(&sessionID, "queued_input")
 }
 
-// startRunLocked preserves normal admission while the caller holds mutationMu.
-func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, finishSession func() (bool, error), steerTarget core.RunID, claim func() error) (core.RunID, error) {
+// Check the input before any session switch and on final admission.
+func (r *Runtime) validateRunInput(ctx context.Context, input core.Input, operation string) error {
 	if err := ctx.Err(); err != nil {
-		return "", err
+		return err
 	}
 	if strings.TrimSpace(input.Text) == "" {
-		return "", api.NewError(api.ErrorInvalidInput, "start_run", "empty input")
-	}
-	// Recheck persisted demands against today's registry before claiming them.
-	if ctx.Value(coordination.QueuedRunKey{}) != nil && r.IsSlashCommand(input.Text) {
-		return "", api.NewError(api.ErrorInvalidInput, "queued_input", "a queued message cannot execute a control command")
+		return api.NewError(api.ErrorInvalidInput, operation, "empty input")
 	}
 	if len(input.Images) > MaxImageAttachments {
-		return "", api.NewError(api.ErrorInvalidInput, "start_run", "too many image attachments")
+		return api.NewError(api.ErrorInvalidInput, operation, "too many image attachments")
 	}
-	if ctx.Value(sessionRunKey{}) != nil && r.services.Modes.Current != nil && !sessionModeRecoveryCommand(input.Text) {
-		if err := validateSessionRunMode(ctx, r.services.Modes.Current()); err != nil {
-			return "", err
+	return nil
+}
+
+// Caller holds mu while validating the current turn and selecting its ID.
+func (r *Runtime) checkRunStartLocked(op string, steerTarget core.RunID) error {
+	switch {
+	case r.closed:
+		return api.NewError(api.ErrorClosed, op, "closed")
+	case r.cancelMutation != nil:
+		return api.NewError(api.ErrorBusy, op, "runtime capability mutation in progress")
+	case r.sessionRestoreFailed:
+		return api.NewError(api.ErrorConflict, op, "previous session restoration failed")
+	case steerTarget != "" && (steerTarget != r.turn.id || !r.turn.active()):
+		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run %s is no longer active", steerTarget))
+	}
+	return nil
+}
+
+// startRunLocked preserves normal admission while the caller holds mutationMu.
+func (r *Runtime) startRunLocked(ctx context.Context, input core.Input, scope *scopedSession, steerTarget core.RunID, admission *coordination.Admission) (foregroundTurn, error) {
+	if err := r.validateRunInput(ctx, input, "start_run"); err != nil {
+		return foregroundTurn{}, err
+	}
+	if scope != nil && r.services.Modes.Current != nil && !sessionModeRecoveryCommand(input.Text) {
+		if err := scope.validateMode(r.services.Modes.Current()); err != nil {
+			return foregroundTurn{}, err
 		}
-	}
-	if sessionID, ok := ctx.Value(coordination.DemandSessionKey{}).(string); ok {
-		if sessionID != r.CurrentSessionID() || !r.superAgent() {
-			return "", api.NewError(api.ErrorConflict, "submit_background_demand", "session or mode changed; keep the draft and retry")
-		}
-	}
-	if len(input.Images) > 0 && !r.ImageAttachmentsEnabled() {
-		return "", api.NewError(api.ErrorUnsupported, "start_run", "image attachments require a configured image understanding model")
 	}
 	sessionID := r.CurrentSessionID()
+	var runID core.RunID
+	var claim func() error
+	if admission != nil {
+		// Recheck persisted demands against today's registry before claiming them.
+		if admission.QueuedID != "" && r.IsSlashCommand(input.Text) {
+			return foregroundTurn{}, api.NewError(api.ErrorInvalidInput, "queued_input", "a queued message cannot execute a control command")
+		}
+		if admission.SessionID != sessionID || !r.superAgent() {
+			return foregroundTurn{}, api.NewError(api.ErrorConflict, "submit_background_demand", "session or mode changed; keep the draft and retry")
+		}
+		runID, claim = admission.QueuedID, admission.Claim
+	}
+	if len(input.Images) > 0 && !r.ImageAttachmentsEnabled() {
+		return foregroundTurn{}, api.NewError(api.ErrorUnsupported, "start_run", "image attachments require a configured image understanding model")
+	}
 	r.mu.Lock()
-	if r.closed {
+	if err := r.checkRunStartLocked("start_run", steerTarget); err != nil {
 		r.mu.Unlock()
-		return "", api.NewError(api.ErrorClosed, "start_run", "closed")
-	}
-	if r.mutating {
-		r.mu.Unlock()
-		return "", api.NewError(api.ErrorBusy, "start_run", "runtime capability mutation in progress")
-	}
-	if r.sessionRestoreFailed {
-		r.mu.Unlock()
-		return "", api.NewError(api.ErrorConflict, "start_run", "previous session restoration failed")
-	}
-	if steerTarget != "" && (steerTarget != r.turn.id ||
-		!r.turn.active()) {
-		r.mu.Unlock()
-		return "", api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run %s is no longer active", steerTarget))
+		return foregroundTurn{}, err
 	}
 	if r.turn.status != core.RunIdle {
-		runID := r.turn.id
-		status := r.turn.status
+		busy := r.turn
 		r.mu.Unlock()
-		if r.superAgent() && !protocol.CoordinationFromContext(ctx).Notification && ctx.Value(coordination.QueuedRunKey{}) == nil {
-			return r.background.QueueInput(ctx, input)
+		if claim == nil && r.superAgent() && !protocol.CoordinationFromContext(ctx).Notification {
+			queued, err := r.background.QueueInput(ctx, input)
+			return foregroundTurn{id: queued}, err
 		}
-		return runID, api.NewError(api.ErrorBusy, "start_run", fmt.Sprintf("run %s is %s", runID, status))
+		return busy, api.NewError(api.ErrorBusy, "start_run", fmt.Sprintf("run %s is %s", busy.id, busy.status))
 	}
 	r.nextRun++
-	runID := core.RunID(fmt.Sprintf("run_%d_%s", r.nextRun, uuid.NewString()))
-	if queued, ok := ctx.Value(coordination.QueuedRunKey{}).(core.RunID); ok {
-		runID = queued
+	if runID == "" {
+		runID = core.RunID(fmt.Sprintf("run_%d_%s", r.nextRun, uuid.NewString()))
 	}
 	r.mu.Unlock()
-	// Automatic turns can retry an occupied writer only before publishing a
-	// run. Their executor inherits this reservation for the entire turn.
-	var reserved func()
+	submission := runSubmission{input: input, sessionID: sessionID}
+	submission.pending, _ = r.runner.(submissionWriter)
 	if claim != nil || protocol.IsGoalContinuation(ctx) {
-		operation := "coordinator"
-		if claim == nil {
-			operation = "continue_goal"
-		}
-		if writer, ok := r.runner.(submissionWriter); ok {
-			admitted, release, err := writer.BeginSubmission(ctx, input.Text)
-			if errors.Is(err, protocol.ErrSessionWriteBusy) || errors.Is(err, filelock.ErrWorkspaceBusy) {
-				return "", api.NewError(api.ErrorBusy, operation, err.Error())
-			}
-			if errors.Is(err, protocol.ErrSessionWriteConflict) && r.services.Sessions.ResumeSession != nil {
-				if err = r.services.Sessions.ResumeSession(sessionID); err != nil {
-					return "", err
-				}
-				// Recheck the refreshed goal, mode and role on the next admission.
-				return "", api.NewError(api.ErrorConflict, operation, "session was refreshed")
-			}
-			if err != nil {
-				return "", err
-			}
-			ctx, reserved = admitted, release
-			defer func() {
-				if reserved != nil {
-					reserved()
-				}
-			}()
-		}
-		if expected := protocol.TaskRoleFromContext(ctx); expected != r.currentTaskRole() {
-			return "", api.NewError(api.ErrorConflict, operation, protocol.ErrTaskRoleChanged.Error())
+		defer submission.close()
+		var err error
+		ctx, err = r.admitAutomatic(ctx, &submission, claim)
+		if err != nil {
+			return foregroundTurn{}, err
 		}
 	}
-	if claim != nil {
-		if err := claim(); err != nil {
-			return "", api.NewError(api.ErrorBusy, "coordinator_claim", err.Error())
-		}
-	}
+	return r.launchRun(ctx, runID, scope, &submission)
+}
+
+// Record and install the run before transferring the writer to its goroutine.
+// On failure the caller still owns the writer and the draft.
+func (r *Runtime) launchRun(ctx context.Context, runID core.RunID, scope *scopedSession, submission *runSubmission) (foregroundTurn, error) {
 	// Registration precedes Running: steering must not publish into the
 	// previous run's recording destination while this run is starting.
 	if err := r.beginRecordedRun(runID); err != nil {
-		return "", err
+		return foregroundTurn{}, err
 	}
 	if err := ctx.Err(); err != nil {
 		r.releaseRecordedRun(runID)
-		return "", err
+		return foregroundTurn{}, err
 	}
 	// Allocate the requested identity after recording succeeds so a failed
 	// admission leaves the draft retryable.
-	if input.EnsureSessionIdentity && sessionID == "" && r.services.Sessions.EnsureSessionIdentity != nil {
-		sessionID = r.services.Sessions.EnsureSessionIdentity()
+	if submission.input.EnsureSessionIdentity && submission.sessionID == "" && r.services.Sessions.EnsureSessionIdentity != nil {
+		submission.sessionID = r.services.Sessions.EnsureSessionIdentity()
 		r.bindRecordedRun(runID)
 	}
-	r.invalidateContext()
+	r.contextView.invalidate()
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
 		r.releaseRecordedRun(runID)
-		return "", api.NewError(api.ErrorClosed, "start_run", "closed")
+		return foregroundTurn{}, api.NewError(api.ErrorClosed, "start_run", "closed")
 	}
 	// Install the projection before exposing Running or starting preparation.
-	r.runs.PrepareRun(runID, input.Source, sessionID)
+	r.runs.PrepareRun(runID, submission.input.Source, submission.sessionID)
 	executionCtx := ctx
 	if detached, _ := ctx.Value(detachedRunKey{}).(bool); detached {
 		executionCtx = context.WithoutCancel(ctx)
 	}
-	runCtx, cancel := context.WithCancel(core.WithRunSource(executionCtx, input.Source))
+	runCtx, cancel := context.WithCancel(core.WithRunSource(executionCtx, submission.input.Source))
 	execution := &runExecution{
 		ctx: runCtx, cancel: cancel, lease: runcontrol.NewLease(),
 		settled: make(chan struct{}), cancelPublished: make(chan struct{}), done: make(chan struct{}),
-		releaseWriter: reserved,
-		finishSession: finishSession, admissionContext: executionCtx,
-		selectsSession: finishSession != nil || (protocol.IsSlashCommandInput(input.Text) && selectsSession(strings.Fields(input.Text))),
+		scope: scope, admissionContext: executionCtx,
+		selectsSession: scope != nil || selectsSession(slash.Split(submission.input.Text)),
 	}
-	reserved = nil
 	turn := foregroundTurn{id: runID, status: core.RunRunning, execution: execution}
 	r.turn = turn
 	r.mu.Unlock()
 
-	go r.run(turn, input, sessionID)
-	return runID, nil
+	// Transfer the reservation by value. The deferred rollback above now
+	// owns nothing and cannot race the executor's cleanup.
+	go r.run(turn, *submission)
+	submission.release = nil
+	return turn, nil
+}
+
+// Only an automatic turn can retry writer contention before publishing
+// a run. Its role must still match after the writer refreshes the session.
+func (r *Runtime) admitAutomatic(ctx context.Context, submission *runSubmission, claim func() error) (context.Context, error) {
+	operation := "coordinator"
+	if claim == nil {
+		operation = "continue_goal"
+	}
+	ctx, err := submission.begin(ctx)
+	switch {
+	case errors.Is(err, protocol.ErrSessionWriteBusy), errors.Is(err, filelock.ErrWorkspaceBusy):
+		return ctx, api.NewError(api.ErrorBusy, operation, err.Error())
+	case errors.Is(err, protocol.ErrSessionWriteConflict) && r.services.Sessions.ResumeSession != nil:
+		if err := r.services.Sessions.ResumeSession(submission.sessionID); err != nil {
+			return ctx, err
+		}
+		return ctx, api.NewError(api.ErrorConflict, operation, "session was refreshed")
+	case err != nil:
+		return ctx, err
+	case protocol.TaskRoleFromContext(ctx) != r.currentTaskRole():
+		return ctx, api.NewError(api.ErrorConflict, operation, protocol.ErrTaskRoleChanged.Error())
+	}
+	if claim != nil {
+		if err := claim(); err != nil {
+			return ctx, api.NewError(api.ErrorBusy, "coordinator_claim", err.Error())
+		}
+	}
+	return ctx, nil
 }
 
 func (r *Runtime) SteerRun(ctx context.Context, runID core.RunID, input core.Input) error {
@@ -287,39 +321,54 @@ func (r *Runtime) SteerRunIfCurrent(ctx context.Context, sessionID string, input
 }
 
 func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *string, input core.Input) error {
-	if err := ctx.Err(); err != nil {
+	target, err := r.routeSteer(ctx, runID, expected, input)
+	if err != nil || target == "" {
 		return err
 	}
-	// A named run can wait through a scheduler pass and still be validated
-	// against its original target. An unbound request must not cross an
-	// admission or session switch and accidentally steer the next run.
+	return r.deliverSteer(ctx, target, input)
+}
+
+// Select a concrete turn while admission is gated. Super Agent inbox input
+// is handled here and has no remaining steering target.
+func (r *Runtime) routeSteer(ctx context.Context, runID core.RunID, expected *string, input core.Input) (core.RunID, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	// Only a named run can wait for another admission without changing targets.
 	if runID != "" {
 		if err := r.mutationMu.LockContext(ctx); err != nil {
-			return err
+			return "", err
 		}
 	} else if !r.mutationMu.TryLock() {
-		return api.NewError(api.ErrorBusy, "steer_run", "runtime operation in progress")
+		return "", api.NewError(api.ErrorBusy, "steer_run", "runtime operation in progress")
 	}
-	if expected != nil {
-		if err := r.checkDisplayedSession(expected, "steer_run"); err != nil {
-			r.mutationMu.Unlock()
-			return err
-		}
+	defer r.mutationMu.Unlock()
+	if err := r.checkDisplayedSession(expected, "steer_run"); err != nil {
+		return "", err
+	}
+	inbox := r.superAgent() && !r.IsSlashCommand(input.Text)
+	if runID == "" && (!inbox || expected != nil) {
 		r.mu.Lock()
-		runID = r.turn.id
-		active := r.turn.active()
+		turn := r.turn
+		closed := r.closed
 		r.mu.Unlock()
-		if !active {
-			r.mutationMu.Unlock()
-			return api.NewError(api.ErrorNotFound, "steer_run", "no active run")
+		if closed {
+			return "", api.NewError(api.ErrorClosed, "steer_run", "closed")
 		}
+		if !turn.active() {
+			return "", api.NewError(api.ErrorNotFound, "steer_run", "no active run")
+		}
+		runID = turn.id
 	}
-	if r.superAgent() && !r.IsSlashCommand(input.Text) {
-		defer r.mutationMu.Unlock()
+	if inbox {
 		_, err := r.startRunLocked(ctx, input, nil, runID, nil)
-		return err
+		return "", err
 	}
-	r.mutationMu.Unlock()
+	return runID, nil
+}
+
+// Host capability checks and attachment I/O can outlive the selected turn.
+func (r *Runtime) deliverSteer(ctx context.Context, runID core.RunID, input core.Input) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -330,33 +379,22 @@ func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *stri
 		return api.NewError(api.ErrorUnsupported, "steer_run", "image attachments require a configured image understanding model")
 	}
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
+	turn, closed := r.turn, r.closed
+	r.mu.Unlock()
+	switch {
+	case closed:
 		return api.NewError(api.ErrorClosed, "steer_run", "closed")
-	}
-	if runID == "" {
-		runID = r.turn.id
-	}
-	if runID == "" || r.turn.id == "" {
-		r.mu.Unlock()
+	case turn.id == "":
 		return api.NewError(api.ErrorNotFound, "steer_run", "no active run")
-	}
-	if runID != r.turn.id {
-		currentRun := r.turn.id
-		r.mu.Unlock()
-		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run %s is not active; current run is %s", runID, currentRun))
-	}
-	if r.turn.status != core.RunRunning {
-		status := r.turn.status
-		r.mu.Unlock()
-		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run is %s", status))
+	case runID != turn.id:
+		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run %s is not active; current run is %s", runID, turn.id))
+	case turn.status != core.RunRunning:
+		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run is %s", turn.status))
 	}
 	steer := r.services.Commands.Steer
 	steerImages := r.services.Commands.SteerImages
-	lease := r.turn.execution.lease
-	runCtx := r.turn.execution.ctx
-	r.mu.Unlock()
-
+	lease := turn.execution.lease
+	runCtx := turn.execution.ctx
 	if steer == nil {
 		return api.NewError(api.ErrorUnsupported, "steer_run", "runner does not support steering")
 	}
@@ -370,43 +408,26 @@ func (r *Runtime) steerRun(ctx context.Context, runID core.RunID, expected *stri
 	if !lease.Guard(func() {
 		// Steered attachments are delivered through image_understand.
 		steerCtx = protocol.WithExecutionIdentity(steerCtx, protocol.ExecutionIdentity{RunID: string(runID)})
-		input.Images = protocol.ValidImageAttachments(input.Text, input.Images)
-		adopted, finish, err := r.stageImageAttachments(steerCtx, input)
+		input, finish, err := r.stageImageAttachments(steerCtx, input)
+		defer finish(false)
 		if err != nil {
-			finish(false)
 			steerErr = err
 			return
 		}
-		input = adopted
 		message := protocol.InputWithImageAttachments(input.Text, input.Images, false)
 		if len(input.Images) > 0 && steerImages != nil {
 			steerErr = steerImages(steerCtx, message, input.Images)
 		} else {
 			steerErr = steer(steerCtx, message)
 		}
-		finish(steerErr == nil)
 		if steerErr == nil {
-			r.events.Publish(core.Event{
-				RunID:  runID,
-				Type:   core.EventInputAccepted,
-				Source: input.Source,
-				Payload: core.MessagePayload{
-					Steering: true,
-					Role:     "user",
-					Content:  RedactInputText(input.Text),
-					Source:   input.Source,
-					Sender:   input.Sender,
-					Images:   protocol.ValidImageAttachments(input.Text, input.Images),
-				},
-			})
+			finish(true)
+			r.publishAcceptedInput(steerCtx, runID, input, true)
 		}
 	}) {
 		return api.NewError(api.ErrorConflict, "steer_run", fmt.Sprintf("run %s is no longer active", runID))
 	}
-	if steerErr != nil {
-		return steerErr
-	}
-	return nil
+	return steerErr
 }
 
 func (r *Runtime) CancelRun(ctx context.Context, runID core.RunID) error {
@@ -439,12 +460,18 @@ func (r *Runtime) AnswerQuestion(ctx context.Context, questionID string, reply p
 // command callbacks.
 func (r *Runtime) Close() error {
 	r.closeOnce.Do(func() {
-		var errs []error
 		r.mu.Lock()
 		r.closed = true
+		cancelMutation := r.cancelMutation
 		claimed := r.turn.claimTerminal(core.RunCancelled)
 		turn := r.turn
 		r.mu.Unlock()
+		if cancelMutation != nil {
+			cancelMutation()
+		}
+		if begin := r.services.Lifecycle.BeginShutdown; begin != nil {
+			begin()
+		}
 		if claimed {
 			turn.execution.stop()
 		}
@@ -470,34 +497,33 @@ func (r *Runtime) Close() error {
 		}
 		<-backgroundDone
 
-		// Admission is closed. Drain any earlier mutation or recorder setup
-		// before releasing the application resources they use.
+		// Once closed, later callers cannot start a mutation. Drain earlier
+		// callers before invoking host shutdown hooks that can reenter us.
 		r.mutationMu.Lock()
-		defer r.mutationMu.Unlock()
-		r.recordingMu.Lock()
-		defer r.recordingMu.Unlock()
 		r.mu.Lock()
 		clear(r.sessionDrafts)
 		r.mu.Unlock()
+		r.mutationMu.Unlock()
+
+		var connectorErr, hostErr, recordingErr error
 		if r.connectors != nil {
-			if err := r.connectors.Close(); err != nil {
-				errs = append(errs, err)
-			}
+			connectorErr = r.connectors.Close()
 		}
-		if r.services.Lifecycle.Close != nil {
-			if err := r.services.Lifecycle.Close(); err != nil {
-				errs = append(errs, err)
-			}
+		if closeHost := r.services.Lifecycle.Close; closeHost != nil {
+			hostErr = closeHost()
 		}
+
+		// Wait for recorder setup and outstanding journal reads. Shutdown
+		// hooks above are allowed to replay the final events.
+		r.recordingMu.Lock()
+		defer r.recordingMu.Unlock()
 		if r.events != nil {
 			r.events.Close()
 		}
 		if r.recorder != nil {
-			if err := r.recorder.Close(); err != nil {
-				errs = append(errs, protocol.MarkEvidenceIncomplete(err))
-			}
+			recordingErr = r.recorder.Close()
 		}
-		r.closeErr = errors.Join(errs...)
+		r.closeErr = errors.Join(connectorErr, hostErr, protocol.MarkEvidenceIncomplete(recordingErr))
 	})
 	return r.closeErr
 }

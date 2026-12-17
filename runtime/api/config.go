@@ -23,7 +23,7 @@ type ConfigView struct {
 	Jev                    *JevConfig                 `json:"jev,omitempty"`
 }
 
-type JevConfig protocol.JevConfig
+type JevConfig = protocol.JevConfig
 
 // ProviderConfig preserves the editable provider groups. ConfigView.Models is
 // derived catalog metadata and is never used as the persistence source.
@@ -61,11 +61,11 @@ type ModelSpec struct {
 	ContextWindow int    `json:"context_window,omitempty"`
 }
 
-type ImageGenConfig protocol.ImageGenConfig
+type ImageGenConfig = protocol.ImageGenConfig
 
-type ImageUnderstandConfig protocol.ImageUnderstandConfig
+type ImageUnderstandConfig = protocol.ImageUnderstandConfig
 
-type MCPServerConfig protocol.MCPServerConfig
+type MCPServerConfig = protocol.MCPServerConfig
 
 // MCPServerSpec names one transport-supplied MCP server configuration.
 type MCPServerSpec struct {
@@ -73,17 +73,7 @@ type MCPServerSpec struct {
 	Config MCPServerConfig `json:"config"`
 }
 
-type PermissionsConfig struct {
-	Allow   []string                 `json:"allow,omitempty"`
-	Ask     []string                 `json:"ask,omitempty"`
-	Deny    []string                 `json:"deny,omitempty"`
-	Sandbox map[string]SandboxConfig `json:"sandbox,omitempty"`
-}
+type PermissionsConfig = protocol.PermissionsConfig
+type SandboxConfig = protocol.SandboxConfig
 
-type SandboxConfig struct {
-	SandboxMode   string   `json:"sandbox_mode,omitempty"`
-	Network       bool     `json:"network,omitempty"`
-	WritableRoots []string `json:"writable_roots,omitempty"`
-}
-
-type WorkspaceConfig protocol.WorkspaceConfig
+type WorkspaceConfig = protocol.WorkspaceConfig

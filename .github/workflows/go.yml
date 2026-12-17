@@ -42,6 +42,8 @@ jobs:
           test -z "$unformatted" || { printf '%s\n' "$unformatted"; exit 1; }
       - name: Build
         run: CC=/tmp/zigcc-linux-amd64 go build ./...
+      - name: Compile external Runtime consumer
+        run: CC=/tmp/zigcc-linux-amd64 sh scripts/test-runtime-sdk.sh
       - name: Cross-compile Windows entry points
         env:
           GOOS: windows
@@ -54,11 +56,11 @@ jobs:
           exec zig cc -target x86_64-windows-gnu "$@"
           EOF
           chmod +x /tmp/zigcc-windows-amd64
-          go build ./headless ./acp ./cmd/headless ./cmd/daemon ./cmd/tui
+          go build ./adapter/headless ./adapter/acp ./cmd/headless ./cmd/daemon ./cmd/nekocode
       - name: Architecture boundaries
         run: go test ./internal/architecture
       - name: Test
-        run: CC=/tmp/zigcc-linux-amd64 go test ./...
+        run: CC=/tmp/zigcc-linux-amd64 make -f build/makefile test
       - name: Test standalone evals Go module
         working-directory: evals
         run: CC=/tmp/zigcc-linux-amd64 go test -count=1 ./...
@@ -81,7 +83,7 @@ jobs:
       # Race detector: agent/contextmgr/runtime are the concurrency-dense core.
       # run separately so failures are attributed to races, not regular tests.
       - name: Race detector
-        run: CC=/tmp/zigcc-linux-amd64 go test -race ./bot/... ./runtime/...
+        run: CC=/tmp/zigcc-linux-amd64 make -f build/makefile test TEST_FLAGS=-race
 
       - name: govulncheck
         run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...

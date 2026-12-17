@@ -20,6 +20,8 @@ Put the following definition in `~/.nekocode/.mcp.json` (user) or the project’
 
 Local stdio services use `command`, `args`, `env` and optionally `cwd`. The default working directory is the project root. Remote Streamable HTTP services use `url` and optional `headers`. The file limit is 1 MiB. Use `{"mcpServers":{}}` for an empty configuration. HTTPS is the remote default. Non-loopback HTTP requires `allow_insecure_http` and sends traffic in plaintext.
 
+Models can use `capability(action=list, query="keywords")` to find ready tools visible to the current role. All words must match across the server name, tool name or description. Discovery returns up to 12 results and includes the input schema for a single match when it fits. Use `inspect` for a missing schema, or omit `query` for the full catalog.
+
 ### Remote MCP and OAuth
 
 Inspect and toggle services with `/mcp`. Reload to retry failed connections. Authorize with `/mcp-login documents`, cancel a pending login with `/mcp-cancel documents` and remove local credentials with `/mcp-logout documents`. OAuth uses PKCE and requires a browser on the same machine. It waits up to five minutes at `/oauth/callback`. Preconfigured clients can set `oauth_client_id`, `oauth_client_secret`, `oauth_callback_port` or `oauth_client_metadata_url`. Credentials are isolated by service and source in the private user directory.

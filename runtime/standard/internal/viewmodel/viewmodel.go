@@ -3,87 +3,52 @@ package viewmodel
 import (
 	"strings"
 
-	"nekocode/bot/config"
-	"nekocode/bot/contextmgr"
-	"nekocode/bot/session"
-	controlruntime "nekocode/runtime"
+	"nekocode/agent/contextmgr"
+	"nekocode/internal/config"
+	"nekocode/protocol"
+	"nekocode/runtime/api"
+	"nekocode/session"
 )
 
-func Model(model config.ModelConfig) controlruntime.ModelSelection {
-	return controlruntime.ModelSelection{
+func Model(model config.ModelConfig) api.ModelSelection {
+	return api.ModelSelection{
 		Provider: model.Provider, Model: model.Model, ReasoningEffort: model.ReasoningEffort,
 	}
 }
 
-func Config(cfg config.Config) controlruntime.ConfigView {
-	return controlruntime.ConfigView{
-		MCPRevisions:           cfg.UserMCPRevisions(),
-		Path:                   config.Path(),
-		Exists:                 config.Exists(),
-		Active:                 cfg.Active,
-		AutoCompactPercent:     cfg.EffectiveAutoCompactPercent(),
-		MaxConcurrentSubagents: cfg.MaxConcurrentSubagents,
-		CompactionModel:        cfg.CompactionModel,
-		Providers:              providerConfigsToView(cfg.Providers),
-		Models:                 modelConfigsToView(cfg.AllModels()),
-		ImageGenModels:         imageGenConfigsToView(cfg.ImageGenModels),
-		ImageUnderstandModels:  imageUnderstandConfigsToView(cfg.ImageUnderstandModels),
-		MCPServers:             mcpServerConfigsToView(cfg.MCPServers),
-		Permissions:            permissionsConfigToView(cfg.Permissions),
-		Workspaces:             workspaceConfigsToView(cfg.Workspaces),
-		Jev:                    (*controlruntime.JevConfig)(cfg.Jev.Clone()),
-	}
-}
-
-func ToConfig(view controlruntime.ConfigView) config.Config {
-	return config.Config{
-		Active:                 view.Active,
-		CompactionModel:        view.CompactionModel,
-		AutoCompactPercent:     view.AutoCompactPercent,
-		MaxConcurrentSubagents: view.MaxConcurrentSubagents,
-		Providers:              providerConfigsFromView(view.Providers),
-		ImageGenModels:         imageGenConfigsFromView(view.ImageGenModels),
-		ImageUnderstandModels:  imageUnderstandConfigsFromView(view.ImageUnderstandModels),
-		MCPServers:             mcpServerConfigsFromView(view.MCPServers),
-		Permissions:            permissionsConfigFromView(view.Permissions),
-		Workspaces:             workspaceConfigsFromView(view.Workspaces),
-		Jev:                    (*config.JevConfig)(view.Jev).Clone(),
-	}
-}
-
-func SessionMetas(list []session.Meta) []controlruntime.SessionMeta {
-	out := make([]controlruntime.SessionMeta, 0, len(list))
+func SessionMetas(list []session.Meta) []api.SessionMeta {
+	out := make([]api.SessionMeta, 0, len(list))
 	for _, meta := range list {
 		out = append(out, SessionMeta(meta))
 	}
 	return out
 }
 
-func SessionMeta(meta session.Meta) controlruntime.SessionMeta {
-	return controlruntime.SessionMeta{
+func SessionMeta(meta session.Meta) api.SessionMeta {
+	return api.SessionMeta{
 		ID: meta.ID, Name: meta.Name, CWD: meta.CWD, CreatedAt: meta.CreatedAt,
 		UpdatedAt: meta.UpdatedAt, MsgCount: meta.MsgCount,
 		ForkedFrom: meta.ForkedFrom, ForkSourceDeleted: meta.ForkSourceDeleted,
 	}
 }
 
-func SessionSnapshot(snapshot *session.Snapshot) controlruntime.SessionMeta {
+func SessionSnapshot(snapshot *session.Snapshot) api.SessionMeta {
 	if snapshot == nil {
-		return controlruntime.SessionMeta{}
+		return api.SessionMeta{}
 	}
-	return controlruntime.SessionMeta{
+	return api.SessionMeta{
 		ID: snapshot.ID, Name: snapshot.Name, CWD: snapshot.CWD,
 		CreatedAt: snapshot.CreatedAt, UpdatedAt: snapshot.UpdatedAt,
 		MsgCount: len(snapshot.Messages), ForkedFrom: snapshot.ForkedFrom,
 	}
 }
 
-func Memory(scope controlruntime.MemoryScope, path, content string) controlruntime.MemoryView {
+func Memory(scope api.MemoryScope, path, content string) api.MemoryView {
 	content = strings.TrimSpace(content)
 	if scope == "" {
-		scope = controlruntime.MemoryScopeProject
+		scope = api.MemoryScopeProject
 	}
-	return controlruntime.MemoryView{
+	return api.MemoryView{
 		Scope:    scope,
 		Path:     path,
 		Content:  content,
@@ -92,8 +57,8 @@ func Memory(scope controlruntime.MemoryScope, path, content string) controlrunti
 	}
 }
 
-func memorySections(content string) []controlruntime.MemorySection {
-	sections := []controlruntime.MemorySection{
+func memorySections(content string) []api.MemorySection {
+	sections := []api.MemorySection{
 		{Key: "tech_stack", Title: "## Tech Stack", Empty: true},
 		{Key: "active_goals", Title: "## Active Goals", Empty: true},
 		{Key: "completed_tasks", Title: "## Completed Tasks", Empty: true},
@@ -130,7 +95,7 @@ func memorySections(content string) []controlruntime.MemorySection {
 	return sections
 }
 
-func ContextSnapshot(report contextmgr.ContextReport) controlruntime.ContextSnapshot {
+func ContextSnapshot(report contextmgr.ContextReport) protocol.ContextSnapshot {
 	used := report.SystemPrompt + report.ToolDefTokens + report.TodoText + report.SkillList + report.Memory + report.Archive + report.Messages
 	free := max(report.Budget-used, 0)
 	percentUsed := 0.0
@@ -138,7 +103,7 @@ func ContextSnapshot(report contextmgr.ContextReport) controlruntime.ContextSnap
 		percentUsed = min(float64(used)/float64(report.Budget), 1)
 	}
 
-	return controlruntime.ContextSnapshot{
+	return protocol.ContextSnapshot{
 		Budget: report.Budget, Used: used, Free: free, PercentUsed: percentUsed,
 		SystemPrompt: report.SystemPrompt, ToolDefTokens: report.ToolDefTokens,
 		TodoText: report.TodoText, SkillList: report.SkillList, MessageTokens: report.Messages,
@@ -152,7 +117,7 @@ func ContextSnapshot(report contextmgr.ContextReport) controlruntime.ContextSnap
 		CacheHitRatio: report.CacheHitRatio, SubCount: report.SubCount,
 		SubTokens: report.SubTokens, SubCacheHit: report.SubCacheHit,
 		SubCacheMiss: report.SubCacheMiss,
-		Segments: []controlruntime.ContextSegment{
+		Segments: []protocol.ContextSegment{
 			{Key: "system", Label: "系统提示", Tokens: report.SystemPrompt, Tone: "muted"},
 			{Key: "tools", Label: "工具定义", Tokens: report.ToolDefTokens, Tone: "blue"},
 			{Key: "todo", Label: "待办", Tokens: report.TodoText, Tone: "orange"},

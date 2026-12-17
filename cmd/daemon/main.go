@@ -5,9 +5,9 @@ import (
 	"errors"
 	"flag"
 	"log"
-	"nekocode/bot/core"
-	"nekocode/bot/modelcatalog"
-	utilfs "nekocode/util/fs"
+	core "nekocode/internal/app"
+	utilfs "nekocode/internal/fs"
+	modelcatalog "nekocode/provider/catalog"
 	"net"
 	"net/http"
 	"os"
@@ -16,7 +16,7 @@ import (
 	"syscall"
 	"time"
 
-	"nekocode/runtime/httpapi"
+	"nekocode/adapter/http"
 	"nekocode/runtime/standard"
 )
 

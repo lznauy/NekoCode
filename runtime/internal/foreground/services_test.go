@@ -6,6 +6,8 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
@@ -135,7 +137,7 @@ func TestRetentionChecksOnlyTheSessionBeingDeleted(t *testing.T) {
 	var deleted string
 	services.Sessions.DeleteSession = func(id string) error { deleted = id; return nil }
 	rt := New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	holdForeignWorker(t, rt)
 	if err := rt.DeleteInactiveSession("other"); err == nil || deleted != "" {
 		t.Fatalf("session with active work was deleted: %q, %v", deleted, err)
@@ -160,7 +162,7 @@ func TestRetentionNotifiesSessionListObserversOnlyAfterDeletion(t *testing.T) {
 			services := sessionRunnerServices(runner)
 			services.Sessions.DeleteSession = func(string) error { return tc.err }
 			rt := New(runner, services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			if err := rt.DeleteInactiveSession("expired"); !errors.Is(err, tc.err) {
 				t.Fatalf("deletion returned %v, want %v", err, tc.err)
 			}
@@ -210,7 +212,7 @@ func TestSessionMutationsPublishCommittedFailures(t *testing.T) {
 			t.Run(op+"/"+outcome, func(t *testing.T) {
 				runner := &sessionCommandRunner{current: "session_1"}
 				services := sessionRunnerServices(runner)
-				var cause error = errors.New("operation rejected")
+				var cause = errors.New("operation rejected")
 				if committed {
 					cause = committedTestError{}
 				}
@@ -228,7 +230,7 @@ func TestSessionMutationsPublishCommittedFailures(t *testing.T) {
 					return api.SessionMeta{}, cause
 				}
 				rt := New(runner, services)
-				defer rt.Close()
+				defer testutil.Cleanup(t, rt.Close)
 				var err error
 				if op == "resume" {
 					err = rt.ResumeSession("session_2")
@@ -270,6 +272,98 @@ func TestDeleteSessionMarksNonCurrentDeletionWithoutChangingCurrentSession(t *te
 	payload, ok := events[0].Payload.(core.SessionPayload)
 	if !ok || payload.ID != "session_1" || payload.ChangedID != "session_2" || payload.CurrentChanged {
 		t.Fatalf("session_changed payload = %#v", events[0].Payload)
+	}
+}
+
+func TestRenameSessionPublishesMetadataEventOnlyOnSuccess(t *testing.T) {
+	failure := false
+	calls := 0
+	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), api.ServiceGroups{Sessions: api.SessionsServices{
+		CurrentSessionID: func() string { return "active" },
+		ListSessions:     func() []api.SessionMeta { return nil },
+		SessionMessages:  func() []api.DisplayMessage { return nil },
+		RenameSession: func(id, name string) error {
+			calls++
+			if id != "other" || name != "custom name" {
+				t.Fatalf("wrong rename %q %q", id, name)
+			}
+			if failure {
+				return errors.New("write failed")
+			}
+			return nil
+		},
+	}})
+	t.Cleanup(func() { _ = rt.Close() })
+	if err := rt.RenameSession("other", "custom name"); err != nil {
+		t.Fatal(err)
+	}
+	events := rt.events.History(core.EventFilter{Types: []core.EventType{core.EventSessionChanged}})
+	if len(events) != 1 {
+		t.Fatalf("events: %+v", events)
+	}
+	payload := events[0].Payload.(core.SessionPayload)
+	if payload.Reason != "rename" || payload.ChangedID != "other" || payload.ID != "active" || payload.CurrentChanged {
+		t.Fatalf("rename projected as switch: %+v", payload)
+	}
+	failure = true
+	if err := rt.RenameSession("other", "custom name"); err == nil {
+		t.Fatal("write failure hidden")
+	}
+	if events := rt.events.History(core.EventFilter{Types: []core.EventType{core.EventSessionChanged}}); len(events) != 1 {
+		t.Fatal("failure published success")
+	}
+	rt.mu.Lock()
+	rt.turn.status = core.RunRunning
+	rt.mu.Unlock()
+	failure = false
+	if err := rt.RenameSession("other", "custom name"); err != nil || calls != 3 {
+		t.Fatalf("rename during run: %v, calls=%d", err, calls)
+	}
+	rt.mu.Lock()
+	rt.turn.status = core.RunIdle
+	rt.mu.Unlock()
+}
+
+func TestChangesCommitBeforeNextMutationAndObserversCanReenter(t *testing.T) {
+	runner := &sessionCommandRunner{current: "one"}
+	services := sessionRunnerServices(runner)
+	services.Sessions.RenameSession = func(string, string) error { return nil }
+	selected := mode.Standard
+	services.Modes.Current = func() mode.ID { return selected }
+	services.Modes.Set = func(id mode.ID) error { selected = id; return nil }
+	services.Modes.Resolve = func(string) (mode.Snapshot, error) { return mode.Snapshot{}, nil }
+	rt := New(runner, services)
+	defer testutil.Cleanup(t, rt.Close)
+	isChange := func(ev core.Event) bool {
+		return ev.Type == core.EventSessionChanged || ev.Type == core.EventInteractionModeChanged
+	}
+	rt.events.AddOrderedObserver(func(ev core.Event) {
+		if isChange(ev) && rt.mutationMu.TryLock() {
+			rt.mutationMu.Unlock()
+			t.Errorf("another writer could overtake the change before publication: %v", ev.Payload)
+		}
+	})
+	calls := 0
+	rt.events.AddObserver(func(ev core.Event) {
+		if !isChange(ev) {
+			return
+		}
+		calls++
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if _, err := rt.CancelRunWithResult(ctx, ""); err != nil {
+			t.Errorf("observer could not reenter runtime for %v: %v", ev.Payload, err)
+		}
+	})
+	testutil.Check(t, rt.RenameSession("one", "label"))
+	testutil.Check(t, rt.ResumeSession("two"))
+	_, err := rt.NewSession()
+	testutil.Check(t, err)
+	testutil.Check(t, rt.DeleteInactiveSession("two"))
+	testutil.Check(t, rt.SetInteractionModeIfCurrent("session_new", mode.Plan))
+	testutil.Check(t, rt.DeleteSession("session_new"))
+	if calls != 6 {
+		t.Fatalf("received %d change notifications, want 6", calls)
 	}
 }
 
@@ -316,7 +410,7 @@ func TestRewindPassesRequestContextAndCancelsWhileWaiting(t *testing.T) {
 		}
 		return "restored", nil
 	}}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.mutationMu.Lock()
 	cancelled, cancel := context.WithCancel(ctx)
 	done := make(chan error, 1)
@@ -349,7 +443,7 @@ func TestReplaceMCPServersCancelsWhileAnotherMutationIsActive(t *testing.T) {
 		}
 		return nil
 	}}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	first := make(chan error, 1)
 	go func() { first <- rt.ReplaceMCPServers(t.Context(), "first", nil) }()
 	<-started
@@ -376,5 +470,48 @@ func TestReplaceMCPServersCancelsWhileAnotherMutationIsActive(t *testing.T) {
 	case source := <-lateCall:
 		t.Fatalf("backend invoked for cancelled %q replacement", source)
 	default:
+	}
+}
+
+func TestRuntimeCloseCancelsPendingMCPReplacement(t *testing.T) {
+	started := make(chan struct{})
+	drained := make(chan struct{})
+	rt := New(&sessionCommandRunner{}, api.ServiceGroups{
+		MCP: api.MCPServices{ReplaceMCPServers: func(ctx context.Context, _ string, _ []api.MCPServerSpec) error {
+			close(started)
+			<-ctx.Done()
+			close(drained)
+			return ctx.Err()
+		}},
+		Lifecycle: api.LifecycleServices{Close: func() error {
+			select {
+			case <-drained:
+				return nil
+			default:
+				return errors.New("host closed before its mutation returned")
+			}
+		}},
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	result := make(chan error, 1)
+	go func() { result <- rt.ReplaceMCPServers(ctx, "test", nil) }()
+	<-started
+	closed := make(chan error, 1)
+	go func() { closed <- rt.Close() }()
+	select {
+	case err := <-closed:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(time.Second):
+		cancel()
+		if err := <-closed; err != nil {
+			t.Error(err)
+		}
+		t.Fatal("runtime shutdown failed to cancel active replacement")
+	}
+	if err := <-result; !errors.Is(err, context.Canceled) || ctx.Err() != nil {
+		t.Fatalf("replacement returned %v, caller context %v", err, ctx.Err())
 	}
 }

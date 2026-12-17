@@ -4,7 +4,7 @@ import (
 	"fmt"
 	"testing"
 
-	"nekocode/bot/core"
+	core "nekocode/internal/app"
 	controlruntime "nekocode/runtime"
 )
 

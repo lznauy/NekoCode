@@ -1,6 +1,17 @@
 package protocol
 
-import "maps"
+import (
+	"fmt"
+	"maps"
+	"runtime"
+	"strings"
+)
+
+// ValidMCPServerName accepts a complete registration key, including interior
+// spaces. Identity must not change between menu lookup and registration.
+func ValidMCPServerName(name string) bool {
+	return name != "" && strings.TrimSpace(name) == name && !strings.ContainsRune(name, 0)
+}
 
 // MCPServerConfig contains the editable settings shared by MCP server declarations and settings views.
 type MCPServerConfig struct {
@@ -16,6 +27,36 @@ type MCPServerConfig struct {
 	Args    []string          `json:"args,omitempty"`
 	Env     map[string]string `json:"env,omitempty"`
 	Enabled bool              `json:"enabled"`
+}
+
+// ValidateLaunch checks process arguments and environment without changing
+// their spelling. Windows treats environment names as case-insensitive.
+func (s *MCPServerConfig) ValidateLaunch() error {
+	if strings.ContainsRune(s.Command, '\x00') {
+		return fmt.Errorf("NUL in launch parameters")
+	}
+	for _, arg := range s.Args {
+		if strings.ContainsRune(arg, '\x00') {
+			return fmt.Errorf("NUL in launch parameters")
+		}
+	}
+	var folded map[string]bool
+	if runtime.GOOS == "windows" {
+		folded = make(map[string]bool, len(s.Env))
+	}
+	for key, value := range s.Env {
+		if key == "" || strings.ContainsAny(key, "=\x00") || strings.ContainsRune(value, '\x00') {
+			return fmt.Errorf("invalid environment entry")
+		}
+		if runtime.GOOS == "windows" {
+			key = strings.ToLower(key)
+			if folded[key] {
+				return fmt.Errorf("duplicate environment variable %q", key)
+			}
+			folded[key] = true
+		}
+	}
+	return nil
 }
 
 // Clone returns independent launch arguments, environment and headers.

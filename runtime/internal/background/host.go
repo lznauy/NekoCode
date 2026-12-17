@@ -20,6 +20,19 @@ func (h backgroundHost) owns(e *backgroundEntry) bool {
 	return e != nil && !e.settling && e.SessionID == h.sessionID && e.interactionID == h.interactionID
 }
 
+// HasBudgetPeer includes queued work, even across plans. A stale host
+// cannot claim exclusive use of the remaining calls.
+func (h backgroundHost) HasBudgetPeer() bool {
+	b := h.tasks
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	self := b.entries[h.id]
+	if !h.owns(self) || self.callBudget == nil {
+		return true
+	}
+	return b.budgetInUseLocked(self.callBudget, self)
+}
+
 func (h backgroundHost) Step(ev protocol.StepEvent) {
 	terminal := ev.Action == protocol.StepActionSubAgentEnd
 	if !terminal && h.ctx.Err() != nil {
@@ -109,7 +122,7 @@ func (h backgroundHost) Confirm(req protocol.ConfirmRequest) protocol.ConfirmRep
 		return protocol.ConfirmReply{Cancelled: true}
 	}
 	req.SubAgentID = h.id
-	wait := h.tasks.host.Approvals.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
+	wait := h.tasks.host.Approvals.RegisterScoped(h.interactionID, core.TaskRunID(h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
 	if wait == nil {
 		return protocol.ConfirmReply{Cancelled: true}
 	}
@@ -131,7 +144,7 @@ func (h backgroundHost) Ask(req protocol.QuestionRequest) protocol.QuestionReply
 		return protocol.QuestionReply{Rejected: true}
 	}
 	req.SubAgentID = h.id
-	wait := h.tasks.host.Questions.RegisterScoped(h.interactionID, core.RunID("task_"+h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
+	wait := h.tasks.host.Questions.RegisterScoped(h.interactionID, core.TaskRunID(h.id), h.sessionID, protocol.ExecutionFromContext(h.ctx).AttemptID, req)
 	if wait == nil {
 		return protocol.QuestionReply{Rejected: true}
 	}

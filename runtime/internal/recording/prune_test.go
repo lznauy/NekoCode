@@ -3,11 +3,56 @@ package recording
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"testing"
 	"time"
 
+	"nekocode/internal/fs"
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 )
+
+func TestScanAndPruneSkipReservedSessionDirectories(t *testing.T) {
+	root := t.TempDir()
+	stale := time.Now().Add(-48 * time.Hour)
+	writeBatch(t, root, fs.WorkspaceLocksDir, 20, stale)
+	writeBatch(t, root, "session[1]", 20, stale)
+	runs, err := ScanRecordedRuns(root, 0)
+	want := filepath.Join(root, "session[1]", runsSubdir, "run_1", "events.jsonl")
+	if err != nil || len(runs) != 1 || runs[0].Path != want {
+		t.Fatalf("scan returned %+v, %v", runs, err)
+	}
+	if err := PruneRecordedRuns(root, time.Hour, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(root, fs.WorkspaceLocksDir, runsSubdir, "run_1", "events.jsonl")); err != nil {
+		t.Fatalf("prune touched reserved directory: %v", err)
+	}
+}
+
+func BenchmarkScanRecordedRuns(b *testing.B) {
+	for _, count := range []int{0, 4096} {
+		b.Run("locks="+strconv.Itoa(count), func(b *testing.B) {
+			root := b.TempDir()
+			writeBatch(b, root, "session", 20, time.Now())
+			locks := filepath.Join(root, fs.WorkspaceLocksDir)
+			if err := os.Mkdir(locks, 0o700); err != nil {
+				b.Fatal(err)
+			}
+			for i := range count {
+				if err := os.WriteFile(filepath.Join(locks, strconv.Itoa(i)), nil, 0o600); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if runs, err := ScanRecordedRuns(root, 0); err != nil || len(runs) != 1 {
+					b.Fatalf("scan returned %d runs, %v", len(runs), err)
+				}
+			}
+		})
+	}
+}
 
 func TestScanAndPruneUseLiteralRecordingRoot(t *testing.T) {
 	base := t.TempDir()
@@ -36,11 +81,8 @@ func coreEvent(runID string) core.Event {
 	return core.Event{Sequence: 1, RunID: core.RunID(runID), Type: core.EventRunStarted}
 }
 
-// writeBatch creates a batch directory containing one run event file and
-// stamps both the file and the batch directory with the given time.
-// writeBatch plants one session with a single recorded run. The batch's age is
-// its runs/ directory mtime, which is what retention looks at.
-func writeBatch(t *testing.T, sessionsRoot, name string, size int, mod time.Time) {
+// writeBatch stamps a single journal and its runs directory with the same time.
+func writeBatch(t testing.TB, sessionsRoot, name string, size int, mod time.Time) {
 	t.Helper()
 	runsDir := filepath.Join(sessionsRoot, name, runsSubdir)
 	runDir := filepath.Join(runsDir, "run_1")
@@ -132,7 +174,7 @@ func TestPruneProtectsActiveRunUntilReleased(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rec.Close()
+	defer testutil.Cleanup(t, rec.Close)
 	if err := rec.BeginRun("run_1", "session"); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +204,7 @@ func TestContextObservationIsNotRecorded(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rec.Close()
+	defer testutil.Cleanup(t, rec.Close)
 	if err := rec.RecordError(core.Event{Sequence: 1, RunID: "run_1", Type: core.EventContextUpdated}); err != nil {
 		t.Fatal(err)
 	}
@@ -253,7 +295,7 @@ func TestPruneOversizedRunPreservesOtherHistory(t *testing.T) {
 				if err != nil || !acquired {
 					t.Fatalf("lock: acquired=%v err=%v", acquired, err)
 				}
-				defer lock.Close()
+				defer testutil.Cleanup(t, lock.Close)
 			}
 			if err := PruneRecordedRuns(root, 0, 50); err != nil {
 				t.Fatal(err)

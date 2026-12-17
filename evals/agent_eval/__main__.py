@@ -14,6 +14,15 @@ from .layout import TrialLayout, new_verification, read_final_outcome
 from .history import collect, refresh, markdown
 
 
+def trial_mode(case, requested):
+    tags = case["manifest"]["tags"]
+    if requested == "super-agent" and "session-goal" in tags:
+        raise ValueError("session goals require standard mode. Use --mode auto for mixed suites")
+    if requested == "auto":
+        return "super-agent" if {"multi-agent-writing", "multi-agent-project"}.intersection(tags) else "standard"
+    return requested
+
+
 def main():
     parser = argparse.ArgumentParser(description="NekoCode versioned task evaluation")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -31,7 +40,8 @@ def main():
     run.add_argument("--case", action="append", dest="cases")
     run.add_argument("--binary", required=True, type=Path)
     run.add_argument("--model", required=True)
-    run.add_argument("--mode", choices=["standard", "super-agent"], default="standard")
+    run.add_argument("--mode", choices=["standard", "super-agent", "auto"], default="standard",
+                     help="auto runs multi-agent writing/project cases in super-agent and other cases in standard")
     run.add_argument("--repeat", type=int, default=1, choices=range(1, 6))
     run.add_argument("--output", type=Path, default=ROOT / "runs")
     run.add_argument("--telemetry-root", type=Path, default=Path.home() / ".nekocode")
@@ -132,6 +142,10 @@ def main():
         suite = {"id": "selection", "version": 1, "cases": args.cases}
     else:
         suite, cases = load_suite(args.suite)
+    try:
+        modes = {case["manifest"]["id"]: trial_mode(case, args.mode) for case in cases}
+    except ValueError as exc:
+        parser.error(str(exc))
     directory = args.output.resolve() / new_id("run")
     directory.mkdir(parents=True, exist_ok=False)
     config = configuration_receipt(args.telemetry_root)
@@ -149,7 +163,7 @@ def main():
                 run_data["trials"].append(relative)
                 run_data["trial_specs"][relative] = {"case_id": case["manifest"]["id"], "repeat": repeat}
                 write_json(directory / "run.json", run_data)
-                outcome = run_trial(case, binary, args.model, args.mode, args.telemetry_root, directory / relative, repeat,
+                outcome = run_trial(case, binary, args.model, modes[case["manifest"]["id"]], args.telemetry_root, directory / relative, repeat,
                                     args.interaction_policy, config_hash, parallel_step_sharing=args.parallel_step_sharing,
                                     no_execution_budget=args.no_execution_budget)
                 failed |= not outcome["success"]
@@ -157,12 +171,14 @@ def main():
         summary = []
         for relative in run_data["trials"]:
             result = read_json(directory / relative / "outcome.json")
-            summary.append({"trial": relative, "case_id": run_data["trial_specs"][relative]["case_id"],
+            summary.append({"trial": relative, "mode": modes[run_data["trial_specs"][relative]["case_id"]], "case_id": run_data["trial_specs"][relative]["case_id"],
                             "success": result["success"], "stop": result["stop_reason"], "cost": comparable_cost(result),
+                            "response_s": result.get("response_s"), "settlement_s": result.get("settlement_s"),
                             "required_passed": result["verification"]["required_passed"], "required_total": result["verification"]["required_total"]})
         write_json(directory / "summary.json", {"schema_version": 1, "run_id": directory.name, "trials": summary})
-        lines = ["# Task evaluation run", "", directory.name, "", "| Case | Delivery | Required checks | End | Model calls | Total tokens |", "|---|---|---:|---|---:|---:|"]
-        lines += [f"| {r['case_id']} | {r['success']} | {r['required_passed']}/{r['required_total']} | {r['stop']} | {r['cost']['model_calls']} | {r['cost']['total_tokens']} |" for r in summary]
+        lines = ["# Task evaluation run", "", directory.name, "", "| Case | Mode | Delivery | Required checks | End | Model calls | Total tokens | Root errors | Session errors | Response (s) | Settlement (s) |", "|---|---|---|---:|---|---:|---:|---:|---:|---:|---:|"]
+        lines += [f"| {r['case_id']} | {r['mode']} | {r['success']} | {r['required_passed']}/{r['required_total']} | {r['stop']} | {r['cost']['model_calls']} | {r['cost']['total_tokens']} | "
+                  f"{r['cost'].get('tool_result_errors')} | {r['cost'].get('all_runtime_tool_errors')} | {r['response_s']} | {r['settlement_s']} |" for r in summary]
         lines += ["", "Independent product checks, delivery settlement and telemetry integrity are separate. See each trial report and trace/."]
         (directory / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         run_data["status"] = "finished"

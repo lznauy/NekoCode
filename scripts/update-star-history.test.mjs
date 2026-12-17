@@ -195,7 +195,7 @@ test('publishing charts disables Vercel on the assets branch and remains idempot
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   publish();
-  for (const path of ['vercel.json', 'official/vercel.json']) {
+  for (const path of ['vercel.json', 'website/vercel.json']) {
     const config = JSON.parse(git('show', `origin/star-history:${path}`));
     assert.equal(config.git.deploymentEnabled, false);
   }

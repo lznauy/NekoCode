@@ -1,0 +1,20 @@
+[
+  {
+    "id": "012",
+    "site": "East \"Gate\"",
+    "units": 4,
+    "status": "ready"
+  },
+  {
+    "id": "003",
+    "site": "港口, 南",
+    "units": 2,
+    "status": "ready"
+  },
+  {
+    "id": "001",
+    "site": "Old",
+    "units": 5,
+    "status": "held"
+  }
+]

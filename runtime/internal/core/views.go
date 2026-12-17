@@ -3,32 +3,33 @@ package core
 import (
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
 	"nekocode/protocol"
 )
 
 type RunSnapshot struct {
-	SessionID       string              `json:"session_id,omitempty"`
-	InteractionMode mode.Snapshot       `json:"interaction_mode,omitzero"`
-	ID              RunID               `json:"id"`
-	Status          RunStatus           `json:"status"`
-	Source          SourceRef           `json:"source"`
-	Sender          SenderRef           `json:"sender"`
-	InputAccepted   bool                `json:"input_accepted,omitempty"`
-	Input           string              `json:"input,omitempty"`
-	Phase           string              `json:"phase,omitempty"`
-	StartedAt       time.Time           `json:"started_at"`
-	UpdatedAt       time.Time           `json:"updated_at"`
-	FinishedAt      *time.Time          `json:"finished_at,omitempty"`
-	Tools           []ToolView          `json:"tools,omitempty"`
-	Todos           []protocol.TodoItem `json:"todos,omitempty"`
-	SubAgents       []SubAgentView      `json:"subagents,omitempty"`
-	Approvals       []ApprovalView      `json:"approvals,omitempty"`
-	Questions       []QuestionView      `json:"questions,omitempty"`
-	Output          string              `json:"output,omitempty"`
-	Reasoning       string              `json:"reasoning,omitempty"`
-	Error           string              `json:"error,omitempty"`
-	EventCount      int                 `json:"event_count"`
+	Delivery        protocol.DeliverySummary `json:"delivery,omitzero"`
+	SessionID       string                   `json:"session_id,omitempty"`
+	InteractionMode mode.Snapshot            `json:"interaction_mode,omitzero"`
+	ID              RunID                    `json:"id"`
+	Status          RunStatus                `json:"status"`
+	Source          SourceRef                `json:"source"`
+	Sender          SenderRef                `json:"sender"`
+	InputAccepted   bool                     `json:"input_accepted,omitempty"`
+	Input           string                   `json:"input,omitempty"`
+	Phase           string                   `json:"phase,omitempty"`
+	StartedAt       time.Time                `json:"started_at"`
+	UpdatedAt       time.Time                `json:"updated_at"`
+	FinishedAt      *time.Time               `json:"finished_at,omitempty"`
+	Tools           []ToolView               `json:"tools,omitempty"`
+	Todos           []protocol.TodoItem      `json:"todos,omitempty"`
+	SubAgents       []SubAgentView           `json:"subagents,omitempty"`
+	Approvals       []ApprovalView           `json:"approvals,omitempty"`
+	Questions       []QuestionView           `json:"questions,omitempty"`
+	Output          string                   `json:"output,omitempty"`
+	Reasoning       string                   `json:"reasoning,omitempty"`
+	Error           string                   `json:"error,omitempty"`
+	EventCount      int                      `json:"event_count"`
 
 	EvidenceIncomplete bool `json:"evidence_incomplete,omitempty"`
 }

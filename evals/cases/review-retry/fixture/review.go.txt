@@ -1,0 +1,35 @@
+package review
+
+import "strings"
+
+// The two labels are the only possible inputs. Both occupy four columns.
+func padding(chinese bool, width int) string {
+	label := "Done"
+	if chinese {
+		label = "进度"
+	}
+	width = max(width, 4)
+	return label + strings.Repeat(" ", width-4)
+}
+
+func probe(label string, width int) string {
+	return label + strings.Repeat(" ", width-len(label))
+}
+
+type budget struct{ slots, reserved int }
+
+// No concurrent callers. Input allowance and request slots are independent.
+func (b *budget) admit(input int) bool {
+	if input >= 100 {
+		return false
+	}
+	if b.reserved > 0 {
+		b.slots += b.reserved
+		b.reserved = 0
+	}
+	if b.slots == 0 {
+		return false
+	}
+	b.slots--
+	return true
+}

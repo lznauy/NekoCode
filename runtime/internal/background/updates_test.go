@@ -9,17 +9,18 @@ import (
 	"testing"
 	"time"
 
-	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/mode"
+	ctxmgr "nekocode/agent/contextmgr"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
 func TestBackgroundUpdatesAreTaskAndSessionScoped(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	// No executable closures: exercise admission independently of scheduling.
 	b := rt.background
 	b.mu.Lock()
@@ -46,6 +47,12 @@ func TestBackgroundUpdatesAreTaskAndSessionScoped(t *testing.T) {
 	defer cancel()
 	b.mu.Lock()
 	b.entries["a"].cancel = cancel
+	b.entries["a"].Status = "waiting_unknown"
+	b.mu.Unlock()
+	if err := rt.AppendBackgroundTask(t.Context(), "session", "a", "invalid state"); err == nil {
+		t.Fatal("unrecognized wait accepted an update")
+	}
+	b.mu.Lock()
 	b.entries["a"].Status = "running"
 	b.mu.Unlock()
 	host := backgroundHost{tasks: rt.background, ctx: ctx, id: "a", sessionID: "session"}
@@ -60,6 +67,9 @@ func TestBackgroundUpdatesAreTaskAndSessionScoped(t *testing.T) {
 			t.Fatalf("updates=%+v", updates)
 		}
 		// An append during the checkpoint must survive acknowledgement.
+		b.mu.Lock()
+		b.entries["a"].Status = "waiting_question"
+		b.mu.Unlock()
 		return rt.AppendBackgroundTask(t.Context(), "session", "a", "arrived during checkpoint")
 	})
 	if err != nil || calls != 1 {
@@ -92,7 +102,7 @@ func TestBackgroundUpdatesAreTaskAndSessionScoped(t *testing.T) {
 func TestBackgroundUpdateBounds(t *testing.T) {
 	root := t.TempDir()
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(root))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
 	b.entries["a"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "a", SessionID: "session", Status: "queued"}}
@@ -118,7 +128,7 @@ func TestBackgroundUpdatePersistenceRollback(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(root))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
 	b.entries["a"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "a", SessionID: "session", Status: "queued"}}
@@ -136,10 +146,10 @@ func TestBackgroundUpdatePersistenceRollback(t *testing.T) {
 
 func TestBackgroundResumePreservesUnreadUpdates(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
-	b.entries["a"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "a", SessionID: "session", Status: "completed", Notified: true, PendingUpdates: []string{"unread at completion"}}}
+	b.entries["a"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "a", SessionID: "session", Status: "completed", Delivery: "delivered", PendingUpdates: []string{"unread at completion"}}}
 	b.order = append(b.order, "a")
 	b.mu.Unlock()
 	delivered := make(chan struct{})
@@ -161,7 +171,7 @@ func TestBackgroundResumePreservesUnreadUpdates(t *testing.T) {
 
 func TestUpdateSequenceUsesCanonicalFloorWhenRuntimeHistoryWasPruned(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	started, release, delivered := make(chan struct{}), make(chan struct{}), make(chan struct{})
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "pruned", SessionID: "session", ReadOnly: true, UpdateSequenceFloor: 50, Run: func(ctx context.Context, host protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		close(started)
@@ -210,21 +220,21 @@ func TestResumedUpdateSequenceReconcilesRetainedHistoryAndCanonicalReceipt(t *te
 			runner := api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil })
 			original := newTestRuntime(runner, services)
 			if err := original.background.load("session"); err != nil {
-				original.Close()
+				testutil.Cleanup(t, original.Close)
 				t.Fatal(err)
 			}
 			b := original.background
 			b.lockMutation()
-			b.entries["resume"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "resume", SessionID: "session", Status: "interrupted", Notified: true, UpdateSequence: tc.oldSequence, PendingUpdates: tc.pending}}
+			b.entries["resume"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "resume", SessionID: "session", Status: "interrupted", Delivery: "delivered", UpdateSequence: tc.oldSequence, PendingUpdates: tc.pending}}
 			b.order = []string{"resume"}
 			err := b.saveLocked("session")
 			b.unlockMutation()
-			original.Close()
+			testutil.Cleanup(t, original.Close)
 			if err != nil {
 				t.Fatal(err)
 			}
 			recovered := newTestRuntime(runner, services)
-			defer recovered.Close()
+			defer testutil.Cleanup(t, recovered.Close)
 			started, release := make(chan struct{}), make(chan struct{})
 			type observed struct {
 				snapshot ctxmgr.ManagerSnapshot

@@ -6,7 +6,7 @@ import (
 	"unicode/utf8"
 )
 
-const MaxResultPage = 2000
+const MaxResultPage = 12000
 
 type ResultQuery struct {
 	ID, AttemptID, Ref string

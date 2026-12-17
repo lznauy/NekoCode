@@ -3,6 +3,9 @@ package core
 // CapabilityManifest lets an interaction surface discover optional features
 // without probing methods or depending on a concrete bot.
 type CapabilityManifest struct {
+	SubagentList      bool   `json:"subagent_list,omitempty"`
+	ShellProcessList  bool   `json:"shell_process_list,omitempty"`
+	ShellProcessStop  bool   `json:"shell_process_stop,omitempty"`
 	Memory            bool   `json:"memory"`
 	CommandMenu       bool   `json:"command_menu"`
 	SessionMessages   bool   `json:"session_messages"`

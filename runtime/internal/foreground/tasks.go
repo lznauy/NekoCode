@@ -3,10 +3,8 @@ package foreground
 import (
 	"context"
 	"errors"
-	"fmt"
-	"sync/atomic"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/coordination"
@@ -33,14 +31,13 @@ func (r *Runtime) backgroundScheduling() int {
 	return limit
 }
 
-type coordinatorRoleChangeKey struct{}
-
 // Only a failed admission can be retried automatically. Once a run started,
 // a missing completion receipt requires inspection to avoid replaying work.
-func (r *Runtime) runCoordinator(ctx, lifetime context.Context, input core.Input, claim func() error) (coordination.Outcome, error) {
-	var roleChanged atomic.Bool
-	ctx = context.WithValue(ctx, coordinatorRoleChangeKey{}, &roleChanged)
-	runID, err := r.startCurrentRun(ctx, input, nil, claim)
+func (r *Runtime) runCoordinator(ctx, lifetime context.Context, input core.Input, admission coordination.Admission) (coordination.Outcome, error) {
+	if admission.Claim == nil {
+		return coordination.Rejected, api.NewError(api.ErrorInvalidInput, "coordinator", "missing task claim")
+	}
+	turn, err := r.startCurrentRun(ctx, input, nil, &admission)
 	if err != nil {
 		var failure *api.ProtocolError
 		if errors.As(err, &failure) && (failure.Code == api.ErrorBusy || failure.Code == api.ErrorConflict) {
@@ -48,54 +45,28 @@ func (r *Runtime) runCoordinator(ctx, lifetime context.Context, input core.Input
 		}
 		return coordination.Rejected, err
 	}
-	if err := r.waitActiveRun(lifetime, runID); err != nil {
-		return coordination.Interrupted, err
+	// The run owns this receipt until done closes. History can already be
+	// pruned or superseded by a subsequent execution of the same demand.
+	execution := turn.execution
+	select {
+	case <-execution.done:
+		if execution.roleChanged {
+			return coordination.Retry, protocol.ErrTaskRoleChanged
+		}
+		if execution.terminal == core.RunDone {
+			return coordination.Completed, nil
+		}
+		return coordination.Interrupted, nil
+	case <-lifetime.Done():
+		return coordination.Interrupted, lifetime.Err()
 	}
-	if roleChanged.Load() {
-		return coordination.Retry, protocol.ErrTaskRoleChanged
-	}
-	if view, ok := r.LookupRun(runID); ok && view.Status == core.RunDone {
-		return coordination.Completed, nil
-	}
-	return coordination.Interrupted, nil
 }
 
 // SubmitBackgroundDemand keeps the UI's selected session and mode bound to
 // admission, even when a session switch wins the mutation lock first.
 func (r *Runtime) SubmitBackgroundDemand(ctx context.Context, sessionID string, input core.Input) (core.RunID, error) {
-	return r.StartRun(context.WithValue(ctx, coordination.DemandSessionKey{}, sessionID), input)
-}
-
-func (h runHost) SubmitBackground(ctx context.Context, work protocol.BackgroundWork) (protocol.BackgroundReceipt, error) {
-	snapshot, ok := mode.FromContext(ctx)
-	if !ok || snapshot.ID != mode.SuperAgent || !h.runtime.superAgent() {
-		return protocol.BackgroundReceipt{}, fmt.Errorf("background tasks require Super Agent mode")
-	}
-	if _, err := mode.Validate(snapshot); err != nil {
-		return protocol.BackgroundReceipt{}, err
-	}
-	if work.SessionID != h.runtime.CurrentSessionID() || work.ID == "" || work.Run == nil {
-		return protocol.BackgroundReceipt{}, fmt.Errorf("invalid background execution identity")
-	}
-	var receipt protocol.BackgroundReceipt
-	var err error
-	if !h.lease.Guard(func() { receipt, err = h.runtime.background.Submit(ctx, work) }) {
-		return receipt, fmt.Errorf("coordinator run is no longer active")
-	}
-	return receipt, err
-}
-func (h runHost) PendingBackgroundPlan(groupID string) int {
-	return h.runtime.background.PendingPlan(h.runtime.CurrentSessionID(), groupID)
-}
-
-func (h runHost) CancelBackground(ctx context.Context, id string) error {
-	return h.runtime.background.CancelBackgroundTask(ctx, h.runtime.CurrentSessionID(), id)
-}
-
-// This is a trusted assembly interface; parent is supplied by the Bot, never
-// model arguments. Shared-result readers additionally restrict explicit refs.
-func (h runHost) ReadBackgroundResult(ctx context.Context, parent string, q protocol.ResultQuery) (protocol.ResultPage, error) {
-	return h.runtime.background.ReadBackgroundResult(ctx, parent, q)
+	turn, err := r.startCurrentRun(ctx, input, nil, &coordination.Admission{SessionID: sessionID})
+	return turn.id, err
 }
 
 func (r *Runtime) taskHost() coordination.Host {
@@ -119,7 +90,7 @@ func (r *Runtime) taskHost() coordination.Host {
 		Idle: func() bool {
 			r.mu.Lock()
 			defer r.mu.Unlock()
-			return !r.closed && r.turn.status == core.RunIdle && !r.mutating
+			return !r.closed && r.turn.status == core.RunIdle && r.cancelMutation == nil
 		},
 		Scheduling:     r.backgroundScheduling,
 		PublishStep:    r.publishTaskStep,
@@ -142,16 +113,16 @@ func (r *Runtime) beginTaskRecording(id core.RunID, session string) func() {
 	return func() { r.releaseRecordedRun(id) }
 }
 
-func (r *Runtime) stopForegroundForTasks(session string) (core.RunID, func(), error) {
+func (r *Runtime) stopForegroundForTasks(session string) (func(), error) {
 	if session != r.CurrentSessionID() || !r.superAgent() {
-		return "", nil, nil
+		return nil, nil
 	}
 	turn, active, err := r.beginCancel("")
 	if err != nil || !active {
-		return "", nil, err
+		return nil, err
 	}
 	turn.execution.stop()
-	return turn.id, func() {
+	return func() {
 		r.approvals.RejectRun(turn.id)
 		r.questions.RejectRun(turn.id)
 		go r.publishCancellation(turn, "stopped all tasks")
@@ -162,3 +133,6 @@ func (r *Runtime) superAgent() bool {
 	modes := r.services.Modes
 	return modes.Resolve != nil && modes.Current != nil && modes.Current() == mode.SuperAgent
 }
+
+// TaskControlScope binds host task queries and cancellation to the active role.
+func (r *Runtime) TaskControlScope() protocol.TaskRoleScope { return r.currentTaskRole() }

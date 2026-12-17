@@ -6,92 +6,108 @@ import (
 	"slices"
 	"strings"
 
-	"nekocode/bot/provider/types"
-	"nekocode/interaction"
+	"nekocode/internal/i18n"
+	"nekocode/internal/interaction"
 	"nekocode/protocol"
+	"nekocode/provider/types"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
-	"nekocode/util/i18n"
-	textutil "nekocode/util/text"
+	backgroundresult "nekocode/runtime/internal/background/result"
 )
 
+// turnIndex lives for a single chronological scan. Only positions and short
+// previews survive the scan. Loading details rechecks their ownership.
+type turnIndex struct {
+	language i18n.Language
+	turns    []api.SessionTurn
+	demands  map[string]int    // originating run to turn
+	reviews  map[string]string // completion run to plan
+	pending  map[string]int    // call ID to offset in the current turn
+
+	runID          string
+	current        int
+	previousAnswer int
+	sequence       int
+}
+
 func (a *adapter) SessionTurns(ctx context.Context, sessionID string) ([]api.SessionTurn, error) {
-	var turns []api.SessionTurn
-	var runID string
-	var sequence, current, previousAnswer int
-	demands := make(map[string]int)
-	reviewPlans := make(map[string]string)
-	var pending map[string]int
-	err := a.bot.WalkSessionHistory(ctx, sessionID, func(msg types.Message) error {
-		sequence++
-		id := msg.Actor.RunID
-		if msg.Role == "user" && msg.Source == types.MessageSourceRuntimeEvent && id != "" {
-			if plan := backgroundresult.PromptPlanID(msg.Content); plan != "" {
-				reviewPlans[id] = plan
-			}
-			return nil
+	index := turnIndex{
+		language: i18n.FromContext(ctx, i18n.English),
+		demands:  make(map[string]int),
+		reviews:  make(map[string]string),
+		pending:  make(map[string]int),
+	}
+	if err := a.bot.WalkSessionHistory(ctx, sessionID, index.add); err != nil {
+		return nil, err
+	}
+	return index.turns, nil
+}
+
+func (t *turnIndex) add(msg types.Message) error {
+	t.sequence++
+	id := msg.Actor.RunID
+	switch {
+	case msg.Role == "user" && msg.Source == types.MessageSourceRuntimeEvent && id != "":
+		plan := msg.ReviewPlanID
+		if plan == "" { // Older transcripts store the identity only in the notice trailer.
+			plan = backgroundresult.PromptPlanID(msg.Content)
 		}
-		user := msg.IsConversationUser()
-		if !user && msg.Role != "assistant" && msg.Role != "tool" {
-			return nil
+		if plan != "" {
+			t.reviews[id] = plan
 		}
-		if msg.Role == "assistant" && msg.Source != "" && msg.Source != "assistant" {
-			return nil
-		}
-		// A steering message can arrive inside the same execution. Older
-		// transcripts lack run IDs, so use their user messages as boundaries.
-		plan := reviewPlans[id]
-		newRun := id != "" && id != runID && (runID != "" || plan != "")
-		if len(turns) == 0 || newRun || (user && (id == "" || runID == "")) {
-			// A completion can arrive after an unrelated question. Only a
-			// recorded plan owner can identify the turn that it continues.
-			owner, found := demands[plan]
-			if found {
-				current = owner
-			} else {
-				current = len(turns)
-				turns = append(turns, api.SessionTurn{BackgroundReview: plan != ""})
-			}
-			previousAnswer = turns[current].AnswerSequence
-			runID = id
-			pending = nil
-		}
+	case msg.IsConversationUser():
+		turn := t.selectTurn(id, true)
 		if id != "" {
-			runID = id
+			t.demands[id] = t.current
 		}
-		turn := &turns[current]
-		switch {
-		case user:
-			if id != "" {
-				demands[id] = current
-			}
-			turn.PromptSequences = append(turn.PromptSequences, sequence)
-			if len(turn.PromptSequences) > 1 {
-				break
-			}
-			prompt := protocol.VisibleInputText(msg.Content)
-			turn.Prompt = textutil.TruncateByRune(strings.Join(strings.Fields(textutil.NormalizeTerminalOutput(prompt)), " "), 160)
-		case msg.Role == "assistant":
-			if len(msg.ToolCalls) != 0 {
-				turn.AnswerSequence = previousAnswer
-			} else if strings.TrimSpace(msg.PublicAssistantText()) != "" {
-				turn.AnswerSequence = sequence
-			}
-			pending = make(map[string]int, len(msg.ToolCalls))
-			for i, call := range msg.ToolCalls {
-				pending[call.ID] = len(turn.Calls)
-				turn.Calls = append(turn.Calls, api.SessionCall{RunID: id, Name: call.Function.Name, ID: call.ID, ArgsPreview: interaction.ToolActivityBrief(call.Function.Name, call.Function.Arguments, i18n.FromContext(ctx, i18n.English)), Sequence: sequence, Index: i})
-			}
-		case msg.Role == "tool":
-			if i, ok := pending[msg.ToolCallID]; ok {
-				call := &turn.Calls[i]
-				call.ResultSequence, call.IsError = sequence, msg.IsError
-				delete(pending, msg.ToolCallID)
-			}
+		turn.PromptSequences = append(turn.PromptSequences, t.sequence)
+		if len(turn.PromptSequences) == 1 {
+			turn.Prompt = interaction.ActivityPreview(protocol.VisibleInputText(msg.Content))
 		}
-		return nil
-	})
-	return turns, err
+	case msg.IsConversationAssistant():
+		turn := t.selectTurn(id, false)
+		clear(t.pending)
+		if len(msg.ToolCalls) != 0 {
+			turn.AnswerSequence = t.previousAnswer
+		} else if strings.TrimSpace(msg.Content) != "" {
+			turn.AnswerSequence = t.sequence
+		}
+		for i, call := range msg.ToolCalls {
+			t.pending[call.ID] = len(turn.Calls)
+			turn.Calls = append(turn.Calls, api.SessionCall{
+				RunID: id, Name: call.Function.Name, ID: call.ID, Sequence: t.sequence, Index: i,
+				ArgsPreview: interaction.ToolActivityBrief(call.Function.Name, call.Function.Arguments, t.language),
+			})
+		}
+	case msg.IsToolResultForRun(t.runID):
+		// A delayed result cannot start a turn or claim a newer call.
+		if i, ok := t.pending[msg.ToolCallID]; ok {
+			call := &t.turns[t.current].Calls[i]
+			call.ResultSequence, call.IsError = t.sequence, msg.IsError
+			delete(t.pending, msg.ToolCallID)
+		}
+	}
+	return nil
+}
+
+func (t *turnIndex) selectTurn(id string, user bool) *api.SessionTurn {
+	// Steering continues a run. With no run IDs, a user message starts a turn.
+	plan := t.reviews[id]
+	newRun := id != "" && id != t.runID && (t.runID != "" || plan != "")
+	if len(t.turns) == 0 || newRun || (user && (id == "" || t.runID == "")) {
+		// Only a recorded plan owner can join a completion to an earlier question.
+		if owner, ok := t.demands[plan]; ok {
+			t.current = owner
+		} else {
+			t.current = len(t.turns)
+			t.turns = append(t.turns, api.SessionTurn{BackgroundReview: plan != ""})
+		}
+		t.previousAnswer = t.turns[t.current].AnswerSequence
+		t.runID = id
+		clear(t.pending)
+	} else if id != "" {
+		t.runID = id
+	}
+	return &t.turns[t.current]
 }
 
 func (a *adapter) SessionTurnText(sessionID string, turn api.SessionTurn) (api.TurnText, error) {
@@ -114,7 +130,7 @@ func (a *adapter) SessionTurnText(sessionID string, turn api.SessionTurn) (api.T
 	out := api.TurnText{Prompt: strings.Join(prompts, "\n\n")}
 	if turn.AnswerSequence != 0 {
 		msg := records[turn.AnswerSequence]
-		if msg.Role != "assistant" || len(msg.ToolCalls) != 0 {
+		if !msg.IsConversationAssistant() || len(msg.ToolCalls) != 0 {
 			return api.TurnText{}, errors.New("turn answer changed")
 		}
 		out.Answer = msg.PublicAssistantText()
@@ -132,17 +148,17 @@ func (a *adapter) SessionCallDetail(sessionID string, call api.SessionCall) (api
 		return api.DisplayBlock{}, err
 	}
 	msg := records[call.Sequence]
-	if msg.Role != "assistant" || call.Index < 0 || call.Index >= len(msg.ToolCalls) {
+	if !msg.IsConversationAssistant() || call.Index < 0 || call.Index >= len(msg.ToolCalls) {
 		return api.DisplayBlock{}, errors.New("tool call unavailable")
 	}
 	tc := msg.ToolCalls[call.Index]
-	if tc.ID != call.ID || tc.Function.Name != call.Name {
+	if msg.Actor.RunID != call.RunID || tc.ID != call.ID || tc.Function.Name != call.Name {
 		return api.DisplayBlock{}, errors.New("tool call changed")
 	}
 	block := api.DisplayBlock{ToolName: call.Name, CallID: call.ID, Args: historyPreview(tc.Function.Arguments)}
 	if call.ResultSequence != 0 {
 		result := records[call.ResultSequence]
-		if result.Role != "tool" || result.ToolCallID != call.ID {
+		if !result.IsToolResultForRun(call.RunID) || result.ToolCallID != call.ID {
 			return api.DisplayBlock{}, errors.New("tool result changed")
 		}
 		output := result.Content

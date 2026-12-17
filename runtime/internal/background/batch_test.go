@@ -8,9 +8,10 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
+	backgroundresult "nekocode/runtime/internal/background/result"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -38,7 +39,7 @@ func TestCleanBatchUsesOneCoordinatorReviewAndUserInputStillRuns(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	a, b := make(chan struct{}), make(chan struct{})
 	for _, spec := range []struct {
 		id      string
@@ -89,7 +90,7 @@ func TestCleanBatchUsesOneCoordinatorReviewAndUserInputStillRuns(t *testing.T) {
 	consumed := false
 	for time.Now().Before(deadline) {
 		tasks, _ := rt.BackgroundTasks("session")
-		if tasks[0].Notified && tasks[1].Notified {
+		if tasks[0].DeliverySettled() && tasks[1].DeliverySettled() {
 			consumed = true
 			break
 		}
@@ -111,7 +112,7 @@ func TestBatchFailureFlushesBeforeSlowPeerCompletes(t *testing.T) {
 		notices <- input
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "slow", SessionID: "session", GroupID: "batch", ReviewPolicy: "batch", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		<-ctx.Done()
 		return protocol.BackgroundResult{Text: ""}, ctx.Err()
@@ -142,7 +143,7 @@ func TestBatchReviewDoesNotBlockDependencyDispatch(t *testing.T) {
 		notices <- input
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	services := rt.background
 	// Hold dispatch while both nodes are admitted, so the upstream cannot be
 	// delivered before its batch dependent exists.
@@ -172,5 +173,61 @@ func TestBatchReviewDoesNotBlockDependencyDispatch(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("dependency/review deadlock")
+	}
+}
+
+// Hold the foreground writer until A(g1), B(g2), C(g1) are all ready.
+// The first review must not claim B, which needs its own notification.
+func TestInterleavedReviewGroupsClaimOnlySelectedTasks(t *testing.T) {
+	release := make(chan struct{})
+	notices := make(chan string, 3)
+	rt := newTestRuntime(api.RunnerFunc(func(ctx context.Context, input string, _ api.RunHost) (string, error) {
+		if protocol.CoordinationFromContext(ctx).Notification {
+			notices <- input
+		} else {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return "", ctx.Err()
+			}
+		}
+		return "done", nil
+	}), testsupport.Services(t.TempDir()))
+	defer testutil.Cleanup(t, rt.Close)
+	run, err := rt.StartRun(t.Context(), core.Input{Text: "hold foreground"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, group := range []string{"g1", "g2", "g1"} {
+		id := []string{"a", "b", "c"}[i]
+		_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{
+			ID: id, SessionID: "session", GroupID: group, ReviewPolicy: "batch", ReadOnly: true,
+			Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+				report := cleanReviewFixture()
+				return protocol.BackgroundResult{Review: &report}, nil
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		waitBackgroundStatus(t, rt, id, "completed")
+	}
+	close(release)
+	if err := rt.WaitRun(t.Context(), run); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"ac", "b"} {
+		select {
+		case text := <-notices:
+			var got string
+			for _, r := range decodeBatchNotice(t, text).Results {
+				got += r.ID
+			}
+			if got != want {
+				t.Fatalf("reviewed %q, want %q", got, want)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("missing review for %q", want)
+		}
 	}
 }

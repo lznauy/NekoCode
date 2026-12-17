@@ -8,33 +8,36 @@ import (
 	"slices"
 	"strings"
 
+	"nekocode/internal/attachment"
+	utilfs "nekocode/internal/fs"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
-	"nekocode/util/attachment"
-	utilfs "nekocode/util/fs"
 )
 
 const MaxImageAttachments = protocol.MaxImageAttachments
 
-// Staging keeps connector downloads available until the recipient accepts
-// the message. A rejected submission discards only the newly copied files.
+// Defer finish(false) immediately and call finish(true) on acceptance. Only
+// the first call owns the copies, even if a recipient or release hook panics.
 func (r *Runtime) stageImageAttachments(ctx context.Context, input core.Input) (core.Input, func(bool), error) {
+	input.Images = protocol.ValidImageAttachments(input.Text, input.Images)
+	if len(input.Images) == 0 {
+		return input, func(bool) {}, nil
+	}
 	type stagedImage struct {
 		path    string
 		release func()
 	}
 	var staged []stagedImage
 	finish := func(accepted bool) {
-		for _, image := range staged {
+		copies := staged
+		staged = nil
+		for _, image := range copies {
 			if !accepted {
 				_ = attachment.DeleteImage(image.path)
 			} else if image.release != nil {
 				image.release()
 			}
 		}
-	}
-	if len(input.Images) == 0 {
-		return input, finish, nil
 	}
 	var sessionID string
 	if current := r.services.Sessions.CurrentSessionID; current != nil {
@@ -47,9 +50,9 @@ func (r *Runtime) stageImageAttachments(ctx context.Context, input core.Input) (
 		}
 		return input, finish, nil
 	}
-	adopted := append([]core.ImageAttachment(nil), input.Images...)
-	for i, img := range adopted {
-		if img.Path == "" || strings.HasPrefix(img.Path, dir+string(os.PathSeparator)) {
+	// The filtered slice is private to this delivery. Leave the draft intact.
+	for i, img := range input.Images {
+		if strings.HasPrefix(img.Path, dir+string(os.PathSeparator)) {
 			continue
 		}
 		data, err := utilfs.ReadRegularFile(ctx, img.Path, attachment.MaxImageBytes)
@@ -66,9 +69,8 @@ func (r *Runtime) stageImageAttachments(ctx context.Context, input core.Input) (
 			}
 			continue
 		}
-		adopted[i] = core.ImageAttachment{Label: img.Label, Path: stored}
+		input.Images[i] = core.ImageAttachment{Label: img.Label, Path: stored}
 		staged = append(staged, stagedImage{path: stored, release: img.Release})
 	}
-	input.Images = adopted
 	return input, finish, nil
 }

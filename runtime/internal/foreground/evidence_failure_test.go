@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
@@ -27,7 +28,7 @@ func TestIncompleteEvidenceSurvivesFailureCancellationAndClose(t *testing.T) {
 				}
 				return "partial", errors.Join(ctx.Err(), protocol.MarkEvidenceIncomplete(cause))
 			}), api.ServiceGroups{})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			id, err := rt.StartRun(t.Context(), core.Input{Text: "run"})
 			if err != nil {
 				t.Fatal(err)

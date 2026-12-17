@@ -14,7 +14,8 @@ from pathlib import Path
 
 MODEL_METRICS = {"model_calls", "tool_model_calls", "usage_unknown_calls", "total_tokens", "input_tokens",
                  "output_tokens", "fresh_tokens", "cached_tokens"}
-EVENT_METRICS = {"tool_started", "tool_blocked"}
+COORDINATOR_TOOLS = ("task_submit", "task_list", "task_result")
+EVENT_METRICS = {"all_runtime_tool_errors", "tool_started", "tool_blocked", *COORDINATOR_TOOLS}
 
 
 def elapsed_seconds(outcome):
@@ -36,6 +37,16 @@ def comparable_cost(outcome):
     # Stored cost fields count calls, tokens or events. Preserve unknown values
     # per metric so a damaged counter cannot distort the remaining report.
     cost = {key: value if type(value) is int and value >= 0 else None for key, value in recorded.items()}
+    # Use the root-only counts from the event audit, including failed requests.
+    # Older runs may not distinguish missing telemetry from a zero count.
+    audit = outcome.get("coordination")
+    if isinstance(audit, dict):
+        errors_seen = audit.get("all_runtime_tool_errors")
+        cost.setdefault("all_runtime_tool_errors", errors_seen if type(errors_seen) is int and errors_seen >= 0 else None)
+    calls = audit.get("coordinator_tool_calls") if isinstance(audit, dict) else None
+    for name in COORDINATOR_TOOLS:
+        value = calls.get(name) if isinstance(calls, dict) else None
+        cost[name] = value if type(value) is int and value >= 0 else None
     paths = [path.replace("\\", "/") for path in errors]
     if any(path.startswith("logs/llm-calls.jsonl") for path in paths):
         cost.update(dict.fromkeys(MODEL_METRICS.intersection(cost)))
@@ -178,12 +189,40 @@ class Telemetry:
             self._events.commit()
         self._files = {p: state for p, state in self._files.items() if p in active}
 
-    def background(self):
+    def settlement(self, view, mode):
+        """Prefer one scheduler observation. Read the journal only for older hosts."""
+        count = view.get("background_task_count")
+        if "background_settlement" in view:
+            status = view["background_settlement"]
+            if status not in ("pending", "settled", "delivery_failed") or type(count) is not int or count < 0:
+                raise RuntimeError("invalid scheduler settlement")
+            return status
+        background = self.background(scheduler_empty=mode == "super-agent" and count == 0)
+        tasks = (background or {}).get("tasks", [])
+        if mode == "super-agent" and (background is None or (count is not None and len(tasks) != count)):
+            return "unknown"
+        status = "settled"
+        for task in tasks:
+            if task["status"] in ("queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question"):
+                return "pending"
+            if task.get("notified") or task.get("delivery") in ("delivered", "stopped"):
+                continue
+            if task.get("delivery") != "failed":
+                return "pending"
+            status = "delivery_failed"
+        return status
+
+    def background(self, *, scheduler_empty=False):
         if not self.session:
             return None
         path = self.root / "sessions" / self.session / "background.json"
         try:
             state = json.loads(path.read_text(encoding="utf-8"))
+            # Older v2 writers serialized a nil Go slice as null. Only a
+            # matching, explicit scheduler observation can establish emptiness.
+            if scheduler_empty and isinstance(state, dict) and state.get("version") == 2 and "tasks" in state and state["tasks"] is None:
+                state["tasks"] = []
+                state["source"] = "context.snapshot"
             if not isinstance(state, dict) or not isinstance(state.get("tasks"), list):
                 return None
             if type(state.get("version")) is not int or state["version"] not in {1, 2}:
@@ -191,6 +230,8 @@ class Telemetry:
             if any(not isinstance(t, dict) or t.get("session_id") != self.session or not isinstance(t.get("status"), str) for t in state["tasks"]):
                 return None
             return state
+        except FileNotFoundError:
+            return {"tasks": [], "source": "context.snapshot"} if scheduler_empty else None
         except (OSError, ValueError):
             return None
 
@@ -343,10 +384,16 @@ def coordination_audit(events, background):
     """Observable workflow quality, never a semantic correctness score."""
     observed = False
     errors = result_errors = 0
+    coordinator_calls = dict.fromkeys(COORDINATOR_TOOLS, 0)
     for event in events:
         observed = True
         payload = event.get('payload')
-        if event.get('type') == 'tool_completed' and isinstance(payload, dict) and payload.get('is_error'):
+        if event.get('type') != 'tool_completed' or not isinstance(payload, dict):
+            continue
+        name = payload.get('tool_name')
+        if not payload.get('subagent_id') and isinstance(name, str) and name in coordinator_calls:
+            coordinator_calls[name] += 1
+        if payload.get('is_error'):
             errors += 1
             result_errors += payload.get('tool_name') == 'task_result'
     limitations = ['Scheduling outcomes are worker reports, not independently verified task quality.',
@@ -366,6 +413,7 @@ def coordination_audit(events, background):
             outcomes[outcome] += 1
     audit = {
         'schema_version': 3,
+        'coordinator_tool_calls': coordinator_calls if observed else None,
         'all_runtime_tool_errors': errors if observed else None,
         'task_result_read_errors': result_errors if observed else None,
         'handoff_outcomes': outcomes,

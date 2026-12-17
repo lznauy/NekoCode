@@ -106,9 +106,9 @@ jobs:
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "1"
           CC: /tmp/zigcc
-          LD_FLAGS: -s -w -X 'nekocode/util/version.Version=${{ inputs.tag || github.ref_name }}'
+          LD_FLAGS: -s -w -X 'nekocode/internal/version.Version=${{ inputs.tag || github.ref_name }}'
         run: |
-          go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-linux-${GOARCH}" ./cmd/tui
+          go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-linux-${GOARCH}" ./cmd/nekocode
 
       # Ship the original ELF: UPX-packed releases have crashed on user systems.
       - name: Smoke test release binary
@@ -170,9 +170,9 @@ jobs:
           GOOS: darwin
           GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "1"
-          LD_FLAGS: -s -w -X 'nekocode/util/version.Version=${{ inputs.tag || github.ref_name }}'
+          LD_FLAGS: -s -w -X 'nekocode/internal/version.Version=${{ inputs.tag || github.ref_name }}'
         run: |
-          go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-darwin-${GOARCH}" ./cmd/tui
+          go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-darwin-${GOARCH}" ./cmd/nekocode
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4

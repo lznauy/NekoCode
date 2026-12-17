@@ -6,8 +6,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"nekocode/util/filelock"
-	"nekocode/util/fs"
+	"nekocode/internal/cleanup"
+	"nekocode/internal/filelock"
+	"nekocode/internal/fs"
 )
 
 // Lease is installed after recovery. Its caller serializes pin and dirty-state
@@ -67,7 +68,7 @@ func OpenSnapshot(path string) (*os.File, bool, error) {
 		return nil, false, err
 	}
 	if probe != nil {
-		defer probe.Close()
+		defer cleanup.Close(probe)
 	}
 	file, err := fs.OpenRegularFile(path)
 	if errors.Is(err, os.ErrNotExist) {

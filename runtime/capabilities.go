@@ -48,18 +48,9 @@ type ObservationReader interface {
 	Prometheus() string
 }
 
-var (
-	_ RunControl        = (*Runtime)(nil)
-	_ RunEvents         = (*Runtime)(nil)
-	_ HumanInteraction  = (*Runtime)(nil)
-	_ SessionManagement = (*Runtime)(nil)
-	_ ModelReader       = (*Runtime)(nil)
-	_ ObservationReader = (*Runtime)(nil)
-)
-
-// Interaction is the stable, transport-neutral contract shared by in-process
-// UIs, HTTP adapters, and connectors. CommandMenu belongs here because command
-// discovery and execution are two halves of the same interaction protocol.
+// Interaction groups run control, human replies, event streaming and command
+// discovery for transports such as HTTP. Clients displaying a specific
+// conversation should bind actions to that session with the IfCurrent methods.
 type Interaction interface {
 	RunControl
 	HumanInteraction
@@ -67,4 +58,17 @@ type Interaction interface {
 	CommandMenu(context.Context, string) (CommandMenu, bool)
 }
 
-var _ Interaction = (*Runtime)(nil)
+type SubagentReader interface {
+	Subagents(SubagentFilter) (SubagentPage, error)
+	SubagentHistory(sessionID, id string, before, limit int) (SubagentHistoryPage, error)
+}
+
+// SubagentAttemptReader pages the attempts of a single task.
+type SubagentAttemptReader interface {
+	SubagentAttempts(sessionID, id string, before, limit int) (SubagentAttemptPage, error)
+}
+
+// SubagentOutputReader pages a committed tool result without accepting file paths.
+type SubagentOutputReader interface {
+	SubagentToolOutput(sessionID, id string, sequence int, offset int64) (SubagentOutputPage, error)
+}

@@ -4,8 +4,9 @@ import (
 	"os"
 	"path/filepath"
 
-	"nekocode/util/filelock"
-	"nekocode/util/fs"
+	"nekocode/internal/cleanup"
+	"nekocode/internal/filelock"
+	"nekocode/internal/fs"
 )
 
 // JournalSettled reports whether the snapshot can be cached before reading
@@ -15,7 +16,7 @@ func JournalSettled(path string) bool {
 	if err != nil {
 		return os.IsNotExist(err)
 	}
-	defer f.Close()
+	defer cleanup.Close(f)
 	ok, err := filelock.TryShared(f)
 	return err == nil && ok
 }

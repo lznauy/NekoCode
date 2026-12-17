@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 )
@@ -16,12 +17,11 @@ func TestAcceptedPendingMetricsSurviveFailedIntervalWrite(t *testing.T) {
 	if err != nil {
 		t.Skip("requires /dev/full")
 	}
-	defer full.Close()
+	defer testutil.Cleanup(t, full.Close)
 	r, err := NewEventRecorder(t.TempDir())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
 	metric := func(seq uint64) core.Event {
 		return core.Event{RunID: "run_1", Sequence: seq, Time: time.Unix(int64(seq), 0), Type: core.EventMetricsUpdated, Payload: protocol.Metrics{CompletionTokens: int(seq)}}
 	}
@@ -43,7 +43,9 @@ func TestAcceptedPendingMetricsSurviveFailedIntervalWrite(t *testing.T) {
 	if err := r.RecordError(core.Event{RunID: "run_1", Sequence: 4, Time: time.Unix(4, 0), Type: core.EventRunDone, Payload: core.RunResult{}}); err != nil {
 		t.Fatal(err)
 	}
-	_ = r.Close() // The earlier error is deliberately retained for reporting.
+	if r.Close() == nil {
+		t.Fatal("Close lost the injected write failure")
+	}
 	events, err := loadRecordedEventFile(path)
 	if err != nil {
 		t.Fatal(err)

@@ -9,13 +9,14 @@ import (
 	"testing/synctest"
 	"time"
 
-	"nekocode/bot/session"
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/testsupport"
+	"nekocode/session"
 )
 
 type interactiveGoalRunner struct {
@@ -88,7 +89,7 @@ func TestScopedRunOnlySupersedesGoalInItsOwnSession(t *testing.T) {
 				runner := &scopedGoalRunner{interactiveGoalRunner: interactiveGoalRunner{continued: make(chan core.RunID, 2)}, started: make(chan struct{}), finish: make(chan struct{})}
 				runner.writerBusy.Store(true)
 				rt := New(runner, services)
-				defer rt.Close()
+				defer testutil.Cleanup(t, rt.Close)
 				first, err := rt.StartRun(t.Context(), core.Input{Text: "work toward goal", ScheduleGoalContinuations: true})
 				if err != nil {
 					t.Fatal(err)
@@ -126,10 +127,45 @@ func TestScopedRunOnlySupersedesGoalInItsOwnSession(t *testing.T) {
 	}
 }
 
+func TestCancelledGoalCannotContinueAfterRunnerReturns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		runner := &interactiveGoalRunner{continued: make(chan core.RunID, 1)}
+		capturing, release := make(chan struct{}), make(chan struct{})
+		var captured atomic.Bool
+		services := api.ServiceGroups{}
+		services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope {
+			if runner.calls.Load() == 1 && captured.CompareAndSwap(false, true) {
+				close(capturing)
+				<-release
+			}
+			return protocol.TaskRoleScope{}
+		}
+		rt := New(runner, services)
+		defer testutil.Cleanup(t, rt.Close)
+		id, err := rt.StartRun(t.Context(), core.Input{Text: "work", ScheduleGoalContinuations: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// The runner has returned success and requested continuation. The
+		// terminal event has not yet been claimed.
+		<-capturing
+		cancel, err := rt.CancelRunWithResult(t.Context(), id)
+		close(release)
+		if err != nil || cancel.State != CancellationStarted {
+			t.Fatalf("cancel=%+v err=%v", cancel, err)
+		}
+		synctest.Wait()
+		view, ok := rt.LookupRun(id)
+		if !ok || view.Status != core.RunCancelled || runner.calls.Load() != 1 {
+			t.Fatalf("status=%s calls=%d", view.Status, runner.calls.Load())
+		}
+	})
+}
+
 func TestGoalIdleAdmissionStartsOneContinuation(t *testing.T) {
 	runner := &interactiveGoalRunner{continued: make(chan core.RunID, 2)}
 	rt := New(runner, api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	first, err := rt.StartRun(t.Context(), core.Input{Text: "work", ScheduleGoalContinuations: true})
 	if err != nil {
 		t.Fatal(err)
@@ -164,7 +200,7 @@ func TestSourceLabelDoesNotEnableInteractiveRunOptions(t *testing.T) {
 					return "unexpected"
 				}
 				rt := New(runner, services)
-				defer rt.Close()
+				defer testutil.Cleanup(t, rt.Close)
 				id, err := rt.StartRun(t.Context(), core.Input{Text: "work", Source: core.SourceRef{Kind: source}})
 				if err != nil {
 					t.Fatal(err)
@@ -185,7 +221,7 @@ func TestGoalStartsAndContinuesDuringAnotherSessionsWorker(t *testing.T) {
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	services.Modes.Resolve = func(string) (mode.Snapshot, error) { def, err := mode.Resolve(mode.Standard); return def.Snapshot, err }
 	rt := New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	holdForeignWorker(t, rt)
 	first, err := rt.StartRun(t.Context(), core.Input{Text: "/goal draft", ScheduleGoalContinuations: true})
 	if err != nil {
@@ -216,11 +252,11 @@ func TestGoalCanBeInspectedAndPausedDuringOwnSessionsWorker(t *testing.T) {
 			rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
 				return "", errors.New("unexpected model turn")
 			}), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			owner := rt
 			if window == "remote" {
 				owner = New(rt.runner, services)
-				defer owner.Close()
+				defer testutil.Cleanup(t, owner.Close)
 			}
 			started := make(chan struct{})
 			_, err := owner.background.Submit(t.Context(), protocol.BackgroundWork{ID: "worker", SessionID: rt.CurrentSessionID(), Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -232,7 +268,7 @@ func TestGoalCanBeInspectedAndPausedDuringOwnSessionsWorker(t *testing.T) {
 				t.Fatal(err)
 			}
 			testsupport.Await(t, started)
-			for _, command := range []string{"/goal", "/goal pause", "/goal resume"} {
+			for _, command := range []string{"/goal", "/goal pause", " /GOAL  PAUSE ", "/goal resume", "/goal pause extra"} {
 				t.Run(command, func(t *testing.T) {
 					before := handled.Load()
 					id, err := rt.StartRun(t.Context(), core.Input{Text: command})
@@ -241,7 +277,7 @@ func TestGoalCanBeInspectedAndPausedDuringOwnSessionsWorker(t *testing.T) {
 					}
 					waitForRun(t, rt, id)
 					view, _ := rt.LookupRun(id)
-					if command == "/goal resume" {
+					if command == "/goal resume" || command == "/goal pause extra" {
 						if view.Status != core.RunFailed || handled.Load() != before {
 							t.Fatalf("goal resumed during worker: %+v", view)
 						}
@@ -260,9 +296,9 @@ func TestGoalContinuationWaitsForOtherWindowsWorker(t *testing.T) {
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	services.Modes.Resolve = func(string) (mode.Snapshot, error) { def, err := mode.Resolve(mode.Standard); return def.Snapshot, err }
 	rt := New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	owner := New(runner, services)
-	defer owner.Close()
+	defer testutil.Cleanup(t, owner.Close)
 
 	started, release := make(chan struct{}), make(chan struct{})
 	_, err := owner.background.Submit(t.Context(), protocol.BackgroundWork{
@@ -336,7 +372,7 @@ func TestGoalPauseCancelsRunningGoal(t *testing.T) {
 	rt := New(runner, api.ServiceGroups{Commands: api.CommandsServices{ExecuteLocalCommand: func(context.Context, string) (string, protocol.LocalCommandResult) {
 		return "", protocol.LocalCommandRequiresIdle
 	}}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
 	id, err := rt.StartRun(ctx, core.Input{Text: "work", ScheduleGoalContinuations: true})
@@ -376,7 +412,7 @@ func TestGoalAdmissionUsesSessionCreatedByFirstRun(t *testing.T) {
 		}
 		return "new-session"
 	}}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if _, err := rt.StartRun(t.Context(), core.Input{Text: "/goal work", ScheduleGoalContinuations: true}); err != nil {
 		t.Fatal(err)
 	}
@@ -473,7 +509,7 @@ func TestGoalRetriesSessionWriterAndRechecksPersistedState(t *testing.T) {
 				return nil
 			}
 			rt := New(runner, services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 			defer cancel()
 			var first atomic.Bool

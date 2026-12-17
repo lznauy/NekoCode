@@ -5,14 +5,36 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"strings"
 	"time"
 
-	"nekocode/mode"
+	modelbudget "nekocode/agent/budget"
+	"nekocode/agent/mode"
 	"nekocode/protocol"
-	"nekocode/util/modelbudget"
 )
 
 type RunID string
+
+// A task has a stable live ID and a separate scope for each recorded attempt.
+// Both belong to background work, but only the live ID encodes a task ID.
+const taskScopePrefix = protocol.TaskRunPrefix + "scope_"
+
+func TaskRunID(taskID string) RunID  { return RunID(protocol.TaskRunPrefix + taskID) }
+func TaskScopeID(token string) RunID { return RunID(taskScopePrefix + token) }
+
+func (id RunID) IsBackground() bool { return strings.HasPrefix(string(id), protocol.TaskRunPrefix) }
+func (id RunID) IsTaskScope() bool  { return strings.HasPrefix(string(id), taskScopePrefix) }
+
+func (id RunID) LiveTaskID() (string, bool) {
+	if id.IsTaskScope() {
+		return "", false
+	}
+	task, ok := strings.CutPrefix(string(id), protocol.TaskRunPrefix)
+	if !ok {
+		return "", false
+	}
+	return task, true
+}
 
 const (
 	ProtocolVersion = "2.0"
@@ -197,6 +219,17 @@ type SubAgentPayload struct {
 	Color      int      `json:"color,omitempty"`
 	AttemptID  string   `json:"attempt_id,omitempty"`
 	AttemptSeq int      `json:"attempt_seq,omitempty"`
+}
+
+// StatusFor supplies the same fallback for live events and replayed snapshots.
+func (p SubAgentPayload) StatusFor(kind EventType) string {
+	if p.Status != "" {
+		return p.Status
+	}
+	if kind == EventSubAgentEnded {
+		return "unknown"
+	}
+	return "running"
 }
 
 type SessionPayload struct {

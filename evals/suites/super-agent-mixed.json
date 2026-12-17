@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "super-agent-mixed",
+  "version": 1,
+  "cases": ["workspace-modules", "workspace-semantics", "unittest-triage", "retry-settings", "latest-sample-sql", "rollout-conflict", "review-clean", "receipt-chain", "release-handoff"]
+}

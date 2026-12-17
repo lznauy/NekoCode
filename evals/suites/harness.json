@@ -1,0 +1,13 @@
+{
+  "schema_version": 1,
+  "id": "harness",
+  "version": 1,
+  "cases": [
+    "revision-lookup",
+    "blocked-json",
+    "effective-limit",
+    "inline-handoff",
+    "edit-recovery",
+    "goal-checkpoint"
+  ]
+}

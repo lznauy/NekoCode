@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime"
 	"nekocode/runtime/internal/core"
@@ -47,7 +48,7 @@ func TestDeliveryRoutesFromActualRunContext(t *testing.T) {
 		results <- result{core.RunSourceFromContext(ctx), sent, err}
 		return "done", nil
 	}), runtime.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	tg, fs := &deliveryRouteConnector{name: "telegram"}, &deliveryRouteConnector{name: "feishu"}
 	for _, conn := range []*deliveryRouteConnector{tg, fs} {
 		rt.RegisterConnector(conn.name, func(host runtime.ConnectorRuntime) runtime.Connector {

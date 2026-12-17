@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
 	"nekocode/runtime/api"
 )
 

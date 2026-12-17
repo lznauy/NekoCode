@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime"
 	"nekocode/runtime/internal/recording"
 )
@@ -31,7 +32,7 @@ func restoreRun(t *testing.T, event runtime.Event) (*runtime.Runtime, string) {
 		return "", nil
 	})
 	rt := runtime.New(runner, runtime.ServiceGroups{})
-	t.Cleanup(func() { rt.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, rt.Close) })
 	if err := rt.EnableEventRecording(base); err != nil {
 		t.Fatal(err)
 	}

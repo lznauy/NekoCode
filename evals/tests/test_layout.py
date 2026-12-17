@@ -39,6 +39,10 @@ class LayoutTests(unittest.TestCase):
         self.cli('run','--case','review-clean','--binary',binary,'--model','fixed',
                  '--output',runs,'--telemetry-root',self.root/'telemetry','--allow-user-config','--label','layout-smoke')
         run = next(runs.glob('run-*'))
+        summary=json.loads((run/'summary.json').read_text())['trials'][0]
+        self.assertGreaterEqual(summary['settlement_s'], 3)
+        self.assertGreaterEqual(summary['response_s'], 0)
+        self.assertIn('Session errors', (run/'report.md').read_text())
         manifest=json.loads((run/'run.json').read_text())
         self.assertEqual(manifest['layout_version'],2)
         self.assertEqual(manifest['source']['directory'],'source')

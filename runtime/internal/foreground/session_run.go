@@ -4,61 +4,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/slash"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
 
-// A scoped run carries the foreground session it must restore.
-type sessionRunKey struct{}
+// The run owns its temporary selection until it restores the foreground.
+// A non-nil scope also applies the transport restrictions to same-session runs.
+type scopedSession struct {
+	foreground   string
+	selected     string
+	restoreDraft func() error
+}
 
 // Session-scoped protocol runs finish before restoring the foreground session.
 // Super Agent tasks can outlive that boundary, so they need a separate protocol
 // lifecycle before they can safely be admitted here.
-func validateSessionRunMode(ctx context.Context, id mode.ID) error {
-	if ctx.Value(sessionRunKey{}) != nil && id == mode.SuperAgent {
+func (s *scopedSession) validateMode(id mode.ID) error {
+	if s != nil && id == mode.SuperAgent {
 		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "session-scoped runs do not support Super Agent mode")
 	}
 	return nil
 }
 
 func sessionModeRecoveryCommand(input string) bool {
-	fields := strings.Fields(input)
-	return len(fields) == 2 && fields[0] == "/mode" && (fields[1] == string(mode.Standard) || fields[1] == string(mode.Plan))
+	name, args := slash.Split(input)
+	return name == "/mode" && (args == string(mode.Standard) || args == string(mode.Plan))
 }
 
 // Navigation commands can change the selection in the run goroutine.
-func selectsSession(fields []string) bool {
-	if len(fields) == 0 {
-		return false
-	}
-	switch strings.ToLower(fields[0]) {
-	case "/new", "/fork":
-		return true
-	case "/sessions":
-		return len(fields) > 1
-	}
-	return false
+func selectsSession(name, args string) bool {
+	return name == "/new" || name == "/fork" || name == "/sessions" && args != ""
 }
 
-// validateSessionRunInput rejects invalid requests before selecting a session.
-func validateSessionRunInput(ctx context.Context, input core.Input) error {
-	if err := ctx.Err(); err != nil {
+// Reject invalid requests before selecting a session.
+func (r *Runtime) validateSessionRunInput(ctx context.Context, input core.Input) error {
+	if err := r.validateRunInput(ctx, input, "start_run_in_session"); err != nil {
 		return err
 	}
-	if strings.TrimSpace(input.Text) == "" {
-		return api.NewError(api.ErrorInvalidInput, "start_run_in_session", "empty input")
-	}
-	if len(input.Images) > MaxImageAttachments {
-		return api.NewError(api.ErrorInvalidInput, "start_run_in_session", "too many image attachments")
-	}
-	fields := strings.Fields(input.Text)
-	if selectsSession(fields) {
+	name, args := slash.Split(input.Text)
+	if selectsSession(name, args) {
 		return api.NewError(api.ErrorUnsupported, api.OpScopedSessionNavigation, "session navigation is unavailable during a session-scoped run")
 	}
-	if len(fields) == 2 && strings.EqualFold(fields[0], "/mode") && fields[1] == string(mode.SuperAgent) {
+	if name == "/mode" && args == string(mode.SuperAgent) {
 		return api.NewError(api.ErrorUnsupported, "start_run_in_session", "session-scoped runs do not support Super Agent mode")
 	}
 	return nil
@@ -70,120 +60,64 @@ func (r *Runtime) StartRunInSession(ctx context.Context, sessionID string, input
 	if err := r.mutationMu.LockContext(ctx); err != nil {
 		return "", "", err
 	}
-	var recoveryChange *core.SessionPayload
-	defer func() {
-		r.mutationMu.Unlock()
-		if recoveryChange != nil {
-			r.publishSessionChange(*recoveryChange)
-		}
-	}()
-	if err := validateSessionRunInput(ctx, input); err != nil {
+	var recovery core.Event
+	defer func() { r.releaseMutation(recovery) }()
+	if err := r.validateSessionRunInput(ctx, input); err != nil {
 		return "", "", err
 	}
 	if r.services.Sessions.CurrentSessionID == nil || r.services.Sessions.ResumeSession == nil || r.services.Sessions.NewSession == nil {
 		return "", "", api.NewError(api.ErrorUnsupported, "start_run_in_session", "session capability unavailable")
 	}
 	r.mu.Lock()
-	if r.closed {
-		r.mu.Unlock()
-		return "", "", api.NewError(api.ErrorClosed, "start_run_in_session", "closed")
-	}
-	if r.mutating || r.turn.status != core.RunIdle || r.sessionRestoreFailed {
-		runID, status := r.turn.id, r.turn.status
-		restoreFailed := r.sessionRestoreFailed
-		r.mu.Unlock()
-		if restoreFailed {
-			return runID, "", api.NewError(api.ErrorConflict, "start_run_in_session", "previous session restoration failed")
-		}
-		return runID, "", api.NewError(api.ErrorBusy, "start_run_in_session", fmt.Sprintf("run %s is %s", runID, status))
-	}
+	problem := r.checkRunStartLocked("start_run_in_session", "")
+	active := r.turn
 	r.mu.Unlock()
+	if problem != nil {
+		return "", "", problem
+	}
+	if active.status != core.RunIdle {
+		return active.id, "", api.NewError(api.ErrorBusy, "start_run_in_session", fmt.Sprintf("run %s is %s", active.id, active.status))
+	}
 
-	previousSessionID := r.services.Sessions.CurrentSessionID()
-	if r.background.Busy(previousSessionID, sessionID) {
+	scope := &scopedSession{foreground: r.selectedSessionID(), selected: sessionID}
+	if r.background.Busy(scope.foreground, sessionID) {
 		return "", "", api.NewError(api.ErrorBusy, "start_run_in_session", "background tasks are active in the current or requested session")
 	}
 
-	foregroundDraft, err := r.captureSessionDraft()
-	if err != nil {
-		return "", "", err
+	var err error
+	if sessionID == "" || sessionID != scope.foreground {
+		scope.restoreDraft, err = r.captureSessionDraft()
+		if err != nil {
+			return "", "", err
+		}
+		scope.selected, err = r.selectScopedSession(sessionID)
 	}
-	restore := func() (bool, error) {
-		if foregroundDraft != nil {
-			err := foregroundDraft()
-			r.mu.Lock()
-			r.sessionRestoreFailed = err != nil && !mutationCommitted(err)
-			r.mu.Unlock()
-			return false, err
-		}
-		return r.restoreSessionOrFallback(previousSessionID)
+	var turn foregroundTurn
+	if err == nil {
+		turn, err = r.startRunLocked(ctx, input, scope, "", nil)
 	}
-	// The remote selection is private. If restoring it permanently changes the
-	// foreground selection, list and history readers need that committed identity.
-	restoreForeground := func() (bool, error, *core.SessionPayload) {
-		fallback, restoreErr := restore()
-		if restoreErr != nil && !mutationCommitted(restoreErr) {
-			return fallback, restoreErr, nil
-		}
-		current := r.services.Sessions.CurrentSessionID()
-		if current == previousSessionID {
-			return fallback, restoreErr, nil
-		}
-		return fallback, restoreErr, &core.SessionPayload{ID: current, ChangedID: current, Reason: "new", CurrentChanged: true}
+	// A rejected selection leaves the live foreground untouched. Reloading
+	// it could discard its last readable state after another window deleted it.
+	if err != nil && r.selectedSessionID() != scope.foreground {
+		var restoreErr error
+		_, recovery, restoreErr = r.restoreForeground(scope)
+		err = errors.Join(err, restoreErr)
 	}
-	selectedSessionID := sessionID
-	if selectedSessionID == "" {
-		session, selectErr := r.services.Sessions.NewSession()
-		selectedSessionID = session.ID
-		err = selectErr
-	} else if selectedSessionID != previousSessionID {
-		r.mu.Lock()
-		draft := r.sessionDrafts[selectedSessionID]
-		r.mu.Unlock()
-		if draft != nil {
-			err = draft()
-		} else {
-			err = r.services.Sessions.ResumeSession(selectedSessionID)
-		}
+	return turn.id, scope.selected, err
+}
+
+func (r *Runtime) selectScopedSession(id string) (string, error) {
+	if id == "" {
+		session, err := r.services.Sessions.NewSession()
+		return session.ID, err
 	}
-	if err != nil {
-		// A rejected selection leaves the live foreground untouched. Reloading
-		// it could discard its last readable state after another window deleted it.
-		if r.services.Sessions.CurrentSessionID() != previousSessionID {
-			var recoveryErr error
-			_, recoveryErr, recoveryChange = restoreForeground()
-			err = errors.Join(err, recoveryErr)
-		}
-		return "", selectedSessionID, err
+	r.mu.Lock()
+	restore := r.sessionDrafts[id]
+	r.mu.Unlock()
+	if restore != nil {
+		return id, restore()
 	}
-	finish := func() (bool, error) {
-		draft, captureErr := r.captureSessionDraft()
-		r.mu.Lock()
-		if draft == nil {
-			delete(r.sessionDrafts, selectedSessionID)
-		} else {
-			if r.sessionDrafts == nil {
-				r.sessionDrafts = make(map[string]func() error)
-			}
-			r.sessionDrafts[selectedSessionID] = draft
-		}
-		r.mu.Unlock()
-		if previousSessionID == selectedSessionID {
-			return false, captureErr
-		}
-		fallback, restoreErr, change := restoreForeground()
-		if change != nil {
-			r.publishSessionChange(*change)
-		}
-		return fallback, errors.Join(captureErr, restoreErr)
-	}
-	runID, err := r.startRunLocked(context.WithValue(ctx, sessionRunKey{}, previousSessionID), input, finish, "", nil)
-	if err != nil && previousSessionID != selectedSessionID {
-		var recoveryErr error
-		_, recoveryErr, recoveryChange = restoreForeground()
-		err = errors.Join(err, recoveryErr)
-	}
-	return runID, selectedSessionID, err
+	return id, r.services.Sessions.ResumeSession(id)
 }
 
 func (r *Runtime) captureSessionDraft() (func() error, error) {
@@ -193,46 +127,65 @@ func (r *Runtime) captureSessionDraft() (func() error, error) {
 	return r.services.Sessions.CaptureDraft()
 }
 
-// restoreSessionOrFallback restores the requested session, falling back to a
-// fresh session when restoration is no longer possible. The bool reports that
-// fallback so callers can surface the session change when appropriate.
-func (r *Runtime) restoreSessionOrFallback(previousSessionID string) (bool, error) {
-	var restoreErr error
-	if previousSessionID == "" {
-		_, restoreErr = r.services.Sessions.NewSession()
-	} else {
-		restoreErr = r.services.Sessions.ResumeSession(previousSessionID)
+func (r *Runtime) finishScopedSession(scope *scopedSession) (bool, error) {
+	if scope.foreground == scope.selected {
+		r.contextView.invalidate()
+		return false, nil
 	}
-	fellBack := false
-	restored := restoreErr == nil || mutationCommitted(restoreErr)
-	if !restored {
-		_, fallbackErr := r.services.Sessions.NewSession()
-		restored = fallbackErr == nil || mutationCommitted(fallbackErr)
-		if !restored {
-			restoreErr = errors.Join(restoreErr, fallbackErr)
+	draft, captureErr := r.captureSessionDraft()
+	r.mu.Lock()
+	if draft == nil {
+		delete(r.sessionDrafts, scope.selected)
+	} else {
+		if r.sessionDrafts == nil {
+			r.sessionDrafts = make(map[string]func() error)
+		}
+		r.sessionDrafts[scope.selected] = draft
+	}
+	r.mu.Unlock()
+	fallback, change, restoreErr := r.restoreForeground(scope)
+	if change.Type != "" {
+		r.events.Publish(change)
+	}
+	return fallback, errors.Join(captureErr, restoreErr)
+}
+
+// Both failed admission and completed runs restore the same foreground. Only
+// a permanent change of identity should be visible to list and history readers.
+func (r *Runtime) restoreForeground(scope *scopedSession) (bool, core.Event, error) {
+	var err error
+	fallback := false
+	switch {
+	case scope.restoreDraft != nil:
+		err = scope.restoreDraft()
+	case scope.foreground == "":
+		_, err = r.services.Sessions.NewSession()
+	default:
+		err = r.services.Sessions.ResumeSession(scope.foreground)
+	}
+	// A failed draft restoration must leave the draft recoverable. For a
+	// missing saved session or empty foreground, allow one fresh fallback.
+	if scope.restoreDraft == nil && !mutationApplied(err) {
+		_, nextErr := r.services.Sessions.NewSession()
+		if mutationApplied(nextErr) {
+			fallback, err = true, nextErr
 		} else {
-			restoreErr = fallbackErr
-			fellBack = true
+			err = errors.Join(err, nextErr)
 		}
 	}
+	// Both rejected and completed runs can have cached a temporary session.
+	// Invalidate it before publishing a fallback or allowing a new run.
+	r.contextView.invalidate()
+	restored := mutationApplied(err)
 	r.mu.Lock()
 	r.sessionRestoreFailed = !restored
 	r.mu.Unlock()
-	return fellBack, restoreErr
-}
-
-// DeleteInactiveSession serializes retention cleanup with all session changes.
-func (r *Runtime) DeleteInactiveSession(id string) error {
-	var current string
-	err := r.mutation("delete_inactive_session", allowBackgroundWork, r.services.Sessions.DeleteSession != nil && r.services.Sessions.CurrentSessionID != nil, func() error {
-		current = r.services.Sessions.CurrentSessionID()
-		if current == id {
-			return api.NewError(api.ErrorConflict, "delete_inactive_session", "session is currently active")
-		}
-		return r.deleteSessionLocked(id, "delete_inactive_session")
-	})
-	if err == nil || mutationCommitted(err) {
-		r.publishSessionChange(core.SessionPayload{ID: current, ChangedID: id, Reason: "delete"})
+	if !restored {
+		return false, core.Event{}, err
 	}
-	return err
+	current := r.selectedSessionID()
+	if current == scope.foreground {
+		return fallback, core.Event{}, err
+	}
+	return fallback, sessionEvent(core.SessionPayload{ID: current, ChangedID: current, Reason: "new", CurrentChanged: true}), err
 }

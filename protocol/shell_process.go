@@ -28,21 +28,3 @@ func ShellProcessWindow(total, offset, limit int) (int, int) {
 	start := min(max(0, offset), max(0, total-1)/limit*limit)
 	return start, start + min(limit, total-start)
 }
-
-// PageShellProcesses adapts a complete, sorted list from an older inspector.
-func PageShellProcesses(rows []ShellProcess, detail string, offset, limit int) ShellProcessPage {
-	start, end := ShellProcessWindow(len(rows), offset, limit)
-	page := ShellProcessPage{Offset: start, Total: len(rows), Rows: append([]ShellProcess(nil), rows[start:end]...)}
-	if detail != "" {
-		for _, row := range rows {
-			if row.ID == detail {
-				page.Detail = &row
-				break
-			}
-		}
-	}
-	for i := range page.Rows {
-		page.Rows[i].OutputPath, page.Rows[i].LogTail = "", ""
-	}
-	return page
-}

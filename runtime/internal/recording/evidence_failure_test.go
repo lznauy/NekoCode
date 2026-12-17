@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 )
 
@@ -31,16 +32,16 @@ func TestRunRecordingErrorsRemainScopedThroughTerminalClose(t *testing.T) {
 				if err != nil {
 					t.Skip("requires /dev/full")
 				}
-				defer full.Close()
 				good := run.events
 				run.events = full
 				if mode == "prior_write" {
+					defer testutil.Cleanup(t, full.Close)
 					if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "broken", Type: core.EventAssistantMessage, Payload: core.MessagePayload{Content: "already produced"}}, false); err == nil {
 						t.Fatal("expected ENOSPC")
 					}
 					run.events = good
 				} else {
-					defer good.Close()
+					defer testutil.Cleanup(t, good.Close)
 				}
 			case "encode":
 				if err := rec.RecordRunEvent(core.Event{Sequence: 1, RunID: "broken", Type: core.EventToolCompleted, Payload: core.ToolPayload{Input: json.RawMessage("{")}}, false); err == nil {

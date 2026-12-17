@@ -7,17 +7,36 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/bot/contextmgr"
-	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/provider/types"
+	"nekocode/agent/contextmgr"
 	"nekocode/protocol"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
+	"nekocode/tools/core"
 )
+
+func transcriptOf(messages []types.Message) Transcript {
+	return func(visit func(types.Message) error) error {
+		for _, msg := range messages {
+			if err := visit(msg); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+func projectMessages(messages []types.Message, replay bool) []controlruntime.DisplayMessage {
+	items, err := transcriptOf(messages).Messages(replay)
+	if err != nil {
+		panic(err)
+	}
+	return items
+}
 
 func TestDisplayMessagesPreservesAssistantMarkdownWhitespace(t *testing.T) {
 	const code = "    first line\n    second line  \n"
 	input := []types.Message{{Role: "assistant", Content: code}}
-	page, err := DisplayMessagesPage(input, 0, 1)
+	page, err := transcriptOf(input).Page(0, 1)
 	if err != nil || len(page.Messages) != 1 || page.Messages[0].Content != code {
 		t.Fatalf("history changed indented code: %+v, %v", page, err)
 	}
@@ -35,7 +54,7 @@ func TestDisplayMessagesKeepsPersistentToolBlocks(t *testing.T) {
 		{Role: "tool", ToolCallID: "read-call", Content: "read output"},
 		{Role: "tool", ToolCallID: "edit-call", Content: "edit output", ToolEvidence: protocol.ToolEvidence{Schema: 1, FileChanged: true}},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || got[0].Content != "" || got[0].Reasoning != "" {
 		t.Fatalf("display messages = %+v, want one assistant tool block message", got)
 	}
@@ -56,11 +75,11 @@ func TestReportPagingCommentaryIsNotPartOfFinalReply(t *testing.T) {
 	if len(window) != 1 || window[0].Content != history[4].Content || window[0].Sequence != len(history) {
 		t.Fatalf("grouped answer = %+v", window)
 	}
-	page, err := DisplayMessagesPage(history[:4], 0, 1)
+	page, err := transcriptOf(history[:4]).Page(0, 1)
 	if err != nil || page.Total != 0 || len(page.Messages) != 0 {
 		t.Fatalf("page of progress updates produced a reply: %+v, %v", page, err)
 	}
-	replay := ReplayMessages(history)
+	replay := projectMessages(history, true)
 	if len(replay) != 3 || replay[0].Content != history[0].Content || replay[1].Content != history[2].Content || replay[2].Content != history[4].Content {
 		t.Fatalf("ordered replay = %+v", replay)
 	}
@@ -71,7 +90,7 @@ func TestDisplayMessagesKeepsPartialTaskDetailsVisible(t *testing.T) {
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "task-call", Function: types.FunctionCall{Name: "task"}}}},
 		{Role: "tool", ToolCallID: "task-call", Content: "[Subagent returned a partial result]\ncompleted evidence\nremaining error", IsError: true},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 2 {
 		t.Fatalf("partial task display = %+v, want detail and summary", got)
 	}
@@ -93,7 +112,7 @@ func TestDisplayMessagesHidesImageAttachmentMetadata(t *testing.T) {
 		Role:    "user",
 		Content: content,
 	}}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || got[0].Content != "分析图片 [Image #1]" {
 		t.Fatalf("display messages = %#v", got)
 	}
@@ -104,7 +123,7 @@ func TestReplayUserAttachments(t *testing.T) {
 		{Role: "user", Content: "caption", Images: []types.MessageImage{{Path: "photo.png", Width: 32, Height: 48}}},
 		{Role: "user", Content: "steering", ToolImagePaths: []string{"diagram.jpg"}},
 	}
-	got := ReplayMessages(history)
+	got := projectMessages(history, true)
 	if len(got) != 2 || len(got[0].Images) != 1 || len(got[1].Images) != 1 {
 		t.Fatalf("replayed messages = %+v", got)
 	}
@@ -124,7 +143,7 @@ func TestDisplayMessagesNormalizesLegacyTerminalOutput(t *testing.T) {
 		},
 		{Role: "tool", ToolCallID: "shell-call", Content: "vite\n\rtransforming..."},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 1 {
 		t.Fatalf("display messages = %+v, want one shell block", got)
 	}
@@ -160,7 +179,7 @@ func TestDisplayMessagesCoalescesAssistantToolTurn(t *testing.T) {
 		{Role: "assistant", Content: "已提交。e0e5307。"},
 	}
 
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 2 {
 		t.Fatalf("display messages len = %d, want user + one assistant: %+v", len(got), got)
 	}
@@ -189,7 +208,7 @@ func TestDisplayMessagesKeepsDiffToolBlock(t *testing.T) {
 		},
 		{Role: "tool", ToolCallID: "diff-call", Content: "[/tmp/a.go#diff]\n-1:old\n+1:new\n"},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 1 {
 		t.Fatalf("display messages = %+v, want diff block", got)
 	}
@@ -208,7 +227,7 @@ func TestDisplayMessagesKeepsProcessToolBlock(t *testing.T) {
 		},
 		{Role: "tool", ToolCallID: "process-call", Content: "status: done\nexit_code: 0"},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 1 {
 		t.Fatalf("display messages = %+v, want process block", got)
 	}
@@ -224,7 +243,7 @@ func TestDisplayMessagesFiltersInternalMessages(t *testing.T) {
 		{Role: "user", Source: types.MessageSourceRuntimeEvent, Content: "<workspace_event>hidden</workspace_event>"},
 		{Role: "user", Content: "visible"},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || got[0].Content != "visible" {
 		t.Fatalf("display messages = %+v, want visible user only", got)
 	}
@@ -240,7 +259,7 @@ func TestDisplayMessagesCarriesToolArgs(t *testing.T) {
 		},
 		{Role: "tool", ToolCallID: "bash-call", Content: "file.txt"},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 1 {
 		t.Fatalf("display messages = %+v, want one assistant bash block", got)
 	}
@@ -260,7 +279,7 @@ func TestDisplayMessagesCarriesToolErrorState(t *testing.T) {
 		},
 		{Role: "tool", ToolCallID: "bash-call", Content: "command failed: exit status 1", IsError: true},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 1 {
 		t.Fatalf("display messages = %+v, want one assistant bash block", got)
 	}
@@ -278,14 +297,14 @@ func TestDisplayMessagesHidesPersistedAssistantReasoning(t *testing.T) {
 		{Role: "assistant", Content: "done", ReasoningContent: "summarize result"},
 	}
 
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || got[0].Content != "done" || got[0].Reasoning != "" {
 		t.Fatalf("display messages = %+v, want content without persisted reasoning", got)
 	}
 }
 
 func TestDisplayMessagesDropsReasoningOnlyAssistantTurn(t *testing.T) {
-	got := DisplayMessages([]types.Message{{Role: "assistant", ReasoningContent: "partial thought"}})
+	got := projectMessages([]types.Message{{Role: "assistant", ReasoningContent: "partial thought"}}, false)
 	if len(got) != 0 {
 		t.Fatalf("display messages = %+v, want reasoning-only turn hidden", got)
 	}
@@ -303,7 +322,7 @@ func TestTaskHistoryPreservesSummaryFailuresAndResumeIdentity(t *testing.T) {
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "resume", Function: types.FunctionCall{Name: "task", Arguments: `{"resume_id":"child"}`}}}},
 		{Role: "tool", ToolCallID: "resume", Content: "[Subagent ID: child]\ncompleted content"},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 2 || len(got[1].Blocks) != 3 {
 		t.Fatalf("history = %+v", got)
 	}
@@ -318,7 +337,7 @@ func TestTaskHistoryPreservesSummaryFailuresAndResumeIdentity(t *testing.T) {
 		t.Fatalf("summary = %+v", blocks[2])
 	}
 	for offset := 0; offset < 2; offset++ {
-		page, err := DisplayMessagesPage(msgs, offset, 1)
+		page, err := transcriptOf(msgs).Page(offset, 1)
 		if err != nil || page.Total != 2 || len(page.Messages) != 1 {
 			t.Fatalf("page %d = %+v, %v", offset, page, err)
 		}
@@ -336,7 +355,7 @@ func TestDisplayMessagesRestoresBatchResult(t *testing.T) {
 			{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "batch", Function: types.FunctionCall{Name: "task_batch"}}}},
 			result,
 		}
-		page, err := DisplayMessagesPage(history, 0, 1)
+		page, err := transcriptOf(history).Page(0, 1)
 		if err != nil || page.Total != 1 || len(page.Messages) != 1 || len(page.Messages[0].Blocks) != 1 {
 			t.Fatalf("lost batch history: %+v, %v", page, err)
 		}
@@ -358,7 +377,7 @@ func TestBatchTranscriptRendersArtifactReferenceOnce(t *testing.T) {
 	m.SetOutputStore(store)
 	m.AddAssistant(types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "batch", Function: types.FunctionCall{Name: "task_batch"}}}})
 	m.AddToolResultsBatch([]contextmgr.ToolResultMsg{{ToolName: "task_batch", Message: types.Message{ToolCallID: "batch", Content: output.Text, ToolOutput: output.Artifact}}})
-	history := DisplayMessages(m.Snapshot().Transcript)
+	history := projectMessages(m.Snapshot().Transcript, false)
 	if len(history) != 1 || len(history[0].Blocks) != 1 || history[0].Blocks[0].Content != output.Render() {
 		t.Fatalf("restored batch = %+v", history)
 	}
@@ -378,8 +397,8 @@ func TestShellPreviewShowsBodyForLiveAndRestoredOutput(t *testing.T) {
 		}
 		msg := types.Message{Role: "tool", ToolCallID: call.ID, ToolOutput: artifact, Content: call.EffectiveOutput(), IsError: incomplete}
 		history := []types.Message{{Role: "assistant", ToolCalls: []types.ToolCall{{ID: call.ID, Function: types.FunctionCall{Name: "shell"}}}}, msg}
-		for _, display := range []func([]types.Message) []controlruntime.DisplayMessage{DisplayMessages, ReplayMessages} {
-			items := display(history)
+		for _, replay := range []bool{false, true} {
+			items := projectMessages(history, replay)
 			if len(items) != 1 || len(items[0].Blocks) != 1 || items[0].Blocks[0].Content != body {
 				t.Fatalf("restored preview = %+v", items)
 			}
@@ -401,7 +420,7 @@ func TestDisplayMessagesUsesProvenance(t *testing.T) {
 		{Role: "user", Source: types.MessageSourceSkillWorkflow, Content: "workflow with no wrapper"},
 		{Role: "system", Source: types.MessageSourceRuntimeEvent, Content: "[Hook: startup] injected"},
 	}
-	page, err := DisplayMessagesPage(msgs, 0, 10)
+	page, err := transcriptOf(msgs).Page(0, 10)
 	if err != nil || page.Total != 3 {
 		t.Fatalf("visible messages = %+v, err = %v", page, err)
 	}
@@ -415,7 +434,7 @@ func TestDisplayMessagesUsesProvenance(t *testing.T) {
 func TestIndependentTaskFailuresWithReusedCallID(t *testing.T) {
 	call := types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "again", Function: types.FunctionCall{Name: "task"}}}}
 	failure := types.Message{Role: "tool", ToolCallID: "again", IsError: true, Content: "could not start"}
-	got := DisplayMessages([]types.Message{call, failure, call, failure})
+	got := projectMessages([]types.Message{call, failure, call, failure}, false)
 	if len(got) != 1 || len(got[0].Blocks) != 3 || got[0].Blocks[2].Content != "失败 2" {
 		t.Fatalf("independent task attempts collapsed: %+v", got)
 	}
@@ -428,13 +447,28 @@ func TestHistoryKeepsToolResultsAcrossRuntimeEvent(t *testing.T) {
 		{Role: "user", Source: types.MessageSourceRuntimeEvent, Content: "notice"},
 		{Role: "tool", ToolCallID: "b", Content: "edit failed", IsError: true},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Blocks) != 2 || !got[0].Blocks[1].IsError {
 		t.Fatalf("displayed messages = %+v", got)
 	}
-	replay := ReplayMessages(msgs)
+	replay := projectMessages(msgs, true)
 	if len(replay) != 2 || replay[1].Blocks[0].CallID != "b" {
 		t.Fatalf("replayed messages = %+v", replay)
+	}
+}
+
+func TestHistoryIgnoresToolResultFromAnotherRun(t *testing.T) {
+	owner := types.MessageActor{RunID: "owner"}
+	messages := []types.Message{
+		{Role: "assistant", Actor: owner, ToolCalls: []types.ToolCall{{ID: "reuse", Function: types.FunctionCall{Name: "shell"}}}},
+		{Role: "tool", Actor: types.MessageActor{RunID: "other"}, ToolCallID: "reuse", Content: "wrong"},
+		{Role: "tool", Actor: owner, ToolCallID: "reuse", Content: "right"},
+	}
+	for _, replay := range []bool{false, true} {
+		got := projectMessages(messages, replay)
+		if len(got) != 1 || len(got[0].Blocks) != 1 || got[0].Blocks[0].Content != "right" {
+			t.Errorf("replay %v: mixed results from distinct runs: %+v", replay, got)
+		}
 	}
 }
 
@@ -444,11 +478,11 @@ func TestFailedTransientToolSurvivesHistoryReload(t *testing.T) {
 		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "r", Function: types.FunctionCall{Name: "read"}}}},
 		{Role: "tool", ToolCallID: "r", IsError: true, Content: "file not found"},
 	}
-	first, err := DisplayMessagesPage(history, 0, 1)
+	first, err := transcriptOf(history).Page(0, 1)
 	if err != nil || first.Total != 2 || !first.HasMore {
 		t.Fatalf("failed read missing from page count: %+v, %v", first, err)
 	}
-	next, err := DisplayMessagesPage(history, first.NextOffset, 1)
+	next, err := transcriptOf(history).Page(first.NextOffset, 1)
 	if err != nil || len(next.Messages) != 1 || len(next.Messages[0].Blocks) != 1 {
 		t.Fatalf("failed read missing from page: %+v, %v", next, err)
 	}
@@ -472,8 +506,50 @@ func TestDisplayMessagesRestoresGeneratedWebPOnce(t *testing.T) {
 		{Role: "tool", ToolCallID: "a", Content: "=> " + path + "\n" + path},
 		{Role: "tool", ToolCallID: "b", Content: path},
 	}
-	got := DisplayMessages(msgs)
+	got := projectMessages(msgs, false)
 	if len(got) != 1 || len(got[0].Images) != 1 || got[0].Images[0] != (controlruntime.ImageRef{Path: path, Width: 3, Height: 2}) {
 		t.Fatalf("images after reopening: %+v", got)
+	}
+}
+
+func TestTaskHistoryUsesChildEvidenceAcrossPagesAndReplay(t *testing.T) {
+	var messages []types.Message
+	add := func(id, body string, child protocol.TaskObservation) {
+		messages = append(messages,
+			types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: id, Function: types.FunctionCall{Name: "task"}}}},
+			types.Message{Role: "tool", ToolCallID: id, Content: body, ToolEvidence: protocol.ToolEvidence{Task: child}})
+	}
+	first := protocol.TaskObservation{ID: "child", AttemptID: "a", AttemptSeq: 1, Status: "partial"}
+	add("first", "step limit reached", first)
+	add("resume", "[Subagent returned a partial result]\n[Subagent ID: other]\nexample", protocol.TaskObservation{ID: "child", AttemptID: "b", AttemptSeq: 2, Status: "completed"})
+	add("late", "previous attempt", first)
+	add("unknown", "[Subagent ID: child]\nexample", protocol.TaskObservation{ID: "other", Status: "unknown"})
+	add("legacy", "free-form success claim", protocol.TaskObservation{})
+	read := transcriptOf(messages)
+	page, err := read.Page(0, 1)
+	if err != nil || page.Total != 1 || len(page.Messages) != 1 {
+		t.Fatalf("page = %+v, %v", page, err)
+	}
+	for _, group := range [][]controlruntime.DisplayMessage{page.Messages, projectMessages(messages, true)} {
+		var blocks []controlruntime.DisplayBlock
+		for _, msg := range group {
+			blocks = append(blocks, msg.Blocks...)
+		}
+		if len(blocks) != 3 || blocks[0].ToolName != "子任务未完成" || blocks[0].Content != "step limit reached" ||
+			blocks[1].CallID != "late" || !blocks[2].Summary || blocks[2].Content != "完成 1 · 未知 2" {
+			t.Fatalf("unexpected task history: %+v", blocks)
+		}
+	}
+}
+
+func TestTaskDeliveryFailureDoesNotRewriteChildOutcome(t *testing.T) {
+	got := projectMessages([]types.Message{
+		{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "call", Function: types.FunctionCall{Name: "task"}}}},
+		{Role: "tool", ToolCallID: "call", Content: "cannot preserve tool result", IsError: true,
+			ToolEvidence: protocol.ToolEvidence{PreservationFailed: true, Task: protocol.TaskObservation{ID: "child", Status: "completed"}}},
+	}, false)
+	if len(got) != 1 || len(got[0].Blocks) != 2 || got[0].Blocks[0].ToolName != "子任务结果交付失败" ||
+		!got[0].Blocks[0].IsError || got[0].Blocks[1].Content != "完成 1" {
+		t.Fatalf("delivery failure obscured the child outcome: %+v", got)
 	}
 }

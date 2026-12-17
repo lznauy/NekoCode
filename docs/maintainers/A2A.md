@@ -2,7 +2,7 @@
 
 [English](A2A.en.md)
 
-[daemon](../../cmd/daemon/a2a.go) 挂载并保护路由。[适配器](../../runtime/a2aapi) 管理 Task → Run、Context → Session 映射、事件投影和有界存储。对外请求格式见[客户端协议](../developers/A2A.md)。
+[daemon](../../cmd/daemon/a2a.go) 挂载并保护路由。[适配器](../../adapter/a2a) 管理 Task → Run、Context → Session 映射、事件投影和有界存储。对外请求格式见[客户端协议](../developers/A2A.md)。
 
 ## 会话与交互交接
 

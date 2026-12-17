@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
@@ -18,7 +19,7 @@ func TestCancellationReceiptDistinguishesQueueAndExecution(t *testing.T) {
 		<-ctx.Done()
 		return "", ctx.Err()
 	}), testsupport.Services(t.TempDir()))
-	t.Cleanup(func() { runtime.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, runtime.Close) })
 	active, err := runtime.StartRun(t.Context(), core.Input{Text: "hold"})
 	if err != nil {
 		t.Fatal(err)
@@ -29,7 +30,7 @@ func TestCancellationReceiptDistinguishesQueueAndExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	runtime.background.mu.Lock()
-	queuedContext := runtime.background.pending[queued].ctx
+	queuedContext := runtime.background.inputs.find(queued).ctx
 	runtime.background.mu.Unlock()
 	result, err := runtime.CancelRunWithResult(t.Context(), queued)
 	if err != nil || result.RunID != queued || result.State != foreground.CancellationQueued {
@@ -41,7 +42,8 @@ func TestCancellationReceiptDistinguishesQueueAndExecution(t *testing.T) {
 	if queuedContext.Err() == nil {
 		t.Fatal("claimed demand retained permission to start after removal")
 	}
-	if _, err := runtime.StartRun(context.WithValue(queuedContext, coordination.QueuedRunKey{}, queued), core.Input{Text: "next"}); err == nil {
+	request := coordination.Admission{SessionID: runtime.CurrentSessionID(), QueuedID: queued, Claim: func() error { t.Error("cancelled demand claimed"); return nil }}
+	if _, err := runtime.background.host.RunCoordinator(queuedContext, t.Context(), core.Input{Text: "next"}, request); err == nil {
 		t.Fatal("removed demand started after cancellation")
 	}
 	result, err = runtime.CancelRunWithResult(t.Context(), "")

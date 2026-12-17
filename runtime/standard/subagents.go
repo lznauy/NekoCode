@@ -2,29 +2,26 @@ package standard
 
 import (
 	"context"
-
-	"nekocode/bot/extension/tool/runtime/taskbridge"
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
-	"nekocode/protocol"
 	"time"
 
+	"nekocode/protocol"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/standard/internal/viewmodel"
+	"nekocode/session"
+	"nekocode/tools/taskbridge"
 )
 
 func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
 	a.bot.WireTaskLister(func(ctx context.Context, filter taskbridge.TaskListFilter) (taskbridge.TaskPage, error) {
-		select {
-		case <-ctx.Done():
-			return taskbridge.TaskPage{}, ctx.Err()
-		default:
+		if err := ctx.Err(); err != nil {
+			return taskbridge.TaskPage{}, err
 		}
-		page, err := rt.Subagents(controlruntime.SubagentFilter{RoleScope: protocol.TaskRoleFromContext(ctx), SessionID: filter.SessionID, PrioritizeActive: filter.PrioritizeActive, Query: filter.Query, Status: filter.Status, Offset: filter.Offset, Limit: filter.Limit})
+		page, err := rt.Subagents(controlruntime.SubagentFilter{RoleScope: protocol.TaskRoleFromContext(ctx), SessionID: filter.SessionID, AttentionOnly: filter.AttentionOnly, GroupID: filter.GroupID, PrioritizeActive: filter.PrioritizeActive, Query: filter.Query, Status: filter.Status, Offset: filter.Offset, Limit: filter.Limit})
 		if err != nil {
 			return taskbridge.TaskPage{}, err
 		}
-		out := taskbridge.TaskPage{SessionID: page.SessionID, Total: page.Total, NextOffset: page.NextOffset, HasMore: page.HasMore, Items: make([]taskbridge.TaskSummary, 0, len(page.Items))}
+		out := taskbridge.TaskPage{GroupReview: page.GroupReview, SessionID: page.SessionID, Total: page.Total, NextOffset: page.NextOffset, HasMore: page.HasMore, Items: make([]taskbridge.TaskSummary, 0, len(page.Items))}
 		for _, item := range page.Items {
 			out.Items = append(out.Items, taskListSummary(item))
 		}
@@ -33,25 +30,24 @@ func (a *adapter) wireTaskLister(rt *controlruntime.Runtime) {
 }
 
 func taskListSummary(item controlruntime.SubagentSummary) taskbridge.TaskSummary {
-	summary := taskbridge.TaskSummary{WorkspaceKind: item.WorkspaceKind, Isolation: item.Isolation, Recorded: item.Recorded, ID: item.ID, Title: item.Title, Profile: item.Profile, Status: item.Status, Prompt: item.Prompt, BeforeAttempt: item.BeforeAttempt, RunCount: item.RunCount}
-	if !item.BeforeAttempt {
-		summary.Result = item.Result
-	}
+	summary := taskbridge.TaskSummary{Attention: item.Attention, GroupID: item.GroupID, WorkspaceKind: item.WorkspaceKind, Isolation: item.Isolation, Recorded: item.Recorded, ID: item.ID, Title: item.Title, Profile: item.Profile, Status: item.Status, Prompt: item.Prompt, BeforeAttempt: item.AwaitingAttempt(), RunCount: item.RunCount}
+	summary.AttemptReport = item.CurrentReport()
+	summary.Result = item.Result
 	summary.QueueReason, summary.SchedulingNote = item.QueueReason, item.SchedulingNote
-	summary.Delivery, summary.Notified = item.Delivery, item.Notified
+	summary.Delivery = item.Delivery
 	if attempt := item.LatestAttempt; attempt != nil {
-		summary.LatestAttempt = &taskbridge.TaskAttemptSummary{Summary: attempt.Summary, ID: attempt.ID, Seq: attempt.Seq, Status: attempt.Status, Prompt: attempt.Prompt, Result: attempt.Result, TranscriptStart: attempt.TranscriptStart, TranscriptEnd: attempt.TranscriptEnd, TotalTokens: attempt.TotalTokens, CacheHitTokens: attempt.CacheHitTokens, CacheMissTokens: attempt.CacheMissTokens, ToolUseCount: attempt.ToolUseCount, ContextTokens: attempt.ContextTokens, ContextWindow: attempt.ContextWindow}
+		summary.LatestAttempt = &taskbridge.TaskAttemptSummary{ID: attempt.ID, Seq: attempt.Seq, Status: attempt.Status, Result: attempt.Result}
 	}
 	return summary
 }
 
 // Read with an explicit parent identity so delayed requests cannot switch
 // conversations when the user navigates to another session.
-func (a *adapter) Subagents(parentID string) ([]controlruntime.SubagentSummary, error) {
+func subagents(parentID string) ([]controlruntime.SubagentSummary, error) {
 	return subagentSummaries(session.ListSubagents(parentID))
 }
 
-func (a *adapter) subagentsForAuthorization(parentID string) ([]controlruntime.SubagentSummary, error) {
+func subagentsForAuthorization(parentID string) ([]controlruntime.SubagentSummary, error) {
 	return subagentSummaries(session.ListSubagentsForAuthorization(parentID))
 }
 
@@ -72,7 +68,7 @@ func subagentSummaries(infos []session.SubagentInfo, err error) ([]controlruntim
 			converted := convertSubagentAttempt(*info.LatestAttempt)
 			latest = &converted
 		}
-		out = append(out, controlruntime.SubagentSummary{Background: info.LatestAttempt != nil && info.LatestAttempt.RuntimeResult, Owner: owner, WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: subagentTime(info.CreatedAt), UpdatedAt: updated, LatestAttempt: latest})
+		out = append(out, controlruntime.SubagentSummary{GroupID: info.GroupID, Background: info.LatestAttempt != nil && info.LatestAttempt.RuntimeResult, Owner: owner, WorkspaceKind: info.WorkspaceKind, Isolation: info.Isolation, Recorded: info.Status != "unavailable", ID: info.ID, SessionID: info.ParentSessionID, Title: info.Title, Profile: info.Profile, Skills: info.Skills, Prompt: info.Prompt, Status: info.Status, RunCount: info.RunCount, Result: info.Result, Error: info.Error, TranscriptSeq: info.TranscriptSeq, CreatedAt: subagentTime(info.CreatedAt), UpdatedAt: updated, LatestAttempt: latest})
 	}
 	return out, nil
 }
@@ -93,7 +89,7 @@ func convertSubagentAttempt(attempt session.SubagentAttempt) controlruntime.Suba
 	}
 }
 
-func (a *adapter) SubagentAttempts(parentID, id string, before, limit int) (controlruntime.SubagentAttemptPage, error) {
+func subagentAttempts(parentID, id string, before, limit int) (controlruntime.SubagentAttemptPage, error) {
 	page, err := session.SubagentAttempts(parentID, id, before, limit)
 	if err != nil {
 		return controlruntime.SubagentAttemptPage{}, err
@@ -105,7 +101,7 @@ func (a *adapter) SubagentAttempts(parentID, id string, before, limit int) (cont
 	return out, nil
 }
 
-func (a *adapter) SubagentHistory(parentID, id string, before, limit int) (controlruntime.SubagentHistoryPage, error) {
+func subagentHistory(parentID, id string, before, limit int) (controlruntime.SubagentHistoryPage, error) {
 	page, err := session.SubagentHistory(parentID, id, before, limit)
 	if err != nil {
 		return controlruntime.SubagentHistoryPage{}, err
@@ -133,47 +129,24 @@ func (a *adapter) SubagentHistory(parentID, id string, before, limit int) (contr
 	return out, nil
 }
 
-func (a *adapter) SubagentToolOutput(parentID, id string, sequence int, offset int64) (controlruntime.SubagentOutputPage, error) {
+func subagentToolOutput(parentID, id string, sequence int, offset int64) (controlruntime.SubagentOutputPage, error) {
 	page, err := session.SubagentToolOutput(parentID, id, sequence, offset)
-	if err != nil {
-		return controlruntime.SubagentOutputPage{}, err
-	}
-	return controlruntime.SubagentOutputPage{Content: page.Content, Offset: page.Offset, NextOffset: page.NextOffset, Total: page.Total, HasMore: page.HasMore, Incomplete: page.Incomplete}, nil
+	return controlruntime.SubagentOutputPage(page), err
 }
 
-func (a *adapter) SearchSubagentOutputs(ctx context.Context, parent, id, query string, after, limit int) (controlruntime.TaskSearchPage, error) {
+func searchSubagentOutputs(ctx context.Context, parent, id, query string, after, limit int) (controlruntime.TaskSearchPage, error) {
 	page, err := session.SearchSubagentOutputs(ctx, parent, id, query, after, limit)
 	if err != nil {
 		return controlruntime.TaskSearchPage{}, err
 	}
-	out := controlruntime.TaskSearchPage{Next: page.Next, HasMore: page.HasMore, Total: page.Total, Hits: []controlruntime.TaskSearchHit{}}
+	out := controlruntime.TaskSearchPage{Next: page.Next, HasMore: page.HasMore, Total: page.Total, Hits: make([]controlruntime.TaskSearchHit, 0, len(page.Hits))}
 	for _, hit := range page.Hits {
 		out.Hits = append(out.Hits, controlruntime.TaskSearchHit{Sequence: hit.Sequence, Preview: hit.Preview})
 	}
-	return out, err
+	return out, nil
 }
 
-func (a *adapter) SubagentUsage(parent, id string) (controlruntime.BackgroundUsage, error) {
-	page, err := session.SubagentAttempts(parent, id, 0, 1000)
-	if err != nil {
-		return controlruntime.BackgroundUsage{}, err
-	}
-	var total controlruntime.BackgroundUsage
-	for {
-		for _, u := range page.Attempts {
-			total.TotalTokens += u.TotalTokens
-			total.CacheHitTokens += u.CacheHitTokens
-			total.CacheMissTokens += u.CacheMissTokens
-			total.ToolUseCount += u.ToolUseCount
-			total.DurationMs += u.DurationMs
-		}
-		if !page.HasMore {
-			break
-		}
-		page, err = session.SubagentAttempts(parent, id, page.Before, 1000)
-		if err != nil {
-			return controlruntime.BackgroundUsage{}, err
-		}
-	}
-	return total, nil
+func subagentUsage(parent, id string) (controlruntime.BackgroundUsage, error) {
+	usage, err := session.SubagentUsage(parent, id)
+	return controlruntime.BackgroundUsage(usage), err
 }

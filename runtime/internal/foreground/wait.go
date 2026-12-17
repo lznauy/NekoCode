@@ -12,15 +12,11 @@ func (r *Runtime) WaitRun(ctx context.Context, runID core.RunID) error {
 	if queuedDone := r.background.DemandDone(runID); queuedDone != nil {
 		select {
 		case <-queuedDone:
-			return nil
+			// Shutdown may retire the queue before an admitted runner exits.
 		case <-ctx.Done():
 			return ctx.Err()
 		}
 	}
-	return r.waitActiveRun(ctx, runID)
-}
-
-func (r *Runtime) waitActiveRun(ctx context.Context, runID core.RunID) error {
 	r.mu.Lock()
 	if runID == "" || r.turn.id != runID || r.turn.status == core.RunIdle {
 		r.mu.Unlock()

@@ -10,9 +10,10 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -44,7 +45,7 @@ func TestBackgroundDispatchReturnsAndCompletionWakesCoordinator(t *testing.T) {
 		}
 		return "accepted " + receipt.ID, nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	a, err := rt.StartRun(ctx, core.Input{Text: "A"})
@@ -101,7 +102,7 @@ func TestBackgroundApprovalSurvivesForegroundAndOnlyPausesItsTask(t *testing.T) 
 		}})
 		return "dispatched", err
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	subscription, err := rt.Events(t.Context(), core.EventFilter{})
 	if err != nil {
 		t.Fatal(err)
@@ -155,7 +156,7 @@ func TestBackgroundRecoveryDoesNotReplayExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(root))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.background.load("session"); err != nil {
 		t.Fatal(err)
 	}
@@ -167,7 +168,7 @@ func TestBackgroundRecoveryDoesNotReplayExecution(t *testing.T) {
 	if got := rt.background.entries["review"].Delivery; got != "failed" {
 		t.Fatalf("claimed review will be replayed: %s", got)
 	}
-	if rt.background.entries["interrupted"].work.Run != nil {
+	if rt.background.entries["interrupted"].run != nil {
 		t.Fatal("recovered an executable closure")
 	}
 }
@@ -189,7 +190,7 @@ func TestBackgroundQueuesNewDemandWhileCoordinatorIsRunning(t *testing.T) {
 		}
 		return input, nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	a, err := rt.StartRun(ctx, core.Input{Text: "A"})
@@ -231,7 +232,7 @@ func TestBackgroundQueuedWaitCancelAndMutationBoundary(t *testing.T) {
 		}
 		return input, nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	a, err := rt.StartRun(ctx, core.Input{Text: "A"})
@@ -251,7 +252,7 @@ func TestBackgroundQueuedWaitCancelAndMutationBoundary(t *testing.T) {
 	// Hold the same lease a real scheduled coordinator uses while the frontend
 	// sees idle; accepted inputs must still pin the session/mode boundary.
 	rt.background.mu.Lock()
-	if !(rt.background.pending[queued] != nil && rt.background.pending[queued].sessionID == "session") {
+	if in := rt.background.inputs.find(queued); in == nil || in.sessionID != "session" {
 		t.Fatal("lost queued ownership")
 	}
 	rt.background.mu.Unlock()
@@ -274,7 +275,7 @@ func TestBackgroundSharedWritersAndReadersRunConcurrently(t *testing.T) {
 	started := make(chan string, 8)
 	releases := map[string]chan struct{}{"write1": make(chan struct{}), "write2": make(chan struct{}), "read": make(chan struct{})}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "review", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for _, id := range []string{"write1", "write2", "read"} {
 		name := id
 		_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: id, SessionID: "session", GroupID: id, Workspace: "shared", ReadOnly: id == "read", Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -326,7 +327,7 @@ func TestBackgroundCloseCancelsTaskWaitingForApproval(t *testing.T) {
 
 func TestBackgroundCancellationPreservesAttemptIdentity(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	events, err := rt.Events(ctx, core.EventFilter{SubAgentID: "task", Types: []core.EventType{core.EventSubAgentEnded}})

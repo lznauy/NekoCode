@@ -1,0 +1,6 @@
+{
+  "schema_version": 1,
+  "id": "super-agent",
+  "version": 1,
+  "cases": ["review-clean", "receipt-chain", "release-handoff"]
+}

@@ -9,13 +9,13 @@ import (
 	"os"
 	"strings"
 
-	agentcore "nekocode/bot/agent"
-	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/tool"
-	"nekocode/bot/extension/tool/builtin/web"
-	"nekocode/bot/provider"
+	agentcore "nekocode/agent"
+	ctxmgr "nekocode/agent/contextmgr"
+	"nekocode/provider"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/agentrunner"
+	"nekocode/tools"
+	"nekocode/tools/web"
 )
 
 const assistantPrompt = `You are a concise research and chat assistant.

@@ -8,11 +8,12 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundresult "nekocode/runtime/internal/background/result"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/scheduler"
 	"nekocode/runtime/internal/testsupport"
 )
@@ -127,7 +128,7 @@ func TestCommittedReviewDoesNotLeakMutableState(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		report := cleanReviewFixture()
 		return protocol.BackgroundResult{Review: &report}, nil
@@ -150,14 +151,14 @@ func TestCommittedReviewDoesNotLeakMutableState(t *testing.T) {
 func TestStructuredReviewSurvivesPersistence(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.background.load("session"); err != nil {
 		t.Fatal(err)
 	}
 	review := cleanReviewFixture()
 	review.WorkspacePath, review.WorkspaceBase, review.SourceHead = "/saved/worktree", "base-commit", "source-commit"
 	rt.background.lockMutation()
-	rt.background.entries["saved"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "plan", Status: "completed", Notified: true, ReviewPolicy: "batch", Review: &review, ReviewComplete: true}}
+	rt.background.entries["saved"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "plan", Status: "completed", Delivery: "delivered", ReviewPolicy: "batch", Review: &review, ReviewComplete: true}}
 	rt.background.order = []string{"saved"}
 	err := rt.background.saveLocked("session")
 	rt.background.unlockMutation()
@@ -165,7 +166,7 @@ func TestStructuredReviewSurvivesPersistence(t *testing.T) {
 		t.Fatal(err)
 	}
 	recovered := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer recovered.Close()
+	defer testutil.Cleanup(t, recovered.Close)
 	tasks, err := recovered.BackgroundTasks("session")
 	if err != nil || len(tasks) != 1 {
 		t.Fatalf("recovery: %v %v", tasks, err)
@@ -181,13 +182,13 @@ func TestResumePreservesReviewPolicyButClearsPriorReview(t *testing.T) {
 			services := testsupport.Services(t.TempDir())
 			services.Modes.Current = func() mode.ID { return mode.Standard }
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			if err := rt.background.load("session"); err != nil {
 				t.Fatal(err)
 			}
 			review := cleanReviewFixture()
 			rt.background.mu.Lock()
-			rt.background.entries["saved"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "plan", Status: "completed", Notified: true, ReviewPolicy: "batch", Review: &review, ReviewComplete: true}}
+			rt.background.entries["saved"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "plan", Status: "completed", Delivery: "delivered", ReviewPolicy: "batch", Review: &review, ReviewComplete: true}}
 			rt.background.order = []string{"saved"}
 			rt.background.mu.Unlock()
 			_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "saved", SessionID: "session", ReviewPolicy: policy, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {

@@ -8,10 +8,42 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
+
+func TestModeChangePublishesTheSelectionThatChanged(t *testing.T) {
+	selected := mode.Standard
+	reads, menus := 0, 0
+	b := &testBot{command: func(string, api.RunHost) api.CommandResult {
+		selected = mode.Plan
+		return api.CommandResult{Action: api.CommandHandled}
+	}}
+	services := testBotServices(b)
+	services.Modes = api.ModesServices{
+		Current: func() mode.ID { reads++; return selected },
+		Options: func() []mode.Definition { menus++; return nil },
+	}
+	rt := New(b, services)
+	id, err := rt.StartRun(t.Context(), core.Input{Text: "/mode plan"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitForRun(t, rt, id)
+	events := rt.EventHistory(core.EventFilter{Types: []core.EventType{core.EventInteractionModeChanged}})
+	if len(events) != 1 || events[0].Payload != mode.Plan || reads != 2 || menus != 0 {
+		t.Errorf("events=%+v, selection reads=%d, options reads=%d", events, reads, menus)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if view := rt.InteractionMode(); view.Selected != mode.Standard || reads != 2 || menus != 0 {
+		t.Fatalf("closed runtime read the host: view=%+v, selection reads=%d options reads=%d", view, reads, menus)
+	}
+}
 
 type contextRunner struct {
 	testBot
@@ -59,13 +91,21 @@ func TestContextSamplesAreCachedClonedAndOnlyPublishedOnChange(t *testing.T) {
 	if got := rt.ContextSnapshot(); got.Segments[0].Tokens != 10 || calls != 1 {
 		t.Fatalf("cached snapshot=%+v calls=%d", got, calls)
 	}
+	rt.events.AddObserver(func(ev core.Event) {
+		if sample, ok := ev.Payload.(protocol.ContextSnapshot); ok {
+			sample.Segments[0].Tokens = 999
+		}
+	})
 	rt.publishContext("run_1")
 	rt.publishContext("run_1")
+	if rt.ContextSnapshot().Segments[0].Tokens != 10 {
+		t.Fatal("event consumer modified the cached snapshot")
+	}
 	if events := rt.events.History(core.EventFilter{Types: []core.EventType{core.EventContextUpdated}}); len(events) != 1 {
 		t.Fatalf("unchanged events = %d", len(events))
 	}
 	snapshot.Used = 20
-	rt.invalidateContext()
+	rt.contextView.invalidate()
 	rt.publishContext("run_1")
 	if events := rt.events.History(core.EventFilter{Types: []core.EventType{core.EventContextUpdated}}); len(events) != 2 {
 		t.Fatalf("changed events = %d", len(events))
@@ -80,7 +120,7 @@ func TestContextCallbackCanInvalidateWithoutDeadlocking(t *testing.T) {
 	services := api.ServiceGroups{
 		Context: api.ContextServices{
 			ContextSnapshot: func() protocol.ContextSnapshot {
-				rt.invalidateContext()
+				rt.contextView.invalidate()
 				return protocol.ContextSnapshot{Budget: 12}
 			},
 			MemoryView: func(api.MemoryScope) api.MemoryView { return api.MemoryView{} },
@@ -92,6 +132,10 @@ func TestContextCallbackCanInvalidateWithoutDeadlocking(t *testing.T) {
 	}
 	if !rt.contextView.sampledAt.IsZero() {
 		t.Fatal("sample invalidated during callback was cached")
+	}
+	rt.publishContext("run_1")
+	if events := rt.events.History(core.EventFilter{Types: []core.EventType{core.EventContextUpdated}}); len(events) != 0 {
+		t.Fatalf("sample invalidated during callback was broadcast: %d events", len(events))
 	}
 }
 
@@ -152,7 +196,7 @@ func TestReadOnlyHostCanSupplyIndividualServices(t *testing.T) {
 		Config:   api.ConfigServices{ConfigView: func() api.ConfigView { return api.ConfigView{Active: "local"} }},
 		Sessions: api.SessionsServices{ListSessions: func() []api.SessionMeta { return []api.SessionMeta{{ID: "saved"}} }},
 	})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	c := rt.Capabilities()
 	if !c.Context || c.Memory || !c.Configuration || !c.Sessions || c.SessionMessages || c.SessionHistory {
 		t.Fatalf("capabilities = %+v", c)
@@ -450,5 +494,67 @@ func TestToolNamesDoesNotCallServiceAfterClose(t *testing.T) {
 	}
 	if names := r.ToolNames(); names != nil || calls != 1 {
 		t.Fatalf("closed runtime called tool service: names=%v calls=%d", names, calls)
+	}
+}
+
+type btwRunner struct{ *liveMetricsRunner }
+
+func (r *btwRunner) PrepareSideQuestion(q string) (func(context.Context) (string, error), error) {
+	return func(ctx context.Context) (string, error) { return q, ctx.Err() }, nil
+}
+
+func TestBTWActiveSession(t *testing.T) {
+	runner := &btwRunner{newLiveMetricsRunner()}
+	rt := New(runner, api.ServiceGroups{})
+	defer testutil.Cleanup(t, rt.Close)
+	defer runner.unblock()
+	id, err := rt.StartRun(t.Context(), core.Input{Text: "main"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	<-runner.started
+	if _, err := rt.PrepareSideQuestion("wrong", "side"); err == nil {
+		t.Fatal("accepted stale session")
+	}
+	ask, err := rt.PrepareSideQuestion(rt.CurrentSessionID(), "side")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !rt.mutationMu.TryLock() {
+		t.Fatal("session lock held during inference")
+	}
+	rt.mutationMu.Unlock()
+	if got, err := ask(t.Context()); err != nil || got != "side" {
+		t.Fatal(got, err)
+	}
+	runner.unblock()
+	waitForRun(t, rt, id)
+}
+
+type roleStatusRunner struct{ testBot }
+
+func (*roleStatusRunner) CurrentAssistantRole() (string, string) { return "writer", "Writer" }
+
+func TestReadServicesStopAtCloseAndAllowRuntimeCallbacks(t *testing.T) {
+	var r *Runtime
+	calls := 0
+	r = New(&roleStatusRunner{}, api.ServiceGroups{
+		Sessions: api.SessionsServices{
+			SessionMessages: func() []api.DisplayMessage {
+				calls++
+				_ = r.Status()
+				return []api.DisplayMessage{{}}
+			},
+		},
+		Models: api.ModelsServices{VisionEnabled: func() bool { calls++; return true }},
+	})
+	if id, _ := r.CurrentAssistantRole(); id != "writer" || len(r.ReplayMessages()) != 1 || !r.VisionEnabled() || calls != 2 {
+		t.Fatal("open services unavailable")
+	}
+	if err := r.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if id, name := r.CurrentAssistantRole(); id != "" || name != "" || r.ReplayMessages() != nil || r.VisionEnabled() || calls != 2 {
+		t.Errorf("closed services exposed role %q or made another request, calls=%d", id, calls)
 	}
 }

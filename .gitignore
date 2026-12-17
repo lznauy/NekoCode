@@ -11,17 +11,17 @@
 node_modules/
 
 # Official website build artifacts
-official/.next/
-official/node_modules/
-official/out/
-official/build/
-official/dist/
-official/next-env.d.ts
-official/*.tsbuildinfo
+website/.next/
+website/node_modules/
+website/out/
+website/build/
+website/dist/
+website/next-env.d.ts
+website/*.tsbuildinfo
 
 # nix build symlinks
-result
-result-dev
+/result
+/result-dev
 
 # Go
 /nekocode

@@ -20,7 +20,9 @@ type TaskReport struct {
 	Outcome    string `json:"outcome"`
 	NextAction string `json:"next_action,omitempty"`
 
-	Summary          string            `json:"summary"`
+	Summary string `json:"summary"`
+	// AccompanyingText preserves distinct assistant text from the submission turn.
+	AccompanyingText string            `json:"accompanying_text,omitempty"`
 	Evidence         []string          `json:"evidence"`
 	EvidenceIDs      []string          `json:"evidence_ids,omitempty"`
 	Files            []string          `json:"files"`
@@ -46,6 +48,13 @@ func (review *TaskReview) Clone() *TaskReview {
 		return nil
 	}
 	copy := *review
+	copy.TaskReport = review.TaskReport.Clone()
+	return &copy
+}
+
+// Clone detaches all worker-owned slices before a report crosses an execution boundary.
+func (review TaskReport) Clone() TaskReport {
+	copy := review
 	copy.Evidence = slices.Clone(review.Evidence)
 	copy.EvidenceIDs = slices.Clone(review.EvidenceIDs)
 	copy.Files = slices.Clone(review.Files)
@@ -56,5 +65,5 @@ func (review *TaskReview) Clone() *TaskReview {
 	for i := range copy.Checks {
 		copy.Checks[i].Limitations = slices.Clone(copy.Checks[i].Limitations)
 	}
-	return &copy
+	return copy
 }

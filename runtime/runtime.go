@@ -15,13 +15,12 @@ import (
 	"nekocode/runtime/internal/observation"
 )
 
-type runs = foreground.Runtime
-type observations = observation.Reader
+type observations = ObservationReader
 type tasks = coordination.TaskControl
 
 // Runtime is the shared entry point for run control, task management and observation.
 type Runtime struct {
-	*runs
+	runs
 	tasks
 	observations
 }
@@ -29,15 +28,14 @@ type Runtime struct {
 // New wires the run controller, task scheduler and observation reader to one application.
 func New(runner Runner, services ServiceGroups) *Runtime {
 	rt := &Runtime{}
-	rt.runs, rt.tasks = foreground.Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(rt), background.New)
-	rt.observations = observation.New(rt.runs)
+	rt.runs, rt.tasks, rt.observations = foreground.Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(rt), background.New)
 	return rt
 }
 
 type CancellationState = foreground.CancellationState
 type CapabilityManifest = core.CapabilityManifest
-type Connector = foreground.Connector
-type ConnectorFactory = foreground.ConnectorFactory
+type Connector = connectors.Connector
+type ConnectorFactory = connectors.ConnectorFactory
 type InteractionMode = api.InteractionMode
 type ObserveOverview = observation.ObserveOverview
 type ObservedRunDetail = observation.ObservedRunDetail
@@ -49,9 +47,6 @@ type RunStats = observation.RunStats
 type RuntimeState = core.RuntimeState
 type RuntimeStatus = core.RuntimeStatus
 type SessionSettings = foreground.SessionSettings
-type SubagentAttemptReader = foreground.SubagentAttemptReader
-type SubagentOutputReader = foreground.SubagentOutputReader
-type SubagentReader = foreground.SubagentReader
 type ToolActivity = observation.ToolActivity
 
 const MaxImageAttachments = protocol.MaxImageAttachments
@@ -76,7 +71,7 @@ const (
 
 // BindRecordedSession also accepts an absent runtime during session setup.
 func (r *Runtime) BindRecordedSession(sessionID string) {
-	if r != nil {
+	if r != nil && r.runs != nil {
 		r.runs.BindRecordedSession(sessionID)
 	}
 }

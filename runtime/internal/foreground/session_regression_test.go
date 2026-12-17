@@ -5,7 +5,8 @@ import (
 	"errors"
 	"testing"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
@@ -29,7 +30,7 @@ func TestSessionRestorePreservesCommittedSelection(t *testing.T) {
 		},
 	}}
 	r := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), services)
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	id, _, err := r.StartRunInSession(t.Context(), "a2a", core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -62,7 +63,7 @@ func TestScopedDraftLifetimeFollowsSessionDeletion(t *testing.T) {
 		DeleteSession: func(string) error { return nil },
 		CaptureDraft:  func() (func() error, error) { id := current; return func() error { current = id; return nil }, nil },
 	}})
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	id, selected, err := r.StartRunInSession(t.Context(), "", core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -81,6 +82,49 @@ func TestScopedDraftLifetimeFollowsSessionDeletion(t *testing.T) {
 	}
 }
 
+func TestScopedDraftCannotOverrideForegroundHistory(t *testing.T) {
+	for _, origin := range []string{"foreground", "resumed"} {
+		t.Run(origin, func(t *testing.T) {
+			runner := &sessionCommandRunner{current: "main"}
+			services := sessionRunnerServices(runner)
+			saved, stale := false, false
+			services.Sessions.CaptureDraft = func() (func() error, error) {
+				id := runner.current
+				if saved || id != "draft" {
+					return nil, nil
+				}
+				return func() error {
+					stale = saved
+					runner.current = id
+					return nil
+				}, nil
+			}
+			if origin == "foreground" {
+				runner.current = "draft"
+			}
+			rt := New(runner, services)
+			defer testutil.Cleanup(t, rt.Close)
+			scoped := func() {
+				t.Helper()
+				id, _, err := rt.StartRunInSession(t.Context(), "draft", core.Input{Text: "/help"})
+				testutil.Check(t, err)
+				testutil.Check(t, rt.WaitRun(t.Context(), id))
+			}
+			scoped()
+			// A foreground turn (or another window) has now saved the draft.
+			saved = true
+			if origin == "resumed" {
+				testutil.Check(t, rt.ResumeSession("draft"))
+			}
+			testutil.Check(t, rt.ResumeSession("main"))
+			scoped()
+			if stale || runner.current != "main" {
+				t.Fatalf("used an obsolete draft instead of saved history: stale=%v foreground=%q", stale, runner.current)
+			}
+		})
+	}
+}
+
 func TestSessionModeCommandDoesNotLockContext(t *testing.T) {
 	runner := &sessionCommandRunner{current: "main"}
 	selected := map[string]mode.ID{}
@@ -96,7 +140,7 @@ func TestSessionModeCommandDoesNotLockContext(t *testing.T) {
 		switch input {
 		case "/mode super-agent":
 			selected[runner.current] = mode.SuperAgent
-		case "/mode standard":
+		case "/mode standard", "/MODE standard":
 			selected[runner.current] = mode.Standard
 		default:
 			return api.CommandResult{Action: api.CommandIgnored}
@@ -104,7 +148,7 @@ func TestSessionModeCommandDoesNotLockContext(t *testing.T) {
 		return api.CommandResult{Action: api.CommandHandled}
 	}
 	r := New(runner, services)
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	if _, _, err := r.StartRunInSession(t.Context(), "a2a", core.Input{Text: "/mode super-agent"}); err == nil {
 		t.Fatal("unsupported mode command was allowed to change the session")
 	}
@@ -113,7 +157,7 @@ func TestSessionModeCommandDoesNotLockContext(t *testing.T) {
 	}
 	// Recover a Context persisted by an earlier version or another transport.
 	selected["a2a"] = mode.SuperAgent
-	id, _, err := r.StartRunInSession(t.Context(), "a2a", core.Input{Text: "/mode standard"})
+	id, _, err := r.StartRunInSession(t.Context(), "a2a", core.Input{Text: "/MODE standard"})
 	if err != nil {
 		t.Fatalf("context cannot recover after mode command: %v", err)
 	}
@@ -126,7 +170,7 @@ func TestSessionModeCommandDoesNotLockContext(t *testing.T) {
 }
 
 func TestSessionRunRejectsCommandsThatChangeContextOwnership(t *testing.T) {
-	for _, input := range []string{"/new", "/fork", "/fork branch", "/sessions main", "/sessions delete main"} {
+	for _, input := range []string{"/new", "/fork", "/fork branch", "/sessions main", "/sessions delete main", "  /SESSIONS\tmain", "/NEW"} {
 		t.Run(input, func(t *testing.T) {
 			runner := &sessionCommandRunner{current: "main"}
 			calls := 0
@@ -135,7 +179,7 @@ func TestSessionRunRejectsCommandsThatChangeContextOwnership(t *testing.T) {
 				return api.CommandResult{Action: api.CommandHandled}
 			}
 			r := New(runner, sessionRunnerServices(runner))
-			defer r.Close()
+			defer testutil.Cleanup(t, r.Close)
 			_, _, err := r.StartRunInSession(t.Context(), "context_session", core.Input{Text: input})
 			var failure *api.ProtocolError
 			if !errors.As(err, &failure) || failure.Code != api.ErrorUnsupported || failure.Operation != api.OpScopedSessionNavigation {

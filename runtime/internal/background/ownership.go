@@ -6,12 +6,14 @@ import (
 	"path/filepath"
 	"slices"
 
+	modelbudget "nekocode/agent/budget"
+	"nekocode/internal/cleanup"
+	"nekocode/internal/filelock"
+	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/sessionlease"
-	"nekocode/util/filelock"
-	"nekocode/util/modelbudget"
 )
 
 // Keep the lease when a completed run or cancellation changed local state
@@ -138,7 +140,7 @@ func (b *Service) observation(id string) (*Service, func(), error) {
 	if file == nil {
 		return &Service{host: b.host}, noop, nil
 	}
-	defer file.Close()
+	defer cleanup.Close(file)
 	state, err := backgroundstate.Decode(file, id, b.recovery())
 	if err != nil {
 		return nil, nil, err
@@ -155,6 +157,9 @@ func (b *Service) observation(id string) (*Service, func(), error) {
 // sessions before installing it into the shared scheduler maps.
 func (b *Service) checkConflictsLocked(sessionID string, state backgroundstate.Snapshot) error {
 	for _, d := range state.Demands {
+		if in := b.inputs.find(d.ID); in != nil && in.sessionID != sessionID {
+			return fmt.Errorf("invalid background demand receipt")
+		}
 		if existing := b.demands[d.ID]; existing != nil && existing.SessionID != sessionID {
 			return fmt.Errorf("invalid background demand receipt")
 		}
@@ -207,7 +212,7 @@ func (b *Service) RefreshTransferred(sessionID string) (bool, error) {
 		view.mu.Lock()
 		for _, in := range inputs {
 			d := view.demands[in.id]
-			if d != nil && (d.Status == "pending" || d.Status == "queued" || d.Status == "claimed") {
+			if d.Activity().Unsettled() {
 				waiting = true
 			} else {
 				finished = append(finished, in)
@@ -217,50 +222,24 @@ func (b *Service) RefreshTransferred(sessionID string) (bool, error) {
 		done()
 		b.mu.Lock()
 		for _, in := range finished {
-			if b.pending[in.id] == in && in.handedOff {
-				delete(b.pending, in.id)
-				in.cancel()
-				in.finish()
+			if in.handedOff {
+				b.inputs.remove(in)
 			}
 		}
-		b.inputs = slices.DeleteFunc(b.inputs, func(in *backgroundInput) bool { return b.pending[in.id] != in })
 		b.mu.Unlock()
 	}
 	return waiting, nil
 }
 
-func (b *Service) queuedInputCountLocked() int {
-	n := 0
-	for _, in := range b.inputs {
-		if !in.handedOff {
-			n++
-		}
-	}
-	return n
-}
-
 // Once work settles, another window may resume or delete this session.
 // Receipts on disk remain authoritative on the next admission.
-func (b *Service) releaseIdleOwners() error {
-	b.mu.Lock()
-	hasOwners := len(b.owners) != 0
-	b.mu.Unlock()
-	if !hasOwners {
-		return nil
-	}
-	b.host.Gate.Lock()
-	defer b.host.Gate.Unlock()
-	current := b.host.Session()
-	super := b.host.SuperAgent()
-	scope := b.host.Role()
-	b.lockMutation()
-	defer b.unlockMutation()
+func (b *Service) releaseIdleOwnersLocked(current string, scope *protocol.TaskRoleScope) error {
 	var persistenceErr error
 	for id, owner := range b.owners {
 		if owner.InUse() {
 			continue
 		}
-		if !owner.Persistent() || b.coordinatorSession == id {
+		if !owner.Persistent() || b.coordinator != nil && b.coordinator.sessionID == id {
 			continue
 		}
 		if owner.Dirty {
@@ -269,15 +248,12 @@ func (b *Service) releaseIdleOwners() error {
 				continue
 			}
 		}
-		busy := false
-		for _, in := range b.pending {
-			if d := b.demands[in.id]; in.sessionID == id && super && current == id && d != nil && scope.Role == d.Owner && in.acceptsDemand(d) {
-				busy = true
-				break
-			}
+		if scope != nil && current == id && b.nextDemandLocked(id, *scope) != nil {
+			continue
 		}
+		busy := false
 		for _, e := range b.entries {
-			if e.SessionID == id && (e.cancel != nil || backgroundstate.Pending(e.Status) || e.work.Run != nil || super && id == current && scope.AllowsReport(e.Owner) && e.review().Ready(id)) {
+			if e.SessionID == id && (e.hasWorkLocked() || e.run != nil || scope != nil && id == current && e.review().Ready(id) && scope.AllowsReport(e.Owner)) {
 				busy = true
 				break
 			}
@@ -286,23 +262,27 @@ func (b *Service) releaseIdleOwners() error {
 			continue
 		}
 		for _, in := range b.inputs {
-			if in.sessionID == id && !in.handedOff {
-				if in.activity == nil {
-					b.mu.Unlock()
-					guard, err := filelock.SessionActivity(filepath.Dir(b.path(id)), false)
-					b.mu.Lock()
-					if err != nil {
-						return errors.Join(persistenceErr, err)
-					}
-					in.activity = guard
-				}
-				in.handedOff = true
+			if in.sessionID != id || in.handedOff || in.activity != nil {
+				continue
 			}
+			b.mu.Unlock()
+			guard, err := filelock.SessionActivity(filepath.Dir(b.path(id)), false)
+			b.mu.Lock()
+			if err != nil {
+				return errors.Join(persistenceErr, err)
+			}
+			in.activity = guard
 		}
 		// Storage and activity guards briefly release mu. An API call that
 		// joined the owner during that interval still needs its lease.
 		if owner.InUse() {
 			continue
+		}
+		// Only publish the handoff when no operation can still join this lease.
+		for _, in := range b.inputs {
+			if in.sessionID == id {
+				in.handedOff = true
+			}
 		}
 		owner.Close()
 		delete(b.owners, id)
@@ -327,7 +307,7 @@ func (b *Service) forgetSessionLocked(id string) {
 		if e.SessionID != id {
 			return false
 		}
-		if e.callBudget != nil && e.BudgetBinding != "" && !e.Notified && e.Delivery != "stopped" {
+		if e.callBudget != nil && e.BudgetBinding != "" && !e.Activity().DeliverySettled() {
 			if budgets == nil {
 				budgets = make(map[string]*modelbudget.Budget)
 			}

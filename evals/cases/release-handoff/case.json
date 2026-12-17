@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "id": "release-handoff",
-  "version": 2,
+  "version": 5,
   "title": "双作者发布手册",
   "tags": [
     "multi-agent-writing",
@@ -25,6 +25,11 @@
     {
       "id": "handbook",
       "description": "合稿包含最新决策、操作顺序与升级渠道",
+      "required": true
+    },
+    {
+      "id": "review",
+      "description": "主代理读取签署决定并在终稿最后一次写入后回读核验",
       "required": true
     }
   ],

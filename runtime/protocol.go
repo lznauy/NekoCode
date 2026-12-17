@@ -2,15 +2,15 @@ package runtime
 
 import (
 	"nekocode/protocol"
+	"nekocode/protocol/todo"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
 	"nekocode/runtime/internal/core"
 )
 
 const ProtocolVersion = core.ProtocolVersion
 
-type BackgroundTask = backgroundstate.Task
-type BackgroundDemand = backgroundstate.Demand
+type BackgroundTask = core.BackgroundTask
+type BackgroundDemand = core.BackgroundDemand
 type BackgroundUsage = api.BackgroundUsage
 
 type RunID = core.RunID
@@ -18,7 +18,7 @@ type RunID = core.RunID
 type SourceRef = core.SourceRef
 type SenderRef = core.SenderRef
 type Input = core.Input
-type ImageAttachment = core.ImageAttachment
+type ImageAttachment = protocol.ImageAttachment
 
 type RunStatus = core.RunStatus
 
@@ -75,7 +75,7 @@ type MessagePayload = core.MessagePayload
 type DeltaPayload = core.DeltaPayload
 type PhasePayload = core.PhasePayload
 type CompactionPayload = protocol.CompactionEvent
-type TodoItem = protocol.TodoItem
+type TodoItem = todo.Item
 
 // LocalCommandResult and its values classify ExecuteLocalCommand outcomes.
 type LocalCommandResult = protocol.LocalCommandResult
@@ -103,14 +103,8 @@ type ContextSegment = protocol.ContextSegment
 // ContextSnapshot is the structured context status exposed by a Runner.
 type ContextSnapshot = protocol.ContextSnapshot
 
-// RetainsToolOutput identifies tools whose results remain visible after the turn.
-func RetainsToolOutput(name string) bool {
-	switch name {
-	case "edit", "diff", "write", "shell", "process", "task_batch":
-		return true
-	}
-	return false
-}
+// RetainsToolOutput forwards the display policy for existing runtime clients.
+func RetainsToolOutput(name string) bool { return api.RetainsToolOutput(name) }
 
 type ApprovalStatus = core.ApprovalStatus
 
@@ -183,3 +177,6 @@ const (
 
 type RunSummary = protocol.RunSummary
 type SubAgentOutput = protocol.SubAgentOutput
+
+// BackgroundSettlement summarizes one successful scheduler read.
+func BackgroundSettlement(tasks []BackgroundTask) string { return core.Settlement(tasks) }

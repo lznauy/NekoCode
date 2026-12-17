@@ -2,7 +2,7 @@
 
 [简体中文](A2A.md)
 
-The [daemon](../../cmd/daemon/a2a.go) mounts and protects routes. The [adapter](../../runtime/a2aapi) owns Task-to-Run and Context-to-Session mappings, event projection and bounded storage. [Client wire protocol](../developers/A2A.en.md)
+The [daemon](../../cmd/daemon/a2a.go) mounts and protects routes. The [adapter](../../adapter/a2a) owns Task-to-Run and Context-to-Session mappings, event projection and bounded storage. [Client wire protocol](../developers/A2A.en.md)
 
 ## Session and interaction handoff
 

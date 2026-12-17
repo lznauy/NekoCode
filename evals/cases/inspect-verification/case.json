@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "inspect-verification",
+  "version": 1,
+  "title": "只读执行者离线验证文本保留语义",
+  "tags": ["multi-agent-project", "review", "go", "super-agent"],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"answer","description":"正确区分未写入与覆盖","required":true},
+    {"id":"execution","description":"只读执行者实际跑通测试并取得两组输出","required":true},
+    {"id":"unchanged","description":"工作区内容不变","required":true}
+  ],
+  "budgets":{"wall_seconds":240,"model_calls":28,"total_tokens":450000,"verifier_seconds":30},
+  "source":"Original two-input state retention fixture"
+}

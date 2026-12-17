@@ -2,13 +2,16 @@ package standard
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
 
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
+	"nekocode/internal/fs"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
+	"nekocode/provider/types"
+	"nekocode/session"
 )
 
 func TestHistoryPreviewBoundsUTF8(t *testing.T) {
@@ -50,7 +53,7 @@ func TestHistoryWindowFiltersMessageMetadataBeforeClipping(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.ResumeSession(s.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -69,5 +72,27 @@ func TestHistoryWindowFiltersMessageMetadataBeforeClipping(t *testing.T) {
 		if page.Messages[i].Content != want {
 			t.Fatalf("caption %d contains unexpected preview text", i)
 		}
+	}
+}
+
+func TestMessagePageReportsDamagedHistoryBeyondRequestedPage(t *testing.T) {
+	rt, id := historyFixture(t, []types.Message{
+		{Role: "user", Content: "question"},
+		{Role: "assistant", Content: "answer"},
+	})
+	page, err := rt.SessionMessagesPage(0, 1)
+	if err != nil || len(page.Messages) != 1 || page.Messages[0].Content != "question" || page.Total != 2 || !page.HasMore {
+		t.Fatalf("before truncation: %+v, %v", page, err)
+	}
+	path := filepath.Join(fs.NekocodeHome(), "sessions", id, "transcript.jsonl")
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(path, info.Size()-3); err != nil {
+		t.Fatal(err)
+	}
+	if page, err := rt.SessionMessagesPage(0, 1); err == nil || len(page.Messages) != 0 || page.Total != 0 {
+		t.Fatalf("reported incomplete history as a valid page: %+v, %v", page, err)
 	}
 }

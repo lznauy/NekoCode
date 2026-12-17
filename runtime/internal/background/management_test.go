@@ -10,15 +10,16 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
 
-func waitBackgroundStatus(t *testing.T, rt *testRuntime, id, status string) backgroundstate.Task {
+func waitBackgroundStatus(t *testing.T, rt *testRuntime, id, status string) core.BackgroundTask {
 	t.Helper()
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
@@ -34,13 +35,13 @@ func waitBackgroundStatus(t *testing.T, rt *testRuntime, id, status string) back
 		time.Sleep(time.Millisecond)
 	}
 	t.Fatalf("task %s did not become %s", id, status)
-	return backgroundstate.Task{}
+	return core.BackgroundTask{}
 }
 func TestBackgroundDependenciesDoNotOccupySlotsAndPinUpstream(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	release := make(chan struct{})
 	defer close(release)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "A", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -56,12 +57,19 @@ func TestBackgroundDependenciesDoNotOccupySlotsAndPinUpstream(t *testing.T) {
 	}
 	var ran atomic.Int32
 	for _, id := range []string{"B", "C"} {
-		_, err = rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: id, SessionID: "session", ReadOnly: true, After: []string{"A"}, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+		receipt, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: id, SessionID: "session", ReadOnly: true, After: []string{"A"}, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 			ran.Add(1)
 			return protocol.BackgroundResult{Text: "done"}, nil
 		}})
 		if err != nil {
 			t.Fatal(err)
+		}
+		if receipt.Status != "waiting_dependencies" {
+			t.Errorf("task %s was admitted as %q while A was running", id, receipt.Status)
+		}
+		snap, ok := rt.LookupRun(core.TaskRunID(id))
+		if !ok || len(snap.SubAgents) != 1 || snap.SubAgents[0].Status != "waiting_dependencies" {
+			t.Errorf("task %s live view at admission: %+v", id, snap.SubAgents)
 		}
 	}
 	waitBackgroundStatus(t, rt, "A", "running")
@@ -104,7 +112,7 @@ func TestBackgroundDependenciesRunAfterSuccess(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	release := make(chan struct{})
 	done := make(chan struct{})
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "A", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
@@ -130,7 +138,7 @@ func TestPartialBackgroundHandoffDoesNotSatisfyDependencies(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "unfinished", SessionID: "session", ReadOnly: true, Run: func(_ context.Context, host protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentStatus: "partial"})
 		return protocol.BackgroundResult{Text: "remaining regression not run"}, nil
@@ -160,7 +168,7 @@ func TestRetryBackgroundReviewDoesNotReplayWorker(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "A", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		workers.Add(1)
 		return protocol.BackgroundResult{Text: "evidence"}, nil
@@ -172,6 +180,9 @@ func TestRetryBackgroundReviewDoesNotReplayWorker(t *testing.T) {
 	for {
 		tasks, _ := rt.BackgroundTasks("session")
 		if len(tasks) > 0 && tasks[0].Delivery == "failed" {
+			if tasks[0].AwaitingNotification() || tasks[0].DeliverySettled() {
+				t.Fatal("failed delivery must wait for explicit retry")
+			}
 			break
 		}
 		if time.Now().After(deadline) {
@@ -187,7 +198,7 @@ func TestRetryBackgroundReviewDoesNotReplayWorker(t *testing.T) {
 	}
 	for {
 		tasks, _ := rt.BackgroundTasks("session")
-		if tasks[0].Notified {
+		if tasks[0].DeliverySettled() {
 			break
 		}
 		if time.Now().After(deadline) {
@@ -213,7 +224,7 @@ func TestBackgroundKeepsOriginOnSessionSwitch(t *testing.T) {
 		notices <- text
 		return "reviewed", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(filepath.Join(root, "recordings")); err != nil {
 		t.Fatal(err)
 	}
@@ -223,7 +234,9 @@ func TestBackgroundKeepsOriginOnSessionSwitch(t *testing.T) {
 		h.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentAttemptID: "attempt", SubAgentStatus: "running"})
 		close(started)
 		<-release
-		h.(protocol.BackgroundUsageSink).Usage(protocol.BackgroundUsage{TotalTokens: 12})
+		if err := h.(protocol.BackgroundUsageSink).Usage(protocol.BackgroundUsage{TotalTokens: 12}); err != nil {
+			return protocol.BackgroundResult{}, err
+		}
 		return protocol.BackgroundResult{Text: "origin evidence"}, nil
 	}})
 	if err != nil {
@@ -294,7 +307,7 @@ func TestBackgroundUsageCheckpointRecoveryAndRetiredTotals(t *testing.T) {
 		}
 	}})
 	if err != nil {
-		rt.Close()
+		testutil.Cleanup(t, rt.Close)
 		t.Fatal(err)
 	}
 	testsupport.Await(t, usageSaved)
@@ -316,7 +329,7 @@ func TestBackgroundUsageCheckpointRecoveryAndRetiredTotals(t *testing.T) {
 		return api.BackgroundUsage{TotalTokens: 22, ToolUseCount: 3}, nil
 	}
 	recovered := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), recoveredServices)
-	defer recovered.Close()
+	defer testutil.Cleanup(t, recovered.Close)
 	total, err := recovered.BackgroundUsage("session")
 	if err != nil || total.TotalTokens != 22 {
 		t.Fatalf("canonical recovery total %+v %v", total, err)
@@ -339,9 +352,9 @@ func TestBackgroundUsageCheckpointRecoveryAndRetiredTotals(t *testing.T) {
 	if err != nil || total.TotalTokens != 20 || total.ToolUseCount != 3 {
 		t.Fatalf("checkpoint counted twice or retired use lost %+v %v", total, err)
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	again := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer again.Close()
+	defer testutil.Cleanup(t, again.Close)
 	total, err = again.BackgroundUsage("session")
 	if err != nil || total.TotalTokens != 20 {
 		t.Fatalf("retired use lost after restart %+v %v", total, err)
@@ -361,7 +374,7 @@ func TestTaskListLoadsAdmissionReceiptsWithoutBackgroundPanel(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{SessionID: "session", Limit: 20})
 	if err != nil || page.Total != 1 || page.Items[0].Status != "interrupted" {
 		t.Fatalf("admission receipt missing after restart: %+v %v", page, err)
@@ -384,7 +397,7 @@ func TestBackgroundReleasesCapturedResourcesForUnstartedTasks(t *testing.T) {
 				return protocol.BackgroundResult{Text: ""}, nil
 			}})
 			if err != nil {
-				rt.Close()
+				testutil.Cleanup(t, rt.Close)
 				t.Fatal(err)
 			}
 			switch action {
@@ -404,7 +417,7 @@ func TestBackgroundReleasesCapturedResourcesForUnstartedTasks(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			rt.Close()
+			testutil.Cleanup(t, rt.Close)
 			if released.Load() != 1 {
 				t.Fatalf("resource released %d times", released.Load())
 			}
@@ -430,12 +443,12 @@ func TestRetiredResumeUsageDoesNotDoubleAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	services.Sessions.SubagentUsage = func(string, string) (api.BackgroundUsage, error) {
 		return api.BackgroundUsage{TotalTokens: 30, ToolUseCount: 3}, nil
 	}
 	recovered := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer recovered.Close()
+	defer testutil.Cleanup(t, recovered.Close)
 	total, err := recovered.BackgroundUsage("session")
 	if err != nil || total.TotalTokens != 30 || total.ToolUseCount != 3 {
 		t.Fatalf("double counted retired attempt: %+v %v", total, err)
@@ -455,12 +468,12 @@ func TestRetiredResumeUsageDoesNotDoubleAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	recovered.Close()
+	testutil.Cleanup(t, recovered.Close)
 	services.Sessions.SubagentUsage = func(string, string) (api.BackgroundUsage, error) {
 		return api.BackgroundUsage{TotalTokens: 37, ToolUseCount: 4}, nil
 	}
 	again := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer again.Close()
+	defer testutil.Cleanup(t, again.Close)
 	total, err = again.BackgroundUsage("session")
 	if err != nil || total.TotalTokens != 37 || total.ToolUseCount != 4 {
 		t.Fatalf("repeated retirement lost canonical checkpoint: %+v %v", total, err)
@@ -482,7 +495,7 @@ func TestDeleteHistoryChecksCancellationAfterAcquiringSession(t *testing.T) {
 		return nil
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	err := rt.DeleteSubagent(ctx, "session", "child")
 	if !errors.Is(err, context.Canceled) || deleted {
 		t.Fatalf("cancelled deletion: storage called=%v err=%v", deleted, err)

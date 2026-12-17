@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 )
 
@@ -14,7 +15,7 @@ func TestRecorderReusesAndReleasesLog(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	ev := core.Event{Sequence: 1, RunID: "run_1", Type: core.EventAssistantDelta, Time: time.Now(), Payload: core.DeltaPayload{Delta: "hello"}}
 	if err := r.RecordError(ev); err != nil {
 		t.Fatal(err)
@@ -75,7 +76,7 @@ func BenchmarkLogAppend(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				defer f.Close()
+				defer testutil.Cleanup(b, f.Close)
 			}
 			b.ReportAllocs()
 			b.ResetTimer()

@@ -8,7 +8,7 @@ make -f build/makefile help
 
 ## 环境要求
 
-- Go 1.26.10 或更高版本
+- Go 1.26.12 或更高版本。项目推荐 Go 1.27.5，开启自动工具链选择时，Go 会在需要时下载该版本。
 - GNU Make
 - Zig，构建 daemon 或静态发布产物时需要
 
@@ -72,8 +72,11 @@ make -f build/makefile static ZIG=/path/to/zig
 
 ## 测试和检查
 
+每个 Go 测试包使用独立的临时用户目录，退出时清理测试日志和输入历史。可通过 `TEST_FLAGS` 传入其他 `go test` 参数。
+
 ```bash
 make -f build/makefile test
+make -f build/makefile test TEST_FLAGS=-race
 make -f build/makefile vet
 ```
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime"
 )
 
@@ -15,7 +16,7 @@ func TestSessionPagesRequirePagingServices(t *testing.T) {
 	}), runtime.ServiceGroups{Sessions: runtime.SessionsServices{
 		CurrentSessionID: func() string { return "session" }, ListSessions: func() []runtime.SessionMeta { return nil }, SessionMessages: func() []runtime.DisplayMessage { t.Fatal("full history read during paging"); return nil },
 	}})
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	if _, err := r.SessionMessagesPage(1, 1); err == nil {
 		t.Fatal("missing page service accepted")
 	}

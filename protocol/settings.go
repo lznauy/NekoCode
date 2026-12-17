@@ -19,13 +19,14 @@ type ImageGenConfig struct {
 }
 
 // ImageUnderstandConfig describes a multimodal model used by the
-// image_understand tool. Provider is a user-facing label; Protocol controls
-// the wire format and defaults to openai when omitted.
+// image_understand tool. ModelRef selects a configured provider/model.
+// Inline connections use Provider as a label and Protocol for the wire format.
 type ImageUnderstandConfig struct {
 	Name     string `json:"name"`
-	Provider string `json:"provider"`
-	APIKey   string `json:"api_key"`
-	Model    string `json:"model"`
+	ModelRef string `json:"model_ref,omitempty"`
+	Provider string `json:"provider,omitempty"`
+	APIKey   string `json:"api_key,omitempty"`
+	Model    string `json:"model,omitempty"`
 	BaseURL  string `json:"base_url,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 }
@@ -63,4 +64,21 @@ func (j *JevConfig) Clone() *JevConfig {
 		out.KeepThreshold = &threshold
 	}
 	return &out
+}
+
+// PermissionsConfig contains editable values shared by the host and policy loader.
+// Rule evaluation stays with the executor.
+type PermissionsConfig struct {
+	Allow   []string                 `json:"allow,omitempty"`
+	Ask     []string                 `json:"ask,omitempty"`
+	Deny    []string                 `json:"deny,omitempty"`
+	Sandbox map[string]SandboxConfig `json:"sandbox,omitempty"`
+}
+
+// SandboxConfig preserves the difference between omitted and empty domain lists.
+type SandboxConfig struct {
+	SandboxMode     string   `json:"sandbox_mode,omitempty"`
+	Network         bool     `json:"network,omitempty"`
+	OutboundDomains []string `json:"outbound_domains"`
+	WritableRoots   []string `json:"writable_roots,omitempty"`
 }

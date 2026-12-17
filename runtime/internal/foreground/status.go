@@ -4,7 +4,7 @@ import (
 	"context"
 	"reflect"
 	"slices"
-	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -17,12 +17,14 @@ import (
 const metricsPublishInterval = 100 * time.Millisecond
 const contextSampleInterval = time.Second
 
+// Snapshots in this cache are immutable. Give direct callers a detached
+// copy, and let the event bus clone the payload for each consumer.
 type contextView struct {
 	mu           sync.Mutex
-	snapshot     protocol.ContextSnapshot
+	snapshot     *protocol.ContextSnapshot
 	sampledAt    time.Time
 	generation   uint64
-	published    protocol.ContextSnapshot
+	published    *protocol.ContextSnapshot
 	publishedRun core.RunID
 }
 
@@ -31,24 +33,64 @@ func cloneContext(snapshot protocol.ContextSnapshot) protocol.ContextSnapshot {
 	return snapshot
 }
 
-func (r *Runtime) invalidateContext() {
-	r.contextView.mu.Lock()
-	r.contextView.sampledAt = time.Time{}
-	r.contextView.generation++
-	r.contextView.mu.Unlock()
+func (v *contextView) invalidate() {
+	v.mu.Lock()
+	v.snapshot = nil
+	v.sampledAt = time.Time{}
+	v.generation++
+	v.mu.Unlock()
+}
+
+func (v *contextView) sample(read func() protocol.ContextSnapshot) *protocol.ContextSnapshot {
+	v.mu.Lock()
+	previous, generation := v.snapshot, v.generation
+	if previous != nil && time.Since(v.sampledAt) < contextSampleInterval {
+		v.mu.Unlock()
+		return previous
+	}
+	v.mu.Unlock()
+
+	// A host callback can reenter the runtime or invalidate this sample.
+	fresh := cloneContext(read())
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if generation != v.generation {
+		return &fresh // for the original caller only
+	}
+	// Prefer the first completed read when several callers missed together.
+	if previous == v.snapshot {
+		v.snapshot = &fresh
+		v.sampledAt = time.Now()
+	}
+	return v.snapshot
+}
+
+// acceptUpdate skips superseded reads and repeated samples for the same run.
+func (v *contextView) acceptUpdate(runID core.RunID, snapshot *protocol.ContextSnapshot) bool {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if snapshot != v.snapshot {
+		return false
+	}
+	changed := v.publishedRun != runID || !reflect.DeepEqual(v.published, snapshot)
+	v.publishedRun, v.published = runID, snapshot
+	return changed
 }
 
 func (r *Runtime) Capabilities() core.CapabilityManifest {
-	registeredCommands := r.commands.Available()
+	connectors := r.connectors.Available()
 	return core.CapabilityManifest{
 		Protocol:          core.ProtocolVersion,
+		SubagentList:      r.services.Sessions.Subagents != nil,
+		ShellProcessList:  r.services.Tools.ShellProcessPage != nil,
+		ShellProcessStop:  r.services.Tools.StopShellProcess != nil,
 		InteractionModes:  r.canSetInteractionMode(),
 		Checkpoints:       r.services.Tools.Checkpoints != nil,
 		Rewind:            r.services.Tools.Rewind != nil,
 		ToolCatalog:       r.services.Tools.ToolNames != nil,
 		Models:            r.services.Models.CurrentModel != nil,
 		ModelCatalog:      r.services.Models.ModelOptions != nil,
-		ModelSelection:    r.services.Models.SwitchSessionModel != nil,
+		ModelSelection:    r.services.Models.SelectSessionModel != nil,
 		PermissionControl: r.services.Permissions.SetFullAccess != nil,
 		Sessions:          r.services.Sessions.ListSessions != nil,
 		SessionMessages:   r.services.Sessions.SessionMessages != nil,
@@ -56,15 +98,15 @@ func (r *Runtime) Capabilities() core.CapabilityManifest {
 		SessionCreate:     r.services.Sessions.NewSession != nil,
 		SessionResume:     r.services.Sessions.ResumeSession != nil,
 		SessionDelete:     r.services.Sessions.DeleteSession != nil,
-		Commands:          r.services.Commands.ExecuteCommand != nil || registeredCommands,
-		CommandMenu:       r.services.Commands.CommandMenu != nil || registeredCommands,
+		Commands:          r.services.Commands.ExecuteCommand != nil || connectors,
+		CommandMenu:       r.services.Commands.CommandMenu != nil || connectors,
 		Steering:          r.services.Commands.Steer != nil,
 		Metrics:           r.services.Lifecycle.Metrics != nil,
 		Context:           r.services.Context.ContextSnapshot != nil,
 		Memory:            r.services.Context.MemoryView != nil,
 		Extensions:        r.services.Skills.SkillManagementView != nil,
 		Configuration:     r.services.Config.ConfigView != nil,
-		Connectors:        len(r.connectors.View().Connectors) > 0,
+		Connectors:        connectors,
 	}
 }
 
@@ -73,7 +115,7 @@ func (r *Runtime) Status() core.RuntimeStatus {
 	state := core.RuntimeReady
 	if r.closed {
 		state = core.RuntimeClosed
-	} else if r.turn.status != core.RunIdle || r.mutating || r.sessionRestoreFailed {
+	} else if r.turn.status != core.RunIdle || r.cancelMutation != nil || r.sessionRestoreFailed {
 		state = core.RuntimeBusy
 	}
 	activeRun := r.turn.id
@@ -88,62 +130,28 @@ func (r *Runtime) Status() core.RuntimeStatus {
 	}
 }
 
-// Optional read models are queried directly through Runtime. Call
-// Capabilities to discover availability; unavailable or closed capabilities
-// return their zero value.
-func (r *Runtime) CurrentModel() api.ModelSelection {
-	r.mu.Lock()
-	service, closed := r.services.Models.CurrentModel, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return api.ModelSelection{}
+// Optional reads return the zero value when unavailable or closed. A host
+// may call back into Runtime, so release the lifecycle lock before dispatch.
+func readService[T any](r *Runtime, service func() T) (zero T) {
+	if service == nil || r.isClosed() {
+		return zero
 	}
 	return service()
 }
 
+func (r *Runtime) CurrentModel() api.ModelSelection {
+	return readService(r, r.services.Models.CurrentModel)
+}
+
 // ToolNames reports the configured tool catalog without configuration secrets.
 func (r *Runtime) ToolNames() []string {
-	r.mu.Lock()
-	service, closed := r.services.Tools.ToolNames, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return nil
-	}
-	return service()
+	return readService(r, r.services.Tools.ToolNames)
 }
 
 // PermissionMode reports the permission mode ("manual"/"full"); "" when the
 // runtime provides no permission service or is closed.
 func (r *Runtime) PermissionMode() string {
-	r.mu.Lock()
-	service, closed := r.services.Permissions.PermissionMode, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return ""
-	}
-	return service()
-}
-
-// ExecuteLocalCommand runs a during-task-safe command without a run
-// lifecycle. Unlike StartRun it never checks the busy state: local commands
-// do not touch run state by definition.
-func (r *Runtime) ExecuteLocalCommand(ctx context.Context, input string) (string, protocol.LocalCommandResult) {
-	r.mu.Lock()
-	service, closed := r.services.Commands.ExecuteLocalCommand, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return "", protocol.LocalCommandNotCommand
-	}
-	if id := r.goalRunToPause(input); id != "" {
-		result, err := r.CancelRunWithResult(ctx, id)
-		if err != nil {
-			return err.Error(), protocol.LocalCommandExecuted
-		}
-		if result.State == CancellationStarted {
-			return "Pausing the active goal.", protocol.LocalCommandExecuted
-		}
-	}
-	return service(ctx, input)
+	return readService(r, r.services.Permissions.PermissionMode)
 }
 
 func (r *Runtime) goalRunToPause(input string) core.RunID {
@@ -196,82 +204,36 @@ func (r *Runtime) ExecuteInteractiveCommandIfCurrent(ctx context.Context, sessio
 }
 
 func (r *Runtime) ContextSnapshot() protocol.ContextSnapshot {
-	r.mu.Lock()
-	service, closed := r.services.Context.ContextSnapshot, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
+	service := r.services.Context.ContextSnapshot
+	if service == nil || r.isClosed() {
 		return protocol.ContextSnapshot{}
 	}
-	r.contextView.mu.Lock()
-	if !r.contextView.sampledAt.IsZero() && time.Since(r.contextView.sampledAt) < contextSampleInterval {
-		snapshot := cloneContext(r.contextView.snapshot)
-		r.contextView.mu.Unlock()
-		return snapshot
-	}
-	generation := r.contextView.generation
-	r.contextView.mu.Unlock()
-
-	// Service callbacks may call back into Runtime. Never hold a Runtime-owned
-	// lock across them; an invalidation during sampling prevents caching the
-	// potentially stale result.
-	fresh := cloneContext(service())
-	r.contextView.mu.Lock()
-	if r.contextView.generation == generation {
-		if r.contextView.sampledAt.IsZero() || time.Since(r.contextView.sampledAt) >= contextSampleInterval {
-			r.contextView.snapshot = fresh
-			r.contextView.sampledAt = time.Now()
-		}
-		fresh = cloneContext(r.contextView.snapshot)
-	}
-	r.contextView.mu.Unlock()
-	return fresh
+	return cloneContext(*r.contextView.sample(service))
 }
 
 func (r *Runtime) WorkspaceChanges() protocol.WorkspaceChanges {
-	r.mu.Lock()
-	service, closed := r.services.Context.WorkspaceChanges, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return protocol.WorkspaceChanges{}
-	}
-	return service()
+	return readService(r, r.services.Context.WorkspaceChanges)
 }
 
 func (r *Runtime) MemoryView(scope api.MemoryScope) api.MemoryView {
-	r.mu.Lock()
-	service, closed := r.services.Context.MemoryView, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
+	service := r.services.Context.MemoryView
+	if r.isClosed() || service == nil {
 		return api.MemoryView{}
 	}
 	return service(scope)
 }
 
 func (r *Runtime) SkillManagementView() api.SkillManagementView {
-	r.mu.Lock()
-	service, closed := r.services.Skills.SkillManagementView, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return api.SkillManagementView{}
-	}
-	return service()
+	return readService(r, r.services.Skills.SkillManagementView)
 }
 
 func (r *Runtime) ConfigView() api.ConfigView {
-	r.mu.Lock()
-	service, closed := r.services.Config.ConfigView, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return api.ConfigView{}
-	}
-	return service()
+	return readService(r, r.services.Config.ConfigView)
 }
 
 func (r *Runtime) ResolveModelProfile(model api.ModelSpec) api.ModelProfile {
-	r.mu.Lock()
-	service, closed := r.services.Config.ResolveModelProfile, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
+	service := r.services.Config.ResolveModelProfile
+	if r.isClosed() || service == nil {
 		return api.ModelProfile{}
 	}
 	return service(model)
@@ -279,54 +241,30 @@ func (r *Runtime) ResolveModelProfile(model api.ModelSpec) api.ModelProfile {
 
 // CurrentAssistantRole identifies the process role used for live replies.
 func (r *Runtime) CurrentAssistantRole() (id, displayName string) {
-	if source, ok := r.runner.(interface{ CurrentAssistantRole() (string, string) }); ok {
+	if source, ok := r.runner.(interface{ CurrentAssistantRole() (string, string) }); ok && !r.isClosed() {
 		return source.CurrentAssistantRole()
 	}
 	return "", ""
 }
 
 func (r *Runtime) CurrentSessionID() string {
-	r.mu.Lock()
-	service, closed := r.services.Sessions.CurrentSessionID, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return ""
-	}
-	return service()
+	return readService(r, r.services.Sessions.CurrentSessionID)
 }
 
 func (r *Runtime) ListSessions() []api.SessionMeta {
-	r.mu.Lock()
-	service, closed := r.services.Sessions.ListSessions, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return nil
-	}
-	return service()
+	return readService(r, r.services.Sessions.ListSessions)
 }
 
 func (r *Runtime) SessionMessages() []api.DisplayMessage {
-	r.mu.Lock()
-	service, closed := r.services.Sessions.SessionMessages, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return nil
-	}
-	return service()
+	return readService(r, r.services.Sessions.SessionMessages)
 }
 
 // ReplayMessages returns chronological messages when the provider supports them.
 func (r *Runtime) ReplayMessages() []api.DisplayMessage {
-	r.mu.Lock()
-	service, closed := r.services.Sessions.ReplayMessages, r.closed
-	if service == nil {
-		service = r.services.Sessions.SessionMessages
+	if replay := r.services.Sessions.ReplayMessages; replay != nil {
+		return readService(r, replay)
 	}
-	r.mu.Unlock()
-	if closed || service == nil {
-		return nil
-	}
-	return service()
+	return r.SessionMessages()
 }
 
 func (r *Runtime) publishMetrics(runID core.RunID) {
@@ -380,20 +318,17 @@ func (r *Runtime) startMetricsUpdates(runID core.RunID, lease *runcontrol.Lease)
 // It is separate from Metrics because it is the one place segment breakdown
 // (system/tools/memory/... ) is available.
 func (r *Runtime) publishContext(runID core.RunID) {
-	if r.services.Context.ContextSnapshot == nil {
+	service := r.services.Context.ContextSnapshot
+	if service == nil || r.isClosed() {
 		return
 	}
-	snapshot := r.ContextSnapshot()
-	r.contextView.mu.Lock()
-	if r.contextView.publishedRun == runID && reflect.DeepEqual(r.contextView.published, snapshot) {
-		r.contextView.mu.Unlock()
+	snapshot := r.contextView.sample(service)
+	if !r.contextView.acceptUpdate(runID, snapshot) {
 		return
 	}
-	r.contextView.publishedRun, r.contextView.published = runID, cloneContext(snapshot)
-	r.contextView.mu.Unlock()
 	r.events.Publish(core.Event{
 		RunID: runID, Type: core.EventContextUpdated, Source: core.SourceRef{Kind: "bot"},
-		Payload: snapshot,
+		Payload: *snapshot,
 	})
 }
 
@@ -411,13 +346,7 @@ func (r *Runtime) recordStatus(event core.Event) {
 }
 
 func (r *Runtime) CurrentRun() (core.RunSnapshot, bool) {
-	r.mu.Lock()
-	id := r.turn.id
-	r.mu.Unlock()
-	if id != "" {
-		return r.LookupRun(id)
-	}
-	return r.history.Current()
+	return r.LookupRun(r.currentRunID())
 }
 
 func (r *Runtime) LookupRun(id core.RunID) (core.RunSnapshot, bool) { return r.history.Lookup(id) }
@@ -439,7 +368,6 @@ func (r *Runtime) Metrics() protocol.Metrics {
 }
 
 func (r *Runtime) CommandCatalog() []string {
-	seen := make(map[string]bool)
 	var names []string
 	for _, prefix := range []string{"/", "$"} {
 		menu, ok := r.CommandMenu(context.Background(), prefix)
@@ -447,15 +375,13 @@ func (r *Runtime) CommandCatalog() []string {
 			continue
 		}
 		for _, item := range menu.Items {
-			if item.Value == "" || seen[item.Value] {
-				continue
+			if item.Value != "" {
+				names = append(names, item.Value)
 			}
-			seen[item.Value] = true
-			names = append(names, item.Value)
 		}
 	}
-	sort.Strings(names)
-	return names
+	slices.Sort(names)
+	return slices.Compact(names)
 }
 
 // CommandMenuIfCurrent reads choices for the displayed session under the same
@@ -477,28 +403,82 @@ func (r *Runtime) CommandMenuIfCurrent(ctx context.Context, sessionID, input str
 }
 
 func (r *Runtime) CommandMenu(ctx context.Context, input string) (api.CommandMenu, bool) {
-	if err := ctx.Err(); err != nil {
+	if ctx.Err() != nil || r.isClosed() {
 		return api.CommandMenu{}, false
 	}
-	r.mu.Lock()
-	service, closed := r.services.Commands.CommandMenu, r.closed
-	r.mu.Unlock()
-	if closed {
+	input = strings.TrimSpace(input)
+	var menu api.CommandMenu
+	var ok bool
+	if service := r.services.Commands.CommandMenu; service != nil {
+		menu, ok = service(ctx, input)
+		if ctx.Err() != nil || r.isClosed() {
+			return api.CommandMenu{}, false
+		}
+	}
+	if input == "/" {
+		return rootMenu(menu.Items, r.connectors.Available()), true
+	}
+	if ok {
+		return menu, true
+	}
+	tail, recognized := r.connectors.Command(input)
+	if !recognized {
 		return api.CommandMenu{}, false
 	}
-	return r.commands.Menu(ctx, input, service, r.connectors)
+	menu, ok = r.connectors.Menu(ctx, tail)
+	if ctx.Err() != nil || r.isClosed() {
+		return api.CommandMenu{}, false
+	}
+	return menu, ok
+}
+
+// Keep the first host row for a command, including a host-provided /im.
+func rootMenu(items []protocol.CommandMenuItem, connectors bool) protocol.CommandMenu {
+	menu := protocol.CommandMenu{Title: "Commands", Empty: "No commands available"}
+	seen := make(map[string]bool, len(items))
+	for _, item := range items {
+		if item.Value != "" && !seen[item.Value] {
+			seen[item.Value] = true
+			menu.Items = append(menu.Items, item)
+		}
+	}
+	if connectors && !seen["/im"] {
+		menu.Items = append(menu.Items, protocol.CommandMenuItem{Value: "/im", Label: "/im", Description: "Manage messaging channels"})
+	}
+	slices.SortFunc(menu.Items, func(a, b protocol.CommandMenuItem) int { return strings.Compare(a.Value, b.Value) })
+	return menu
 }
 
 // Checkpoints returns structured rewind points and preserves lookup failures.
 func (r *Runtime) Checkpoints() ([]protocol.CheckpointInfo, error) {
-	r.mu.Lock()
-	service, closed := r.services.Tools.Checkpoints, r.closed
-	r.mu.Unlock()
-	if closed {
+	service := r.services.Tools.Checkpoints
+	if r.isClosed() {
 		return nil, api.NewError(api.ErrorClosed, "checkpoints", "closed")
 	}
 	if service == nil {
 		return nil, api.NewError(api.ErrorUnsupported, "checkpoints", "capability unavailable")
 	}
 	return service()
+}
+
+// PrepareSideQuestion holds session selection only while capturing evidence.
+// Model I/O runs independently, even if a foreground turn is in progress.
+func (r *Runtime) PrepareSideQuestion(sessionID, question string) (func(context.Context) (string, error), error) {
+	if !r.mutationMu.TryLock() {
+		return nil, api.NewError(api.ErrorBusy, "btw", "another operation is active")
+	}
+	defer r.mutationMu.Unlock()
+	if err := r.ensureOpen(); err != nil {
+		return nil, err
+	}
+	if err := r.checkDisplayedSession(&sessionID, "btw"); err != nil {
+		return nil, err
+	}
+	source, ok := r.runner.(interface {
+		PrepareSideQuestion(string) (func(context.Context) (string, error), error)
+	})
+	if !ok {
+		return nil, api.NewError(api.ErrorUnsupported, "btw", "side questions unavailable")
+	}
+	return source.PrepareSideQuestion(question)
 }

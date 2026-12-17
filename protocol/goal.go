@@ -3,6 +3,7 @@ package protocol
 import (
 	"context"
 	"strings"
+	"unicode"
 )
 
 // PreservedFile records the first observation of a user-designated original.
@@ -56,9 +57,10 @@ func IsGoalContinuation(ctx context.Context) bool {
 // IsGoalPauseCommand lets idle and active runs agree on the one goal control
 // that can interrupt a running model call.
 func IsGoalPauseCommand(input string) bool {
-	if !strings.HasPrefix(strings.TrimSpace(input), "/") {
+	input = strings.TrimSpace(input)
+	if !strings.HasPrefix(input, "/") {
 		return false
 	}
-	fields := strings.Fields(input)
-	return len(fields) == 2 && strings.EqualFold(fields[0], "/goal") && strings.EqualFold(fields[1], "pause")
+	i := strings.IndexFunc(input, unicode.IsSpace)
+	return i > 0 && strings.EqualFold(input[:i], "/goal") && strings.EqualFold(strings.TrimSpace(input[i:]), "pause")
 }

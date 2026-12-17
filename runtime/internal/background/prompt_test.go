@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/scheduler"
@@ -51,7 +52,7 @@ func TestQueuedBackgroundPromptIsVisibleAndDurable(t *testing.T) {
 		t.Fatal(err)
 	}
 	restored := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer restored.Close()
+	defer testutil.Cleanup(t, restored.Close)
 	full, err = restored.BackgroundTaskPrompt("session", "queued-task")
 	if err != nil || full != prompt {
 		t.Fatalf("accepted prompt lost after restart: %q %v", full, err)
@@ -65,7 +66,7 @@ func TestQueuedResumeUsesNewPromptRatherThanPreviousAttempt(t *testing.T) {
 		return []api.SubagentSummary{{ID: "task", Recorded: true, Status: "completed", Prompt: "old instruction", LatestAttempt: &api.SubagentAttemptSummary{ID: "old-attempt", Seq: 1, Status: "completed", Prompt: "old instruction"}}}, nil
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.background.mu.Lock()
 	for range rt.background.host.Scheduling() {
 		rt.background.slots.Start(scheduler.Candidate{})
@@ -91,7 +92,7 @@ func TestInterruptedTaskReviewExplainsHowToContinueExistingTask(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "saved-executor", SessionID: "session", GroupID: "original-demand", Profile: "executor", Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		<-ctx.Done()
 		return protocol.BackgroundResult{Text: "partial work"}, ctx.Err()
@@ -125,7 +126,7 @@ func TestBackgroundReviewIncludesReportTailAndOutstandingSibling(t *testing.T) {
 		notices <- delivery{input, protocol.CoordinationFromContext(ctx)}
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	startedA, startedB, releaseA, releaseB := make(chan struct{}), make(chan struct{}), make(chan struct{}), make(chan struct{})
 	body := strings.Repeat("完整报告证据\n", 1000) + "TAIL_FINDING_MUST_NOT_DISAPPEAR"
 	for _, id := range []string{"A", "B"} {

@@ -2,11 +2,13 @@ package foreground
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
@@ -31,7 +33,7 @@ func TestNewerPersistedAttemptWinsOverOldRuntimeTerminal(t *testing.T) {
 		}
 		waitForRun(t, rt, id)
 		page, err := rt.Subagents(api.SubagentFilter{Limit: 10})
-		rt.Close()
+		testutil.Cleanup(t, rt.Close)
 		if err != nil || len(page.Items) != 1 || page.Items[0].Status != status {
 			t.Fatalf("new %s attempt masked by cached completion: %+v err=%v", status, page, err)
 		}
@@ -50,7 +52,7 @@ func TestLiveUnsettledRowYieldsToNewerPersistedTerminal(t *testing.T) {
 				return []api.SubagentSummary{{ID: "saved", Status: persisted, LatestAttempt: &api.SubagentAttemptSummary{ID: "newer", Seq: 2, Status: persisted}, UpdatedAt: now.Add(time.Hour)}}, nil
 			}
 			rt := New(bot, services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			bot.run = func(_ string, host api.RunHost) (string, error) {
 				host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "saved-attempt", SubAgentAttemptSeq: 1})
 				return "done", nil
@@ -75,7 +77,7 @@ func TestAttemptIdentityArbitratesInsteadOfTimestamps(t *testing.T) {
 		return []api.SubagentSummary{{ID: "saved", Status: "running", RunCount: 2, UpdatedAt: time.Unix(1, 0), LatestAttempt: &api.SubagentAttemptSummary{ID: "new", Seq: 2, Status: "running"}}}, nil
 	}
 	rt := New(bot, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	bot.run = func(_ string, host api.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "old", SubAgentAttemptSeq: 1})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "new", SubAgentAttemptSeq: 2})
@@ -101,7 +103,7 @@ func TestSameAttemptCommittedTerminalCannotBeDowngraded(t *testing.T) {
 		return []api.SubagentSummary{{ID: "saved", Status: "completed", Result: "saved result", RunCount: 1, LatestAttempt: &api.SubagentAttemptSummary{ID: "attempt", Seq: 1, Status: "completed", Result: "saved result"}}}, nil
 	}
 	rt := New(bot, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	bot.run = func(_ string, host api.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "attempt", SubAgentAttemptSeq: 1})
 		return "done", nil
@@ -124,7 +126,7 @@ func TestResumedTaskLatestLifecycleWinsAcrossParentRuns(t *testing.T) {
 		return []api.SubagentSummary{{ID: "saved", SessionID: "parent", Status: "completed"}}, nil
 	}
 	rt := New(bot, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for i, status := range []string{"failed", "completed"} {
 		bot.run = func(_ string, host api.RunHost) (string, error) {
 			host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: fmt.Sprint(i), SubAgentAttemptSeq: i + 1})
@@ -150,7 +152,7 @@ func TestNewerSavedCompletionWinsOverCachedFailure(t *testing.T) {
 		return []api.SubagentSummary{{ID: "saved", Status: "completed", LatestAttempt: &api.SubagentAttemptSummary{ID: "newer", Seq: 2, Status: "completed"}, UpdatedAt: time.Now().Add(time.Hour)}}, nil
 	}
 	rt := New(bot, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	bot.run = func(_ string, host api.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "saved-attempt", SubAgentAttemptSeq: 1})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentID: "saved", SubAgentAttemptID: "saved-attempt", SubAgentAttemptSeq: 1, SubAgentStatus: "failed"})
@@ -177,7 +179,7 @@ func TestSubagentListMergesLifecycleWithoutCrossingSessions(t *testing.T) {
 		},
 	}
 	rt := New(bot, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	bot.run = func(_ string, host api.RunHost) (string, error) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentStart, SubAgentID: "saved", SubAgentAttemptID: "saved-attempt", SubAgentAttemptSeq: 1, SubAgentProfile: "explore"})
 		host.Step(protocol.StepEvent{Action: protocol.StepActionSubAgentUpdate, SubAgentID: "saved", SubAgentAttemptID: "saved-attempt", SubAgentAttemptSeq: 1, SubAgentPhase: "Running read", SubAgentStatus: "running"})
@@ -227,7 +229,7 @@ func TestSubagentListFiltersAndPaginatesHundredTasks(t *testing.T) {
 		return items, nil
 	}}}
 	rt := New(&testBot{}, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{SessionID: "parent", Offset: 20, Limit: 10, Status: "completed"})
 	if err != nil || page.Total != 100 || len(page.Items) != 10 || page.Items[0].ID != "agent-020" || page.NextOffset != 30 || !page.HasMore {
 		t.Fatalf("page=%+v err=%v", page, err)
@@ -268,7 +270,7 @@ func TestSubagentReadersValidateBeforeCallingService(t *testing.T) {
 	if err != nil || page.SessionID != "parent" {
 		t.Fatalf("history=%+v err=%v", page, err)
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	if _, err := rt.Subagents(api.SubagentFilter{Limit: 1}); err == nil {
 		t.Fatal("closed runtime accepted observation")
 	}
@@ -277,9 +279,49 @@ func TestSubagentReadersValidateBeforeCallingService(t *testing.T) {
 	}
 }
 
+func TestTaskReadsStopIfSessionSelectionClosesRuntime(t *testing.T) {
+	for _, op := range []string{"subagents", "subagent_history", "subagent_attempts", "subagent_output"} {
+		t.Run(op, func(t *testing.T) {
+			var rt *Runtime
+			called := false
+			rt = New(&testBot{}, api.ServiceGroups{Sessions: api.SessionsServices{
+				CurrentSessionID: func() string { testutil.Check(t, rt.Close()); return "closed" },
+				Subagents:        func(string) ([]api.SubagentSummary, error) { called = true; return nil, nil },
+				SubagentHistory: func(string, string, int, int) (api.SubagentHistoryPage, error) {
+					called = true
+					return api.SubagentHistoryPage{}, nil
+				},
+				SubagentAttempts: func(string, string, int, int) (api.SubagentAttemptPage, error) {
+					called = true
+					return api.SubagentAttemptPage{}, nil
+				},
+				SubagentToolOutput: func(string, string, int, int64) (api.SubagentOutputPage, error) {
+					called = true
+					return api.SubagentOutputPage{}, nil
+				},
+			}})
+			var err error
+			switch op {
+			case "subagents":
+				_, err = rt.Subagents(api.SubagentFilter{Limit: 1})
+			case "subagent_history":
+				_, err = rt.SubagentHistory("", "child", 0, 1)
+			case "subagent_attempts":
+				_, err = rt.SubagentAttempts("", "child", 0, 1)
+			case "subagent_output":
+				_, err = rt.SubagentToolOutput("", "child", 1, 0)
+			}
+			var problem *api.ProtocolError
+			if called || !errors.As(err, &problem) || problem.Code != api.ErrorClosed || problem.Operation != op {
+				t.Fatalf("read after close: called=%v err=%v", called, err)
+			}
+		})
+	}
+}
+
 func TestSubagentObservationRequiresConfiguredServices(t *testing.T) {
 	rt := New(&testBot{}, api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if rt.SubagentObservationAvailable() {
 		t.Fatal("optional methods advertised observation without services")
 	}
@@ -312,7 +354,7 @@ func TestSubagentOutputValidatesAndStopsAfterClose(t *testing.T) {
 	if err != nil || page.Content != "stored output" || calls != 1 {
 		t.Fatalf("output=%+v calls=%d err=%v", page, calls, err)
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	if _, err := rt.SubagentToolOutput("parent", "child", 1, 0); err == nil || calls != 1 {
 		t.Fatal("closed runtime invoked output service")
 	}
@@ -329,7 +371,7 @@ func TestSubagentReferenceOrderPrioritizesUnsettledThenRecent(t *testing.T) {
 		items[1].Status = "running"
 		return items, nil
 	}}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{SessionID: "parent", PrioritizeActive: true, Limit: 16})
 	if err != nil {
 		t.Fatal(err)

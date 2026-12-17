@@ -9,6 +9,9 @@ import (
 var ErrSessionWriteBusy = errors.New("another foreground turn is running in this session")
 var ErrSessionWriteConflict = errors.New("session changed since it was loaded")
 
+// TaskRunPrefix identifies background executions in observations and journals.
+const TaskRunPrefix = "task_"
+
 // ExecutionIdentity correlates observations with their owning execution.
 // It carries no permissions and must never be reconstructed from model input.
 type ExecutionIdentity struct {

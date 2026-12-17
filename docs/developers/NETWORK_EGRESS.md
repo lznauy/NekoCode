@@ -22,4 +22,4 @@
 
 代理拒绝私网、回环和混合公私 DNS 结果，拨号使用已验证 IP。重定向目标需重新匹配。TLS 端到端透传。UDP、任意端口、本机服务和上游代理链不受支持。目标拒绝返回 403 或 CONNECT 错误；无法建立命名空间时返回 `NetworkIsolationError`，不会切换到宿主网络。
 
-验证覆盖空集、交集、DNS、取消和并发隔离。无法创建命名空间时集成测试可能跳过，请区分通过和跳过。[域集合实现](../../bot/extension/tool/runtime/netpolicy) · [原生沙箱](../../bot/extension/tool/runtime/sandbox/impl)
+验证覆盖空集、交集、DNS、取消和并发隔离。无法创建命名空间时集成测试可能跳过，请区分通过和跳过。[域集合实现](../../tools/netpolicy) · [原生沙箱](../../tools/sandbox/impl)

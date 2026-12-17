@@ -4,7 +4,7 @@ import (
 	"context"
 	"io"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
 	"nekocode/protocol"
 )
 
@@ -37,12 +37,14 @@ type CommandsServices struct {
 
 // ModelsServices contains optional models callbacks supplied by the application.
 type ModelsServices struct {
-	CurrentModel            func() ModelSelection
-	SwitchModel             func(string) (ModelSelection, error)
-	SwitchSessionModel      func(string) (ModelSelection, error)
-	ModelOptions            func() ([]ModelOption, string)
-	SetReasoningEffort      func(string) error
-	SetSessionReasoning     func(string) error
+	CurrentModel       func() ModelSelection
+	SwitchModel        func(string) (ModelSelection, error)
+	ModelOptions       func() ([]ModelOption, string)
+	SetReasoningEffort func(string) error
+	// SelectSessionModel applies the model and effort together, leaving both
+	// unchanged on error. An empty name keeps the active model. A nil effort
+	// retains its setting, while an explicit empty string selects automatic.
+	SelectSessionModel      func(name string, effort *string) (ModelSelection, error)
 	ImageAttachmentsEnabled func() bool
 	VisionEnabled           func() bool
 }
@@ -112,7 +114,6 @@ type SessionsServices struct {
 
 // ToolsServices contains optional tools callbacks supplied by the application.
 type ToolsServices struct {
-	ShellProcesses      func(session, detail string) []protocol.ShellProcess
 	ShellProcessPage    func(session, detail string, offset, limit int) (protocol.ShellProcessPage, error)
 	StopShellProcess    func(session, id string) error
 	WorkspaceRoot       func() string
@@ -130,8 +131,11 @@ type MCPServices struct {
 
 // LifecycleServices contains optional lifecycle callbacks supplied by the application.
 type LifecycleServices struct {
-	Metrics func() protocol.Metrics
-	Close   func() error
+	// BeginShutdown must only signal cancellation. Close runs once the
+	// admitted operations and workers have stopped using host resources.
+	BeginShutdown func()
+	Metrics       func() protocol.Metrics
+	Close         func() error
 }
 
 // ModesServices keeps mode selection separate from permission and model state.

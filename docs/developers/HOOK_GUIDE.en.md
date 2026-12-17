@@ -34,7 +34,7 @@ function hook(event) {
 }
 ```
 
-Default clients and v2 roles do not scan for `hooks.json` automatically. Register it in the host and check the result with `/hooks active` or `/hooks PreToolUse`. Go hosts can also register a `policy.Hook` directly. [Plugin configuration contract](../../bot/policy/plugin/README.md)
+Default clients and v2 roles do not scan for `hooks.json` automatically. Register it in the host and check the result with `/hooks active` or `/hooks PreToolUse`. Go hosts can also register a `policy.Hook` directly. [Plugin configuration contract](../../agent/policy/internal/plugin/README.md)
 
 ## Events, decisions and state
 
@@ -52,4 +52,4 @@ Explicit guard mode is valid only for `UserPromptSubmit`, `PreModel`, `PreToolUs
 
 Commands run in the plugin root, read one JSON event from stdin, write results to stdout and diagnostics to stderr. Output defaults to JSON. Use `output_format: "text"` for a text hint. Nonzero exit is a failure. JS and configuration are limited to 1 MiB each. Actions default to 5000 ms, with a 60000 ms maximum and a 30-second event budget. Command streams are limited to 4096 bytes each. Structured results cannot be truncated.
 
-Check registration with `Policy.Inspect()` and correlate `hook_audit`, `hook_command` and `hook_resolved` by `run_id` and `evaluation_id`. Reload and register after editing JS. [Runnable Go host](../../examples/hooks-guard) · [Event and result types](../../bot/policy/contract/types.go)
+Check registration with `Policy.Inspect()` and correlate `hook_audit`, `hook_command` and `hook_resolved` by `run_id` and `evaluation_id`. Reload and register after editing JS. [Runnable Go host](../../examples/hooks-guard) · [Event and result types](../../agent/policy/contract/types.go)

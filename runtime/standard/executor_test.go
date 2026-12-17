@@ -16,11 +16,13 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"nekocode/bot/config"
-	"nekocode/bot/core"
-	"nekocode/bot/session"
-	"nekocode/mode"
+
+	"nekocode/agent/mode"
+	core "nekocode/internal/app"
+	"nekocode/internal/config"
+	"nekocode/internal/testutil"
 	controlruntime "nekocode/runtime"
+	"nekocode/session"
 )
 
 func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
@@ -37,7 +39,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 			if err := png.Encode(file, image.NewRGBA(image.Rect(0, 0, 2, 2))); err != nil {
 				t.Fatal(err)
 			}
-			file.Close()
+			testutil.Cleanup(t, file.Close)
 			var mcpCalls, mediaCalls, workerCalls, parentCalls, approvals atomic.Int32
 			var resumedID atomic.Value
 			service := sdk.NewServer(&sdk.Implementation{Name: "fixture", Version: "1"}, nil)
@@ -69,7 +71,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 				if request.Model == "vision" {
 					mediaCalls.Add(1)
 					w.Header().Set("Content-Type", "application/json")
-					fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"MEDIA_EXECUTOR_PROOF"}}]}`)
+					_, _ = fmt.Fprint(w, `{"choices":[{"message":{"role":"assistant","content":"MEDIA_EXECUTOR_PROOF"}}]}`)
 					return
 				}
 				child := false
@@ -109,7 +111,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 						if !strings.Contains(content, want) || !strings.Contains(content, "MEDIA_EXECUTOR_PROOF") || !strings.Contains(content, "disabled by sub-agent profile") {
 							t.Errorf("worker outcomes missing expected MCP/media/profile evidence: %s", content)
 						}
-						delta = map[string]any{"tool_calls": []any{tool(0, "nekocode_submit_result", map[string]any{"outcome": "complete", "summary": "executor verified", "evidence": []string{"MCP and media tool results"}, "files": []string{}, "verification": "Actual tool invocations", "unfinished": []string{}, "risks": []string{}})}}
+						delta = map[string]any{"tool_calls": []any{tool(0, "nekocode_submit_result", map[string]any{"outcome": "complete", "summary": "executor verified MCP and media tool results"})}}
 						finish = "tool_calls"
 					}
 				} else {
@@ -141,9 +143,9 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				for _, choice := range []any{map[string]any{"index": 0, "delta": delta}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}} {
 					data, _ := json.Marshal(map[string]any{"choices": []any{choice}})
-					fmt.Fprintf(w, "data: %s\n\n", data)
+					_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 				}
-				fmt.Fprint(w, "data: [DONE]\n\n")
+				_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 			}))
 			defer model.Close()
 			permissions := &config.PermissionsConfig{Ask: []string{"mcp__demo__lookup"}}
@@ -165,7 +167,7 @@ func TestExecutorUsesCapturedMCPAndMediaWithInheritedPermissions(t *testing.T) {
 				bot.SetFullAccess(true)
 			}
 			rt := FromBot(bot)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 			defer cancel()
 			// MCP registration is asynchronous; gate the test on actual ready state.

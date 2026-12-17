@@ -13,9 +13,9 @@ import (
     "strings"
     "unicode/utf8"
 
-    tools "nekocode/bot/extension/tool"
-    "nekocode/bot/extension/tool/runtime/core"
-    "nekocode/bot/extension/tool/runtime/toolutil"
+    tools "nekocode/tools"
+    "nekocode/tools/core"
+    "nekocode/tools/toolutil"
 )
 
 type UppercaseTool struct {
@@ -72,11 +72,13 @@ func main() {
 
 ## Registration and execution
 
-Direct `Execute` calls test the implementation. Pass the registry to `agent.Config.Tools`, or add the tool to `catalog.ToolboxConfig.ExtraTools` to keep it across standard toolbox rebuilds. `SafeReadOnlyTool` supplies parallel execution behavior. Set `PlanAllowed` only for genuinely read-only tools. Model JSON integers arrive as `json.Number` and can be parsed with helpers such as `toolutil.RequireIntArg`.
+Direct `Execute` calls test the implementation. Pass the registry to `agent.Config.Tools`, or supply it in `catalog.ToolboxConfig.ExtraTools` when creating the standard toolbox. Settings updates retain the registry and its host tools. `SetMediaModels` updates only built-in media handlers. `SafeReadOnlyTool` supplies parallel execution behavior. Set `PlanAllowed` only for genuinely read-only tools. Model JSON integers arrive as `json.Number` and can be parsed with helpers such as `toolutil.RequireIntArg`.
 
 Use workspace-aware path validation for file access. Connect writes to preview, approval, prior-read and checkpoint handling. Use cancellable processes. Propagate context and cap deadlines and body sizes for network calls. Proxies expose their real target with `ResolveTarget`. Test invalid input, scope violations, cancellation, timeouts, partial failure, permissions and audit through the normal entry point. [Host assembly](RUNTIME_APP_GUIDE.en.md) · [Hooks](HOOK_GUIDE.en.md)
 
 ## Output, processes and execution records
+
+In a main session, `context_refs(action="history", query="release")` searches visible dialogue including pre-compaction messages. The optional literal query accepts up to 128 bytes. Each page scans up to 20 raw messages in reverse order. Follow before while has_more is true, even for empty pages. Read a message from the start with `action="history", id="message.17"`, then pass next_offset as offset. Results exclude reasoning, attachments and tool bodies. Use list, inspect and authorized read for saved artifacts.
 
 Return `ToolOutput.Artifact` for results in the executor’s OutputStore. `context_refs(action="list")` lists skill and artifact references for that executor. `inspect` checks provenance. Read the body through an authorized `read` or `skill` call. `evidence` has separate read-only permission. Its `list` pages through raw records, so check `has_more` even for an empty page. `inspect` returns the recorded call summary. Parents may specify both `task_id` and `attempt_id`.
 

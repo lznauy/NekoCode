@@ -5,15 +5,17 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
@@ -26,7 +28,7 @@ func TestBackgroundMutatorsLoadColdSession(t *testing.T) {
 				path := services.Sessions.BackgroundStatePath(parent)
 				state := backgroundstate.Snapshot{Version: 2, Tasks: []backgroundstate.Task{
 					{ResultVersion: 1, ID: "saved", SessionID: parent, Status: "queued", PendingUpdates: []string{"retained guidance"}, UpdateSequence: 1},
-					{ResultVersion: 1, ID: "history", SessionID: parent, Status: "completed", Notified: true, Result: "retained result"},
+					{ResultVersion: 1, ID: "history", SessionID: parent, Status: "completed", Delivery: "delivered", Result: "retained result"},
 				}}
 				data, err := json.Marshal(state)
 				if err != nil {
@@ -39,7 +41,7 @@ func TestBackgroundMutatorsLoadColdSession(t *testing.T) {
 					t.Fatal(err)
 				}
 				rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-				defer rt.Close()
+				defer testutil.Cleanup(t, rt.Close)
 				if operation == "cancel" {
 					if err := rt.CancelBackgroundTask(t.Context(), parent, "saved"); err != nil {
 						t.Fatalf("cold cancel: %v", err)
@@ -80,7 +82,7 @@ func TestBackgroundMutatorsPropagateLoadFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			var err error
 			if operation == "cancel" {
 				err = rt.CancelBackgroundTask(t.Context(), "other", "saved")
@@ -98,6 +100,14 @@ func TestBackgroundMutatorsPropagateLoadFailure(t *testing.T) {
 	}
 }
 
+func resolveDependencies(b *Service) ([]dependencyChange, error) {
+	var releases workReleases
+	defer releases.run()
+	b.lockMutation()
+	defer b.unlockMutation()
+	return b.resolveDependenciesLocked(1, &releases)
+}
+
 func TestDependencySaveFailurePreservesExecutionAndDiagnostic(t *testing.T) {
 	root := t.TempDir()
 	blocker := filepath.Join(root, "blocker")
@@ -107,18 +117,20 @@ func TestDependencySaveFailurePreservesExecutionAndDiagnostic(t *testing.T) {
 	services := testsupport.Services(root)
 	services.Sessions.BackgroundStatePath = func(string) string { return filepath.Join(blocker, "background.json") }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var released atomic.Int32
 	b := rt.background
 	b.mu.Lock()
-	b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: "failed", Notified: true}}
-	e := &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", Error: "previous diagnostic", After: []string{"upstream"}}, work: protocol.BackgroundWork{Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+	b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: "failed", Delivery: "delivered"}}
+	e := &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", Error: "previous diagnostic", After: []string{"upstream"}}, run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: ""}, nil
-	}, Release: func() { released.Add(1) }}}
+	}, release: func() { released.Add(1) }}
 	b.entries[e.ID] = e
 	b.order = []string{"upstream", e.ID}
-	blocked, err := b.resolveDependenciesLocked()
-	status, diagnostic, hasRun, hasRelease := e.Status, e.Error, e.work.Run != nil, e.work.Release != nil
+	b.mu.Unlock()
+	blocked, err := resolveDependencies(b)
+	b.mu.Lock()
+	status, diagnostic, hasRun, hasRelease := e.Status, e.Error, e.run != nil, e.release != nil
 	b.mu.Unlock()
 	if err == nil || len(blocked) != 0 {
 		t.Fatalf("uncommitted dependency transition returned terminal events: %+v, err=%v", blocked, err)
@@ -152,7 +164,7 @@ func TestDependencyPersistenceRecoversWithoutAnotherWake(t *testing.T) {
 				return goodPath
 			}
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			var ran, released atomic.Int32
 			b := rt.background
 			if err := b.load("session"); err != nil {
@@ -160,11 +172,11 @@ func TestDependencyPersistenceRecoversWithoutAnotherWake(t *testing.T) {
 			}
 			failing.Store(true)
 			b.mu.Lock()
-			b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: upstreamStatus, Notified: true}}
-			e := &backgroundEntry{interactionID: "task_scope_recovery", Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", After: []string{"upstream"}}, work: protocol.BackgroundWork{ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+			b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: upstreamStatus, Delivery: "delivered"}}
+			e := &backgroundEntry{interactionID: "task_scope_recovery", Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", After: []string{"upstream"}}, run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 				ran.Add(1)
 				return protocol.BackgroundResult{Text: "done"}, nil
-			}, Release: func() { released.Add(1) }}}
+			}, release: func() { released.Add(1) }}
 			b.entries[e.ID] = e
 			b.order = []string{"upstream", e.ID}
 			b.mu.Unlock()
@@ -231,7 +243,7 @@ func TestDependencyRetryShutdownReleasesWithoutExecuting(t *testing.T) {
 		return filepath.Join(blocker, "background.json")
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var ran, released atomic.Int32
 	b := rt.background
 	if err := b.load("session"); err != nil {
@@ -239,11 +251,11 @@ func TestDependencyRetryShutdownReleasesWithoutExecuting(t *testing.T) {
 	}
 	failing.Store(true)
 	b.mu.Lock()
-	b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: "failed", Notified: true}}
-	e := &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", After: []string{"upstream"}}, work: protocol.BackgroundWork{Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+	b.entries["upstream"] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "upstream", SessionID: "session", Status: "failed", Delivery: "delivered"}}
+	e := &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: "dependent", SessionID: "session", Status: "waiting_dependencies", After: []string{"upstream"}}, run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		ran.Add(1)
 		return protocol.BackgroundResult{Text: ""}, nil
-	}, Release: func() { released.Add(1) }}}
+	}, release: func() { released.Add(1) }}
 	b.entries[e.ID] = e
 	b.order = []string{"upstream", e.ID}
 	b.mu.Unlock()
@@ -251,7 +263,7 @@ func TestDependencyRetryShutdownReleasesWithoutExecuting(t *testing.T) {
 	testsupport.Await(t, attempts)
 	testsupport.Await(t, attempts)
 	closed := make(chan struct{})
-	go func() { rt.Close(); close(closed) }()
+	go func() { testutil.Cleanup(t, rt.Close); close(closed) }()
 	testsupport.Await(t, closed)
 	if ran.Load() != 0 || released.Load() != 1 {
 		t.Fatalf("shutdown ran or double-released pending task: runs=%d releases=%d", ran.Load(), released.Load())
@@ -262,8 +274,8 @@ func TestResumedBackgroundTaskKeepsDemandAcrossRestart(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	path := services.Sessions.BackgroundStatePath("session")
 	state := backgroundstate.Snapshot{Version: 2, Tasks: []backgroundstate.Task{
-		{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "original", Status: "completed", Notified: true, Delivery: "delivered"},
-		{ResultVersion: 1, ID: "other", SessionID: "session", GroupID: "unrelated", Status: "completed", Notified: true, Delivery: "delivered"},
+		{ResultVersion: 1, ID: "saved", SessionID: "session", GroupID: "original", Status: "completed", Delivery: "delivered"},
+		{ResultVersion: 1, ID: "other", SessionID: "session", GroupID: "unrelated", Status: "completed", Delivery: "delivered"},
 	}}
 	data, err := json.Marshal(state)
 	if err != nil {
@@ -280,7 +292,7 @@ func TestResumedBackgroundTaskKeepsDemandAcrossRestart(t *testing.T) {
 		delivered <- protocol.CoordinationFromContext(ctx).GroupID
 		return "reviewed", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	foreignCtx := protocol.WithCoordination(t.Context(), protocol.Coordination{GroupID: "unrelated", Notification: true})
 	if _, err := rt.background.Submit(foreignCtx, protocol.BackgroundWork{ID: "saved", SessionID: "session", GroupID: "unrelated", Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: ""}, nil
@@ -324,4 +336,132 @@ func TestResumedBackgroundTaskKeepsDemandAcrossRestart(t *testing.T) {
 		}
 	}
 	t.Fatal("resume modified unrelated demand")
+}
+
+func TestDependencyCascadeCommitsOncePerSession(t *testing.T) {
+	root := t.TempDir()
+	b := &Service{entries: make(map[string]*backgroundEntry)}
+	var writes, releases int
+	// A resumed task keeps its history position, so a dependent can precede its upstream.
+	for _, row := range []struct{ id, status, after string }{
+		{"leaf", "waiting_dependencies", "middle"},
+		{"middle", "waiting_dependencies", "failed"},
+		{"ready", "waiting_dependencies", "done"},
+		{"failed", "failed", ""},
+		{"done", "completed", ""},
+	} {
+		task := backgroundstate.Task{ID: row.id, SessionID: "session", ResultVersion: 1, Status: row.status}
+		if row.after != "" {
+			task.After = []string{row.after}
+			task.QueueReason = row.status
+		}
+		b.entries[row.id] = &backgroundEntry{Task: task, release: func() { releases++ }}
+		b.order = append(b.order, row.id)
+	}
+	path := filepath.Join(root, "state.json")
+	b.host.Storage.StatePath = func(string) string {
+		writes++
+		return path
+	}
+	changes, err := resolveDependencies(b)
+	if err != nil || !slices.Equal(changes, []dependencyChange{{"leaf", "session", "blocked"}, {"middle", "session", "blocked"}, {"ready", "session", "queued"}}) || releases != 2 || writes != 1 {
+		t.Fatalf("changes=%v releases=%d writes=%d err=%v", changes, releases, writes, err)
+	}
+	file, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Cleanup(t, file.Close)
+	state, err := backgroundstate.ReadSnapshot(file, "session")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i, want := range []string{"blocked", "blocked", "queued"} {
+		task := state.Tasks[i]
+		live := b.entries[task.ID]
+		reason := ""
+		if want == "queued" {
+			reason = "dispatch_pending"
+		}
+		if task.Status != want || live.Status != want || task.QueueReason != reason || live.QueueReason != reason || live.Error != task.Error || (live.release == nil) != (want == "blocked") {
+			t.Fatalf("task %s saved=%s live=%s want=%s", task.ID, task.Status, live.Status, want)
+		}
+	}
+	b.lockMutation()
+	err = b.saveQueueReasonsLocked(1)
+	b.unlockMutation()
+	if err != nil || writes != 1 {
+		t.Fatalf("extra dependency snapshot: writes=%d err=%v", writes, err)
+	}
+	if events, err := resolveDependencies(b); err != nil || len(events) != 0 || writes != 1 || releases != 2 {
+		t.Fatalf("replayed cascade: %v %v writes=%d releases=%d", events, err, writes, releases)
+	}
+}
+
+func TestDependencyFailureIsIsolatedToOneSession(t *testing.T) {
+	root := t.TempDir()
+	b := &Service{entries: make(map[string]*backgroundEntry)}
+	releases := make(map[string]int)
+	for _, session := range []string{"good", "bad"} {
+		for _, id := range []string{session + "1", session + "2"} {
+			task := backgroundstate.Task{ID: id, SessionID: session, ResultVersion: 1, Status: "waiting_dependencies", After: []string{"missing"}}
+			b.entries[id] = &backgroundEntry{Task: task, release: func() { releases[session]++ }}
+			b.order = append(b.order, id)
+		}
+	}
+	failing := true
+	b.host.Storage.StatePath = func(session string) string {
+		if failing && session == "bad" {
+			return root
+		}
+		return filepath.Join(root, session+".json")
+	}
+	blocked, err := resolveDependencies(b)
+	if err == nil || len(blocked) != 2 || releases["good"] != 2 || releases["bad"] != 0 {
+		t.Fatalf("blocked=%v releases=%v err=%v", blocked, releases, err)
+	}
+	for _, id := range []string{"bad1", "bad2"} {
+		if e := b.entries[id]; e.Status != "waiting_dependencies" || e.release == nil {
+			t.Fatalf("uncommitted task %s was changed", id)
+		}
+	}
+	failing = false
+	blocked, err = resolveDependencies(b)
+	if err != nil || len(blocked) != 2 || releases["bad"] != 2 || releases["good"] != 2 {
+		t.Fatalf("retry blocked=%v releases=%v err=%v", blocked, releases, err)
+	}
+}
+
+func TestDependencyCascadeConvergingBranches(t *testing.T) {
+	b := &Service{entries: make(map[string]*backgroundEntry)}
+	var released []string
+	add := func(id, status string, after ...string) {
+		b.order = append(b.order, id)
+		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ID: id, SessionID: "session", Status: status, After: after}, release: func() { released = append(released, id) }}
+	}
+	// Both branches reach leaf. A failed prerequisite wins over a running one.
+	add("leaf", "waiting_dependencies", "left", "right", "active")
+	add("left", "waiting_dependencies", "parent")
+	add("right", "waiting_dependencies", "parent")
+	add("parent", "waiting_dependencies", "failed")
+	add("failed", "partial")
+	add("active", "running")
+	add("independent", "waiting_dependencies", "active")
+	add("next", "waiting_dependencies", "ready")
+	add("ready", "waiting_dependencies", "done")
+	add("done", "completed")
+	original := slices.Clone(b.order)
+	events, err := resolveDependencies(b)
+	want := []string{"leaf", "left", "right", "parent"}
+	if err != nil || !slices.Equal(original, b.order) || !slices.Equal(released, want) || len(events) != len(want)+1 || events[len(want)].id != "ready" || events[len(want)].status != "queued" {
+		t.Fatalf("order=%v releases=%v events=%v err=%v", b.order, released, events, err)
+	}
+	for i, id := range want {
+		if events[i].id != id || b.entries[id].Status != "blocked" {
+			t.Fatalf("wrong event %d: %+v", i, events[i])
+		}
+	}
+	if b.entries["independent"].Status != "waiting_dependencies" || b.entries["next"].Status != "waiting_dependencies" || b.entries["ready"].Status != "queued" {
+		t.Fatal("dependency advanced before its worker completed")
+	}
 }

@@ -17,14 +17,14 @@ else
     [[ "$path" == *.md ]] && docs=true
 
     case "$path" in
-      *.go | go.mod | go.sum | build/makefile | mode/*.md | bot/modelcatalog/snapshot.json | examples/subagent-demo/reviewer/role.yaml | bot/extension/tool/runtime/sandbox/impl/browser-check.mjs | bot/prompt/*.md | bot/agent/subagent/prompts/*.md | bot/extension/roles/builtin/*/role.yaml | bot/extension/skill/bundled/*.md | bot/extension/tool/builtin/filesystem/edit/*.md | evals/go.mod | evals/go.sum | evals/agent_eval/* | evals/tests/* | evals/cases/* | evals/suites/* | evals/browser-package.json | docs/developers/RUNTIME_HTTP_API.md | .github/workflows/go.yml)
+      *.go | go.mod | go.sum | build/makefile | agent/mode/*.md | provider/catalog/snapshot.json | examples/subagent-demo/reviewer/role.yaml | tools/sandbox/impl/browser-check.mjs | tools/compose/*.js | scripts/test-runtime-sdk.sh | scripts/test-home.sh | agent/prompt/*.md | agent/subagent/prompts/*.md | extension/roles/builtin/*/role.yaml | extension/skills/bundled/*.md | tools/filesystem/edit/*.md | evals/go.mod | evals/go.sum | evals/agent_eval/* | evals/tests/* | evals/cases/* | evals/suites/* | evals/browser-package.json | docs/developers/RUNTIME_HTTP_API.md | .github/workflows/go.yml)
         go=true
         ;;
     esac
 
     case "$path" in
-      official/*.md) ;;
-      official/* | .github/workflows/website.yml)
+      website/*.md) ;;
+      website/* | .github/workflows/website.yml)
         website=true
         ;;
     esac

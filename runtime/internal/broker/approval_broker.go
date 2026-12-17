@@ -6,8 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
-	"sync"
-	"sync/atomic"
+
 	"time"
 
 	"nekocode/protocol"
@@ -16,23 +15,7 @@ import (
 )
 
 type ApprovalBroker struct {
-	mu       sync.Mutex
-	nextID   uint64
-	pending  map[string]*approvalRecord
-	eventBus *eventbus.EventBus
-	source   core.SourceRef
-	runID    func() core.RunID
-	closed   bool
-}
-
-type approvalRecord struct {
-	ownerID            core.RunID
-	done               <-chan struct{}
-	view               core.ApprovalView
-	reply              chan protocol.ConfirmReply
-	runID              core.RunID
-	requestedPublished bool
-	resolvedReply      protocol.ConfirmReply
+	pendingRequests[core.ApprovalView, protocol.ConfirmReply]
 }
 
 type approvalHashInput struct {
@@ -43,12 +26,11 @@ type approvalHashInput struct {
 }
 
 func NewApprovalBroker(eventBus *eventbus.EventBus, source core.SourceRef, runID func() core.RunID) *ApprovalBroker {
-	return &ApprovalBroker{
-		pending:  make(map[string]*approvalRecord),
-		eventBus: eventBus,
-		source:   source,
-		runID:    runID,
-	}
+	return &ApprovalBroker{pendingRequests[core.ApprovalView, protocol.ConfirmReply]{
+		eventBus: eventBus, source: source, runID: runID, kind: "approval",
+		requested: core.EventApprovalRequested, resolved: core.EventApprovalResolved,
+		rejected: protocol.ConfirmReply{Cancelled: true}, complete: completeApproval,
+	}}
 }
 
 func (b *ApprovalBroker) Request(req protocol.ConfirmRequest) protocol.ConfirmReply {
@@ -75,178 +57,47 @@ func (b *ApprovalBroker) RegisterScoped(ownerID, runID core.RunID, sessionID, at
 		return nil
 	default:
 	}
-	id := fmt.Sprintf("apr_%d", atomic.AddUint64(&b.nextID, 1))
+	id := newRequestID("apr_")
 	now := time.Now()
 	argsHash := stableHash(protocol.ToolInputArgs(req.Args))
-	rec := &approvalRecord{
-		ownerID: ownerID,
-		done:    req.Done,
-		reply:   make(chan protocol.ConfirmReply, 1),
-		runID:   runID,
-		view: core.ApprovalView{
-			SessionID: sessionID, AttemptID: attemptID,
-			ID:           id,
-			ToolName:     req.ToolName,
-			CallID:       req.CallID,
-			SubAgentID:   req.SubAgentID,
-			Args:         core.CloneMap(protocol.ApprovalArgs(req.Args)),
-			ArgsHash:     argsHash,
-			ToolCallHash: stableHash(approvalHashInput{ToolName: req.ToolName, Kind: req.Kind, ArgsHash: argsHash, Approval: req.Approval}),
-			Kind:         string(req.Kind),
-			Status:       core.ApprovalPending,
-			CreatedAt:    now,
-			Source:       b.source,
-			Approval:     req.Approval.Clone(),
-		},
+	view := core.ApprovalView{
+		SessionID: sessionID, AttemptID: attemptID,
+		ID:           id,
+		ToolName:     req.ToolName,
+		CallID:       req.CallID,
+		SubAgentID:   req.SubAgentID,
+		Args:         core.CloneMap(protocol.ApprovalArgs(req.Args)),
+		ArgsHash:     argsHash,
+		ToolCallHash: stableHash(approvalHashInput{ToolName: req.ToolName, Kind: req.Kind, ArgsHash: argsHash, Approval: req.Approval}),
+		Kind:         string(req.Kind),
+		Status:       core.ApprovalPending,
+		CreatedAt:    now,
+		Source:       b.source,
+		Approval:     req.Approval.Clone(),
 	}
-
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return nil
-	}
-	b.pending[id] = rec
-	viewCopy := rec.view.Clone()
-	b.mu.Unlock()
-
-	b.eventBus.Publish(rec.event(core.EventApprovalRequested, viewCopy))
-	// Resolutions during requested callbacks are published after every requested
-	// observer returns. Only one side owns terminal publication and the reply.
-	b.mu.Lock()
-	rec.requestedPublished = true
-	resolved := rec.view.Status != core.ApprovalPending
-	b.mu.Unlock()
-	if resolved {
-		b.publishResolved([]*approvalRecord{rec})
-	}
-
-	return func() protocol.ConfirmReply {
-		var reply protocol.ConfirmReply
-		select {
-		case reply = <-rec.reply:
-		case <-rec.done:
-			// A simultaneous human decision may already own the terminal event.
-			_ = b.Decide(id, core.ApprovalDecision{Cancelled: true})
-			reply = <-rec.reply
-		}
-		return reply
-	}
+	return b.register(id, ownerID, runID, sessionID, req.Done, view)
 }
 
 func (b *ApprovalBroker) Decide(id string, decision core.ApprovalDecision) error {
-	b.mu.Lock()
-	rec, ok := b.pending[id]
-	if !ok {
-		b.mu.Unlock()
-		return fmt.Errorf("runtime: approval %s not pending", id)
-	}
-	if rec.view.Status != core.ApprovalPending {
-		b.mu.Unlock()
-		return fmt.Errorf("runtime: approval %s already resolved", id)
-	}
-	reply := decision.ConfirmReply()
-	var decisionErr error
-	select {
-	case <-rec.done:
-		decisionErr = fmt.Errorf("runtime: approval %s expired", id)
-		reply = protocol.ConfirmReply{Cancelled: true}
-	default:
-	}
-	if !reply.Cancelled && !slices.ContainsFunc(rec.view.Approval.DecisionOptions(), func(option protocol.ApprovalOption) bool {
+	return b.resolve(id, decision.ConfirmReply())
+}
+
+func completeApproval(view *core.ApprovalView, reply protocol.ConfirmReply) error {
+	if !reply.Cancelled && !slices.ContainsFunc(view.Approval.DecisionOptions(), func(option protocol.ApprovalOption) bool {
 		return option.Allowed == reply.Allowed && option.Remember == reply.Remember
 	}) {
-		b.mu.Unlock()
-		return fmt.Errorf("runtime: approval %s does not offer that decision", id)
+		return fmt.Errorf("runtime: approval %s does not offer that decision", view.ID)
 	}
 	resolvedAt := time.Now()
-	rec.view.ResolvedAt = &resolvedAt
+	view.ResolvedAt = &resolvedAt
 	if reply.Cancelled {
-		rec.view.Status = core.ApprovalExpired
+		view.Status = core.ApprovalExpired
 	} else if reply.Allowed {
-		rec.view.Status = core.ApprovalApproved
+		view.Status = core.ApprovalApproved
 	} else {
-		rec.view.Status = core.ApprovalRejected
+		view.Status = core.ApprovalRejected
 	}
-	delete(b.pending, id)
-	rec.resolvedReply = reply
-	publishResolved := rec.requestedPublished
-	b.mu.Unlock()
-
-	if publishResolved {
-		b.publishResolved([]*approvalRecord{rec})
-	}
-	return decisionErr
-}
-
-func (b *ApprovalBroker) Pending() []core.ApprovalView {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	out := make([]core.ApprovalView, 0, len(b.pending))
-	for _, rec := range b.pending {
-		out = append(out, rec.view.Clone())
-	}
-	return out
-}
-
-func (b *ApprovalBroker) RejectAll() {
-	b.rejectAll(false, "")
-}
-
-func (b *ApprovalBroker) Close() {
-	b.rejectAll(true, "")
-}
-
-func (b *ApprovalBroker) rejectAll(closeBroker bool, onlyRun core.RunID) {
-	b.mu.Lock()
-	if closeBroker {
-		b.closed = true
-	}
-	var publishedRecords []*approvalRecord
-	for id, rec := range b.pending {
-		if onlyRun != "" && rec.ownerID != onlyRun {
-			continue
-		}
-		resolvedAt := time.Now()
-		rec.view.ResolvedAt = &resolvedAt
-		rec.view.Status = core.ApprovalExpired
-		rec.resolvedReply = protocol.ConfirmReply{Cancelled: true}
-		if rec.requestedPublished {
-			publishedRecords = append(publishedRecords, rec)
-		}
-		delete(b.pending, id)
-	}
-	b.mu.Unlock()
-
-	b.publishResolved(publishedRecords)
-}
-
-// Commit every terminal projection before releasing any worker, then allow
-// ordinary observers to reenter the broker and consume the committed replies.
-func (b *ApprovalBroker) publishResolved(records []*approvalRecord) {
-	events := make([]core.Event, 0, len(records))
-	for _, rec := range records {
-		events = append(events, rec.event(core.EventApprovalResolved, rec.view.Clone()))
-	}
-	b.eventBus.PublishCommitted(events, func() {
-		for _, rec := range records {
-			rec.reply <- rec.resolvedReply
-		}
-	})
-}
-
-func (rec *approvalRecord) event(kind core.EventType, view core.ApprovalView) core.Event {
-	event := core.Event{RunID: rec.runID, SessionID: view.SessionID, Type: kind, Source: view.Source, Payload: view}
-	if rec.ownerID != rec.runID {
-		event.RecordingRunID = &rec.ownerID
-	}
-	return event
-}
-
-func (b *ApprovalBroker) currentRunID() core.RunID {
-	if b.runID == nil {
-		return ""
-	}
-	return b.runID()
+	return nil
 }
 
 func stableHash(v any) string {
@@ -256,11 +107,4 @@ func stableHash(v any) string {
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:])
-}
-
-// RejectRun leaves other executions and background interactions untouched.
-func (b *ApprovalBroker) RejectRun(runID core.RunID) {
-	if runID != "" {
-		b.rejectAll(false, runID)
-	}
 }

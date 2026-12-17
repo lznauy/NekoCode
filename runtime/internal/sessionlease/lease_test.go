@@ -6,8 +6,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"nekocode/util/filelock"
-	"nekocode/util/fs"
+	"nekocode/internal/filelock"
+	"nekocode/internal/fs"
+	"nekocode/internal/testutil"
 )
 
 func TestObserverReleasesProbeBeforeSnapshotIsConsumed(t *testing.T) {
@@ -22,7 +23,7 @@ func TestObserverReleasesProbeBeforeSnapshotIsConsumed(t *testing.T) {
 	if err != nil || !orphan || reader == nil {
 		t.Fatalf("unowned snapshot: orphan=%v err=%v", orphan, err)
 	}
-	defer reader.Close()
+	defer testutil.Cleanup(t, reader.Close)
 	writer, err := Acquire(path)
 	if err != nil {
 		t.Fatal(err)
@@ -38,7 +39,7 @@ func TestObserverReleasesProbeBeforeSnapshotIsConsumed(t *testing.T) {
 	if err != nil || orphan || live == nil {
 		t.Fatalf("owned snapshot: orphan=%v err=%v", orphan, err)
 	}
-	live.Close()
+	testutil.Cleanup(t, live.Close)
 }
 
 func TestObserverRejectsSpecialSnapshot(t *testing.T) {
@@ -48,7 +49,7 @@ func TestObserverRejectsSpecialSnapshot(t *testing.T) {
 	}
 	file, _, err := OpenSnapshot(path)
 	if file != nil {
-		file.Close()
+		testutil.Cleanup(t, file.Close)
 	}
 	if !errors.Is(err, fs.ErrNotRegular) {
 		t.Fatalf("open directory as scheduler revision: %v", err)

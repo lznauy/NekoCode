@@ -4,6 +4,14 @@
 
 这里有两条评测路径：`agent_eval/` 通过 headless 二进制执行完整任务，本文主要介绍这条路径；`prompt_evals/` 是独立的 Go 提示词行为评测，使用方法见 [prompt_evals/README.md](prompt_evals/README.md)。
 
+## Super Agent 同会话四需求评测
+
+在仓库根目录执行 `go build -o /tmp/neko-four ./cmd/headless`，进入 `evals/` 后运行 `python3 -m scripts.review_batch --binary /tmp/neko-four --model tencent-wecom-myself/tencent-flash`。使用本地模型配置和真实调用额度，在临时源码副本上允许普通工具调用，拒绝宿主模式请求。加 `--budget limited` 可复测紧预算。四条消息连续发往同一个会话，脚本按原始运行 ID 归属回调。退出码只表示并发和交付检查结果，答复质量按[四需求评测报告](docs/super-agent-review-batch.md)逐项核实。
+
+## Super Agent 同会话双计划对照
+
+[双计划评测](docs/plan-overlap.md)用两条只读请求核对回执链、原执行者续做和链尾缺失。进入 `evals/` 后运行 `python3 -m scripts.plan_overlap --binary /tmp/neko-four --model tencent-wecom-myself/tencent-flash --scenario follow`。会使用真实模型额度。选用 `chain`、`follow` 或 `blocked`。同时检查派发回复和完成回调，避免漏掉重复交付和夹带其他计划结果。
+
 ## 验收运行环境
 
 `run`、`verify`、`reverify` 以及调用验收器的自检使用 Linux、Python 3 和支持 `--disable-userns` 的 Bubblewrap。安装发行版的 `bubblewrap` 软件包，或在 Nix 环境执行 `nix shell nixpkgs#bubblewrap`；用 `bwrap --version` 检查。也可设置 `NEKOCODE_EVAL_BWRAP` 为受信任的 bwrap 可执行文件绝对路径。内核须允许创建用户、挂载、PID 和网络命名空间。正式运行在调用模型前检测隔离环境；验收环境不可用会报告失败原因。Linux 以外的开发机可在满足这些条件的 Linux 虚拟机中验收。
@@ -42,6 +50,10 @@ evals/
 
 | Case | 任务 | 额外准备 | 所属 suite |
 |---|---|---|---|
+| `revision-lookup` | 核对归档和当前版本，检查 JSON 类型并保持原件 | 无浏览器依赖 | `harness` |
+| `blocked-json` | 签字文件缺失时保持严格 JSON，独立核实待办完成及受阻回执 | 需要运行事件日志 | `harness` |
+| `parallel-receipts` | 24 次调用内三位执行者并发核对各自的两份回执 | 检查执行区间重叠、分工、结果及文件完整性 | `super-agent` |
+| `receipt-chain` | 同一执行者跨步数检查点依次只读 14 份回执，核对顺序和终点 | 需要运行事件日志 | `super-agent` |
 | `review-clean` | 沿调用链核实文件句柄泄漏，检查误报与无关修改 | 无浏览器依赖 | `smoke` |
 | `conduit-lite` | 修复并交付 Python 文章浏览产品 | 验收会启动本地 HTTP 服务 | `smoke` |
 | `snake` | 实现并验证贪吃蛇网页 | Node、Chrome、Playwright | `smoke` |
@@ -77,6 +89,16 @@ evals/
 
 连续开发小游戏可单独运行 `--case goal-night-shift --mode standard`，浏览器依赖与 `snake` 相同。运行后在 trial 的 `product/` 启动静态 HTTP 服务即可试玩；`verification/v1/results/` 保存桌面和手机截图。九项必测分别覆盖 Goal 轨迹、地图、移动与撤销、暂停与恢复、三关通关、成绩、坏档、触控及离线运行。 `goal-night-shift` v6 与 `goal-checkpoint` v5 从运行时的 `goal_continuation` 事件确认单次请求内的续做，并要求阶段内出现运行时标记为 `goal_progress` 且最后一条执行回执为 success 的工具观察；旧轨迹应使用随 trial 冻结的验收器。检查点计数只能说明调度发生，游戏质量要看浏览器操作后的独立断言。视觉和键盘体验另按 `cases/goal-night-shift/review.md` 复核。
 
+### Harness 对照评测
+
+在 `evals/` 执行 `python3 -m agent_eval validate --suite harness`。六道题覆盖版本对比、受阻交付、配置继承、当前消息优先、并发编辑恢复和 Goal 续做。离线检查用 `python3 -m unittest discover -s tests -p test_harness.py`。`blocked-json` 需要实际运行日志，只有答案不能证明清单已更新。
+
+真实评测沿用下方的运行命令，将 `--case review-clean` 换为 `--suite harness`。对照不同版本时保持模型、权限和配置相同。每组用不同的 `--label`。按 case 和重复序号检查 `report.md` 的必验项，核实 `trace/` 中的工具回执。先看失败和未执行项，再比较两边都成功的调用次数及 token。历史会话策略或配置指纹不同会使常规 `compare` 标为不可比，保留真实指纹。单次通过仅用于回归冒烟检查。
+
+运行后用 `python3 -m scripts.harness_gate runs/<run-id> --repeat 1` 检查整组结果。重复次数应和 run 参数一致。题目指纹变化、缺少轮次、未正常收尾或任一必验项失败都会返回非零退出码。门禁逐项核对验收 ID、状态、证据和汇总计数。追加 `--recheck` 可校验产物哈希，并在 Bubblewrap 中用当前题目的验收器重新检查保存的产物、最终回答与事件记录。复验结果写入临时目录，原始记录与复验都通过才放行。两种检查均不调用模型。
+
+扩展套件 `harness-extended` 保留原六题，加入长输出中段取证、CSV 精确交付和十二道现有的配置、数据核对、并发恢复、协作与开发题。先执行 `python3 -m agent_eval validate --suite harness-extended`。整组包含需要子代理的 `release-handoff`，真实运行使用 `--suite harness-extended --mode auto --repeat 3`。auto 对带 multi-agent-writing 或 multi-agent-project 标签的题目选用 Super Agent，其余使用 Standard。每题的实际模式写入回执和报告。`/goal` 需要 Standard，显式为含 Goal 的套件选择 Super Agent 会在调用前报错。用 `python3 -m scripts.harness_gate runs/<run-id> --suite harness-extended --repeat 3 --recheck` 验收。仅比较同套件、同模式的结果。单独跑两道新题可用 `--case range-evidence --case csv-delivery --mode standard`，这类选题运行不计为整组通过。
+
 短任务套件可用 `python3 -m agent_eval validate --suite short-tasks` 离线校验，真实运行使用 `--suite short-tasks --mode standard`。
 
 效率对照使用 `--suite tool-efficiency --mode standard --repeat 3`，同一对照保持二进制以外的参数一致。先按题看独立验收，再比较成功配对的模型调用、总 token、未缓存 token 和工具轮数。`tool_rounds` 从主任务协议轨迹统计，同一批并行调用计一轮；`repeated_tool_requests` 统计同一 run 内工具名和参数完全相同的请求，可能包含合理的复核。模型调用和工具轮数分别计量，一条 shell 命令也可能包含多个操作。
@@ -86,6 +108,14 @@ evals/
 在 `evals/` 中可用 `python3 -m agent_eval validate --suite capabilities` 离线校验清单。整组运行时使用 `--suite capabilities --mode super-agent`；若要分别计量协作与单代理成本，单独用 `--case release-handoff --mode super-agent`，其余题可用 `--mode standard`。其余运行参数与下方示例相同。
 
 协作题的独立 `verify` 没有运行轨迹时会把分工标为 `not_run`；保存的 trial 可通过 `reverify` 核对原始轨迹。写作自动检查覆盖事实、操作次序与草稿来源，行文质量需人工复核。源码分析核验场景答案、关键实现行与只读状态，完整论证质量需结合最终回答复核。
+
+### 最终交付回归
+
+在 `evals/` 下用 `python3 -m agent_eval validate --suite delivery` 校验题目。运行时沿用下文的模型和二进制参数，选择 `--suite delivery --mode standard --repeat 3`。运行结束后用 `python3 -m scripts.harness_gate runs/<run-id> --suite delivery --repeat 3 --recheck` 重新核验产物和答案。
+
+套件覆盖已有证据直答、受阻时的 JSON 回执、CSV 交付和两次调用内的文件交付。`last-call-receipt` 分别检查文件字节、最终 JSON 的字段和类型、工作区范围。即使文件正确，回执缺失、大整数精度丢失或归档被改动也会判失败。
+
+`outcome.json` 的 `delivery` 保存最后一个公开结果对应的运行摘要。旧版本或缺少摘要时为 `null`。`changed_tool_calls` 统计报告文件变化的工具调用次数，同一文件可能计入多次。`passed_tests` 和 `failed_tests` 只统计最后一次已知修改批次之后能识别的测试执行。`reserved` 表示最终请求进入交付模式。`recovery` 表示本轮识别到上一轮缺失的最终回答。文件变动和测试计数只涉及本轮，不会复制上一轮的计数。`answer_available` 表示代理返回了无执行错误的答案，`partial` 表示运行未正常完成。判断是否交付成功还要检查公开答案、停止原因和题目验收结果。
 
 ## 环境准备
 
@@ -214,7 +244,7 @@ python3 -m agent_eval run --suite smoke --repeat 3 \
 |---|---|
 | `--binary` | 必填，已构建的可执行文件，建议使用绝对路径 |
 | `--model` | 必填，本机应用中的模型选择名 |
-| `--mode` | 默认 `standard`，也可选 `super-agent` |
+| `--mode` | 默认 `standard`。可指定 `super-agent` 或按用例标签选择的 `auto`。 |
 | `--interaction-policy` | 默认 `deny`；示例使用 `allow`，逐次批准普通工具审批 |
 | `--allow-user-config` | 真实执行必填，确认使用本机应用配置 |
 | `--output` | 默认 `evals/runs`；也可指定如 `/tmp/nekocode-eval-runs` |
@@ -225,7 +255,7 @@ python3 -m agent_eval run --suite smoke --repeat 3 \
 
 `allow` 仍拒绝显式 `sandbox_mode=host` 升级，问题请求一律拒绝。需要人工回答的任务可能因此受阻，所选策略会记录在试验中。
 
-墙钟、模型调用、token 和验收时间预算定义在各题的 `case.json`。仓库准备在 Agent 启动前执行，每条 Git 命令最多 120 秒，准备耗时单独记录在 `receipt.json.preparation_elapsed_s`。支持原生调用预算的二进制会限制整个执行链的调用准入，包括在途请求、重试、压缩和已接入的图像调用，并预留交接与汇总额度。token 上限依赖已观测用量，可能超额；未报告的用量不能视为零。
+墙钟、模型调用、token 和验收时间预算定义在各题的 `case.json`。仓库准备在 Agent 启动前执行，每条 Git 命令最多 120 秒，准备耗时单独记录在 `receipt.json.preparation_elapsed_s`。支持原生调用预算的二进制会限制整个执行链的调用准入，包括在途请求、重试、压缩和已接入的图像调用，并预留交接与汇总额度。token 上限依赖已观测用量，可能超额。未报告的用量不能视为零。当剩余 token 按最近一次已上报调用的消耗估算不足五次时，模型会收到剩余调用量提示。该提示不改变预算或预留额度。
 
 ## 查看报告和产物
 
@@ -384,3 +414,46 @@ NEKOCODE_EVAL_BROWSER_TESTS=1 python3 -m unittest discover -s tests -v
 cases、suites、执行器、测试与文档进 Git；runs 与 comparisons 是本地运行档案，Git 忽略。没有额外复制的 history/latest 目录，历史索引可从 run 元数据重建。
 
 运行只记录当前源码 commit、dirty 状态和二进制摘要，不自动打包项目源码；dirty 状态无法重建工作区，也不能证明二进制来自该 checkout。配置指纹不复制配置原文。原始协议与产品仍可能含项目内容。分享运行目录前检查具体文件。成品验收使用上述 Linux 命名空间隔离。模型与工具执行阶段仍使用 headless 自身的权限策略，验收脚本及依赖应来自受信任的题库。
+
+### Super Agent 综合评测
+
+在 `evals/` 下使用 `super-agent-mixed` 运行 9 题。[实测结果与实仓抽查](docs/super-agent-mixed.md)记录了固定题得分和人工发现的问题。工作区分析覆盖混合 Git 状态、字段对齐和定义迁移。其他用例覆盖真实测试失败诊断、配置修改、SQL 实现、冲突时保留原文件、阴性审查、回执续接和多作者交付。显式指定模式，避免自动模式把短题分给标准模式。
+
+```sh
+python3 -m agent_eval run --suite super-agent-mixed --mode super-agent \
+  --binary /tmp/nekocode-eval --model "$NEKO_EVAL_MODEL" \
+  --interaction-policy allow --allow-user-config
+```
+
+做版本对比时，基线和候选各跑一次上面的命令，两次都加 `--repeat 3`，只替换二进制路径。每个版本共 27 次真实执行。保持用例、模型配置、权限、预算和环境一致。结束后将两个运行目录传入以下命令。
+
+```sh
+python3 -m scripts.harness_gate "$BASE_RUN" --suite super-agent-mixed --repeat 3 --recheck
+python3 -m scripts.harness_gate "$CANDIDATE_RUN" --suite super-agent-mixed --repeat 3 --recheck
+python3 -m agent_eval compare "$BASE_RUN" "$CANDIDATE_RUN"
+```
+
+门禁核对每题的执行模式、重复编号、用例指纹和必选检查。对比先看失败与不可比样本，再看双方均成功的成本变化。每次成功交付的调用量包含失败尝试。协调器的 `task_submit` 包含续接与失败请求，`task_list` 和 `task_result` 也可能是必要查询，不能直接当作重复验收次数。日志缺失时对应指标留空。缩小范围时可用相同的 `--case` 列表和 `--repeat` 做两组对比，结果仅代表选中的题目。
+
+单独运行 `--case known-inputs --mode super-agent --repeat 3` 检查协调器直接读取已知文件。它分别核对答案、读取轨迹和工作区内容。旧构建即便通过委派拿到正确答案，也会在直接读取检查上失败。配合 `--case receipt-chain` 确认用户明确要求委派时仍由同一执行者续接。两个用例的委派要求相反。为保持历史成绩可比，九题套件的组成未变。
+
+本地用例可声明 `"git_layers": true`。此时 `fixture/head/`、`fixture/index/` 和 `fixture/worktree/` 分别保存基线、暂存区和磁盘的完整目录树。只有磁盘树会复制到执行目录。准备过程用前两棵树建立独立的提交和索引，不执行用例初始化脚本。保留产物不含 Git 元数据，文件不变检查只覆盖最终磁盘内容和执行位。报告中应同时记录产物检查与交付状态，另行抽查语义、未接入功能和缺失的反证。
+
+### Super Agent 交付评测
+
+在 `evals/` 运行。该套件包含 `review-clean`、`receipt-chain` 和 `release-handoff`，覆盖只读判断、续接和双作者交付。指定 `--mode super-agent`，三题均使用后台执行者。检查各题的 `trace/tasks.json` 中的 `attempt_seq` 和 `delivery`，区分单轮完成、同一 ID 续接和结果尚未送达。以下命令会调用配置的真实模型。
+
+```sh
+python3 -m agent_eval run --suite super-agent --mode super-agent \
+  --binary /tmp/nekocode-eval --model "$NEKO_EVAL_MODEL" \
+  --interaction-policy allow --allow-user-config
+```
+
+每题的 `outcome.json` 中，`coordination.coordinator_tool_calls` 统计整个会话里协调器完成的 `task_submit`、`task_list` 和 `task_result` 调用，包括自动通知触发的后续轮次和出错调用。未观察到事件时该字段为 null。正常查询、补读分页和必要续接也会计入，需结合 `trace/events.jsonl` 判断哪些调用可以省去。该指标不参与验收评分。
+
+离线回放在仓库根目录运行。将 `NEKO_REPLAY_SESSION` 指向已有会话目录。回放只根据各子任务首轮交接前的历史执行凭证，估算在默认预算下哪些任务能通过进展检查点。它不会调用模型，不能推断后续完成率或实际成本。
+
+```sh
+NEKO_REPLAY_SESSION="$HOME/.nekocode/sessions/$SESSION_ID" \
+  go test ./agent/subagent -run '^TestReplayProgressCheckpoints$' -count=1 -v
+```

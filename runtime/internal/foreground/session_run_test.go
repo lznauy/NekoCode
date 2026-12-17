@@ -10,13 +10,44 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/recording"
 	"nekocode/runtime/internal/testsupport"
 )
+
+func TestStartRunRejectsInvalidInputBeforeSessionSelection(t *testing.T) {
+	runner := &sessionCommandRunner{current: "foreground"}
+	services := sessionRunnerServices(runner)
+	services.Sessions.ResumeSession = func(string) error {
+		t.Error("switched session for invalid input")
+		return errors.New("unexpected switch")
+	}
+	services.Sessions.NewSession = func() (api.SessionMeta, error) {
+		t.Error("created session for invalid input")
+		return api.SessionMeta{}, errors.New("unexpected session")
+	}
+	rt := New(runner, services)
+	defer testutil.Cleanup(t, rt.Close)
+	check := func(err error, op string) {
+		t.Helper()
+		var failure *api.ProtocolError
+		if !errors.As(err, &failure) || failure.Operation != op || failure.Code != api.ErrorInvalidInput {
+			t.Fatalf("%s rejection: %v", op, err)
+		}
+	}
+	for _, input := range []core.Input{{Text: "   "}, {Text: "work", Images: make([]core.ImageAttachment, MaxImageAttachments+1)}} {
+		_, err := rt.StartRun(t.Context(), input)
+		check(err, "start_run")
+		for _, target := range []string{"", "other"} {
+			_, _, err := rt.StartRunInSession(t.Context(), target, input)
+			check(err, "start_run_in_session")
+		}
+	}
+}
 
 func TestStartRunInSessionRestoresPreviousSession(t *testing.T) {
 	runner := &sessionCommandRunner{current: "main_session"}
@@ -27,7 +58,7 @@ func TestStartRunInSessionRestoresPreviousSession(t *testing.T) {
 		return "done", nil
 	}
 	runtime := New(runner, sessionRunnerServices(runner))
-	defer runtime.Close()
+	defer testutil.Cleanup(t, runtime.Close)
 	runID, sessionID, err := runtime.StartRunInSession(context.Background(), "a2a_session", core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -48,7 +79,7 @@ func TestSessionRunDoesNotSwitchSessionDuringNormalRun(t *testing.T) {
 	runner := &sessionCommandRunner{current: "main_session"}
 	runner.run = func(string, api.RunHost) (string, error) { close(started); <-release; return "done", nil }
 	rt := New(runner, sessionRunnerServices(runner))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	runID, err := rt.StartRun(t.Context(), core.Input{Text: "normal run"})
 	if err != nil {
 		t.Fatal(err)
@@ -68,7 +99,7 @@ func TestSessionRunDoesNotSwitchSessionDuringNormalRun(t *testing.T) {
 func TestSessionRunDoesNotSwitchSessionDuringBackgroundWork(t *testing.T) {
 	runner := &sessionCommandRunner{current: "main_session"}
 	rt := New(runner, sessionRunnerServices(runner))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "worker", SessionID: "main_session", ReadOnly: true,
 		Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 			<-ctx.Done()
@@ -93,7 +124,7 @@ func TestScopedRunIgnoresWorkersOutsideBothSessions(t *testing.T) {
 	services.Sessions.CurrentSessionID = func() string { return selected.Load().(string) }
 	services.Sessions.ResumeSession = func(id string) error { selected.Store(id); return nil }
 	rt := New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	holdForeignWorker(t, rt)
 	if _, _, err := rt.StartRunInSession(t.Context(), "other", core.Input{Text: "worker session"}); err == nil {
 		t.Fatal("selected a session with active work")
@@ -119,7 +150,7 @@ func TestSessionRunRejectsSuperAgentWithoutChangingNormalAdmission(t *testing.T)
 		},
 	}
 	rt := New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if _, _, err := rt.StartRunInSession(t.Context(), "a2a_session", core.Input{Text: "scoped run"}); err == nil {
 		t.Fatal("Super Agent admitted as session-scoped run")
 	}
@@ -136,35 +167,49 @@ func TestSessionRunRejectsSuperAgentWithoutChangingNormalAdmission(t *testing.T)
 }
 
 func TestStartRunInSessionRestoresEmptySessionWithFreshIdentity(t *testing.T) {
-	current := ""
-	next := 0
-	services := api.SessionsServices{
-		CurrentSessionID: func() string { return current },
-		ResumeSession:    func(id string) error { current = id; return nil },
-		NewSession: func() (api.SessionMeta, error) {
-			next++
-			current = fmt.Sprintf("session_%d", next)
-			return api.SessionMeta{ID: current}, nil
-		},
-		ListSessions:    func() []api.SessionMeta { return nil },
-		SessionMessages: func() []api.DisplayMessage { return nil },
-	}
-	runtime := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{Sessions: services})
-	defer runtime.Close()
-	runID, selected, err := runtime.StartRunInSession(context.Background(), "", core.Input{Text: "hello"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := runtime.WaitRun(context.Background(), runID); err != nil {
-		t.Fatal(err)
-	}
-	if selected != "session_1" || current != "session_2" {
-		t.Fatalf("selected=%q restored=%q", selected, current)
-	}
-	changes := runtime.EventHistory(core.EventFilter{Types: []core.EventType{core.EventSessionChanged}})
-	want := core.SessionPayload{ID: current, ChangedID: current, Reason: "new", CurrentChanged: true}
-	if len(changes) != 1 || changes[0].Payload != want {
-		t.Fatalf("new foreground identity missing after restoring the empty draft: %+v", changes)
+	for _, tc := range []struct {
+		name             string
+		failFirstRestore bool
+		want             string
+	}{
+		{"first attempt", false, "session_2"},
+		{"fallback after temporary failure", true, "session_3"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			current := ""
+			next := 0
+			services := api.SessionsServices{
+				CurrentSessionID: func() string { return current },
+				ResumeSession:    func(id string) error { current = id; return nil },
+				NewSession: func() (api.SessionMeta, error) {
+					next++
+					if tc.failFirstRestore && next == 2 {
+						return api.SessionMeta{}, errors.New("temporary storage error")
+					}
+					current = fmt.Sprintf("session_%d", next)
+					return api.SessionMeta{ID: current}, nil
+				},
+				ListSessions:    func() []api.SessionMeta { return nil },
+				SessionMessages: func() []api.DisplayMessage { return nil },
+			}
+			runtime := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{Sessions: services})
+			defer testutil.Cleanup(t, runtime.Close)
+			runID, selected, err := runtime.StartRunInSession(context.Background(), "", core.Input{Text: "hello"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := runtime.WaitRun(context.Background(), runID); err != nil {
+				t.Fatal(err)
+			}
+			if selected != "session_1" || current != tc.want {
+				t.Fatalf("selected=%q restored=%q", selected, current)
+			}
+			changes := runtime.EventHistory(core.EventFilter{Types: []core.EventType{core.EventSessionChanged}})
+			want := core.SessionPayload{ID: current, ChangedID: current, Reason: "new", CurrentChanged: true}
+			if len(changes) != 1 || changes[0].Payload != want {
+				t.Fatalf("new foreground identity missing after restoring the empty draft: %+v", changes)
+			}
+		})
 	}
 }
 
@@ -188,7 +233,7 @@ func TestStartRunInSessionRestoresSessionAfterCancellation(t *testing.T) {
 			return "", protocol.LocalCommandExecuted
 		},
 	}})
-	defer runtime.Close()
+	defer testutil.Cleanup(t, runtime.Close)
 	runID, _, err := runtime.StartRunInSession(context.Background(), "a2a_session", core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +275,7 @@ func TestStartRunInSessionFallsBackWhenRestoreFails(t *testing.T) {
 		SessionMessages: func() []api.DisplayMessage { return nil },
 	}
 	runtime := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{Sessions: services})
-	defer runtime.Close()
+	defer testutil.Cleanup(t, runtime.Close)
 	root := t.TempDir()
 	if err := runtime.EnableEventRecording(root); err != nil {
 		t.Fatal(err)
@@ -243,7 +288,7 @@ func TestStartRunInSessionFallsBackWhenRestoreFails(t *testing.T) {
 	defer finishRestore()
 	testsupport.Await(t, restoring)
 	reopened := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), api.ServiceGroups{Sessions: services})
-	defer reopened.Close()
+	defer testutil.Cleanup(t, reopened.Close)
 	if err := reopened.EnableEventRecording(root); err != nil {
 		t.Fatal(err)
 	}
@@ -274,11 +319,14 @@ func TestStartRunInSessionFallsBackWhenRestoreFails(t *testing.T) {
 
 func TestStartRunInSessionRestoresPreviousSessionAfterPartialSelectionFailure(t *testing.T) {
 	current := "main_session"
+	var runtime *Runtime
 	services := api.SessionsServices{
 		CurrentSessionID: func() string { return current },
 		ResumeSession: func(id string) error {
 			current = id
 			if id == "a2a_session" {
+				// Observation can sample the temporary session before selection fails.
+				_ = runtime.ContextSnapshot()
 				return errors.New("failed after activating session")
 			}
 			return nil
@@ -290,13 +338,24 @@ func TestStartRunInSessionRestoresPreviousSessionAfterPartialSelectionFailure(t 
 		ListSessions:    func() []api.SessionMeta { return nil },
 		SessionMessages: func() []api.DisplayMessage { return nil },
 	}
-	runtime := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{Sessions: services})
-	defer runtime.Close()
+	runtime = New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{
+		Sessions: services,
+		Context: api.ContextServices{ContextSnapshot: func() protocol.ContextSnapshot {
+			if current == "a2a_session" {
+				return protocol.ContextSnapshot{Used: 99}
+			}
+			return protocol.ContextSnapshot{Used: 10}
+		}},
+	})
+	defer testutil.Cleanup(t, runtime.Close)
 	if _, _, err := runtime.StartRunInSession(context.Background(), "a2a_session", core.Input{Text: "hello"}); err == nil {
 		t.Fatal("partially failed session selection succeeded")
 	}
 	if current != "main_session" {
 		t.Fatalf("current session = %q, want main_session", current)
+	}
+	if got := runtime.ContextSnapshot().Used; got != 10 {
+		t.Fatalf("temporary context survived rollback: used=%d", got)
 	}
 	runID, err := runtime.StartRun(context.Background(), core.Input{Text: "run after rollback"})
 	if err != nil {
@@ -320,8 +379,15 @@ func TestRejectedScopedRunPublishesCommittedFallbackOutsideAdmissionLock(t *test
 		runner.current = "fallback"
 		return api.SessionMeta{ID: runner.current}, committedTestError{}
 	}
+	services.Context.ContextSnapshot = func() protocol.ContextSnapshot {
+		if runner.current == "fallback" {
+			return protocol.ContextSnapshot{}
+		}
+		return protocol.ContextSnapshot{Used: 42}
+	}
 	rt := New(runner, services)
-	defer rt.Close()
+	_ = rt.ContextSnapshot()
+	defer testutil.Cleanup(t, rt.Close)
 	var changes []core.SessionPayload
 	reentered := false
 	rt.events.AddObserver(func(event core.Event) {
@@ -329,6 +395,9 @@ func TestRejectedScopedRunPublishesCommittedFallbackOutsideAdmissionLock(t *test
 			return
 		}
 		changes = append(changes, event.Payload.(core.SessionPayload))
+		if got := rt.ContextSnapshot().Used; got != 0 {
+			t.Errorf("fallback event exposed previous context: used=%d", got)
+		}
 		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
 		defer cancel()
 		if err := rt.mutationMu.LockContext(ctx); err == nil {
@@ -366,7 +435,7 @@ func TestStartRunInSessionBlocksRunsUntilFailedRestoreIsRecovered(t *testing.T) 
 		SessionMessages: func() []api.DisplayMessage { return nil },
 	}
 	runtime := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "done", nil }), api.ServiceGroups{Sessions: services})
-	defer runtime.Close()
+	defer testutil.Cleanup(t, runtime.Close)
 	runID, _, err := runtime.StartRunInSession(context.Background(), "a2a_session", core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)
@@ -416,7 +485,7 @@ func TestMenuIfCurrentDropsResultsAfterScopedRunRestoresSession(t *testing.T) {
 		return api.CommandMenu{Title: runner.CurrentSessionID()}, true
 	}
 	rt = New(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	defer endRun()
 	var err error
 	runID, _, err = rt.StartRunInSession(ctx, "remote", core.Input{Text: "work"})
@@ -431,7 +500,7 @@ func TestMenuIfCurrentDropsResultsAfterScopedRunRestoresSession(t *testing.T) {
 func TestStartRunIfCurrentRejectsMovedSession(t *testing.T) {
 	runner := &sessionCommandRunner{current: "new-session"}
 	rt := New(runner, sessionRunnerServices(runner))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if _, err := rt.StartRunIfCurrent(t.Context(), "old-session", core.Input{Text: "queued work"}); err == nil {
 		t.Fatal("accepted queued work after session change")
 	}

@@ -2,29 +2,27 @@ package standard
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"unicode/utf8"
 
-	"nekocode/bot/config"
-	"nekocode/bot/core"
-	"nekocode/bot/extension/mcp"
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
-	"nekocode/logger"
+	"nekocode/extension/mcp"
+	"nekocode/internal/attachment"
+	"nekocode/internal/config"
+	logger "nekocode/internal/logging"
+	"nekocode/internal/mcpconfig"
 	"nekocode/protocol"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
+	"nekocode/runtime/api"
 	"nekocode/runtime/standard/internal/viewmodel"
-	"nekocode/util/attachment"
+	"nekocode/session"
 )
 
 // adapter is the only standard-application boundary between the bot domain
 // and runtime's interaction/read-model protocol.
 type adapter struct {
-	bot *core.Bot
-}
-
-func adapt(standardBot *core.Bot) *adapter {
-	return &adapter{bot: standardBot}
+	bot *Bot
 }
 
 func (a *adapter) BeginSubmission(ctx context.Context, input string) (context.Context, func(), error) {
@@ -62,25 +60,8 @@ func messageImages(host controlruntime.RunHost) []types.MessageImage {
 	return images
 }
 
-func (a *adapter) ExecuteCommand(ctx context.Context, input string, host controlruntime.RunHost) (controlruntime.CommandResult, error) {
-	return a.bot.ExecuteCommand(ctx, input, host)
-}
-
 func (a *adapter) CurrentModel() controlruntime.ModelSelection {
 	return viewmodel.Model(a.bot.CurrentModel())
-}
-
-// PermissionMode reports the permission mode: "full" when the full-takeover
-// mode is active, "auto" when the Jev-judged bash auto mode is active, and
-// "manual" otherwise.
-func (a *adapter) PermissionMode() string {
-	if a.bot.FullAccess() {
-		return "full"
-	}
-	if a.bot.BashAuto() {
-		return "auto"
-	}
-	return "manual"
 }
 
 func (a *adapter) ImageAttachmentsEnabled() bool {
@@ -99,11 +80,12 @@ func (a *adapter) SwitchModel(name string) (controlruntime.ModelSelection, error
 	return a.CurrentModel(), nil
 }
 
-func (a *adapter) SwitchSessionModel(name string) (controlruntime.ModelSelection, error) {
-	if err := a.bot.SwitchModelRuntime(name); err != nil {
+func (a *adapter) SelectSessionModel(name string, effort *string) (controlruntime.ModelSelection, error) {
+	model, err := a.bot.SelectSessionModel(name, effort)
+	if err != nil {
 		return controlruntime.ModelSelection{}, err
 	}
-	return a.CurrentModel(), nil
+	return viewmodel.Model(model), nil
 }
 
 // ModelOptions projects the selectable models and the active one for session
@@ -114,7 +96,7 @@ func (a *adapter) ModelOptions() ([]controlruntime.ModelOption, string) {
 }
 
 // ConfiguredModels projects model options without exposing provider credentials.
-func ConfiguredModels(configuration config.Config) []controlruntime.ModelOption {
+func ConfiguredModels(configuration Config) []controlruntime.ModelOption {
 	return modelOptions(configuration.AllModels())
 }
 
@@ -151,7 +133,7 @@ func (a *adapter) RefreshSkillManagement() controlruntime.SkillManagementView {
 }
 
 func (a *adapter) ConfigView() controlruntime.ConfigView {
-	return viewmodel.Config(a.bot.Configuration())
+	return viewmodel.FromConfigSnapshot(a.bot.Configuration())
 }
 
 func (a *adapter) ApplyConfig(view controlruntime.ConfigView) (controlruntime.ConfigView, error) {
@@ -172,17 +154,29 @@ func (a *adapter) ListSessions() []controlruntime.SessionMeta {
 	return viewmodel.SessionMetas(a.bot.ListSessions())
 }
 
-func (a *adapter) SessionMessages() []controlruntime.DisplayMessage {
-	snapshot := a.bot.Conversation()
-	messages := viewmodel.DisplayMessages(snapshot.Transcript)
-	a.labelSessionRoles(messages)
+func (a *adapter) transcript() viewmodel.Transcript {
+	return func(visit func(types.Message) error) error {
+		return a.bot.WalkSessionHistory(context.Background(), a.bot.CurrentSessionID(), visit)
+	}
+}
+
+func (a *adapter) sessionMessages(replay bool) []controlruntime.DisplayMessage {
+	messages, err := a.transcript().Messages(replay)
+	if err != nil {
+		logger.Log("session: read transcript: %v", err)
+		return nil
+	}
+	if !replay {
+		a.labelSessionRoles(messages)
+	}
 	return messages
 }
 
 func (a *adapter) SessionMessagesPage(offset, limit int) (controlruntime.SessionMessagePage, error) {
-	snapshot := a.bot.Conversation()
-	page, err := viewmodel.DisplayMessagesPage(snapshot.Transcript, offset, limit)
-	a.labelSessionRoles(page.Messages)
+	page, err := a.transcript().Page(offset, limit)
+	if err == nil {
+		a.labelSessionRoles(page.Messages)
+	}
 	return page, err
 }
 
@@ -263,7 +257,10 @@ func (a *adapter) NewSession() (controlruntime.SessionMeta, error) {
 }
 
 func (a *adapter) ReplaceMCPServers(ctx context.Context, source string, servers []controlruntime.MCPServerSpec) error {
-	configs := sessionMCPConfigs(servers)
+	configs, err := sessionMCPConfigs(servers)
+	if err != nil {
+		return api.NewError(api.ErrorInvalidInput, "replace_mcp_servers", err.Error())
+	}
 	return a.bot.ReplaceSessionMCPServers(ctx, source, configs)
 }
 
@@ -271,7 +268,7 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 	return controlruntime.ServiceGroups{
 		Modes: controlruntime.ModesServices{Current: a.bot.InteractionMode, Options: a.bot.InteractionModes, Set: a.bot.SetInteractionMode, Resolve: a.bot.ResolveInteractionMode},
 		Commands: controlruntime.CommandsServices{
-			ExecuteCommand:      a.ExecuteCommand,
+			ExecuteCommand:      a.bot.ExecuteCommand,
 			ExecuteLocalCommand: a.bot.ExecuteLocalCommand,
 			IsSlashCommand:      a.bot.IsSlashCommand,
 			CommandMenu:         a.bot.CommandMenu,
@@ -281,15 +278,14 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 		Models: controlruntime.ModelsServices{
 			CurrentModel:            a.CurrentModel,
 			SwitchModel:             a.SwitchModel,
-			SwitchSessionModel:      a.SwitchSessionModel,
+			SelectSessionModel:      a.SelectSessionModel,
 			ModelOptions:            a.ModelOptions,
 			SetReasoningEffort:      a.bot.SetReasoningEffort,
-			SetSessionReasoning:     a.bot.SetReasoningEffortRuntime,
 			ImageAttachmentsEnabled: a.ImageAttachmentsEnabled,
 			VisionEnabled:           a.VisionEnabled,
 		},
 		Permissions: controlruntime.PermissionsServices{
-			PermissionMode: a.PermissionMode,
+			PermissionMode: func() string { return a.bot.PermissionMode().Name() },
 			SetFullAccess:  a.bot.SetFullAccess,
 		},
 		Context: controlruntime.ContextServices{
@@ -311,35 +307,32 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 		},
 		Sessions: controlruntime.SessionsServices{
 			BackgroundStatePath:       a.bot.BackgroundStatePath,
-			SubagentUsage:             a.SubagentUsage,
+			SubagentUsage:             subagentUsage,
 			DeleteSubagent:            session.DeleteSubagent,
 			SubagentDeleted:           session.SubagentDeleted,
-			SearchSubagentOutputs:     a.SearchSubagentOutputs,
+			SearchSubagentOutputs:     searchSubagentOutputs,
 			ExportSubagentOutputs:     session.ExportSubagentOutputs,
-			Subagents:                 a.Subagents,
-			SubagentsForAuthorization: a.subagentsForAuthorization,
-			SubagentAttempts:          a.SubagentAttempts,
-			SubagentHistory:           a.SubagentHistory,
-			SubagentToolOutput:        a.SubagentToolOutput,
+			Subagents:                 subagents,
+			SubagentsForAuthorization: subagentsForAuthorization,
+			SubagentAttempts:          subagentAttempts,
+			SubagentHistory:           subagentHistory,
+			SubagentToolOutput:        subagentToolOutput,
 			CurrentSessionID:          a.bot.CurrentSessionID,
 			TaskRoleScope:             a.bot.TaskRoleScope,
 			EnsureSessionIdentity:     a.bot.EnsureSessionIdentity,
 			CaptureDraft:              a.bot.CaptureSessionDraft,
 			ListSessions:              a.ListSessions,
-			SessionMessages:           a.SessionMessages,
-			ReplayMessages: func() []controlruntime.DisplayMessage {
-				return viewmodel.ReplayMessages(a.bot.Conversation().Transcript)
-			},
-			SessionMessagesPage: a.SessionMessagesPage,
-			HistoryWindow:       a.SessionHistoryWindow,
-			Activity:            a,
-			ResumeSession:       a.bot.ResumeSession,
-			NewSession:          a.NewSession,
-			DeleteSession:       a.bot.DeleteSession,
-			RenameSession:       a.bot.RenameSession,
+			SessionMessages:           func() []controlruntime.DisplayMessage { return a.sessionMessages(false) },
+			ReplayMessages:            func() []controlruntime.DisplayMessage { return a.sessionMessages(true) },
+			SessionMessagesPage:       a.SessionMessagesPage,
+			HistoryWindow:             a.SessionHistoryWindow,
+			Activity:                  a,
+			ResumeSession:             a.bot.ResumeSession,
+			NewSession:                a.NewSession,
+			DeleteSession:             a.bot.DeleteSession,
+			RenameSession:             a.bot.RenameSession,
 		},
 		Tools: controlruntime.ToolsServices{
-			ShellProcesses:      a.bot.ShellProcesses,
 			ShellProcessPage:    a.bot.ShellProcessPage,
 			StopShellProcess:    a.bot.StopShellProcess,
 			WorkspaceRoot:       a.bot.WorkspaceRoot,
@@ -353,33 +346,52 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 			ReplaceMCPServers:      a.ReplaceMCPServers,
 		},
 		Lifecycle: controlruntime.LifecycleServices{
-			Metrics: a.bot.Metrics,
-			Close:   a.bot.Close,
+			BeginShutdown: a.bot.BeginShutdown,
+			Metrics:       a.bot.Metrics,
+			Close:         a.bot.Close,
 		},
 	}
 }
 
 var _ controlruntime.Runner = (*adapter)(nil)
 
-func sessionMCPConfigs(servers []controlruntime.MCPServerSpec) map[string]mcp.ServerConfig {
+// Validate the entire batch before opening the first transport. A duplicate
+// must not silently replace an earlier definition when building the map.
+func sessionMCPConfigs(servers []controlruntime.MCPServerSpec) (map[string]mcp.ServerConfig, error) {
 	configs := make(map[string]mcp.ServerConfig, len(servers))
 	for _, server := range servers {
-		configs[server.Name] = mcp.FromSettings(protocol.MCPServerConfig(server.Config), "")
+		if !protocol.ValidMCPServerName(server.Name) {
+			return nil, fmt.Errorf("invalid MCP server name %q", server.Name)
+		}
+		if _, exists := configs[server.Name]; exists {
+			return nil, fmt.Errorf("duplicate MCP server name %q", server.Name)
+		}
+		if err := mcpconfig.NormalizeServer(&server.Config); err != nil {
+			return nil, fmt.Errorf("MCP server %q: %w", server.Name, err)
+		}
+		if server.Config.Command == "" && server.Config.URL == "" {
+			return nil, fmt.Errorf("MCP server %q requires a command or URL", server.Name)
+		}
+		configs[server.Name] = mcp.FromSettings(server.Config, "")
 	}
-	return configs
+	return configs, nil
 }
 
 // ResolveModelProfile previews unsaved settings against the same immutable
 // catalog as the active bot, including the connection endpoint being edited.
 func (a *adapter) ResolveModelProfile(spec controlruntime.ModelSpec) controlruntime.ModelProfile {
-	configuration := a.bot.Configuration()
-	configuration.Providers = []config.ProviderConfig{{
-		Name: spec.Provider, BaseURL: spec.BaseURL, Protocol: spec.Protocol,
-		Models: []config.ModelDefinition{{Model: spec.Model, ContextWindow: spec.ContextWindow}},
-	}}
-	return viewmodel.ModelProfile(configuration.AllModels()[0])
+	// CurrentModel is a value with the active catalog already bound. Replace
+	// every input used for the preview without cloning unrelated settings.
+	m := a.bot.CurrentModel()
+	m.Provider, m.BaseURL, m.Protocol = spec.Provider, spec.BaseURL, spec.Protocol
+	m.Model, m.ContextWindow = spec.Model, spec.ContextWindow
+	return viewmodel.ModelProfile(m)
 }
 
 func (a *adapter) PendingGoalRun(previous string) bool { return a.bot.PendingGoalRun(previous) }
 
 func (a *adapter) ActiveSessionGoal() bool { return a.bot.ActiveSessionGoal() }
+
+func (a *adapter) PrepareSideQuestion(question string) (func(context.Context) (string, error), error) {
+	return a.bot.PrepareSideQuestion(question)
+}

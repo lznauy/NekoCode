@@ -13,20 +13,14 @@ import (
 // pasted image attachments: natively (vision model) or through a configured
 // image-understanding tool.
 func (r *Runtime) ImageAttachmentsEnabled() bool {
-	r.mu.Lock()
-	service, closed := r.services.Models.ImageAttachmentsEnabled, r.closed
-	r.mu.Unlock()
-	return !closed && service != nil && service()
+	return readService(r, r.services.Models.ImageAttachmentsEnabled)
 }
 
 // VisionEnabled reports whether the active model accepts native image input,
 // in which case pasted images are encoded as image content parts instead of
 // only being reachable through the image_understand tool.
 func (r *Runtime) VisionEnabled() bool {
-	r.mu.Lock()
-	service, closed := r.services.Models.VisionEnabled, r.closed
-	r.mu.Unlock()
-	return !closed && service != nil && service()
+	return readService(r, r.services.Models.VisionEnabled)
 }
 
 type mutationPolicy uint8
@@ -34,12 +28,14 @@ type mutationPolicy uint8
 const (
 	requireBackgroundIdle mutationPolicy = iota
 	allowBackgroundWork
-	// Session switches wake the scheduler after publishing the committed selection.
-	signalAfterSessionChange
+	// Renaming a saved session does not change the resources used by a run.
+	metadataOnly
 )
 
 func (r *Runtime) mutation(op string, policy mutationPolicy, supported bool, fn func() error) error {
-	return r.mutationForSession(context.Background(), nil, op, policy, supported, fn)
+	return r.mutate(context.Background(), nil, op, policy, supported, func(context.Context) (core.Event, error) {
+		return core.Event{}, fn()
+	})
 }
 
 // Caller holds mutationMu through the session-specific operation.
@@ -59,11 +55,24 @@ func (r *Runtime) checkDisplayedSession(expected *string, op string) error {
 	return nil
 }
 
-func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op string, policy mutationPolicy, supported bool, fn func() error) error {
+// Host changes produce their event while the selection is still exclusive.
+func (r *Runtime) mutate(ctx context.Context, expected *string, op string, policy mutationPolicy, supported bool, fn func(context.Context) (core.Event, error)) (err error) {
 	if err := r.mutationMu.LockContext(ctx); err != nil {
 		return err
 	}
-	defer r.mutationMu.Unlock()
+	var event core.Event
+	var cancel context.CancelFunc
+	defer func() {
+		if cancel != nil {
+			cancel()
+			r.contextView.invalidate()
+			r.mu.Lock()
+			r.cancelMutation = nil
+			r.mu.Unlock()
+			defer r.background.Signal()
+		}
+		r.releaseMutation(event)
+	}()
 
 	if err := r.checkDisplayedSession(expected, op); err != nil {
 		return err
@@ -77,7 +86,7 @@ func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op s
 		r.mu.Unlock()
 		return api.NewError(api.ErrorUnsupported, op, "capability unavailable")
 	}
-	if r.turn.status != core.RunIdle {
+	if policy != metadataOnly && r.turn.status != core.RunIdle {
 		id, status := r.turn.id, r.turn.status
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, fmt.Sprintf("run %s is %s", id, status))
@@ -86,72 +95,23 @@ func (r *Runtime) mutationForSession(ctx context.Context, expected *string, op s
 		r.mu.Unlock()
 		return api.NewError(api.ErrorBusy, op, "background tasks are active; finish or cancel them before changing execution resources")
 	}
-	r.mutating = true
-	r.mu.Unlock()
-	defer func() {
-		r.invalidateContext()
-		r.mu.Lock()
-		r.mutating = false
-		r.mu.Unlock()
-		if policy != signalAfterSessionChange {
-			r.background.Signal()
-		}
-	}()
-	return fn()
-}
-
-func (r *Runtime) SwitchModel(name string) (selection api.ModelSelection, err error) {
-	err = r.mutation("switch_model", allowBackgroundWork, r.services.Models.SwitchModel != nil, func() error {
-		selection, err = r.services.Models.SwitchModel(name)
-		return err
-	})
-	return selection, err
-}
-
-// SwitchSessionModel changes the active model without persisting a global
-// preference. Session-aware transports own restoring it at session switches.
-func (r *Runtime) SwitchSessionModel(name string) (selection api.ModelSelection, err error) {
-	err = r.mutation("switch_session_model", allowBackgroundWork, r.services.Models.SwitchSessionModel != nil, func() error {
-		selection, err = r.services.Models.SwitchSessionModel(name)
-		return err
-	})
-	return selection, err
-}
-
-// ModelOptions reports the selectable model configurations and the name of
-// the active one. It is a read-only projection for session config surfaces.
-func (r *Runtime) ModelOptions() ([]api.ModelOption, string) {
-	r.mu.Lock()
-	service, closed := r.services.Models.ModelOptions, r.closed
-	r.mu.Unlock()
-	if closed || service == nil {
-		return nil, ""
+	if policy != metadataOnly {
+		ctx, cancel = context.WithCancel(ctx)
+		r.cancelMutation = cancel
 	}
-	return service()
+	r.mu.Unlock()
+	event, err = fn(ctx)
+	return err
 }
 
-// SetReasoningEffort changes the active model's reasoning effort. It is
-// rejected while a run is active.
-func (r *Runtime) SetReasoningEffort(effort string) error {
-	return r.mutation("set_reasoning_effort", allowBackgroundWork, r.services.Models.SetReasoningEffort != nil, func() error {
-		return r.services.Models.SetReasoningEffort(effort)
-	})
-}
-
-// SetSessionReasoning changes reasoning depth without persisting it globally.
-func (r *Runtime) SetSessionReasoning(effort string) error {
-	return r.mutation("set_session_reasoning", allowBackgroundWork, r.services.Models.SetSessionReasoning != nil, func() error {
-		return r.services.Models.SetSessionReasoning(effort)
-	})
-}
-
-// SetFullAccess toggles the full-takeover permission mode. It is rejected
-// while a run is active.
-func (r *Runtime) SetFullAccess(on bool) error {
-	return r.mutation("set_full_access", allowBackgroundWork, r.services.Permissions.SetFullAccess != nil, func() error {
-		r.services.Permissions.SetFullAccess(on)
-		return nil
-	})
+// Keep the next writer behind the event's history and ordered projections.
+// Ordinary observers must be free to start another operation synchronously.
+func (r *Runtime) releaseMutation(event core.Event) {
+	if event.Type == "" {
+		r.mutationMu.Unlock()
+		return
+	}
+	r.events.PublishCommitted([]core.Event{event}, r.mutationMu.Unlock)
 }
 
 func (r *Runtime) SelectSkill(name string) error {
@@ -168,9 +128,10 @@ func (r *Runtime) ClearSelectedSkill() error {
 }
 
 func (r *Runtime) RefreshSkillManagement() (view api.SkillManagementView, err error) {
-	err = r.mutation("refresh_extensions", requireBackgroundIdle, r.services.Skills.RefreshSkillManagement != nil, func() error {
-		view = r.services.Skills.RefreshSkillManagement()
-		return nil
+	refresh := r.services.Skills.RefreshSkillManagement
+	err = r.mutate(context.Background(), nil, "refresh_extensions", requireBackgroundIdle, refresh != nil, func(ctx context.Context) (core.Event, error) {
+		view = refresh()
+		return core.Event{}, ctx.Err()
 	})
 	return view, err
 }
@@ -194,94 +155,100 @@ func (r *Runtime) ApplyConfigChanges(base, draft api.ConfigView) (view api.Confi
 }
 
 func (r *Runtime) ResumeSession(id string) error {
-	err := r.mutation("resume_session", signalAfterSessionChange, r.services.Sessions.ResumeSession != nil, func() error {
-		return r.services.Sessions.ResumeSession(id)
+	resume := r.services.Sessions.ResumeSession
+	return r.mutate(context.Background(), nil, "resume_session", allowBackgroundWork, resume != nil, func(context.Context) (core.Event, error) {
+		return r.selectedSession("resume", id, resume(id))
 	})
-	if err == nil || mutationCommitted(err) {
-		r.mu.Lock()
-		r.sessionRestoreFailed = false
-		r.mu.Unlock()
-		r.publishSessionChanged("resume", id, true)
-		r.background.Signal()
-	}
-	return err
 }
 
 func (r *Runtime) NewSession() (session api.SessionMeta, err error) {
-	err = r.mutation("new_session", signalAfterSessionChange, r.services.Sessions.NewSession != nil, func() error {
-		session, err = r.services.Sessions.NewSession()
-		return err
+	create := r.services.Sessions.NewSession
+	err = r.mutate(context.Background(), nil, "new_session", allowBackgroundWork, create != nil, func(context.Context) (core.Event, error) {
+		session, err = create()
+		return r.selectedSession("new", session.ID, err)
 	})
-	if err == nil || mutationCommitted(err) {
-		r.mu.Lock()
-		r.sessionRestoreFailed = false
-		r.mu.Unlock()
-		r.publishSessionChanged("new", session.ID, true)
-		r.background.Signal()
-	}
 	return session, err
 }
 
-func (r *Runtime) DeleteSession(id string) error {
-	previousID := ""
-	err := r.mutation("delete_session", allowBackgroundWork, r.services.Sessions.DeleteSession != nil, func() error {
-		if r.services.Sessions.CurrentSessionID != nil {
-			previousID = r.services.Sessions.CurrentSessionID()
-		}
-		return r.deleteSessionLocked(id, "delete_session")
-	})
-	if err == nil || mutationCommitted(err) {
-		r.publishSessionChanged("delete", id, previousID == id)
+func (r *Runtime) selectedSession(reason, id string, err error) (core.Event, error) {
+	if !mutationApplied(err) {
+		return core.Event{}, err
 	}
-	return err
+	current := r.selectedSessionID()
+	r.mu.Lock()
+	r.sessionRestoreFailed = false
+	delete(r.sessionDrafts, current)
+	r.mu.Unlock()
+	if id == "" {
+		id = current
+	}
+	return sessionEvent(core.SessionPayload{ID: current, Reason: reason, ChangedID: id, CurrentChanged: true}), err
 }
 
-// Caller holds mutationMu so task admission and session selection cannot race deletion.
-func (r *Runtime) deleteSessionLocked(id, op string) error {
-	if _, err := r.background.RefreshTransferred(id); err != nil {
-		return err
+// An admitted operation can finish while Close waits for it to drain.
+func (r *Runtime) selectedSessionID() string {
+	if current := r.services.Sessions.CurrentSessionID; current != nil {
+		return current()
 	}
-	if r.background.SessionBusy(id) {
-		return api.NewError(api.ErrorBusy, op, "session has active background work")
+	return ""
+}
+
+func (r *Runtime) DeleteSession(id string) error {
+	return r.deleteSession(id, false)
+}
+
+// DeleteInactiveSession serializes retention cleanup with all session changes.
+func (r *Runtime) DeleteInactiveSession(id string) error {
+	return r.deleteSession(id, true)
+}
+
+func (r *Runtime) deleteSession(id string, inactiveOnly bool) error {
+	op := "delete_session"
+	s := r.services.Sessions
+	supported := s.DeleteSession != nil
+	if inactiveOnly {
+		op = "delete_inactive_session"
+		supported = supported && s.CurrentSessionID != nil
 	}
-	err := r.services.Sessions.DeleteSession(id)
-	if err == nil || mutationCommitted(err) {
+	return r.mutate(context.Background(), nil, op, allowBackgroundWork, supported, func(context.Context) (core.Event, error) {
+		current := r.selectedSessionID()
+		if inactiveOnly && current == id {
+			return core.Event{}, api.NewError(api.ErrorConflict, op, "session is currently active")
+		}
+		if _, err := r.background.RefreshTransferred(id); err != nil {
+			return core.Event{}, err
+		}
+		if r.background.SessionBusy(id) {
+			return core.Event{}, api.NewError(api.ErrorBusy, op, "session has active background work")
+		}
+		err := s.DeleteSession(id)
+		if !mutationApplied(err) {
+			return core.Event{}, err
+		}
 		r.mu.Lock()
 		delete(r.sessionDrafts, id)
 		r.mu.Unlock()
 		r.background.ForgetBudgets(id)
-	}
-	return err
+		return sessionEvent(core.SessionPayload{ID: r.selectedSessionID(), ChangedID: id, Reason: "delete", CurrentChanged: current == id}), err
+	})
 }
 
 // ReplaceMCPServers atomically replaces transport-supplied MCP servers owned
 // by source. The request context cancels process startup and discovery.
 func (r *Runtime) ReplaceMCPServers(ctx context.Context, source string, servers []api.MCPServerSpec) error {
-	return r.mutationForSession(ctx, nil, "replace_mcp_servers", requireBackgroundIdle, r.services.MCP.ReplaceMCPServers != nil, func() error {
-		return r.services.MCP.ReplaceMCPServers(ctx, source, servers)
+	return r.mutate(ctx, nil, "replace_mcp_servers", requireBackgroundIdle, r.services.MCP.ReplaceMCPServers != nil, func(ctx context.Context) (core.Event, error) {
+		return core.Event{}, r.services.MCP.ReplaceMCPServers(ctx, source, servers)
 	})
 }
 
-func (r *Runtime) publishSessionChanged(reason, changedID string, currentChanged bool) {
-	r.publishSessionChange(r.sessionChangedPayload(reason, changedID, currentChanged))
+func sessionEvent(payload core.SessionPayload) core.Event {
+	return core.Event{Type: core.EventSessionChanged, Source: core.SourceRef{Kind: "runtime"}, Payload: payload}
 }
 
-func (r *Runtime) publishSessionChange(payload core.SessionPayload) {
-	r.events.Publish(core.Event{
-		Type: core.EventSessionChanged, Source: core.SourceRef{Kind: "runtime"},
-		Payload: payload,
-	})
-}
-
-func (r *Runtime) sessionChangedPayload(reason, changedID string, currentChanged bool) core.SessionPayload {
-	sessionID := ""
-	if r.services.Sessions.CurrentSessionID != nil {
-		sessionID = r.services.Sessions.CurrentSessionID()
+func mutationApplied(err error) bool {
+	if err == nil {
+		return true
 	}
-	return core.SessionPayload{ID: sessionID, Reason: reason, ChangedID: changedID, CurrentChanged: currentChanged}
-}
-
-func mutationCommitted(err error) bool {
 	type committed interface{ MutationCommitted() bool }
 	var target committed
 	return errors.As(err, &target) && target.MutationCommitted()
@@ -289,9 +256,9 @@ func mutationCommitted(err error) bool {
 
 // Rewind restores checkpointed workspace files while the runtime is idle.
 func (r *Runtime) Rewind(ctx context.Context, id string) (message string, err error) {
-	err = r.mutationForSession(ctx, nil, "rewind", allowBackgroundWork, r.services.Tools.Rewind != nil, func() error {
+	err = r.mutate(ctx, nil, "rewind", allowBackgroundWork, r.services.Tools.Rewind != nil, func(ctx context.Context) (core.Event, error) {
 		message, err = r.services.Tools.Rewind(ctx, id)
-		return err
+		return core.Event{}, err
 	})
 	return
 }
@@ -314,27 +281,12 @@ func (r *Runtime) MCPAuthorizationAction(name, action, revision string) error {
 
 // RenameSession only changes the display name of a saved session.
 func (r *Runtime) RenameSession(id, name string) error {
-	if err := r.renameSessionMetadata(id, name); err != nil {
-		return err
-	}
-	// Observers can reenter the runtime after the metadata write commits.
-	r.publishSessionChanged("rename", id, false)
-	return nil
-}
-
-func (r *Runtime) renameSessionMetadata(id, name string) error {
-	// Serialize with session changes and shutdown. Updating a saved label
-	// does not change the resources owned by an active run.
-	r.mutationMu.Lock()
-	defer r.mutationMu.Unlock()
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed {
-		return api.NewError(api.ErrorClosed, "rename_session", "closed")
-	}
-	if r.services.Sessions.RenameSession == nil {
-		return api.NewError(api.ErrorUnsupported, "rename_session", "capability unavailable")
-	}
-	return r.services.Sessions.RenameSession(id, name)
+	rename := r.services.Sessions.RenameSession
+	return r.mutate(context.Background(), nil, "rename_session", metadataOnly, rename != nil, func(context.Context) (core.Event, error) {
+		err := rename(id, name)
+		if !mutationApplied(err) {
+			return core.Event{}, err
+		}
+		return sessionEvent(core.SessionPayload{ID: r.selectedSessionID(), Reason: "rename", ChangedID: id}), err
+	})
 }

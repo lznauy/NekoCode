@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/observation"
 	"nekocode/runtime/internal/recording"
@@ -47,13 +48,21 @@ func TestEventRecordingRestoresOlderRunsOnlyOnDemand(t *testing.T) {
 	if err := rt.EnableEventRecording(baseDir); err != nil {
 		t.Fatalf("EnableEventRecording: %v", err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	newestID := core.RunID("run_" + itoa(totalRuns))
 	if _, ok := rt.runs.Lookup(newestID); !ok {
 		t.Fatal("newest run not restored synchronously")
 	}
 	if _, ok := rt.runs.Lookup("run_1"); ok {
 		t.Fatal("startup eagerly restored older run body")
+	}
+	reader := observation.New(rt, rt.history)
+	rows := reader.ObservedRuns(observation.ObservedRunFilter{Limit: 1})
+	if len(rows) != 1 || rows[0].ID != newestID {
+		t.Fatalf("latest summary = %+v", rows)
+	}
+	if _, ok := rt.runs.Lookup("run_1"); ok {
+		t.Error("one-row observation loaded the oldest journal")
 	}
 	oldest, ok := rt.LookupRun("run_1")
 	if !ok || oldest.Output != "output 1" || oldest.EventCount != 2 {
@@ -109,7 +118,7 @@ func TestStartupRestoresLatestRetainableRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(root); err != nil {
 		t.Fatal(err)
 	}
@@ -162,7 +171,7 @@ func TestRestoredObservedRunUsesArchiveClock(t *testing.T) {
 		if withStart {
 			wantStart = start
 		}
-		rt.Close()
+		testutil.Cleanup(t, rt.Close)
 		if !got.StartedAt.Equal(wantStart) || got.FinishedAt == nil || !got.FinishedAt.Equal(end) || got.DurationMS != end.Sub(wantStart).Milliseconds() {
 			t.Fatalf("start event=%t: %+v", withStart, got)
 		}

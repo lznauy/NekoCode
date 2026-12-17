@@ -6,7 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
-	"nekocode/logger"
+	logger "nekocode/internal/logging"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	internalconnectors "nekocode/runtime/internal/connectors"
@@ -14,9 +14,6 @@ import (
 	"nekocode/runtime/internal/recording"
 	"nekocode/runtime/internal/runstore"
 )
-
-type Connector = internalconnectors.Connector
-type ConnectorFactory = internalconnectors.ConnectorFactory
 
 // EventHistory returns the currently retained in-memory events. After WaitRun,
 // it includes cleanup messages published after the terminal run event.
@@ -35,10 +32,7 @@ func (r *Runtime) NotifyFrom(source core.SourceRef, content string) {
 	if strings.TrimSpace(content) == "" {
 		return
 	}
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed {
+	if r.isClosed() {
 		return
 	}
 	r.events.Publish(core.Event{
@@ -59,10 +53,7 @@ func (r *Runtime) ReplayEvents(ctx context.Context, filter core.EventFilter) (<-
 	return r.history.Replay(ctx, filter)
 }
 
-func (r *Runtime) RegisterConnector(name string, factory ConnectorFactory) {
-	if len(r.connectors.View().Connectors) == 0 {
-		r.registerConnectorCommands()
-	}
+func (r *Runtime) RegisterConnector(name string, factory internalconnectors.ConnectorFactory) {
 	r.connectors.Register(name, factory)
 }
 
@@ -256,17 +247,12 @@ func (r *Runtime) EnableEventRecording(baseDir string) error {
 	r.recorder = recorder
 	r.mu.Unlock()
 	r.events.SetRecordingSink(func(ev core.Event) error {
-		if strings.HasPrefix(string(ev.RunID), "task_") && !strings.HasPrefix(string(ev.RunID), "task_scope_") {
-			id := strings.TrimPrefix(string(ev.RunID), "task_")
-			if target, sessionID := r.background.RecordingTarget(id); target != "" {
-				ev.RunID, ev.SessionID = target, sessionID
-			}
-			// Admission-only receipts have no execution archive or resource lease.
-			if !strings.HasPrefix(string(ev.RunID), "task_scope_") {
-				return nil
-			}
+		// Task steps and interactions carry the original recording ID. A live
+		// task name alone cannot identify an execution after a resume.
+		if _, live := ev.RunID.LiveTaskID(); live {
+			return nil
 		}
-		if strings.HasPrefix(string(ev.RunID), "task_scope_") && ev.SessionID != "" {
+		if ev.RunID.IsTaskScope() && ev.SessionID != "" {
 			if err := recorder.BeginRun(ev.RunID, ev.SessionID); err != nil {
 				return err
 			}
@@ -274,7 +260,7 @@ func (r *Runtime) EnableEventRecording(baseDir string) error {
 		pendingCleanup := false
 		if ev.IsRunTerminal() {
 			r.mu.Lock()
-			pendingCleanup = r.turn.id == ev.RunID && r.turn.execution != nil && r.turn.execution.finishSession != nil
+			pendingCleanup = r.turn.id == ev.RunID && r.turn.execution != nil && r.turn.execution.scope != nil
 			r.mu.Unlock()
 		}
 		err := recorder.RecordRunEvent(ev, pendingCleanup)
@@ -291,10 +277,7 @@ func (r *Runtime) EnableEventRecording(baseDir string) error {
 func (r *Runtime) pruneRecordedRuns(baseDir string) {
 	r.recordingMu.Lock()
 	defer r.recordingMu.Unlock()
-	r.mu.Lock()
-	closed := r.closed
-	r.mu.Unlock()
-	if closed {
+	if r.isClosed() {
 		return
 	}
 	if err := recording.PruneRecordedRuns(baseDir, recording.RetentionAge, recording.RetentionBytes); err != nil {

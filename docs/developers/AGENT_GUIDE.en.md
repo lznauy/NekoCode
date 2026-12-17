@@ -30,6 +30,81 @@ nekocode-tui --role project/reader
 The default Standard agent can delegate with `task(profile="project/reader", prompt="…")`. Use qualified IDs for ambiguous names. Named main roles support Standard and Plan. A manifest with `model` restricts model selection. Delegated roles also receive a handoff tool. `run_as.delegated.allow_task_skills` defaults to false. Enabling it lets callers add model-invocable skills.
 
 `max_steps` accepts 1–200. A delegated role defaults to 150 when omitted or zero. Use a configured reference such as `relay/fast-review` for `model`, or leave it empty to inherit the main model. `run_as.delegated.isolation` selects a shared workspace or worktree. Inbound `a2a.skills` entries supply `id`, `name`, `description` and `tags`.
+### Read-only tool composition for a role
+
+`max_tokens` caps cumulative input and output tokens per main run or child attempt. Requests stop when estimated input meets or exceeds the remaining budget. In-flight requests may overshoot. Omission inherits the parent limit. Zero disables the role limit. Negative values are invalid. A host `run_token_limit` still applies. Resume starts fresh accounting and child usage is not charged to the parent again. [Usage and overage](STREAM_JSON.en.md)
+
+A foreground role in Standard mode can declare the following tools in its manifest.
+
+```yaml
+tools: [builtin/compose, builtin/read, builtin/grep, builtin/glob]
+compose_max_calls: 24
+```
+
+Omit `compose_max_calls` for the default of 12. A role can set an integer from 1 through 48. The setting applies only to an enabled `compose` tool.
+
+The model can call `compose(code=...)` with a synchronous JavaScript body. Return the result explicitly from the outer body, for example with `return main();`. A preflight check catches common omissions such as a trailing expression or a return confined to a nested function. For example, read a pointer and search its target.
+
+```js
+const next = tools.read("current.txt").match(/^1:(.+)$/m)[1].trim();
+return tools.grep("release_id=", next);
+```
+
+Use `tools.readJSON(path)` for JSON files that fit in one native text read. It returns the parsed JSON value, consumes one read, and reports an error for invalid JSON or a partial read.
+
+Call `tools.remainingCalls()` before starting a work unit that needs several reads. Each compose invocation starts with the role’s configured allowance. For two reads per pair, stop when fewer than two calls remain. Return the next index and partial totals as a JSON string, then pass them into the next program. Local variables only live within the current invocation.
+
+Use `tools.read({path,startLine,endLine})` for targeted lines and `tools.grep({pattern,path,glob,before,after})` for contextual matches. Submit independent lookups with `tools.batch([{tool:"read",args:{path:"a.txt"}},{tool:"read",args:{path:"b.txt"}}])`. Results preserve input order and contain either `output` or `error`. Eligible reads run concurrently through the existing executor. The whole program shares one call budget.
+
+By default, keep the returned string within 4 KiB. An oversized return reports an error with a quoted preview of its first and last 128 UTF-16 code units. The middle is omitted. If the needed evidence is missing from the preview, read the relevant range or return a smaller aggregate.
+
+When a later step needs the full return, set `save_result: true` on the outer compose call. Returns up to 4 KiB stay inline. For larger strings up to 256 KiB the actor’s output store preserves the text with loaded credentials redacted and returns a bounded preview and file reference. Use read for a known line range, or grep the result file for a key such as a customer ID. The receipt suggests grep when the role can use it. Larger returns fail; reduce or split them.
+
+For repeated read-only work, declare `compose_scripts` in the role YAML. A role with `builtin/compose` and `builtin/read` can add the following example and call `compose({"script":"count_items","input":"items.json"})`.
+
+```yaml
+compose_scripts:
+  count_items:
+    description: "Count entries in the JSON array at the input path."
+    code: |
+      const rows = tools.readJSON(input);
+      if (!Array.isArray(rows)) throw Error("Expected an array");
+      return String(rows.length);
+```
+
+Choose either `script` or `code`. A named script receives an optional string `input` (default empty, up to 8 KiB). Each role can declare up to eight scripts with role-style names (64 bytes), single-line descriptions (256 bytes) and JS bodies (8 KiB). Only names and descriptions enter the tool schema. Each call uses the role’s existing compose limits, permissions and return rules. Script changes affect the role configuration hash. Verify the script against representative data before reuse.
+
+For fixed-format requests, scripts may declare two optional conditions. This example reads the file only when the latest user message contains the exact phrase “current period” and the input is C followed by four digits.
+
+```yaml
+compose_scripts:
+  current:
+    description: "Look up a customer in the current JSON table, e.g. C0001"
+    requires_text: current period
+    input_pattern: 'C[0-9]{4}'
+    code: return JSON.stringify(tools.readJSON("current.json")[input] ?? null)
+```
+
+`requires_text` checks a case-sensitive substring of the latest user text in this run. Steering replaces that text. Quotes and negations can contain the phrase and paraphrases can miss it. Prefer a fixed task marker. With `input_pattern`, supply a string matching the entire Go regular expression. Each condition takes one line up to 256 bytes. An empty setting disables that check. A failed condition returns an error before JS or any reads. Use inline `code` when the task requires different rules.
+
+Use the outer `record_label` argument to identify a batch, for example `{"record_header":"customer\trank","record_label":"May","code":"return tools.tsv([{customer:'A',rank:1}])"}`. Labels take one line up to 96 bytes. Enable `compose_records` and return a record object or TSV with a declared header.
+
+After compaction the model can see up to four recent archived record labels and paths in save order. The catalog is limited to an estimated 512 tokens and a quarter of remaining capacity. A summary line already containing both path and label suppresses that entry in the request. Missing files, files outside the current role’s result directory and mixed-role contexts are excluded. Records describe historical results. Recheck them when sources change.
+
+For saved records produced with native `read` inside `compose` (including `tools.readJSON`), the foreground agent checks input files for up to four visible records before the first request of a later run. Local SHA-256 comparisons use current workspace access and a shared 4 MiB data budget. Changed inputs prompt the model to recompute current values. Historical questions can still use the original table. Missing access, deleted inputs, exhausted budget and lost version information after restart produce an unverified notice. The version index stays in executor memory. If content changed and every input could be checked, the transient notice includes redacted requested paths for up to four distinct files when each path fits 96 bytes. The check grants no edit authorization.
+
+Coverage is limited to files directly read by the program. Check data from searches, external services, indirect record dependencies and changes after the start of the run separately. Legacy records without dependency markers skip automatic checks.
+
+For roles that query a computed table repeatedly, set `compose_records: true` in the role YAML and include `builtin/compose` in the role tools. Record returns are disabled by default. At invocation, set `save_result: true` and return the JavaScript object directly, e.g. `return {answer: reply, record: rows.join("\n")}`. Both fields are strings. The answer (up to 4 KiB) is delivered with a file reference. The record (up to 256 KiB) is saved even when smaller than 4 KiB. One keyed row per line supports later grep lookups. Plain string returns follow the size rules above.
+
+When later steps depend on fixed columns, pass an outer argument such as `record_header: "customer\trank\tdifference"` (tab separators). Return a TSV string with named columns. If exactly the same columns appear in a different order, compose moves the corresponding cells in every row and reports the number of data rows. It checks the final redacted header, row widths and nonblank cells before writing. Missing, duplicate or unknown columns fail validation. A header alone represents zero rows. Errors identify the offending line. The workflow remains responsible for rank values, row counts and customer coverage.
+
+Supplying `record_header` requests a saved file and makes `save_result` optional. Return `tools.tsv(rows)` for a file reference and data-row count, or `{answer: reply, record: tools.tsv(rows)}` to deliver an answer alongside the file. Explicit `save_result: false` conflicts with the header and fails before the program runs. For example, one row might be `{customer: "C0001", rank: 1, difference: 42}`. The formatter projects own properties by exact header name and emits the header and rows in order. Values can be nonblank strings, finite numbers or booleans. An empty array emits only the header. JavaScript can catch a missing-field error and repair the computed rows in memory. Formatting uses no child tool call; redaction and final validation still run on save.
+
+For role-bound MCP services, `tools.capability` accepts native list, inspect and call arguments. Calls require a role-authorized method that the service explicitly marks with `readOnlyHint: true`. This is a server declaration about its own implementation. Normal method binding and approval checks still apply.
+
+Each nested call returns ordinary tool text and goes through role, workspace and approval checks. The outer transcript record links child execution and denial receipts. Each program gets a fresh in-process QuickJS runtime with a 16 MiB JS heap, the configured child-call budget, a 15-second deadline, an 8 KiB source limit and a 4 KiB default inline return limit. Delegated roles and Plan mode use their existing tool sets.
+
 
 ## Binding skills and MCP
 

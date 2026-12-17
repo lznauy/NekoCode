@@ -1,62 +1,73 @@
 package foreground
 
-import (
-	"errors"
-	"fmt"
-)
+import "nekocode/runtime/api"
 
-// SessionSettings are transient, active-session preferences, not persisted
-// process defaults. ApplySessionSettings owns their mutation boundary.
+// SessionSettings are transient preferences owned by the active transport.
 type SessionSettings struct {
 	Model           string
 	ReasoningEffort string
 	FullAccess      bool
 }
 
-// ApplySessionSettings prevents runs and other runtime mutations from seeing
-// a half-applied configuration. Rollback failures are included in the error.
+// ApplySessionSettings keeps run admission closed until model selection and
+// permission publication finish. Model validation is the only fallible step.
 func (r *Runtime) ApplySessionSettings(next SessionSettings) error {
-	s := r.services
-	supported := s.Models.ModelOptions != nil && s.Models.CurrentModel != nil &&
-		s.Permissions.PermissionMode != nil && s.Models.SwitchSessionModel != nil &&
-		s.Models.SetSessionReasoning != nil && s.Permissions.SetFullAccess != nil
-	return r.mutation("apply_session_settings", allowBackgroundWork, supported, func() error {
-		options, model := s.Models.ModelOptions()
-		previous := SessionSettings{Model: model, ReasoningEffort: s.Models.CurrentModel().ReasoningEffort,
-			FullAccess: s.Permissions.PermissionMode() == "full"}
-		if next.Model == "" {
-			next.Model = previous.Model
-		}
-		apply := func(settings SessionSettings) error {
-			if settings.Model != "" {
-				if _, err := s.Models.SwitchSessionModel(settings.Model); err != nil {
-					return fmt.Errorf("switch model: %w", err)
-				}
-			}
-			if err := s.Models.SetSessionReasoning(settings.ReasoningEffort); err != nil {
-				return fmt.Errorf("set reasoning: %w", err)
-			}
-			s.Permissions.SetFullAccess(settings.FullAccess)
-			return nil
-		}
-		if err := apply(next); err != nil {
-			var rollback error
-			// Reasoning settings may belong to individual model profiles.
-			// Restore the target profile as well as the previously active one.
-			if next.Model != previous.Model {
-				for _, option := range options {
-					if option.Name == next.Model {
-						rollback = apply(SessionSettings{Model: next.Model, ReasoningEffort: option.ReasoningEffort, FullAccess: previous.FullAccess})
-						break
-					}
-				}
-			}
-			rollback = errors.Join(rollback, apply(previous))
-			if rollback != nil {
-				return errors.Join(err, fmt.Errorf("rollback session settings: %w", rollback))
-			}
+	selectModel := r.services.Models.SelectSessionModel
+	setFullAccess := r.services.Permissions.SetFullAccess
+	return r.mutation("apply_session_settings", allowBackgroundWork, selectModel != nil && setFullAccess != nil, func() error {
+		if _, err := selectModel(next.Model, &next.ReasoningEffort); err != nil {
 			return err
 		}
+		setFullAccess(next.FullAccess)
+		return nil
+	})
+}
+
+func (r *Runtime) SwitchModel(name string) (selection api.ModelSelection, err error) {
+	err = r.mutation("switch_model", allowBackgroundWork, r.services.Models.SwitchModel != nil, func() error {
+		selection, err = r.services.Models.SwitchModel(name)
+		return err
+	})
+	return selection, err
+}
+
+// SelectSessionModel changes the temporary model and/or reasoning effort
+// without writing a global preference or changing the session's permissions.
+// An empty name retains the active model. A nil effort retains its setting.
+func (r *Runtime) SelectSessionModel(name string, effort *string) (selection api.ModelSelection, err error) {
+	selectModel := r.services.Models.SelectSessionModel
+	err = r.mutation("select_session_model", allowBackgroundWork, selectModel != nil, func() error {
+		selection, err = selectModel(name, effort)
+		return err
+	})
+	return selection, err
+}
+
+// ModelOptions reports the selectable model configurations and the name of
+// the active one. It is a read-only projection for session config surfaces.
+func (r *Runtime) ModelOptions() ([]api.ModelOption, string) {
+	r.mu.Lock()
+	service, closed := r.services.Models.ModelOptions, r.closed
+	r.mu.Unlock()
+	if closed || service == nil {
+		return nil, ""
+	}
+	return service()
+}
+
+// SetReasoningEffort changes the active model's reasoning effort. It is
+// rejected while a run is active.
+func (r *Runtime) SetReasoningEffort(effort string) error {
+	return r.mutation("set_reasoning_effort", allowBackgroundWork, r.services.Models.SetReasoningEffort != nil, func() error {
+		return r.services.Models.SetReasoningEffort(effort)
+	})
+}
+
+// SetFullAccess toggles the full-takeover permission mode. It is rejected
+// while a run is active.
+func (r *Runtime) SetFullAccess(on bool) error {
+	return r.mutation("set_full_access", allowBackgroundWork, r.services.Permissions.SetFullAccess != nil, func() error {
+		r.services.Permissions.SetFullAccess(on)
 		return nil
 	})
 }

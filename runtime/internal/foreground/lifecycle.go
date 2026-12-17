@@ -3,10 +3,10 @@ package foreground
 import (
 	"context"
 
+	modelbudget "nekocode/agent/budget"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
-	"nekocode/util/modelbudget"
 )
 
 // Runtime.mu protects the current turn. A terminal turn keeps its slot until
@@ -37,13 +37,14 @@ type runExecution struct {
 	lease            *runcontrol.Lease
 	admissionContext context.Context
 
-	releaseWriter  func()
-	finishSession  func() (bool, error)
+	scope          *scopedSession
 	selectsSession bool // session navigation or restoration outside the admission lock
 
 	// The runner writes the final facts before closing settled. A cancelling
 	// caller waits on settled, publishes the event, then closes cancelPublished.
 	// The runner closes done after all session and recording cleanup.
+	terminal           core.RunStatus
+	roleChanged        bool
 	withMetrics        bool
 	evidenceIncomplete bool
 	settled            chan struct{}
@@ -74,7 +75,7 @@ func (r *Runtime) resumeRun(runID core.RunID, waitingStatus core.RunStatus) {
 	}
 }
 
-func (r *Runtime) finishRun(runID core.RunID, output string, err error, withMetrics bool) {
+func (r *Runtime) finishRun(runID core.RunID, output string, err error) {
 	payload := core.RunResult{Output: output, EvidenceIncomplete: protocol.EvidenceIncomplete(err)}
 	eventType := core.EventRunDone
 	status := core.RunDone
@@ -99,6 +100,9 @@ func (r *Runtime) finishRun(runID core.RunID, output string, err error, withMetr
 	}
 	r.mu.Unlock()
 
+	if protocol.OnlyFailure(err, modelbudget.ErrTokenLimit) {
+		payload.StopReason = "token_limit"
+	}
 	if protocol.OnlyFailure(err, modelbudget.ErrExhausted) {
 		payload.StopReason = "call_budget"
 		if budget := modelbudget.FromContext(execution.ctx); budget != nil {
@@ -113,8 +117,8 @@ func (r *Runtime) finishRun(runID core.RunID, output string, err error, withMetr
 	_ = execution.lease.Wait(context.Background())
 	r.approvals.RejectRun(runID)
 	r.questions.RejectRun(runID)
-	if withMetrics {
-		r.invalidateContext()
+	if execution.withMetrics {
+		r.contextView.invalidate()
 		r.publishContext(runID)
 		r.publishMetrics(runID)
 	}
@@ -139,23 +143,23 @@ func (r *Runtime) publishCancellation(turn foregroundTurn, message string) {
 	close(execution.cancelPublished)
 }
 
-func (r *Runtime) endRun(turn foregroundTurn) {
+// endRun returns the terminal status that won before releasing the slot.
+func (r *Runtime) endRun(turn foregroundTurn) core.RunStatus {
 	defer r.background.Signal()
 	runID, execution := turn.id, turn.execution
 	r.mu.Lock()
-	cancelled, closed := r.turn.status == core.RunCancelled, r.closed
+	status, closed := r.turn.status, r.closed
 	r.mu.Unlock()
-	if cancelled {
+	if status == core.RunCancelled {
 		<-execution.cancelPublished
 	}
-	if !closed && execution.finishSession != nil {
-		fellBack, err := execution.finishSession()
+	if !closed && execution.scope != nil {
+		fellBack, err := r.finishScopedSession(execution.scope)
 		if err != nil {
 			r.events.Publish(core.Event{RunID: runID, Type: core.EventSystemMessage, Source: core.SourceRef{Kind: "runtime"}, Payload: core.MessagePayload{Role: "system", Content: "session restoration reported an error: " + err.Error()}})
 		} else if fellBack {
 			r.events.Publish(core.Event{RunID: runID, Type: core.EventSystemMessage, Source: core.SourceRef{Kind: "runtime"}, Payload: core.MessagePayload{Role: "system", Content: "previous session could not be restored; started a fresh session"}})
 		}
-		r.invalidateContext()
 	}
 	r.releaseRecordedRun(runID)
 
@@ -163,5 +167,7 @@ func (r *Runtime) endRun(turn foregroundTurn) {
 	defer r.mu.Unlock()
 	// Keep the last ID available to status and cancellation queries after cleanup.
 	r.turn = foregroundTurn{id: runID, status: core.RunIdle}
+	execution.terminal = status
 	close(execution.done)
+	return status
 }

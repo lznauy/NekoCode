@@ -15,7 +15,8 @@ import (
 	"time"
 
 	sdk "github.com/modelcontextprotocol/go-sdk/mcp"
-	"nekocode/bot/config"
+
+	"nekocode/internal/config"
 )
 
 func TestCLIRolesResumeOneConversation(t *testing.T) {
@@ -125,9 +126,9 @@ func TestCLIRolesResumeOneConversation(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []any{map[string]any{"index": 0, "delta": delta}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}} {
 			b, _ := json.Marshal(map[string]any{"choices": []any{choice}})
-			fmt.Fprintf(w, "data: %s\n\n", b)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", b)
 		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer model.Close()
 	if err := config.Save(config.Config{Active: "openai/test", Providers: []config.ProviderConfig{{Name: "openai", Protocol: "openai", BaseURL: model.URL, APIKey: "local-test", Models: []config.ModelDefinition{{Name: "test", Model: "gpt-4o"}}}}, Permissions: &config.PermissionsConfig{Allow: []string{"mcp__project/logs__lookup"}}}); err != nil {

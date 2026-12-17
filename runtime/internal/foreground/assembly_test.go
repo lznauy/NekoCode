@@ -9,7 +9,7 @@ import (
 
 func New(runner api.Runner, services api.ServiceGroups) *Runtime {
 	host := &struct{ *Runtime }{}
-	rt, _ := Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(host), background.New)
+	rt, _, _ := Assemble(runner, services, eventbus.NewEventBus(), connectors.NewManager(host), background.New)
 	host.Runtime = rt
 	return rt
 }

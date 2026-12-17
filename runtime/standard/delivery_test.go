@@ -13,7 +13,8 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/config"
+	"nekocode/internal/config"
+	"nekocode/internal/testutil"
 	controlruntime "nekocode/runtime"
 )
 
@@ -92,9 +93,9 @@ func checkFileDelivery(t *testing.T, role string) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []any{map[string]any{"index": 0, "delta": delta}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": finish}} {
 			data, _ := json.Marshal(map[string]any{"choices": []any{choice}})
-			fmt.Fprintf(w, "data: %s\n\n", data)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer model.Close()
 	if err := config.Save(config.Config{Active: "local/test", Providers: []config.ProviderConfig{{Name: "local", APIKey: "test", BaseURL: model.URL + "/v1", Protocol: "openai", Models: []config.ModelDefinition{{Name: "test", Model: "test"}}}}}); err != nil {
@@ -104,7 +105,7 @@ func checkFileDelivery(t *testing.T, role string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	tg := &testFileConnector{name: "telegram", files: make(chan []byte, 4)}
 	fs := &testFileConnector{name: "feishu", files: make(chan []byte, 4)}
 	for _, c := range []*testFileConnector{tg, fs} {

@@ -15,11 +15,11 @@ import (
 	"os"
 	"time"
 
-	"nekocode/bot/config"
-	"nekocode/bot/extension/tool/builtin/catalog"
-	toolcore "nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/provider"
-	"nekocode/bot/provider/types"
+	"nekocode/internal/config"
+	"nekocode/provider"
+	"nekocode/provider/types"
+	"nekocode/tools/catalog"
+	toolcore "nekocode/tools/core"
 )
 
 const imagePath = "/home/lznauy/.nekocode/tmp/images/20261015T142035-056885799/paste-e0b5518679e77cc2.jpg"

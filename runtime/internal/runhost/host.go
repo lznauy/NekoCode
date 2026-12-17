@@ -2,23 +2,29 @@
 package runhost
 
 import (
+	"context"
 	"fmt"
 	"strings"
 
+	"nekocode/agent/mode"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/broker"
+	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/eventbus"
 	"nekocode/runtime/internal/runcontrol"
 )
 
 type Services struct {
-	Events       *eventbus.EventBus
-	Approvals    *broker.ApprovalBroker
-	Questions    *broker.QuestionBroker
-	BeginWaiting func(core.RunID, core.RunStatus) bool
-	Resume       func(core.RunID, core.RunStatus)
-	Step         func(core.RunID, protocol.StepEvent)
+	Tasks            coordination.RunTasks
+	CurrentSessionID func() string
+	SuperAgent       func() bool
+	Events           *eventbus.EventBus
+	Approvals        *broker.ApprovalBroker
+	Questions        *broker.QuestionBroker
+	BeginWaiting     func(core.RunID, core.RunStatus) bool
+	Resume           func(core.RunID, core.RunStatus)
+	Step             func(core.RunID, protocol.StepEvent)
 }
 
 type Host struct {
@@ -38,33 +44,22 @@ func (h *Host) RunImages() []core.ImageAttachment {
 	return append([]core.ImageAttachment(nil), h.images...)
 }
 
-func (h *Host) Text(delta string) {
+func (h *Host) publish(kind core.EventType, source core.SourceRef, payload any) {
 	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventAssistantDelta, Source: core.SourceRef{Kind: "bot"},
-			Payload: core.DeltaPayload{Delta: delta},
-		})
+		h.services.Events.Publish(core.Event{RunID: h.runID, Type: kind, Source: source, Payload: payload})
 	})
 }
 
-// ResetText implements RunTextResetter: the runner reports that the text it
-// already streamed this turn was not an answer. Hosts drop what they rendered
-// instead of committing it as a thought block.
+func (h *Host) Text(delta string) {
+	h.publish(core.EventAssistantDelta, core.SourceRef{Kind: "bot"}, core.DeltaPayload{Delta: delta})
+}
+
 func (h *Host) ResetText() {
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventAssistantReset, Source: core.SourceRef{Kind: "bot"},
-		})
-	})
+	h.publish(core.EventAssistantReset, core.SourceRef{Kind: "bot"}, nil)
 }
 
 func (h *Host) Reason(delta string) {
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventReasoningDelta, Source: core.SourceRef{Kind: "bot"},
-			Payload: core.DeltaPayload{Delta: delta},
-		})
-	})
+	h.publish(core.EventReasoningDelta, core.SourceRef{Kind: "bot"}, core.DeltaPayload{Delta: delta})
 }
 
 func (h *Host) Step(event protocol.StepEvent) {
@@ -72,43 +67,75 @@ func (h *Host) Step(event protocol.StepEvent) {
 }
 
 func (h *Host) Phase(phase string) {
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventPhaseChanged, Source: core.SourceRef{Kind: "bot"},
-			Payload: core.PhasePayload{Phase: phase},
-		})
-	})
+	h.publish(core.EventPhaseChanged, core.SourceRef{Kind: "bot"}, core.PhasePayload{Phase: phase})
 }
 
 func (h *Host) Todos(items []protocol.TodoItem) {
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventTodosUpdated, Source: core.SourceRef{Kind: "bot"},
-			Payload: items,
-		})
-	})
+	h.publish(core.EventTodosUpdated, core.SourceRef{Kind: "bot"}, items)
 }
 
 // GoalContinuation records an admitted in-run handoff. Other policies can
 // retract streamed text too, so an assistant reset cannot identify this event.
 func (h *Host) GoalContinuation(attempt int) {
 	source := core.SourceRef{Kind: "goal"}
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{RunID: h.runID, Type: core.EventSystemMessage, Source: source,
-			Payload: core.MessagePayload{Role: "system", Content: fmt.Sprintf("Continuing goal (attempt %d).", attempt), Source: source, GoalContinuation: attempt}})
+	h.publish(core.EventSystemMessage, source, core.MessagePayload{
+		Role: "system", Content: fmt.Sprintf("Continuing goal (attempt %d).", attempt), Source: source, GoalContinuation: attempt,
 	})
 }
 
 func (h *Host) GoalStatus(message string) { System(h, message, core.SourceRef{Kind: "goal"}) }
 
 func System(h *Host, message string, source core.SourceRef) {
-	if strings.TrimSpace(message) == "" {
-		return
+	if strings.TrimSpace(message) != "" {
+		h.publish(core.EventSystemMessage, source, core.MessagePayload{Role: "system", Content: message, Source: source})
 	}
-	h.lease.Guard(func() {
-		h.services.Events.Publish(core.Event{
-			RunID: h.runID, Type: core.EventSystemMessage, Source: source,
-			Payload: core.MessagePayload{Role: "system", Content: message, Source: source},
-		})
+}
+
+func SessionChanged(h *Host, id string) {
+	h.publish(core.EventSessionChanged, core.SourceRef{Kind: "bot"}, core.SessionPayload{
+		ID: id, Reason: "resume", ChangedID: id, CurrentChanged: true,
 	})
+}
+
+func (h *Host) SubmitBackground(ctx context.Context, work protocol.BackgroundWork) (protocol.BackgroundReceipt, error) {
+	snapshot, ok := mode.FromContext(ctx)
+	if !ok || snapshot.ID != mode.SuperAgent || !h.services.SuperAgent() {
+		return protocol.BackgroundReceipt{}, fmt.Errorf("background tasks require Super Agent mode")
+	}
+	if _, err := mode.Validate(snapshot); err != nil {
+		return protocol.BackgroundReceipt{}, err
+	}
+	if work.SessionID != h.services.CurrentSessionID() || work.ID == "" || work.Run == nil {
+		return protocol.BackgroundReceipt{}, fmt.Errorf("invalid background execution identity")
+	}
+	var receipt protocol.BackgroundReceipt
+	var err error
+	if !h.lease.Guard(func() { receipt, err = h.services.Tasks.Submit(ctx, work) }) {
+		return receipt, fmt.Errorf("coordinator run is no longer active")
+	}
+	return receipt, err
+}
+
+func (h *Host) PendingBackgroundPlan(groupID string) int {
+	return h.services.Tasks.PendingPlan(h.services.CurrentSessionID(), groupID)
+}
+
+func (h *Host) PendingBackgroundReview(groupID, taskID string) (pending, complete bool) {
+	return h.services.Tasks.PendingReview(h.services.CurrentSessionID(), groupID, taskID)
+}
+
+func (h *Host) CancelBackground(ctx context.Context, id string) error {
+	var err error
+	if !h.lease.Guard(func() {
+		err = h.services.Tasks.CancelBackgroundTask(ctx, h.services.CurrentSessionID(), id)
+	}) {
+		return fmt.Errorf("coordinator run is no longer active")
+	}
+	return err
+}
+
+// This is a trusted assembly interface; parent is supplied by the Bot, never
+// model arguments. Shared-result readers additionally restrict explicit refs.
+func (h *Host) ReadBackgroundResult(ctx context.Context, parent string, q protocol.ResultQuery) (protocol.ResultPage, error) {
+	return h.services.Tasks.ReadBackgroundResult(ctx, parent, q)
 }

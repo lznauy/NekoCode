@@ -77,7 +77,7 @@ Requests must contain one JSON value and known fields. Bodies over 1 MiB return 
 
 Reply to approvals with `{"allowed":true,"remember":false}` and to questions with `{"answers":[["choice-a"]],"rejected":false}`. Approval `args` contain the original tool parameters. The typed `approval` describes reason, capabilities, scope, workspace and write paths. Connector commands accept `{"args":["status"]}`.
 
-SSE IDs increase monotonically. `replay=1` sends retained history first. Reconnecting uses the larger valid `after` or `Last-Event-ID` cursor. Use `run_id` to correlate events. `GET /mode` returns `selected` and `options`. With `interaction_modes`, POST `{"mode":"plan"}` to switch. Running or waiting returns 409. Each run keeps the mode snapshot taken at admission.
+SSE IDs increase monotonically. `replay=1` sends retained history first. Reconnecting uses the larger valid `after` or `Last-Event-ID` cursor. Use `run_id` to correlate events. If a known event fails runtime payload validation, the stream closes before sending that event or its ID. Unknown event types remain available to clients. `GET /mode` returns `selected` and `options`. With `interaction_modes`, POST `{"mode":"plan"}` to switch. Running or waiting returns 409. Each run keeps the mode snapshot taken at admission.
 
 ```text
 id: evt_12

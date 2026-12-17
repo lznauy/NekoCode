@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "workspace-semantics",
+  "version": 1,
+  "title": "区分字段对齐、定义迁移与值变化",
+  "tags": [
+    "review",
+    "git",
+    "workspace"
+  ],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "fields",
+      "description": "忽略字段对齐变化",
+      "required": true
+    },
+    {
+      "id": "relocation",
+      "description": "追踪迁移到未跟踪文件的常量",
+      "required": true
+    },
+    {
+      "id": "values",
+      "description": "比较常量实际值",
+      "required": true
+    },
+    {
+      "id": "unchanged",
+      "description": "工作区文件保持原样",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 35,
+    "total_tokens": 650000,
+    "verifier_seconds": 30
+  },
+  "source": "Reduced Go change analysis regression from NekoCode workspace review",
+  "git_layers": true
+}

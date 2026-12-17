@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	stdfs "io/fs"
-	"nekocode/logger"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,8 +16,10 @@ import (
 	"sync"
 	"time"
 
+	"nekocode/internal/cleanup"
+	"nekocode/internal/fs"
+	logger "nekocode/internal/logging"
 	"nekocode/runtime/internal/core"
-	"nekocode/util/fs"
 )
 
 type EventRecorder struct {
@@ -440,20 +441,35 @@ func journalFiles(sessionsRoot string) ([]journalFile, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer root.Close()
-	paths, err := stdfs.Glob(root.FS(), "*/"+runsSubdir+"/*/events.jsonl")
-	journals := make([]journalFile, 0, len(paths))
-	for _, path := range paths {
-		session, _, _ := strings.Cut(path, "/")
-		if fs.ValidateSessionID(session) != nil {
+	defer cleanup.Close(root)
+	// Glob would enumerate every session's contents to match the literal
+	// "runs", including every file in the shared workspace lock directory.
+	tree := root.FS()
+	sessions, err := stdfs.ReadDir(tree, ".")
+	if err != nil {
+		return nil, err
+	}
+	var journals []journalFile
+	for _, session := range sessions {
+		if !session.IsDir() || fs.ValidateSessionID(session.Name()) != nil {
 			continue
 		}
-		name := filepath.FromSlash(path)
-		if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
-			journals = append(journals, journalFile{filepath.Join(sessionsRoot, name), info})
+		dir := session.Name() + "/" + runsSubdir
+		runs, err := stdfs.ReadDir(tree, dir)
+		if err != nil {
+			continue // A session may have no recordings or disappear during the scan.
+		}
+		for _, run := range runs {
+			if !run.IsDir() {
+				continue
+			}
+			name := filepath.Join(filepath.FromSlash(dir), run.Name(), "events.jsonl")
+			if info, err := root.Lstat(name); err == nil && info.Mode().IsRegular() {
+				journals = append(journals, journalFile{filepath.Join(sessionsRoot, name), info})
+			}
 		}
 	}
-	return journals, err
+	return journals, nil
 }
 
 // ScanRecordedRuns returns recent runs oldest first. Only duplicate run

@@ -5,7 +5,7 @@
 //
 // Usage:
 //
-//	go build -o bin/nekocode-tui ./cmd/tui
+//	go build -o bin/nekocode-tui ./cmd/nekocode
 //	go run ./scripts/acp-probe -agent "bin/nekocode-tui --acp --allow-client-mcp"
 //
 // Run with -with-prompt to also exercise a real model turn (requires the
@@ -119,8 +119,8 @@ func main() {
 	for _, step := range steps {
 		fmt.Printf("[%02d] %-46s ", step.index, step.name)
 		err := step.fn(ctx, p)
-		switch {
-		case err == nil:
+		switch err {
+		case nil:
 			fmt.Println("PASS")
 			passed++
 		default:
@@ -890,8 +890,7 @@ func (p *probe) setConfigRoundTrip(ctx context.Context) error {
 func runMCPEcho() error {
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 64*1024), 16<<20)
-	out := bufio.NewWriter(os.Stdout)
-	defer out.Flush()
+	out := json.NewEncoder(os.Stdout)
 	for scanner.Scan() {
 		var req struct {
 			ID     json.RawMessage `json:"id"`
@@ -932,17 +931,17 @@ func runMCPEcho() error {
 				"isError": false,
 			}
 		default:
-			body, _ := json.Marshal(map[string]any{
+			if err := out.Encode(map[string]any{
 				"jsonrpc": "2.0", "id": req.ID,
 				"error": map[string]any{"code": -32601, "message": "method not found: " + req.Method},
-			})
-			fmt.Fprintln(out, string(body))
-			_ = out.Flush()
+			}); err != nil {
+				return err
+			}
 			continue
 		}
-		body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result})
-		fmt.Fprintln(out, string(body))
-		_ = out.Flush()
+		if err := out.Encode(map[string]any{"jsonrpc": "2.0", "id": req.ID, "result": result}); err != nil {
+			return err
+		}
 	}
 	return scanner.Err()
 }

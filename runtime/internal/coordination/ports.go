@@ -5,14 +5,14 @@ package coordination
 import (
 	"context"
 
+	modelbudget "nekocode/agent/budget"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+
 	"nekocode/runtime/internal/broker"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/taskview"
-	"nekocode/util/modelbudget"
 )
 
 type Outcome uint8
@@ -32,6 +32,15 @@ type TaskStorage struct {
 	Delete    func(string, string) error
 }
 
+// Admission binds a demand to the displayed session and Super Agent mode.
+// The coordinator must also claim the work before launch. Queued demands
+// keep their IDs, while reviews and fresh input get new ones.
+type Admission struct {
+	SessionID string
+	QueuedID  core.RunID
+	Claim     func() error
+}
+
 type Host struct {
 	Storage        TaskStorage
 	SuperAgent     func() bool
@@ -47,15 +56,15 @@ type Host struct {
 	Notify         func(string)
 	PublishStep    func(recordingID core.RunID, step protocol.StepEvent, sessionID string)
 	BeginRecording func(core.RunID, string) func()
-	RunCoordinator func(context.Context, context.Context, core.Input, func() error) (Outcome, error)
-	StopForeground func(string) (core.RunID, func(), error)
+	RunCoordinator func(context.Context, context.Context, core.Input, Admission) (Outcome, error)
+	StopForeground func(string) (finish func(), err error)
 }
 
 // TaskControl contains only operations exposed to runtime consumers.
 type TaskControl interface {
-	BackgroundTasks(string) ([]backgroundstate.Task, error)
+	BackgroundTasks(string) ([]core.BackgroundTask, error)
 	BackgroundUsage(string) (api.BackgroundUsage, error)
-	BackgroundDemands(string) ([]backgroundstate.Demand, error)
+	BackgroundDemands(string) ([]core.BackgroundDemand, error)
 	BackgroundTaskPrompt(string, string) (string, error)
 	CancelBackgroundTask(context.Context, string, string) error
 	StopBackgroundTasks(context.Context, string) error
@@ -64,18 +73,24 @@ type TaskControl interface {
 	DiscardBackgroundDemand(context.Context, string, core.RunID) error
 }
 
-// Tasks is the background capability set used by the foreground controller.
-type Tasks interface {
+// RunTasks is the limited task capability exposed to an admitted foreground run.
+type RunTasks interface {
 	CancelBackgroundTask(context.Context, string, string) error
 	protocol.BackgroundResultReader
+	Submit(context.Context, protocol.BackgroundWork) (protocol.BackgroundReceipt, error)
+	PendingPlan(string, string) int
+	PendingReview(sessionID, groupID, taskID string) (pending, complete bool)
+}
+
+// Tasks includes session management and scheduling, unavailable to run callbacks.
+type Tasks interface {
+	RunTasks
 	Busy(...string) bool
 	GoalBusy(string) (bool, error)
 	SessionBusy(string) bool
 	Signal()
 	Close()
 	Done() <-chan struct{}
-	Submit(context.Context, protocol.BackgroundWork) (protocol.BackgroundReceipt, error)
-	PendingPlan(string, string) int
 	DeleteHistory(ctx context.Context, parent, id string) error
 	ResumeDemand(context.Context, string, core.RunID, protocol.TaskRoleScope) error
 	QueueInput(context.Context, core.Input) (core.RunID, error)
@@ -85,10 +100,6 @@ type Tasks interface {
 	ForgetBudgets(string)
 	Acquire(string) (func(), error)
 	ReleaseIdleHandoffs(*modelbudget.Budget)
-	RecordingTarget(string) (core.RunID, string)
 	// ObserveAdmissions pins the session while the caller reads stored and live data.
-	ObserveAdmissions(string) (func(int) map[string]taskview.Admission, func(), error)
+	ObserveAdmissions(string) (func() map[string]*taskview.Admission, func(), error)
 }
-
-type QueuedRunKey struct{}
-type DemandSessionKey struct{}

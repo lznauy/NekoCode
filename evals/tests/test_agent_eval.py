@@ -39,12 +39,15 @@ for line in sys.stdin:
    d=root/'sessions'/sid/'runs'/'run-one';d.mkdir(parents=True,exist_ok=True)
    answer=json.dumps({'verdict':'no_bug','reason':'The context manager closes the handle in finally.','files':['cache.py']})
    es=[{'id':'start','run_id':'run-one','type':'run_started','source':{'kind':'headless','id':'task'}},{'id':'tool-1','run_id':'run-one','type':'tool_started','payload':{'tool_name':'read','input':{'path':'cache.py'}}},{'id':'done-1','run_id':'run-one','type':'run_done','payload':{'output':answer}}]
-   if os.environ.get('EVAL_TEST_BEHAVIOR')=='different-log-answer':es[-1]['payload']['output']='private log is not the delivered answer'
+   if os.environ.get('EVAL_TEST_BEHAVIOR')=='different-log-answer':
+    es[-1]['payload']['output']='private log is not the delivered answer'
+    emit(dict(type='assistant',session_id=sid,user_message_uuid=uid,message=dict(content=[])))
+    es.insert(2,dict(id='worker-error',run_id='child',type='tool_completed',payload=dict(tool_name='read',subagent_id='child',is_error=True)))
    if os.environ.get('EVAL_TEST_BEHAVIOR')=='damaged-events':
     es += [{'id':'bad-source','run_id':'bad','type':'run_started','source':None},
            {'id':'bad-run','run_id':['bad'],'type':'run_failed'}]
    if os.environ.get('EVAL_TEST_BEHAVIOR')=='coordinator-failed':es += [{'id':'cs','run_id':'coord','type':'run_started','source':{'kind':'task_completion'}},{'id':'cf','run_id':'coord','type':'run_failed','payload':{}}]
-   if mode=='super-agent' and os.environ.get('EVAL_TEST_BEHAVIOR')!='missing-background':(root/'sessions'/sid/'background.json').write_text(json.dumps({'version':2,'tasks':[]}))
+   if mode=='super-agent' and os.environ.get('EVAL_TEST_BEHAVIOR') not in ('missing-background','empty-scheduler','pending-scheduler','role-mismatch','invalid-scheduler'):(root/'sessions'/sid/'background.json').write_text(json.dumps({'version':2,'tasks':[]}))
    (d/'events.jsonl').write_text(''.join(json.dumps(e)+'\n' for e in es))
    logs=root/'logs';logs.mkdir(parents=True,exist_ok=True)
    call={'session':sid,'call_id':'call-one','source':'main','model':'' if os.environ.get('EVAL_TEST_BEHAVIOR')=='missing-model' else 'fixed','in':100,'out':20,'total':120,'new':80,'cached':20,'cache_usage_reported':True,'execution':{'run_id':'run-one'},'seq':1}
@@ -52,6 +55,9 @@ for line in sys.stdin:
    if os.environ.get('EVAL_TEST_BEHAVIOR')!='late-usage':(logs/'llm-calls.jsonl').write_text(json.dumps(call)+'\n')
   if uid=='task' and os.environ.get('EVAL_TEST_BEHAVIOR')=='invalid-result':
    emit({'type':'result','user_message_uuid':uid,'result':None})
+   continue
+  if uid=='task' and os.environ.get('EVAL_TEST_BEHAVIOR')=='token-limit':
+   emit({'type':'result','user_message_uuid':uid,'is_error':True,'stop_reason':'token_limit','subtype':'error_token_limit','result':'','delivery':{'finalized':True,'changed_tool_calls':1,'answer_available':False,'partial':True}})
    continue
   if uid=='task' and os.environ.get('EVAL_TEST_BEHAVIOR')=='step-limit':
    emit({'type':'result','user_message_uuid':uid,'is_error':True,'stop_reason':'step_limit','subtype':'error_step_limit','result':'Outstanding verification'})
@@ -77,6 +83,12 @@ for line in sys.stdin:
   elif subtype=='context.snapshot':
    polls+=1
    behavior=os.environ.get('EVAL_TEST_BEHAVIOR')
+   if behavior=='role-mismatch' and f['request'].get('include_background'):
+    response(f,{'session_id':sid,'context':{},'background_task_count':1,'background_role_mismatch':True})
+    continue
+   if behavior in ('empty-scheduler','pending-scheduler','invalid-scheduler') and f['request'].get('include_background'):
+    response(f,{'session_id':sid,'context':{},'background_task_count':{'empty-scheduler':0,'pending-scheduler':1,'invalid-scheduler':False}[behavior]})
+    continue
    if behavior in ('empty-snapshot','foreign-snapshot','admitting-turn'):
     body={'empty-snapshot':{},'foreign-snapshot':{'session_id':'another-session','context':{}},
           'admitting-turn':{'session_id':sid,'context':{},'run_id':'','user_message_uuid':'coordinator'}}[behavior]
@@ -256,6 +268,10 @@ class EvalTests(unittest.TestCase):
         self.assertTrue(outcome['success'], outcome)
         self.assertIn('finally.', (trial/'answer.txt').read_text())
         self.assertNotIn('private log', (trial/'answer.txt').read_text())
+        self.assertEqual(outcome['cost']['all_runtime_tool_errors'], 1)
+        self.assertEqual(outcome['cost']['tool_result_errors'], 0)
+        self.assertGreaterEqual(outcome['settlement_s'], 3)
+        self.assertLess(outcome['response_s'], outcome['elapsed_s'])
 
     def test_public_coordinator_result_becomes_final_answer(self):
         trial = self.root / 'coordinator-answer'
@@ -305,6 +321,24 @@ class EvalTests(unittest.TestCase):
                                     self.root / 'telemetry', self.root / behavior, 1)
                 self.assertEqual(outcome['stop_reason'], stop)
                 self.assertFalse(outcome['success'])
+
+    def test_super_direct_reply_requires_explicit_empty_scheduler(self):
+        case = load_case('review-clean')
+        case['manifest']['budgets']['wall_seconds'] = 6
+        for behavior, expected in [('empty-scheduler', 'settled'), ('pending-scheduler', 'wall_budget'), ('role-mismatch', 'wall_budget'),
+                                   ('invalid-scheduler', 'harness_error')]:
+            telemetry = self.root / behavior / 'telemetry'
+            with self.subTest(behavior=behavior), patch.dict(os.environ, {
+                    'EVAL_TEST_TELEMETRY': str(telemetry), 'EVAL_TEST_BEHAVIOR': behavior}):
+                result = run_trial(case, self.fake_binary(), 'fixed', 'super-agent', telemetry,
+                                   self.root / behavior / 'trial', 1)
+                self.assertEqual(result['stop_reason'], expected)
+                self.assertEqual(result['success'], expected == 'settled')
+                self.assertEqual(result['integrity']['background_state_observed'], expected == 'settled')
+                if behavior == 'role-mismatch':
+                    self.assertIn('different role configuration', result['error'])
+                elif behavior == 'pending-scheduler':
+                    self.assertIsNone(result['error'])
 
     def test_super_missing_state_cannot_settle(self):
         case=load_case('review-clean')
@@ -356,6 +390,16 @@ class EvalTests(unittest.TestCase):
         frames = [json.loads(line)['message'] for line in (path/'trace/protocol.jsonl').read_text().splitlines()]
         init = next(f['request'] for f in frames if f.get('request_id') == 'initialize')
         self.assertEqual(init, {'subtype': 'initialize'})
+
+    def test_token_limit_preserves_write_without_inventing_answer(self):
+        telemetry = self.root/'telemetry'
+        with patch.dict(os.environ, {'EVAL_TEST_TELEMETRY': str(telemetry), 'EVAL_TEST_BEHAVIOR': 'token-limit'}):
+            result = run_trial(load_case('review-clean'), self.fake_binary(), 'fixed', 'standard', telemetry, self.root/'trial', 1)
+        self.assertEqual(result['stop_reason'], 'token_budget')
+        self.assertEqual(result['delivery']['changed_tool_calls'], 1)
+        self.assertFalse(result['delivery']['answer_available'])
+        self.assertFalse(result['public_final_answer_present'])
+        self.assertFalse(result['success'])
 
     def test_step_limit_preserves_partial_delivery(self):
         path = self.root/'step-limit'
@@ -568,6 +612,29 @@ class EvalTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'trials list|trial path'):
                     compare(base, candidate, self.root / 'comparison')
                 self.assertFalse((self.root / 'comparison').exists())
+
+    def test_comparison_tracks_coordinator_cost_without_inventing_zeros(self):
+        from agent_eval.compare import delivery_cost
+        base, candidate = self.make_run("before"), self.make_run("after")
+        samples = []
+        for run, count in [(base, 5), (candidate, 2)]:
+            path = run / "trials/one/outcome.json"
+            outcome = read_json(path)
+            outcome["coordination"] = {"coordinator_tool_calls": {
+                "task_submit": count, "task_result": 0, "task_list": False}}
+            write_json(path, outcome)
+            samples.append(outcome)
+        report = compare(base, candidate, self.root / "coordination")
+        costs = report["successful_pair_cost"]
+        self.assertEqual(costs["task_submit"]["median_candidate_minus_baseline"], -3)
+        self.assertEqual(costs["task_result"]["paired_success_samples"], 1)
+        self.assertEqual(costs["task_list"]["paired_success_samples"], 0)
+        samples[0]["success"] = False
+        self.assertEqual(delivery_cost(samples)["task_submit_per_delivery"], 7)
+        samples[0]["integrity"]["telemetry_read_errors"] = {"session/events.jsonl": 1}
+        self.assertIsNone(delivery_cost(samples)["task_submit_per_delivery"])
+        del samples[1]["coordination"]
+        self.assertIsNone(delivery_cost(samples[1:])["task_submit_per_delivery"])
 
     def test_comparison_quality_before_cost_and_case_hash_matching(self):
         base=self.make_run('base')
@@ -847,7 +914,8 @@ class EvalTests(unittest.TestCase):
         ok = read_json(self.make_run("good") / "trials/one/outcome.json")
         fail = read_json(self.make_run("failure", success=False, tokens=60) / "trials/one/outcome.json")
         self.assertEqual(delivery_cost([ok, fail]), {"attempts": 2, "deliveries": 1,
-                         "model_calls_per_delivery": 8, "total_tokens_per_delivery": 160})
+                         "model_calls_per_delivery": 8, "total_tokens_per_delivery": 160,
+                         "task_submit_per_delivery": None})
         self.assertIsNone(delivery_cost([fail])["model_calls_per_delivery"])
         fail["cost"]["total_tokens"] = None
         self.assertIsNone(delivery_cost([ok, fail])["total_tokens_per_delivery"])
@@ -1029,6 +1097,19 @@ class ImageUsageCompletenessTests(unittest.TestCase):
 if __name__=='__main__':unittest.main()
 
 class CoordinationAuditTests(unittest.TestCase):
+    def test_coordinator_counts_include_followup_turns_and_exclude_workers(self):
+        from agent_eval.telemetry import coordination_audit
+        events = [
+            {'type': 'tool_completed', 'run_id': run, 'payload': {'tool_name': name, 'subagent_id': worker}}
+            for run, name, worker in [('first', 'task_submit', ''), ('first', 'task_list', ''),
+                                      ('first', 'task_list', ''), ('notice', 'task_result', ''),
+                                      ('notice', 'task_result', 'worker')]
+        ]
+        audit = coordination_audit(events, None)
+        self.assertEqual(audit['coordinator_tool_calls'], {'task_submit': 1, 'task_list': 2, 'task_result': 1})
+        self.assertIsNone(coordination_audit([], None)['coordinator_tool_calls'])
+
+
     def test_coordinator_read_errors_and_unknown_findings_stay_visible(self):
         from agent_eval.telemetry import coordination_audit
         events=[{'type':'tool_completed','run_id':'coord','payload':{'tool_name':'task_result','is_error':True}},

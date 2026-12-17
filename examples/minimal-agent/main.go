@@ -1,5 +1,5 @@
 // Command minimal-agent shows the smallest useful assembly of the
-// bot/agent public contract: a context manager, a tool registry
+// agent public contract: a context manager, a tool registry
 // with the builtin catalog, an LLM client, and one Run with step events
 // printed to stdout.
 //
@@ -16,11 +16,11 @@ import (
 	"fmt"
 	"os"
 
-	agentcore "nekocode/bot/agent"
-	ctxmgr "nekocode/bot/contextmgr"
-	"nekocode/bot/extension/tool/builtin/catalog"
-	"nekocode/bot/provider"
+	agentcore "nekocode/agent"
+	ctxmgr "nekocode/agent/contextmgr"
 	"nekocode/protocol"
+	"nekocode/provider"
+	"nekocode/tools/catalog"
 )
 
 func main() {

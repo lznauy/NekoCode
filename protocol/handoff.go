@@ -5,6 +5,12 @@ import (
 	"strings"
 )
 
+const SubmitResultTool = "nekocode_submit_result"
+const MaxNextActionBytes = 1024
+
+// HandoffNeedsAction identifies a prerequisite or decision for the coordinator.
+func HandoffNeedsAction(outcome string) bool { return outcome == "blocked" || outcome == "decision" }
+
 // ValidateHandoff checks the worker's complete or actionable partial report.
 func ValidateHandoff(outcome, next string, unfinished []string) error {
 	_, err := ValidateHandoffFields(outcome, next, unfinished)
@@ -13,8 +19,8 @@ func ValidateHandoff(outcome, next string, unfinished []string) error {
 
 // ValidateHandoffFields also identifies which fields the worker may correct.
 func ValidateHandoffFields(outcome, next string, unfinished []string) ([]string, error) {
-	if len(next) > 1024 {
-		return []string{"next_action"}, fmt.Errorf("next_action exceeds 1024 bytes")
+	if len(next) > MaxNextActionBytes {
+		return []string{"next_action"}, fmt.Errorf("next_action exceeds %d bytes", MaxNextActionBytes)
 	}
 	switch outcome {
 	case "complete":
@@ -23,14 +29,15 @@ func ValidateHandoffFields(outcome, next string, unfinished []string) ([]string,
 		}
 	case "continue", "blocked", "decision":
 		var missing []string
-		if strings.TrimSpace(next) == "" {
+		// An actionable unfinished list already describes what to continue.
+		if HandoffNeedsAction(outcome) && strings.TrimSpace(next) == "" {
 			missing = append(missing, "next_action")
 		}
 		if len(unfinished) == 0 {
 			missing = append(missing, "unfinished")
 		}
 		if len(missing) != 0 {
-			return missing, fmt.Errorf("non-complete handoff requires next_action and unfinished work")
+			return missing, fmt.Errorf("%s handoff requires %s", outcome, strings.Join(missing, " and "))
 		}
 		for _, item := range unfinished {
 			if strings.TrimSpace(item) == "" {

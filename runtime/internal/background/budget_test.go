@@ -2,16 +2,37 @@ package background
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
 	"time"
 
+	modelbudget "nekocode/agent/budget"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/modelbudget"
 )
+
+func TestEnqueueRechecksWorkerCapacityAfterCoordinatorRequest(t *testing.T) {
+	b, _ := modelbudget.New(3)
+	ctx := modelbudget.WithBudget(t.Context(), b)
+	// The coordinator could offer task_submit, but another worker then
+	// consumed the last ordinary call before the tool reached the queue.
+	for _, role := range []modelbudget.Role{modelbudget.Coordinator, modelbudget.Work} {
+		if err := modelbudget.Admit(modelbudget.WithRole(ctx, role, "")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var service Service
+	work := protocol.BackgroundWork{ID: "task", SessionID: "session"}
+	_, err := service.enqueue(ctx, work, protocol.TaskRoleScope{}, 1)
+	if !errors.Is(err, modelbudget.ErrExhausted) || b.Snapshot().CoordinatorRemaining != 1 {
+		t.Fatalf("enqueue error=%v budget=%+v", err, b.Snapshot())
+	}
+}
 
 func TestBudgetSurvivesWorkerAndResultCoordination(t *testing.T) {
 	budget, _ := modelbudget.New(100)
@@ -27,7 +48,7 @@ func TestBudgetSurvivesWorkerAndResultCoordination(t *testing.T) {
 		}})
 		return "accepted", err
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(modelbudget.WithBudget(t.Context(), budget), 5*time.Second)
 	defer cancel()
 	id, err := rt.StartRun(ctx, core.Input{Text: "review"})
@@ -66,7 +87,7 @@ func TestQueuedDemandRetainsConnectionBudget(t *testing.T) {
 		}
 		return "done", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(modelbudget.WithBudget(t.Context(), budget), 5*time.Second)
 	defer cancel()
 	if _, err := rt.StartRun(ctx, core.Input{Text: "first"}); err != nil {
@@ -96,7 +117,7 @@ func TestResultDeliveriesNeverMixExecutionBudgetsInOnePlan(t *testing.T) {
 		observed <- modelbudget.FromContext(ctx)
 		return "reviewed", nil
 	}), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	if err := b.load("session"); err != nil {
 		t.Fatal(err)
@@ -107,7 +128,7 @@ func TestResultDeliveriesNeverMixExecutionBudgetsInOnePlan(t *testing.T) {
 		budget   *modelbudget.Budget
 		notified bool
 	}{{"old", old, true}, {"first", first, false}, {"second", second, false}} {
-		b.entries[task.id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: task.id, SessionID: "session", GroupID: "same-plan", Status: "completed", Result: "evidence", Notified: task.notified}, callBudget: task.budget}
+		b.entries[task.id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: task.id, SessionID: "session", GroupID: "same-plan", Status: "completed", Result: "evidence", Delivery: testDelivery(task.notified)}, callBudget: task.budget}
 		b.order = append(b.order, task.id)
 	}
 	b.mu.Unlock()
@@ -147,5 +168,43 @@ func TestPendingWorkerKeepsItsOwnBudgetReserve(t *testing.T) {
 	b.ReleaseIdleHandoffs(budget)
 	if s := budget.Snapshot(); s.HandoffRemaining != 0 || s.CoordinatorRemaining != 12 {
 		t.Fatal(s)
+	}
+}
+
+func TestReviewLimitAppliesWithinOneBudget(t *testing.T) {
+	first, _ := modelbudget.New(20)
+	second, _ := modelbudget.New(20)
+	b := &Service{ctx: t.Context(), entries: map[string]*backgroundEntry{}}
+	budgets := []*modelbudget.Budget{first, second}
+	for i := range 32 {
+		id := fmt.Sprint(i)
+		b.order = append(b.order, id)
+		b.entries[id] = &backgroundEntry{callBudget: budgets[i%2], Task: backgroundstate.Task{
+			ID: id, SessionID: "s", GroupID: "g", Status: "completed", BudgetBinding: "binding-" + id, TokenCeiling: int64(1000 + i),
+		}}
+	}
+	scope := protocol.TaskRoleScope{}
+	for turn, want := range budgets {
+		selected, _ := b.nextTurnLocked("s", scope)
+		if selected == nil {
+			t.Fatal("missing review")
+		}
+		defer selected.cancel()
+		ctx, claimed := selected.ctx, selected.reviews
+		notice := protocol.CoordinationFromContext(ctx)
+		t.Logf("turn %d: %d reports, %d pending", turn+1, len(claimed), notice.PendingReviews)
+		if len(claimed) != 16 || modelbudget.FromContext(ctx) != want || modelbudget.TokenCeiling(ctx) != int64(1000+turn) || notice.PendingReviews != 16*(1-turn) {
+			t.Fatalf("incorrect review %d: ceiling=%d pending=%d", turn, modelbudget.TokenCeiling(ctx), notice.PendingReviews)
+		}
+		for id, e := range claimed {
+			if e.callBudget != want || e.Activity().DeliverySettled() {
+				t.Fatalf("duplicate or mixed budget: %s", id)
+			}
+			e.SetDelivery("delivered")
+		}
+	}
+	if selected, _ := b.nextTurnLocked("s", scope); selected != nil {
+		selected.cancel()
+		t.Fatal("unexpected extra review")
 	}
 }

@@ -1,21 +1,27 @@
 package foreground
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"image"
+	"image/png"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/attachment"
+	utilfs "nekocode/internal/fs"
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/attachment"
-	utilfs "nekocode/util/fs"
 )
 
 // TestAdoptImageAttachments verifies the connector→session-storage adoption:
@@ -139,7 +145,7 @@ func TestOneShotDownloadRequiresDurableAdoption(t *testing.T) {
 	r := &Runtime{}
 	for _, sessionID := range []string{"", "session_1"} {
 		r.services.Sessions.CurrentSessionID = func() string { return sessionID }
-		_, finish, err := r.stageImageAttachments(t.Context(), core.Input{Images: []core.ImageAttachment{{Label: "[Image #1]", Path: path, DiscardOnReject: true}}})
+		_, finish, err := r.stageImageAttachments(t.Context(), core.Input{Text: "[Image #1]", Images: []core.ImageAttachment{{Label: "[Image #1]", Path: path, DiscardOnReject: true}}})
 		finish(false)
 		if err == nil {
 			t.Fatalf("download without durable copy accepted in session %q", sessionID)
@@ -190,7 +196,7 @@ func TestAdoptRejectsOversizedSourceBeforeCopying(t *testing.T) {
 	r := &Runtime{}
 	r.services.Sessions.CurrentSessionID = func() string { return "session_1" }
 	released := false
-	_, finish, err := r.stageImageAttachments(t.Context(), core.Input{Images: []core.ImageAttachment{{Label: "image", Path: source, Release: func() { released = true }}}})
+	_, finish, err := r.stageImageAttachments(t.Context(), core.Input{Text: "image", Images: []core.ImageAttachment{{Label: "image", Path: source, Release: func() { released = true }}}})
 	finish(false)
 	if !errors.Is(err, utilfs.ErrFileTooLarge) || released {
 		t.Fatalf("oversized source: %v, released=%v", err, released)
@@ -218,7 +224,18 @@ func TestRejectedImageBatchRollsBackAllCopies(t *testing.T) {
 	b := &sessionCommandRunner{current: "session_1", testBot: testBot{run: func(_ string, _ api.RunHost) (string, error) { run = true; return "ok", nil }}}
 	s := sessionRunnerServices(b)
 	r := New(b, s)
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
+	dir, err := attachment.ImageDir("session_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.events.AddOrderedObserver(func(ev core.Event) {
+		if ev.Type == core.EventRunFailed {
+			if saved, err := os.ReadDir(dir); len(saved) != 0 || err != nil && !os.IsNotExist(err) {
+				t.Errorf("failure published with unaccepted files: count=%d err=%v", len(saved), err)
+			}
+		}
+	})
 	id, err := r.StartRun(t.Context(), core.Input{Text: "review [Image #1] and [Image #2]", Images: []core.ImageAttachment{{Label: "[Image #1]", Path: png, Release: func() { _ = os.Remove(png) }}, {Label: "[Image #2]", Path: large.Name()}}})
 	if err != nil {
 		t.Fatal(err)
@@ -230,10 +247,6 @@ func TestRejectedImageBatchRollsBackAllCopies(t *testing.T) {
 		t.Fatal("unexpected model invocation")
 	}
 	accepted := len(r.events.History(core.EventFilter{RunID: id, Types: []core.EventType{core.EventInputAccepted}}))
-	dir, err := attachment.ImageDir("session_1")
-	if err != nil {
-		t.Fatal(err)
-	}
 	saved, _ := os.ReadDir(dir)
 	if _, err = os.Stat(png); err != nil || accepted != 0 || len(saved) != 0 {
 		t.Fatalf("rejected batch: source stat=%v, accepted=%d, stored copies=%d", err, accepted, len(saved))
@@ -259,7 +272,7 @@ func TestCancelAfterStagingDiscardsOnlySessionCopy(t *testing.T) {
 		return d.Snapshot, err
 	}
 	r := New(b, services)
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	defer unblock()
 	id, err := r.StartRun(t.Context(), core.Input{Text: "review [Image #1]", Images: []core.ImageAttachment{{Label: "[Image #1]", Path: path, Release: func() { _ = os.Remove(path) }}}})
 	if err != nil {
@@ -287,5 +300,75 @@ func TestCancelAfterStagingDiscardsOnlySessionCopy(t *testing.T) {
 	}
 	if _, err = os.Stat(path); err != nil {
 		t.Fatalf("lost source: %v", err)
+	}
+}
+
+func TestStartRunStagesOnlyImagesBoundToVisibleInput(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	src := t.TempDir()
+	refs := make([]core.ImageAttachment, 4)
+	releases := make([]int, len(refs))
+	for i := range refs {
+		path := filepath.Join(src, fmt.Sprintf("frame-%d.png", i+1))
+		f, err := os.Create(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		img := image.NewGray(image.Rect(0, 0, 1, 1))
+		img.Pix[0] = byte(i + 1)
+		if err := png.Encode(f, img); err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		refs[i] = core.ImageAttachment{Label: fmt.Sprintf("[Image #%d]", i+1), Path: path, DiscardOnReject: i == 1, Release: func() { releases[i]++ }}
+	}
+	var delivered []int
+	var labels []string
+	b := &sessionCommandRunner{current: "session_1", testBot: testBot{run: func(_ string, host api.RunHost) (string, error) {
+		for _, ref := range host.(api.RunImageSource).RunImages() {
+			data, err := os.ReadFile(ref.Path)
+			if err != nil {
+				return "", err
+			}
+			img, err := png.Decode(bytes.NewReader(data))
+			if err != nil {
+				return "", err
+			}
+			v, _, _, _ := img.At(0, 0).RGBA()
+			delivered = append(delivered, int(v>>8))
+			labels = append(labels, ref.Label)
+		}
+		return "ok", nil
+	}}}
+	r := New(b, sessionRunnerServices(b))
+	defer testutil.Cleanup(t, r.Close)
+	id, err := r.StartRun(t.Context(), core.Input{Text: "Compare [Image #1] and [Image #4]", ModelPromptSuffix: " (system note mentions [Image #3])", Images: refs})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := r.WaitRun(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	events := r.events.History(core.EventFilter{RunID: id, Types: []core.EventType{core.EventInputAccepted}})
+	if len(events) != 1 {
+		t.Fatalf("accepted events=%d", len(events))
+	}
+	var accepted []string
+	for _, ref := range events[0].Payload.(core.MessagePayload).Images {
+		accepted = append(accepted, ref.Label)
+	}
+	dir, err := attachment.ImageDir("session_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("accepted=%v native pixels=%v stored=%d releases=%v", accepted, delivered, len(files), releases)
+	if !slices.Equal(accepted, []string{"[Image #1]", "[Image #4]"}) || !slices.Equal(labels, accepted) || !slices.Equal(delivered, []int{1, 4}) || len(files) != 2 || !slices.Equal(releases, []int{1, 1, 0, 1}) {
+		t.Fatal("selected images, storage or ownership differ")
 	}
 }

@@ -8,6 +8,12 @@
 
 `context_window` 优先于公共目录、内置兼容表和系统默认值。目录按服务地址和模型 ID 匹配，缓存 24 小时，更新在下次启动生效。设 `NEKOCODE_MODEL_CATALOG_OFFLINE=1` 可离线使用。`reasoning_effort` 留空或用 `auto` 采用模型默认值，`/effort` 列出已识别档位。
 
+所有会话统一使用精简提示，连续出现相同失败时会给出提醒。普通任务的待办用于展示进度，Goal 和 Super Agent 保留交付检查。旧会话和模型配置中的引导策略会被忽略。
+
+上下文紧张时，系统会优先缩短有完整存档的旧检索结果，按预计缺少的 token 数从旧到新处理，保留最近四批工具结果。仍然超出预算时再尝试摘要。
+
+使用 `/goal delegate` 委托验收时，模型需要在当前运行中提供成功的工具执行记录。只更新待办、最后一次执行失败、测试未选中或进程仍在运行时，完成声明会转入人工复核。成功记录只能证明执行成功，交付是否符合需求仍由模型判断。可用 `/goal check <命令>` 指定独立验收命令。
+
 `auto_compact_percent` 为 1–99，默认 80。`compaction_model` 默认跟随 `active`。`max_concurrent_subagents` 省略或为 0 时并发上限为 8。设置界面保存后影响后续调度，手改主配置后重启。
 
 ## 项目工作空间
@@ -27,6 +33,10 @@ Jev 读取 `jev.api_key` 或 `TYPESAFE_API_KEY`。`enabled: false` 关闭 Jev。
 ## 主配置完整示例
 
 按需保留字段，替换路径和示例凭据。`workspaces[].access` 接受 `read-only` 或 `read-write`。[图片模型](../daily/IMAGES.md) · [其他配置文件位置](../support/DATA_DIRECTORY.md)
+
+`image_understand_models` 配置一项就能使用 `fast` 和 `accurate`，名称可自定且须唯一。两种识图模式默认使用第一项。升级前配置了多个服务时，请把希望继续使用的服务放在首位。
+
+如果视觉模型已在 `providers` 中配置，可将图片模型条目写成 `{"name":"vision","model_ref":"my-provider/my-vision"}`。把 `model_ref` 换成已有的服务商名和模型别名（无别名时用模型 ID）。该条目沿用所引用模型的地址、密钥、协议和模型 ID，不能单独覆盖这些字段。切换主模型不会改变引用。独立配置的写法见下方示例。
 
 ```json
 {
@@ -74,18 +84,10 @@ Jev 读取 `jev.api_key` 或 `TYPESAFE_API_KEY`。`enabled: false` 关闭 Jev。
   ],
   "image_understand_models": [
     {
-      "name": "fast",
+      "name": "vision",
       "provider": "tencent",
       "api_key": "your-tokenhub-key",
       "model": "hy-vision-2.0-instruct",
-      "base_url": "https://tokenhub.tencentmaas.com/v1",
-      "protocol": "openai"
-    },
-    {
-      "name": "accurate",
-      "provider": "tencent",
-      "api_key": "your-tokenhub-key",
-      "model": "hunyuan-t1-vision-20250916",
       "base_url": "https://tokenhub.tencentmaas.com/v1",
       "protocol": "openai"
     }
@@ -116,4 +118,4 @@ Jev 读取 `jev.api_key` 或 `TYPESAFE_API_KEY`。`enabled: false` 关闭 Jev。
 
 ## 其他安装方式
 
-安装脚本支持 `--version <tag>` 和 `--dir <path>`。从源码构建可运行 `go build -o nekocode-tui ./cmd/tui`，Go 版本见 [go.mod](../../../go.mod)。[默认安装](../USER_GUIDE.md)
+安装脚本支持 `--version <tag>` 和 `--dir <path>`。从源码构建可运行 `go build -o nekocode-tui ./cmd/nekocode`，Go 版本见 [go.mod](../../../go.mod)。[默认安装](../USER_GUIDE.md)

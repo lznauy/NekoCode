@@ -45,11 +45,15 @@ func (m *ModelDefinition) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("model entry must be a model ID string or an object")
 	}
 	type plain ModelDefinition
-	var next plain
+	// Accept legacy model preferences without applying or serializing them.
+	var next struct {
+		plain
+		LegacyHarness json.RawMessage `json:"harness"`
+	}
 	if err := decodeModelJSON(data, &next); err != nil {
 		return err
 	}
-	*m = ModelDefinition(next)
+	*m = ModelDefinition(next.plain)
 	m.object = true
 	return nil
 }

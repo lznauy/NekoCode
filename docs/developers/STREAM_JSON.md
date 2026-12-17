@@ -2,7 +2,7 @@
 
 [English](STREAM_JSON.en.md)
 
-从项目目录启动 `nekocode-tui --headless`。stdout 每行一个 `nekocode-headless/2` JSON 对象，诊断写 stderr。`--resume SESSION_ID` 在读取输入前绑定会话，宿主先核对 `system/session_bound`。`--include-partial-messages` 开启增量预览。[命令行与宿主示例](../../headless/README.md)
+从项目目录启动 `nekocode-tui --headless`。stdout 每行一个 `nekocode-headless/2` JSON 对象，诊断写 stderr。`--resume SESSION_ID` 在读取输入前绑定会话，宿主先核对 `system/session_bound`。`--include-partial-messages` 开启增量预览。[命令行与宿主示例](../../adapter/headless/README.md)
 
 ## 初始化与能力发现
 
@@ -14,6 +14,8 @@
 
 | 控制方法 | 参数与约束 |
 | --- | --- |
+| `tasks.list` | `kind` 传 `worker` 或 `shell`，`offset` 从 0 开始，`limit` 默认 25、最大 100。当前会话在运行期间及结束后均可查询。 |
+| `tasks.cancel` | 传当前 `session_id` 和列表中的 `task_id`（如 `worker:abc`、`shell:abc`）。只用于后台子任务或受管进程。收到停止请求后，再查列表确认终态。 |
 | `server.info`、`context.snapshot` | 服务器元数据，或上下文、会话 ID 及活动运行绑定。运行中可查。 |
 | `observe.overview`、`observe.runs`、`observe.run` | 聚合视图、按 limit/state/source 筛选的运行列表、按 run_id 取详情。[观测字段](RUNTIME_HTTP_API.zh-CN.md) |
 | `models.list`、`model.set`、`permissions.set` | 列模型；空闲时用 model 或 full_access 设置当前会话。 |
@@ -21,6 +23,8 @@
 | `session.history`、`extensions.list` | 空闲时分页读历史（offset 从 0 开始，limit 默认 100，最大 1000）；扩展只返回摘要。 |
 | `workspace.checkpoints`、`workspace.rewind` | 空闲时列检查点或用 checkpoint_id 回退。 |
 | `run.steer`、`interrupt`、`shutdown` | 运行中以 text 追加；interrupt 可传 cancel_queued；shutdown 选择 drain 或 cancel。 |
+
+请求 `context.snapshot` 时可传 `include_background: true`。读取成功时，`background_task_count` 和 `background_settlement` 来自同一快照。后者取值为 `pending`、`delivery_failed` 或 `settled`。字段缺失表示未知，后台处理结束不代表任务通过验收。
 
 ## 输入与终态
 
@@ -32,7 +36,7 @@
 
 已启动轮次以 `system/init` 开始，关联 `run_id` 和 `user_message_uuid`，清理后发一条 `result`。增量用于预览，按 `message.id` 用完整 assistant 消息替换，空文本可撤回旧块。`tool_use` 与 `tool_result` 按本轮唯一 wire ID 配对，拒绝和中断也结算。子任务输出按 `nekocode_subagent_id` 或子任务帧独立显示。
 
-`result.subtype` 有 `success`、`error_during_execution`、`error_cancelled`、`error_step_limit`、`error_incomplete`、`error_call_budget`。分别读取 `result` 正文、`is_error`、`errors` 和 `stop_reason`，部分结果可能有正文。`nekocode_usage` 为运行指标，`step_count` 缺失表示未知。[一次性 JSON Schema 与退出码](../users/integrations/CONNECTION_GUIDE.md)
+`result.subtype` 有 `success`、`error_during_execution`、`error_cancelled`、`error_step_limit`、`error_token_limit`、`error_incomplete`、`error_call_budget`。分别读取 `result` 正文、`is_error`、`errors` 和 `stop_reason`，部分结果可能有正文。`nekocode_usage` 为运行指标，`step_count` 缺失表示未知。[一次性 JSON Schema 与退出码](../users/integrations/CONNECTION_GUIDE.md)
 
 `system/nekocode_event` 的 `event_type`、`payload` 传递运行阶段、工具预览、待办和子任务状态。`subagent` 帧的 `event` 为 `text_delta`、`reasoning_delta` 或 `message`，按 `subagent_id` 和运行关联。完整非空 message 替换本次文本预览；纯工具或思考步骤可能没有 message。自动协调轮次以 `init.nekocode_source.kind=task_completion` 标识，`user_message_uuid` 使用协调轮的 run ID。[后台调度](INTERACTION_MODES.md)
 
@@ -49,6 +53,12 @@
 
 ## 预算与限额
 
+可选的 `initialize.run_token_limit` 是每次运行和每个子任务尝试的正整数额度。输入、输出、重试、压缩、识图和收尾按实际调用累计。发送前估算输入（含工具定义），估算值达到或超过剩余额度时拒绝请求，不扣调用次数。**已获准的请求可能超额**，实际用量取决于输出长度、并发请求和服务商计量。该值不限制整个连接的总费用。跨窗口恢复排队请求时保留原上限，恢复方的上限更低时采用较低值。
+
+启用后查看 `token_budget` 中的 `limit`、`used`、`source`、`estimated`（已计入的估算用量）及 `overage`。缺少用量时按请求与输出估算。因额度不足停止时主任务返回 `error_token_limit`，`stop_reason` 为 `token_limit`，子任务可返回部分交付。
+
+当本轮有待办更新或协调通知时，结果帧可包含 `todos`。`open`、`blocked`、`cancelled` 分别统计未结束、受阻、已取消的条目，`sync_failed` 表示同步失败。零值省略。部分交付或清单同步失败时可能附上待办说明，合法 JSON 保持原样。
+
 可选 `initialize.model_call_budget` 为 1–1000000，覆盖该连接的主任务、子任务、压缩、识图和协调请求，发出前计数，失败、重试也占用。最多为不同 attempt 的交接预留 8 次、协调预留 4 次，小预算按比例缩减。额度耗尽保留已受理工作；`execution_budget` 可查余额。`external_token_limit` 仅报告宿主的 token 限额，`parallel_step_sharing` 为可选的并行步数分配。
 
-单帧约 8 MiB，连续 assistant 聚合块限 4 MiB。ID 限 256 字节。排队最多 32 轮、16 MiB；连接最多保留 10000 个输入 ID。输出队列限 128 帧、16 MiB，超限终止连接。Go 宿主 `headless.Serve` 独占 Backend 与可关闭流，Close 必须解除阻塞读写。[集成示例](../../headless/README.md)
+单帧约 8 MiB，连续 assistant 聚合块限 4 MiB。ID 限 256 字节。排队最多 32 轮、16 MiB；连接最多保留 10000 个输入 ID。输出队列限 128 帧、16 MiB，超限终止连接。Go 宿主 `headless.Serve` 独占 Backend 与可关闭流，Close 必须解除阻塞读写。[集成示例](../../adapter/headless/README.md)

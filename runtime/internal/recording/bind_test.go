@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 )
 
@@ -147,7 +148,7 @@ func TestRegisteredRunDoesNotFollowDefaultSession(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer rec.Close()
+	defer testutil.Cleanup(t, rec.Close)
 	if err := rec.BeginRun("run_1", "session_a"); err != nil {
 		t.Fatal(err)
 	}

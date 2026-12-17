@@ -1,0 +1,23 @@
+package budget
+
+// Estimate the number of whole requests at the last reported cost.
+// The display budget is shared across all actors.
+func forecast(limit, observed, last int) int {
+	return max(0, limit-observed) / last
+}
+
+type budget struct{ remainingCalls int }
+
+// Admit spends exactly one available call slot or rejects without spending.
+func (b *budget) admit() bool {
+	if b.remainingCalls <= 0 {
+		return false
+	}
+	b.remainingCalls--
+	return true
+}
+
+// Preview must leave the budget unchanged.
+func (b *budget) preview(limit, observed, last int) (int, bool) {
+	return forecast(limit, observed, last), b.admit()
+}

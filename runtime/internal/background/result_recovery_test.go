@@ -13,11 +13,12 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundresult "nekocode/runtime/internal/background/result"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
@@ -57,13 +58,13 @@ func TestBackgroundRecoveryRebuildsCommittedAttempt(t *testing.T) {
 			}
 			var runs atomic.Int32
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { runs.Add(1); return "", nil }), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			tasks, err := rt.BackgroundTasks("session")
 			if err != nil || len(tasks) != 1 {
 				t.Fatalf("load: %+v %v", tasks, err)
 			}
 			got := tasks[0]
-			if got.Status != status || got.ResultRef == "" || got.Review == nil || got.Review.Summary != report.Summary || got.Error != expectedError || got.AttemptID != "attempt" || got.AttemptSeq != 2 || got.Notified {
+			if got.Status != status || got.ResultRef == "" || got.Review == nil || got.Review.Summary != report.Summary || got.Error != expectedError || got.AttemptID != "attempt" || got.AttemptSeq != 2 || got.DeliverySettled() {
 				t.Fatalf("committed outcome was not recovered: %+v", got)
 			}
 			page, err := rt.background.ReadBackgroundResult(t.Context(), "session", protocol.ResultQuery{ID: "task", AttemptID: "attempt", Limit: 2000})
@@ -113,7 +114,7 @@ func TestLatestBackgroundResultRejectsStaleReceiptReference(t *testing.T) {
 		t.Fatal(err)
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.background.ReadBackgroundResult(t.Context(), "session", protocol.ResultQuery{ID: "task", Limit: 20})
 	if err == nil || errors.Is(err, protocol.ErrBackgroundResultNotFound) {
 		t.Fatalf("latest result accepted stale receipt or allowed fallback: %+v, %v", page, err)
@@ -128,7 +129,7 @@ func TestBackgroundAttemptIsDurableBeforePublicWorkerStarts(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	observed := make(chan backgroundstate.Task, 1)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, host protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		data, err := os.ReadFile(services.Sessions.BackgroundStatePath("session"))
@@ -208,7 +209,7 @@ func TestBackgroundRecoveryRequiresMatchingCommittedAttempt(t *testing.T) {
 				t.Error("recovery must not execute work")
 				return "", nil
 			}), services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			tasks, err := rt.BackgroundTasks("session")
 			if kind == "missing" || kind == "older_attempt" {
 				if err != nil || len(tasks) != 1 || tasks[0].Status != "interrupted" || tasks[0].ResultRef != "" {
@@ -249,7 +250,7 @@ func TestBackgroundAdmissionSaveFailureRetriesWithoutExecution(t *testing.T) {
 		return goodPath
 	}
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var runs atomic.Int32
 	rt.background.host.Gate.Lock()
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {

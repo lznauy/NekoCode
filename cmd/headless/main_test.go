@@ -15,7 +15,7 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/config"
+	"nekocode/internal/config"
 )
 
 func TestCLIProcessHelper(t *testing.T) {
@@ -54,9 +54,9 @@ func TestCLIOnceAndResume(t *testing.T) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		for _, choice := range []any{map[string]any{"index": 0, "delta": map[string]any{"content": `{"ok":true}`}}, map[string]any{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"}} {
 			data, _ := json.Marshal(map[string]any{"id": "once", "object": "chat.completion.chunk", "choices": []any{choice}})
-			fmt.Fprintf(w, "data: %s\n\n", data)
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", data)
 		}
-		fmt.Fprint(w, "data: [DONE]\n\n")
+		_, _ = fmt.Fprint(w, "data: [DONE]\n\n")
 	}))
 	defer server.Close()
 	t.Setenv("HOME", home)

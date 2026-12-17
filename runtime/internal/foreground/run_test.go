@@ -8,9 +8,13 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
+	"nekocode/runtime/internal/connectors"
+	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
+	"nekocode/runtime/internal/runcontrol"
 )
 
 func TestRuntimeBindsItsOwnExecutionIdentity(t *testing.T) {
@@ -19,7 +23,7 @@ func TestRuntimeBindsItsOwnExecutionIdentity(t *testing.T) {
 		got = protocol.ExecutionFromContext(ctx)
 		return "done", nil
 	}), api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	caller := protocol.WithExecutionIdentity(t.Context(), protocol.ExecutionIdentity{RunID: "old-run", TaskID: "old-child", AttemptID: "old-attempt"})
 	id, err := rt.StartRun(caller, core.Input{Text: "question"})
 	if err != nil {
@@ -33,7 +37,7 @@ func TestRuntimeBindsItsOwnExecutionIdentity(t *testing.T) {
 
 func TestSubagentOutputCarriesAttemptAndTranscriptIdentity(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for _, action := range []protocol.StepAction{protocol.StepActionSubAgentText, protocol.StepActionSubAgentReason, protocol.StepActionSubAgentMessage, protocol.StepActionSubAgentReset} {
 		rt.publishStep("run", protocol.StepEvent{Action: action, SubAgentID: "child", SubAgentAttemptID: "attempt", SubAgentAttemptSeq: 2, SubAgentMessageSeq: 7, Output: "text", SubAgentReasoning: "reason"})
 	}
@@ -51,7 +55,7 @@ func TestSubagentOutputCarriesAttemptAndTranscriptIdentity(t *testing.T) {
 
 func TestSubagentToolEventsCarryAttemptIdentity(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for _, action := range []protocol.StepAction{protocol.StepActionToolStart, protocol.StepActionToolPreview, protocol.StepActionExecuteTool, protocol.StepActionToolBlocked} {
 		rt.publishStep("run", protocol.StepEvent{Action: action, CallID: "call", ToolName: "shell", SubAgentID: "child", SubAgentAttemptID: "attempt", SubAgentAttemptSeq: 2})
 	}
@@ -440,45 +444,44 @@ func TestManagerCarriesTrustedToolDecisionMetadata(t *testing.T) {
 	t.Fatal("tool preview event not found")
 }
 
-func TestManagerCustomRuntimeCommand(t *testing.T) {
-	rt := newTestRuntime(&testBot{})
-	rt.commands.Register("hello", "", func(_ context.Context, args []string) (string, error) {
-		return "hello " + strings.Join(args, " "), nil
+type commandConnector struct{ statusPublishingConnector }
+
+func (c commandConnector) HandleCommand(_ context.Context, args []string) (string, error) {
+	if len(args) == 0 {
+		return "", fmt.Errorf("connector unavailable")
+	}
+	return "hello " + strings.Join(args, " "), nil
+}
+
+func registerDemo(rt *Runtime) {
+	rt.RegisterConnector("demo", func(host core.ConnectorRuntime) connectors.Connector {
+		return commandConnector{statusPublishingConnector{rt: host}}
 	})
+}
 
-	_, err := rt.StartRun(context.Background(), core.Input{
-		Source: core.SourceRef{Kind: "test"},
-		Text:   "/hello world",
-	})
-	if err != nil {
-		t.Fatalf("Submit: %v", err)
-	}
-
-	var found bool
-	deadline := time.Now().Add(time.Second)
-	for time.Now().Before(deadline) {
-		if run, ok := rt.LookupRun(rt.currentRunID()); ok && run.Status == core.RunDone {
-			found = true
-			break
+func TestManagerConnectorCommand(t *testing.T) {
+	rt := New(&testBot{}, api.ServiceGroups{})
+	defer testutil.Cleanup(t, rt.Close)
+	registerDemo(rt)
+	for _, text := range []string{"/im connect demo world", " /CONNECT   demo  world "} {
+		if !rt.IsSlashCommand(text) {
+			t.Fatalf("not recognized: %q", text)
 		}
-		time.Sleep(10 * time.Millisecond)
-	}
-	if !found {
-		t.Fatal("custom runtime command did not finish")
-	}
-
-	events := rt.events.History(core.EventFilter{})
-	var sawMessage bool
-	for _, ev := range events {
-		if ev.Type == core.EventSystemMessage {
-			if payload, ok := ev.Payload.(core.MessagePayload); ok && payload.Content == "hello world" {
-				sawMessage = true
-				break
-			}
+		id, err := rt.StartRun(t.Context(), core.Input{Source: core.SourceRef{Kind: "test"}, Text: text})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !sawMessage {
-		t.Fatalf("did not see expected system message in events: %#v", events)
+		if err := rt.WaitRun(t.Context(), id); err != nil {
+			t.Fatal(err)
+		}
+		run, ok := rt.LookupRun(id)
+		if !ok || run.Status != core.RunDone || run.Input != "" {
+			t.Fatalf("command run = %+v", run)
+		}
+		events := rt.EventHistory(core.EventFilter{RunID: id, Types: []core.EventType{core.EventSystemMessage}})
+		if len(events) != 1 || events[0].Payload.(core.MessagePayload).Content != "hello world" {
+			t.Fatalf("messages=%+v", events)
+		}
 	}
 }
 
@@ -541,7 +544,7 @@ func (c *connectorMenuStub) CommandMenu(_ context.Context, args []string) (api.C
 func TestManagerDelegatesNestedConnectorMenusButNotDirectArguments(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
 	conn := &connectorMenuStub{}
-	rt.RegisterConnector("demo", func(runtime core.ConnectorRuntime) Connector {
+	rt.RegisterConnector("demo", func(runtime core.ConnectorRuntime) connectors.Connector {
 		conn.statusPublishingConnector = statusPublishingConnector{rt: runtime}
 		return conn
 	})
@@ -563,7 +566,7 @@ func TestManagerDelegatesNestedConnectorMenusButNotDirectArguments(t *testing.T)
 
 func TestManagerBuildsConnectorMenusFromRuntimeState(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	rt.RegisterConnector("demo", func(runtime core.ConnectorRuntime) Connector {
+	rt.RegisterConnector("demo", func(runtime core.ConnectorRuntime) connectors.Connector {
 		return statusPublishingConnector{rt: runtime}
 	})
 
@@ -599,14 +602,20 @@ func TestManagerBuildsConnectorMenusFromRuntimeState(t *testing.T) {
 }
 
 func TestManagerCommandMenuHonorsCancellationBeforeRuntimeFallback(t *testing.T) {
-	rt := newTestRuntime(&testBot{})
-	rt.RegisterConnector("demo", func(runtime core.ConnectorRuntime) Connector {
-		return statusPublishingConnector{rt: runtime}
-	})
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if _, ok := rt.CommandMenu(ctx, "/connect"); ok {
-		t.Fatal("cancelled command menu fell through to runtime choices")
+	bot := &testBot{}
+	rt := newTestRuntime(bot)
+	defer testutil.Cleanup(t, rt.Close)
+	registerDemo(rt)
+	for _, input := range []string{"/", "/connect", "/im connect demo"} {
+		ctx, cancel := context.WithCancel(t.Context())
+		bot.menu = func(string) (api.CommandMenu, bool) { cancel(); return api.CommandMenu{}, false }
+		if _, ok := rt.CommandMenu(ctx, input); ok {
+			t.Errorf("%q: cancellation in host callback fell through to runtime choices", input)
+		}
+		cancel()
+		if _, ok := rt.CommandMenu(ctx, input); ok {
+			t.Errorf("%q: already cancelled menu returned choices", input)
+		}
 	}
 }
 
@@ -619,13 +628,12 @@ func TestManagerRuntimeCommandsRequireSlash(t *testing.T) {
 		},
 	}
 	rt := newTestRuntime(bot)
-	rt.commands.Register("hello", "", func(_ context.Context, _ []string) (string, error) {
-		return "runtime command ran", nil
-	})
+	defer testutil.Cleanup(t, rt.Close)
+	registerDemo(rt)
 
 	runID, err := rt.StartRun(context.Background(), core.Input{
 		Source: core.SourceRef{Kind: "test"},
-		Text:   "hello world",
+		Text:   "im connect demo world",
 	})
 	if err != nil {
 		t.Fatalf("Submit: %v", err)
@@ -634,11 +642,38 @@ func TestManagerRuntimeCommandsRequireSlash(t *testing.T) {
 
 	select {
 	case got := <-agentInput:
-		if got != "hello world" {
-			t.Fatalf("agent input = %q, want hello world", got)
+		if got != "im connect demo world" {
+			t.Fatalf("agent input = %q, want im connect demo world", got)
 		}
 	default:
 		t.Fatal("bare runtime command text should run the agent")
+	}
+}
+
+type cancellationRecorder struct {
+	coordination.Tasks
+	calls []string
+}
+
+func (r *cancellationRecorder) CancelBackgroundTask(_ context.Context, session, id string) error {
+	r.calls = append(r.calls, session+"/"+id)
+	return nil
+}
+
+func TestRunHostRejectsBackgroundCancellationAfterSessionSwitch(t *testing.T) {
+	tasks := &cancellationRecorder{}
+	rt := &Runtime{background: tasks}
+	session := "first"
+	rt.services.Sessions.CurrentSessionID = func() string { return session }
+	lease := runcontrol.NewLease()
+	host := rt.newRunHost("run", lease, nil)
+	if err := host.CancelBackground(t.Context(), "child"); err != nil {
+		t.Fatal(err)
+	}
+	lease.Deactivate()
+	session = "second"
+	if err := host.CancelBackground(t.Context(), "child"); err == nil || !reflect.DeepEqual(tasks.calls, []string{"first/child"}) {
+		t.Fatalf("inactive host cancellation: calls=%v err=%v", tasks.calls, err)
 	}
 }
 
@@ -707,7 +742,7 @@ func TestManagerRecoversFromRunPanic(t *testing.T) {
 
 func TestToolCompletionEvidenceIsDetachedAndNotInventedForOtherSteps(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	evidence := protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{{ID: "physical", Tool: "shell", Status: "cancelled", Execution: protocol.ExecutionIdentity{RunID: "run", TaskID: "child", AttemptID: "attempt"}}}}
 	for _, action := range []protocol.StepAction{protocol.StepActionToolStart, protocol.StepActionToolPreview, protocol.StepActionToolBlocked, protocol.StepActionExecuteTool} {
 		rt.publishStep("run", protocol.StepEvent{Action: action, CallID: "same-call", ToolName: "shell", SubAgentID: "child", SubAgentAttemptID: "attempt", Evidence: evidence})
@@ -733,9 +768,9 @@ func TestToolCompletionEvidenceIsDetachedAndNotInventedForOtherSteps(t *testing.
 
 func TestRuntimeCommandFailureProducesFailedRun(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
-	rt.commands.Register("broken", "test", func(context.Context, []string) (string, error) { return "", fmt.Errorf("connector unavailable") })
-	id, err := rt.StartRun(t.Context(), core.Input{Text: "/broken"})
+	defer testutil.Cleanup(t, rt.Close)
+	registerDemo(rt)
+	id, err := rt.StartRun(t.Context(), core.Input{Text: "/im connect demo"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -769,7 +804,7 @@ func TestTerminalRunSettlesOpenTools(t *testing.T) {
 					return "done", nil
 				}
 			}), api.ServiceGroups{})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			archive := t.TempDir()
 			if err := rt.EnableEventRecording(archive); err != nil {
 				t.Fatal(err)
@@ -805,9 +840,9 @@ func TestTerminalRunSettlesOpenTools(t *testing.T) {
 				open.Preview != "preview" || open.Output != "" || open.IsError {
 				t.Fatalf("unfinished tool after %s = %+v", terminal, open)
 			}
-			rt.Close()
+			testutil.Cleanup(t, rt.Close)
 			restarted := newTestRuntime(&testBot{})
-			defer restarted.Close()
+			defer testutil.Cleanup(t, restarted.Close)
 			if err := restarted.EnableEventRecording(archive); err != nil {
 				t.Fatal(err)
 			}

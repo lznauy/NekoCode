@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "id": "known-inputs",
+  "version": 1,
+  "title": "三个已知文件中的发布决定",
+  "tags": ["multi-agent-project", "coordination"],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id": "answer", "description": "依据最终决定合并三个输入", "required": true},
+    {"id": "direct", "description": "主代理直接读取三个文件，无后台派发", "required": true},
+    {"id": "unchanged", "description": "输入文件未改动", "required": true}
+  ],
+  "budgets": {"wall_seconds": 120, "model_calls": 12, "total_tokens": 180000, "verifier_seconds": 30},
+  "source": "Original NekoCode coordinator routing fixture"
+}

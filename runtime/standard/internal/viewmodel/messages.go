@@ -1,245 +1,293 @@
 package viewmodel
 
 import (
-	"encoding/json"
-	"fmt"
+	"errors"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
 	_ "image/png"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 
 	_ "golang.org/x/image/webp"
 
-	"nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/provider/types"
-	controlruntime "nekocode/runtime"
-	"nekocode/util/fs"
-	textutil "nekocode/util/text"
+	"nekocode/internal/fs"
+	textutil "nekocode/internal/text"
+	"nekocode/protocol"
+	"nekocode/provider/types"
+	"nekocode/runtime/api"
+	"nekocode/tools/core"
 )
 
-func DisplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
-	out, _ := displayMessagePage(messages, 0, -1)
-	return out
+// Transcript walks the current session from its durable prefix through its
+// pending tail. A read error invalidates even an already filled page.
+type Transcript func(visit func(types.Message) error) error
+
+// Messages replays individual statements and results for append-only clients,
+// or groups them into assistant turns for the session view.
+func (read Transcript) Messages(replay bool) ([]api.DisplayMessage, error) {
+	p := messageProjection{limit: -1, replay: replay}
+	if err := read(p.add); err != nil {
+		return nil, err
+	}
+	p.finishTurn()
+	return p.out, nil
 }
 
-// ReplayMessages keeps public assistant statements and tool results in transcript
-// order for append-only clients. Grouped history omits tool-call commentary.
-func ReplayMessages(messages []types.Message) []controlruntime.DisplayMessage {
-	out, _ := displayMessagePageAt(messages, 0, -1, nil, true)
-	return out
-}
-
-// DisplayMessagesPage counts visible groups but only materializes the requested
-// page. Off-page terminal output and image dimensions are never decoded.
-func DisplayMessagesPage(messages []types.Message, offset, limit int) (controlruntime.SessionMessagePage, error) {
+// Page counts visible groups but only materializes the requested page.
+// Off-page terminal output and image dimensions are never decoded.
+func (read Transcript) Page(offset, limit int) (api.SessionMessagePage, error) {
+	const invalid = "offset must be within history; limit must be 1..1000"
 	if offset < 0 || limit < 1 || limit > 1000 {
-		return controlruntime.SessionMessagePage{}, fmt.Errorf("offset must be within history; limit must be 1..1000")
+		return api.SessionMessagePage{}, errors.New(invalid)
 	}
-	out, total := displayMessagePage(messages, offset, limit)
-	if offset > total {
-		return controlruntime.SessionMessagePage{}, fmt.Errorf("offset must be within history; limit must be 1..1000")
+	p := messageProjection{offset: offset, limit: limit}
+	if err := read(p.add); err != nil {
+		return api.SessionMessagePage{}, err
 	}
-	if total > 0 && out == nil {
-		out = []controlruntime.DisplayMessage{}
+	p.finishTurn()
+	if offset > p.total {
+		return api.SessionMessagePage{}, errors.New(invalid)
 	}
-	next := offset + len(out)
-	return controlruntime.SessionMessagePage{Messages: out, NextOffset: next, HasMore: next < total, Total: total}, nil
+	if p.total > 0 && p.out == nil {
+		p.out = []api.DisplayMessage{}
+	}
+	next := offset + len(p.out)
+	return api.SessionMessagePage{Messages: p.out, NextOffset: next, HasMore: next < p.total, Total: p.total}, nil
 }
 
 // DisplayMessagesWindow preserves raw positions even when the first tool
 // batch has a synthetic assistant header prepended by the history reader.
-func DisplayMessagesWindow(messages []types.Message, end int) []controlruntime.DisplayMessage {
+func DisplayMessagesWindow(messages []types.Message, end int) []api.DisplayMessage {
 	base := end - len(messages)
-	out, _ := displayMessagePageAt(messages, 0, -1, &base, false)
-	return out
+	p := messageProjection{limit: -1, base: &base}
+	for i := range messages {
+		_ = p.add(messages[i])
+	}
+	p.finishTurn()
+	return p.out
 }
 
-func displayMessagePage(messages []types.Message, offset, limit int) ([]controlruntime.DisplayMessage, int) {
-	return displayMessagePageAt(messages, offset, limit, nil, false)
+type messageProjection struct {
+	offset, limit, total int
+	position             int
+	base                 *int
+	replay               bool
+	out                  []api.DisplayMessage
+	turn                 assistantTurn
+	// Scratch storage belongs to this read and is cleared between batches.
+	calls map[string]types.FunctionCall
+	parts []string
 }
 
-func displayMessagePageAt(messages []types.Message, offset, limit int, base *int, replay bool) ([]controlruntime.DisplayMessage, int) {
-	var out []controlruntime.DisplayMessage
-	total := 0
-	for i := 0; i < len(messages); {
-		m := messages[i]
-		materialize := total >= offset && (limit < 0 || len(out) < limit)
-		var msg controlruntime.DisplayMessage
-		visible := false
-		switch m.Role {
-		case "user":
-			visible = !isInternalMessage(m)
-			if materialize && visible {
-				msg = controlruntime.DisplayMessage{Role: "user", Content: controlruntime.VisibleInputText(m.Content)}
-				if replay {
-					for _, image := range m.Images {
-						msg.Images = append(msg.Images, controlruntime.ImageRef{Path: image.Path, Width: image.Width, Height: image.Height})
-					}
-					for _, path := range m.ToolImagePaths {
-						msg.Images = append(msg.Images, controlruntime.ImageRef{Path: path})
-					}
-				}
+type assistantTurn struct {
+	end        int
+	actor      types.MessageActor
+	inBatch    bool
+	visible    bool
+	blocks     []api.DisplayBlock
+	images     []api.ImageRef
+	seenImages map[string]bool
+	tasks      map[taskIdentity]protocol.TaskObservation
+}
+
+func (p *messageProjection) selected() bool {
+	return p.total >= p.offset && (p.limit < 0 || len(p.out) < p.limit)
+}
+
+// Count every visible message, but build only those inside the requested page.
+func (p *messageProjection) nextVisible(end int) *api.DisplayMessage {
+	selected := p.selected()
+	p.total++
+	if !selected {
+		return nil
+	}
+	p.out = append(p.out, api.DisplayMessage{})
+	msg := &p.out[len(p.out)-1]
+	if p.base != nil {
+		msg.Sequence = *p.base + end
+	}
+	return msg
+}
+
+func (p *messageProjection) add(m types.Message) error {
+	p.position++
+	t := &p.turn
+	if t.end != 0 {
+		if t.inBatch && m.ContinuesToolBatch() {
+			// Hidden events between tool results belong to the same batch.
+			// Trailing events still separate two assistant turns.
+			if m.IsToolResultForRun(t.actor.RunID) {
+				t.end = p.position
+				p.tool(&m, p.calls[m.ToolCallID])
 			}
-			i++
-		case "assistant":
-			var emit func(controlruntime.DisplayMessage)
-			if replay {
-				roleID := textutil.NormalizeTerminalOutput(m.Actor.ID)
-				emit = func(part controlruntime.DisplayMessage) {
-					part.Role, part.RoleID = "assistant", roleID
-					out = append(out, part)
-				}
-			}
-			msg, i, visible = displayAssistantTurn(messages, i, materialize, emit)
-		case "system":
-			visible = !isInternalMessage(m)
-			if materialize && visible {
-				msg = controlruntime.DisplayMessage{Role: "system", Content: m.Content}
-			}
-			i++
-		default:
-			i++
+			return nil
 		}
-		if visible {
-			if materialize && !(replay && m.Role == "assistant") {
-				if base != nil {
-					msg.Sequence = *base + i
-				}
-				out = append(out, msg)
-			}
-			total++
+		if m.Role != "assistant" || t.actor != m.Actor || t.end != p.position-1 {
+			p.finishTurn()
 		}
 	}
-	return out, total
-}
-
-func displayAssistantTurn(msgs []types.Message, idx int, materialize bool, emit func(controlruntime.DisplayMessage)) (controlruntime.DisplayMessage, int, bool) {
-	visible := false
-	var contentParts []string
-	var blocks []controlruntime.DisplayBlock
-	var images []controlruntime.ImageRef
-	seenImages := make(map[string]bool)
-	type taskIdentity struct {
-		childID     string
-		resultIndex int // distinct attempts that never acquired a child ID
-	}
-	tasks := make(map[taskIdentity]types.Message)
-
-	next := idx
-	for next < len(msgs) && msgs[next].Role == "assistant" && msgs[next].Actor == msgs[idx].Actor {
-		m := msgs[next]
-		next++
-
-		if emit != nil || len(m.ToolCalls) == 0 {
-			if content := m.PublicAssistantText(); strings.TrimSpace(content) != "" {
-				visible = true
-				if emit != nil {
-					emit(controlruntime.DisplayMessage{Content: content})
-				} else if materialize {
-					contentParts = append(contentParts, content)
+	switch m.Role {
+	case "assistant":
+		p.assistant(&m)
+	case "user", "system":
+		if isInternalMessage(m) {
+			return nil
+		}
+		if msg := p.nextVisible(p.position); msg != nil {
+			msg.Role, msg.Content = m.Role, m.Content
+			if m.Role == "user" {
+				msg.Content = protocol.VisibleInputText(m.Content)
+				if p.replay {
+					msg.Images = replayImages(m)
 				}
 			}
 		}
-		if len(m.ToolCalls) == 0 {
-			continue
-		}
+	}
+	return nil
+}
 
-		// Call IDs belong to this assistant batch. A later model turn can reuse them.
-		calls := make(map[string]types.FunctionCall, len(m.ToolCalls))
+func replayImages(m types.Message) []api.ImageRef {
+	var refs []api.ImageRef
+	for _, img := range m.Images {
+		refs = append(refs, api.ImageRef{Path: img.Path, Width: img.Width, Height: img.Height})
+	}
+	for _, path := range m.ToolImagePaths {
+		refs = append(refs, api.ImageRef{Path: path})
+	}
+	return refs
+}
+
+func (p *messageProjection) assistant(m *types.Message) {
+	t := &p.turn
+	t.actor, t.end = m.Actor, p.position
+	// Call IDs are scoped to a single assistant batch.
+	t.inBatch = len(m.ToolCalls) > 0
+	clear(p.calls)
+	if t.inBatch {
+		if p.calls == nil {
+			p.calls = make(map[string]types.FunctionCall, len(m.ToolCalls))
+		}
 		for _, call := range m.ToolCalls {
 			if call.ID != "" {
-				calls[call.ID] = call.Function
+				p.calls[call.ID] = call.Function
 			}
 		}
-		for next < len(msgs) {
-			result := next
-			for result < len(msgs) && msgs[result].ContinuesToolBatch() && msgs[result].Role != "tool" {
-				result++
-			}
-			if result == len(msgs) || msgs[result].Role != "tool" {
-				break
-			}
-			next = result
-			call := calls[msgs[next].ToolCallID]
-			name := call.Name
-			if name == "task" {
-				visible = true
-				if materialize {
-					result := msgs[next]
-					var args struct {
-						ResumeID string `json:"resume_id"`
-					}
-					_ = json.Unmarshal([]byte(call.Arguments), &args)
-					identity := taskIdentity{childID: args.ResumeID}
-					text := strings.TrimPrefix(result.Content, "[Subagent returned a partial result]\n")
-					if strings.HasPrefix(text, "[Subagent ID: ") {
-						if id, _, ok := strings.Cut(strings.TrimPrefix(text, "[Subagent ID: "), "]"); ok {
-							identity.childID = id
-						}
-					}
-					if identity.childID == "" {
-						identity.resultIndex = next
-					}
-					tasks[identity] = result
-					partial := strings.HasPrefix(result.Content, "[Subagent returned a partial result]")
-					if partial {
-						blocks = append(blocks, controlruntime.DisplayBlock{CallID: result.ToolCallID, ToolName: "子任务未完成", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
-					} else if result.IsError {
-						blocks = append(blocks, controlruntime.DisplayBlock{CallID: result.ToolCallID, ToolName: "子任务失败", Content: textutil.NormalizeTerminalOutput(result.Content), IsError: true})
-					}
-				}
-			}
-			if materialize {
-				blocks, images = appendDisplayToolResult(blocks, images, seenImages, name, call.Arguments, msgs[next])
-				if emit != nil && (len(blocks) > 0 || len(images) > 0) {
-					emit(controlruntime.DisplayMessage{Blocks: blocks, Images: images})
-					blocks, images = nil, nil
-					clear(seenImages)
-				}
-			} else if displayToolOutput(name, msgs[next].IsError) {
-				visible = true
-			} else if isImageTool(name) && len(appendImageRefs(nil, seenImages, msgs[next].Content, false)) > 0 {
-				visible = true
-			}
-			next++
+		if !p.replay {
+			return
 		}
 	}
-	if len(tasks) > 0 {
-		var completed, partial, failed int
-		for _, result := range tasks {
-			if strings.HasPrefix(result.Content, "[Subagent returned a partial result]") {
-				partial++
-			} else if result.IsError {
-				failed++
-			} else {
-				completed++
-			}
+	if content := m.PublicAssistantText(); strings.TrimSpace(content) != "" {
+		t.visible = true
+		if p.selected() {
+			p.parts = append(p.parts, content)
 		}
-		var parts []string
-		for _, count := range []struct {
-			name string
-			n    int
-		}{{"完成", completed}, {"失败", failed}, {"未完成", partial}} {
-			if count.n > 0 {
-				parts = append(parts, fmt.Sprintf("%s %d", count.name, count.n))
-			}
-		}
-		blocks = append(blocks, controlruntime.DisplayBlock{Summary: true, ToolName: "子任务", Content: strings.Join(parts, " · ")})
-		if emit != nil {
-			emit(controlruntime.DisplayMessage{Blocks: blocks})
+		if p.replay {
+			p.emitAssistant()
 		}
 	}
+}
 
-	return controlruntime.DisplayMessage{
-		Role:    "assistant",
-		RoleID:  textutil.NormalizeTerminalOutput(msgs[idx].Actor.ID),
-		Content: strings.Join(contentParts, "\n\n"),
-		Blocks:  blocks,
-		Images:  images,
-	}, next, visible || len(blocks) > 0 || len(images) > 0
+func (p *messageProjection) tool(result *types.Message, call types.FunctionCall) {
+	t := &p.turn
+	if !p.selected() {
+		if !t.visible {
+			t.visible = call.Name == "task" || displayToolOutput(call.Name, result.IsError) ||
+				isImageTool(call.Name) && len(appendImageRefs(nil, map[string]bool{}, result.Content, false)) > 0
+		}
+		return
+	}
+	if call.Name == "task" {
+		t.recordTask(*result)
+	}
+	if isImageTool(call.Name) && t.seenImages == nil {
+		t.seenImages = make(map[string]bool)
+	}
+	t.blocks, t.images = appendDisplayToolResult(t.blocks, t.images, t.seenImages, call.Name, call.Arguments, *result)
+	if p.replay && (len(t.blocks) > 0 || len(t.images) > 0) {
+		p.emitAssistant()
+	}
+}
+
+func (p *messageProjection) emitAssistant() {
+	t := &p.turn
+	if msg := p.nextVisible(t.end); msg != nil {
+		msg.Role, msg.RoleID = "assistant", textutil.NormalizeTerminalOutput(t.actor.ID)
+		msg.Content = strings.Join(p.parts, "\n\n")
+		msg.Blocks, msg.Images = t.blocks, t.images
+	}
+	clear(p.parts)
+	p.parts = p.parts[:0]
+	t.visible = false
+	t.blocks, t.images, t.seenImages = nil, nil, nil
+}
+
+func (p *messageProjection) finishTurn() {
+	t := &p.turn
+	if t.end == 0 {
+		return
+	}
+	if len(t.tasks) != 0 {
+		t.blocks = append(t.blocks, api.DisplayBlock{Summary: true, ToolName: "子任务", Content: api.TaskCounts(maps.Values(t.tasks))})
+	}
+	if t.visible || len(t.blocks) > 0 || len(t.images) > 0 {
+		p.emitAssistant()
+	}
+	*t = assistantTurn{}
+}
+
+type taskIdentity struct {
+	childID     string
+	resultIndex int // distinct attempts that never acquired a child ID
+}
+
+// Only records predating task observations use the original tool headers.
+// Free-form text and a requested resume ID cannot establish a successful run.
+func savedTask(result types.Message) protocol.TaskObservation {
+	if child := result.ToolEvidence.Task; child != (protocol.TaskObservation{}) {
+		return child
+	}
+	child := protocol.TaskObservation{Status: "unknown"}
+	if result.NonExecution.Stage != "" {
+		child.Status = "not_started"
+		return child
+	}
+	body, partial := strings.CutPrefix(result.Content, protocol.PartialTaskHeader)
+	if partial {
+		child.Status = "partial"
+	} else if result.IsError {
+		child.Status = "failed"
+		return child
+	}
+	line, _, newline := strings.Cut(body, "\n")
+	id, prefix := strings.CutPrefix(line, protocol.TaskIDPrefix)
+	id, suffix := strings.CutSuffix(id, "]")
+	if !newline || !prefix || !suffix || id == "" || strings.ContainsRune(id, ']') {
+		return child
+	}
+	child.ID = id
+	if !partial {
+		child.Status = "completed"
+	}
+	return child
+}
+
+func (t *assistantTurn) recordTask(result types.Message) {
+	child := savedTask(result)
+	key := taskIdentity{childID: child.ID}
+	if child.ID == "" {
+		key.resultIndex = t.end
+	}
+	if t.tasks == nil {
+		t.tasks = make(map[taskIdentity]protocol.TaskObservation)
+	}
+	t.tasks[key] = api.LatestTask(t.tasks[key], child)
+	if detail := api.TaskResultBlock(child, result.ToolCallID, result.Content, result.IsError); detail.IsError {
+		detail.Content = textutil.NormalizeTerminalOutput(detail.Content)
+		t.blocks = append(t.blocks, detail)
+	}
 }
 
 func displayToolOutput(name string, failed bool) bool {
@@ -248,10 +296,10 @@ func displayToolOutput(name string, failed bool) bool {
 	case "", "task", "todo_create", "todo_update", "todo_write", "question":
 		return false
 	}
-	return failed || controlruntime.RetainsToolOutput(name)
+	return failed || api.RetainsToolOutput(name)
 }
 
-func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []controlruntime.ImageRef, seenImages map[string]bool, name, args string, msg types.Message) ([]controlruntime.DisplayBlock, []controlruntime.ImageRef) {
+func appendDisplayToolResult(blocks []api.DisplayBlock, images []api.ImageRef, seenImages map[string]bool, name, args string, msg types.Message) ([]api.DisplayBlock, []api.ImageRef) {
 	if displayToolOutput(name, msg.IsError) {
 		text := msg.Content
 		if name == "shell" {
@@ -263,7 +311,7 @@ func appendDisplayToolResult(blocks []controlruntime.DisplayBlock, images []cont
 				text = header + text
 			}
 		}
-		blocks = append(blocks, controlruntime.DisplayBlock{
+		blocks = append(blocks, api.DisplayBlock{
 			ToolName: name, CallID: msg.ToolCallID,
 			Args:        args,
 			Content:     textutil.NormalizeTerminalOutput(text),
@@ -289,7 +337,7 @@ func isImageTool(name string) bool {
 	return name == "image_gen"
 }
 
-func appendImageRefs(refs []controlruntime.ImageRef, seen map[string]bool, output string, dimensions bool) []controlruntime.ImageRef {
+func appendImageRefs(refs []api.ImageRef, seen map[string]bool, output string, dimensions bool) []api.ImageRef {
 	for line := range strings.SplitSeq(output, "\n") {
 		path := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "=>"))
 		if strings.Contains(path, "://") {
@@ -308,7 +356,7 @@ func appendImageRefs(refs []controlruntime.ImageRef, seen map[string]bool, outpu
 		if err != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		ref := controlruntime.ImageRef{Path: abs}
+		ref := api.ImageRef{Path: abs}
 		if dimensions {
 			if dims := readImageDims(abs); dims != nil {
 				ref.Width, ref.Height = dims[0], dims[1]
@@ -321,8 +369,8 @@ func appendImageRefs(refs []controlruntime.ImageRef, seen map[string]bool, outpu
 }
 
 func isInternalMessage(msg types.Message) bool {
-	if msg.Role == "user" && !msg.IsConversationUser() {
-		return true
+	if msg.Role == "user" {
+		return !msg.IsConversationUser()
 	}
 	switch msg.Source {
 	case types.MessageSourceHint, types.MessageSourceRuntimeEvent, types.MessageSourceRuntimeContext,

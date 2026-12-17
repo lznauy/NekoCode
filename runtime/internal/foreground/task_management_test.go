@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/testsupport"
@@ -37,7 +39,14 @@ func TestAllTasksPaginationAndDeletedProjection(t *testing.T) {
 	}
 	services.Sessions.SubagentDeleted = func(parent, id string) bool { return deleted && parent == "one" && id == "one-0" }
 	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
+	if _, err := rt.Subagents(api.SubagentFilter{AllSessions: true, GroupID: "plan", Limit: 2}); err == nil {
+		t.Fatal("group filter cannot span parent sessions")
+	}
+	focused, err := rt.Subagents(api.SubagentFilter{AllSessions: true, AttentionOnly: true, DetailTaskID: "two-1", DetailSessionID: "two", Limit: 1})
+	if err != nil || focused.Total != 0 || focused.ResolvedDetail == nil || focused.ResolvedDetail.ID != "two-1" {
+		t.Fatalf("resolved task across sessions: %+v %v", focused, err)
+	}
 	first, err := rt.Subagents(api.SubagentFilter{AllSessions: true, Limit: 2})
 	if err != nil || first.Total != 6 || len(first.Items) != 2 || first.Items[0].SessionID != "one" || !first.HasMore {
 		t.Fatalf("%+v %v", first, err)
@@ -61,7 +70,7 @@ func TestAllTasksPaginationAndDeletedProjection(t *testing.T) {
 // task operations must honor their request deadline while that session is pinned.
 func TestTaskMutationsRespectDeadlineWaitingForAdmission(t *testing.T) {
 	rt := New(&testBot{}, testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.mutationMu.Lock()
 	defer rt.mutationMu.Unlock()
 	for name, operation := range map[string]func(context.Context) error{
@@ -108,7 +117,7 @@ func TestAllTasksUsesOneSnapshotPerSession(t *testing.T) {
 		return items, nil
 	}
 	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{AllSessions: true, Offset: 1000, Limit: 2})
 	if err != nil || page.Total != 1002 || len(page.Items) != 2 || page.Items[0].ID != "task-1000" || page.Items[1].ID != "next" || page.HasMore || calls["first"] != 1 {
 		t.Fatalf("page=%+v, reads=%v, err=%v", page, calls, err)
@@ -123,7 +132,7 @@ func TestExpiredTaskOffsetsReportCurrentCount(t *testing.T) {
 		return []api.SubagentSummary{{ID: "remaining", SessionID: "parent"}}, nil
 	}
 	rt := New(&testBot{}, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for _, all := range []bool{false, true} {
 		page, err := rt.Subagents(api.SubagentFilter{SessionID: "parent", AllSessions: all, Offset: math.MaxInt, Limit: 50})
 		if !errors.Is(err, api.ErrTaskPagePastEnd) || page.Total != 1 || page.NextOffset != 1 || len(page.Items) != 0 || page.HasMore {
@@ -140,7 +149,7 @@ func TestAllTasksHonorsPriorityWithinSession(t *testing.T) {
 		return []api.SubagentSummary{{ID: "done", SessionID: parent, Status: "completed"}, {ID: "running", SessionID: parent, Status: "running"}}, nil
 	}
 	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{AllSessions: true, PrioritizeActive: true, Limit: 1})
 	if err != nil || page.Total != 4 || len(page.Items) != 1 || page.Items[0].ID != "running" || page.Items[0].SessionID != "a" {
 		t.Fatalf("page=%+v, err=%v", page, err)
@@ -153,9 +162,32 @@ func TestAllTasksIncludesActiveSessionBeforeFirstSave(t *testing.T) {
 		return []api.SubagentSummary{{ID: "child", SessionID: parent}}, nil
 	}
 	rt := New(&testBot{}, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.Subagents(api.SubagentFilter{AllSessions: true, Limit: 10})
 	if err != nil || page.Total != 1 || len(page.Items) != 1 || page.Items[0].SessionID != rt.CurrentSessionID() {
 		t.Fatalf("unsaved active session: %+v, %v", page, err)
+	}
+}
+
+func TestShellProcessPageBoundsAndErrors(t *testing.T) {
+	services := testsupport.Services(t.TempDir())
+	failure := errors.New("history unavailable")
+	var got [][2]int
+	services.Tools.ShellProcessPage = func(session, detail string, offset, limit int) (protocol.ShellProcessPage, error) {
+		if session != "parent" || detail != "run" {
+			t.Errorf("scope=%s/%s", session, detail)
+		}
+		got = append(got, [2]int{offset, limit})
+		return protocol.ShellProcessPage{}, failure
+	}
+	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
+	defer testutil.Cleanup(t, rt.Close)
+	for _, bounds := range [][2]int{{-1, 0}, {20, 50}, {10, math.MaxInt}} {
+		if _, err := rt.ShellProcessPage("parent", "run", bounds[0], bounds[1]); !errors.Is(err, failure) {
+			t.Fatalf("page error=%v", err)
+		}
+	}
+	if !slices.Equal(got, [][2]int{{0, 1}, {20, 50}, {10, 1000}}) {
+		t.Errorf("requested pages=%v", got)
 	}
 }

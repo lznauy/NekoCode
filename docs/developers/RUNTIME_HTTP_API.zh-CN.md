@@ -77,7 +77,7 @@ NEKOCODE_WECOM_BOT_SECRET=xxx
 
 审批回复 `{"allowed":true,"remember":false}`，问题回复 `{"answers":[["choice-a"]],"rejected":false}`。审批的 `args` 是工具原始参数，`approval` 提供原因、能力、作用域、工作区和可写路径。连接器命令可传 `{"args":["status"]}`。
 
-SSE 的 `id` 单调递增，`replay=1` 先重放保留历史，重连取 `after` 和 `Last-Event-ID` 中较大的有效游标。按 `run_id` 区分事件。`GET /mode` 返回 `selected`、`options`；具备 `interaction_modes` 时可 POST `{"mode":"plan"}`。运行或等待交互时返回 409；运行保留受理时的模式快照。
+SSE 的 `id` 单调递增，`replay=1` 先重放保留历史，重连取 `after` 和 `Last-Event-ID` 中较大的有效游标。按 `run_id` 区分事件。已知事件的载荷未通过运行时校验时，服务端会在发送该事件及其 ID 之前关闭事件流。未知事件类型仍可透传。`GET /mode` 返回 `selected`、`options`；具备 `interaction_modes` 时可 POST `{"mode":"plan"}`。运行或等待交互时返回 409；运行保留受理时的模式快照。
 
 ```text
 id: evt_12

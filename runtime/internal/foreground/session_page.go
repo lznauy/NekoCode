@@ -10,10 +10,8 @@ func (r *Runtime) SessionMessagesPage(offset, limit int) (api.SessionMessagePage
 	if offset < 0 || limit < 1 || limit > 1000 {
 		return api.SessionMessagePage{}, fmt.Errorf("offset must be within history; limit must be 1..1000")
 	}
-	r.mu.Lock()
-	page, closed := r.services.Sessions.SessionMessagesPage, r.closed
-	r.mu.Unlock()
-	if closed {
+	page := r.services.Sessions.SessionMessagesPage
+	if r.isClosed() {
 		return api.SessionMessagePage{}, api.NewError(api.ErrorClosed, "session_messages_page", "closed")
 	}
 	if page == nil {
@@ -26,10 +24,8 @@ func (r *Runtime) SessionHistoryWindow(before, limit int) (api.SessionHistoryWin
 	if before < 0 || limit < 1 || limit > 1000 {
 		return api.SessionHistoryWindow{}, fmt.Errorf("invalid history cursor or limit")
 	}
-	r.mu.Lock()
-	callback, closed := r.services.Sessions.HistoryWindow, r.closed
-	r.mu.Unlock()
-	if closed {
+	callback := r.services.Sessions.HistoryWindow
+	if r.isClosed() {
 		return api.SessionHistoryWindow{}, api.NewError(api.ErrorClosed, "history_window", "closed")
 	}
 	if callback == nil {
@@ -39,9 +35,7 @@ func (r *Runtime) SessionHistoryWindow(before, limit int) (api.SessionHistoryWin
 }
 
 func (r *Runtime) SessionActivityReader() api.SessionActivityReader {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
+	if r.isClosed() {
 		return nil
 	}
 	return r.services.Sessions.Activity

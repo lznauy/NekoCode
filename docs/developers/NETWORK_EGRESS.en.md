@@ -22,4 +22,4 @@ An omitted or null config field retains `network` behavior. `[]` requires an iso
 
 The proxy rejects private, loopback and mixed public/private DNS answers and dials the verified IP. Redirect destinations are checked separately. TLS passes through end to end. UDP, arbitrary ports, local services and upstream proxy chains are unsupported. A rejected destination returns 403 or a CONNECT error. Unavailable namespace isolation returns `NetworkIsolationError` without switching to host networking.
 
-Verify empty sets, intersections, DNS handling, cancellation and concurrent isolation. Integration tests can skip when namespaces are unavailable. Distinguish skips from passes. [Domain sets](../../bot/extension/tool/runtime/netpolicy) · [Native sandbox](../../bot/extension/tool/runtime/sandbox/impl)
+Verify empty sets, intersections, DNS handling, cancellation and concurrent isolation. Integration tests can skip when namespaces are unavailable. Distinguish skips from passes. [Domain sets](../../tools/netpolicy) · [Native sandbox](../../tools/sandbox/impl)

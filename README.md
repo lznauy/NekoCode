@@ -45,6 +45,8 @@ The TUI provides streaming answers, Markdown rendering, command completion, and 
 
 Press `Ctrl+G` or enter `/tasks` to inspect subtasks, past attempts, final results, and paged tool output. The main conversation keeps a progress summary, with details available when you need them.
 
+Live activity shows recent Shell commands individually. Completed replies summarize Shell calls and related process observations. Press `Alt+T` to inspect individual calls and their output.
+
 Use `Alt+T` or `/turns` to browse the main agent’s turns. Select a turn and press Enter to read the question and final answer. Press `p` to browse the calls, then Enter to inspect a call’s arguments and result.
 
 ### Install one executable and configure your model
@@ -61,7 +63,7 @@ Automatic summaries and `/compact` reduce active model context while preserving 
 
 ### Keep core instructions readable and workflows on demand
 
-The [core prompt](bot/prompt/system_zh.md) keeps general collaboration rules in one place. `NEKOCODE.md` supplies project instructions, while skills hold workflows for debugging, planning, review, and other tasks. Full skill instructions load when needed, and `$skill-name` lets you request a workflow explicitly.
+The [core prompt](agent/prompt/system_zh.md) keeps general collaboration rules in one place. `NEKOCODE.md` supplies project instructions, while skills hold workflows for debugging, planning, review, and other tasks. Full skill instructions load when needed, and `$skill-name` lets you request a workflow explicitly.
 
 ### Designed for cache hits and lower input costs
 
@@ -97,7 +99,7 @@ Use the same `role.yaml` to select built-in tools, skills, and MCP methods for a
 
 From the repository root, run `nekocode-tui --role examples/subagent-demo/reviewer/role.yaml` to start the read-only reviewer. To delegate to the same role by ID in your own project, see the [reviewer example](examples/subagent-demo/README.md).
 
-Go developers can register tools, assemble a Runtime, or add interfaces and message channels. The `bot → runtime → interaction` layers separate inference, run management, and interaction code, with protocol references and tutorials in the repository.
+Go developers can register tools, assemble a Runtime, or add interfaces and message channels. The `agent → runtime → client / adapter` layers separate inference, run management, and interaction code, with protocol references and tutorials in the repository.
 
 ## Main Features
 
@@ -147,12 +149,12 @@ curl --proto '=https' --tlsv1.2 -fsSL https://raw.githubusercontent.com/lznauy/N
 
 Download the binary for your platform from the [Releases page](https://github.com/lznauy/NekoCode/releases), add execute permission, and run it.
 
-Or build from source (requires [Go 1.26.10+](https://go.dev/dl/)):
+To build from source, install [Go 1.26.12 or later](https://go.dev/dl/). The project recommends Go 1.27.5.
 
 ```bash
 git clone https://github.com/lznauy/NekoCode.git
 cd NekoCode
-go build -o nekocode-tui ./cmd/tui
+go build -o nekocode-tui ./cmd/nekocode
 ```
 
 </details>
@@ -232,7 +234,7 @@ Use the [documentation index](docs/README.md) to choose a reading path. Detailed
 | --- | --- |
 | Users | [Installation and use](docs/users/USER_GUIDE.md), [troubleshooting](docs/users/support/TROUBLESHOOTING.md), [session recovery and backups](docs/users/daily/SESSION_GUIDE.md), [release history](docs/users/releases/CHANGELOG.md) |
 | Extension authors | [Skills](docs/developers/SKILL_GUIDE.md), [custom agents](docs/developers/AGENT_GUIDE.md), [hooks](docs/developers/HOOK_GUIDE.md) |
-| Application developers | [Custom tools](docs/developers/TOOL_GUIDE.md), [Runtime applications](docs/developers/RUNTIME_APP_GUIDE.md), [HTTP API](docs/developers/RUNTIME_HTTP_API.md), [Headless integration](headless/README.md) |
+| Application developers | [Custom tools](docs/developers/TOOL_GUIDE.md), [Runtime applications](docs/developers/RUNTIME_APP_GUIDE.md), [HTTP API](docs/developers/RUNTIME_HTTP_API.md), [Headless integration](adapter/headless/README.md) |
 | Project contributors and maintainers | [Contributing](docs/policy/CONTRIBUTING.en.md), [architecture](docs/maintainers/ARCHITECTURE.md), [module boundaries](docs/maintainers/ARCHITECTURE_BOUNDARIES.md), [CI/CD](docs/maintainers/CI_CD.md), [official releases](docs/maintainers/RELEASING.md) |
 
 ## Current Scope

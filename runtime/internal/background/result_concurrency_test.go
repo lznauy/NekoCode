@@ -7,9 +7,10 @@ import (
 	"sync"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
@@ -21,7 +22,7 @@ func TestBackgroundResultErrorsSnapshotConcurrentState(t *testing.T) {
 		}
 		t.Run(name, func(t *testing.T) {
 			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			b := rt.background
 			if err := b.load("session"); err != nil {
 				t.Fatal(err)
@@ -57,7 +58,7 @@ func TestBackgroundResultErrorsSnapshotConcurrentState(t *testing.T) {
 				_, err := rt.background.ReadBackgroundResult(t.Context(), "session", protocol.ResultQuery{ID: "task", Limit: 1})
 				if pending {
 					var notReady *protocol.ResultNotReadyError
-					if !errors.As(err, &notReady) || !backgroundstate.Pending(notReady.Status) {
+					if !errors.As(err, &notReady) || !protocol.TaskActive(notReady.Status) {
 						t.Fatalf("invalid pending snapshot: %v", err)
 					}
 				} else if err == nil || !strings.HasPrefix(err.Error(), "background result was not committed: ") {

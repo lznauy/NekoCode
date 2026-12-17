@@ -17,6 +17,15 @@ class IncrementalTelemetryTests(unittest.TestCase):
         self.telemetry = Telemetry(self.root, 'session')
         self.addCleanup(self.telemetry.close)
 
+    def test_settlement_uses_one_public_observation(self):
+        with patch.object(self.telemetry, "background", side_effect=AssertionError("journal read")):
+            for status in ("settled", "pending", "delivery_failed"):
+                view = {"background_task_count": 2, "background_settlement": status}
+                self.assertEqual(self.telemetry.settlement(view, "super-agent"), status)
+            with self.assertRaises(RuntimeError):
+                self.telemetry.settlement({"background_settlement": "unknown"}, "super-agent")
+        self.assertEqual(self.telemetry.settlement({}, "super-agent"), "unknown")
+
     def row(self, name, session='session'):
         return json.dumps({'call_id':name,'session':session,'total':10})+'\n'
 
@@ -98,6 +107,16 @@ class IncrementalTelemetryTests(unittest.TestCase):
         checked = comparable_cost({'cost': cost, 'integrity': {'telemetry_read_errors': self.telemetry.read_errors}})
         self.assertIsNone(checked['model_calls'])
         self.assertIsNone(checked['tool_started'])
+
+    def test_nil_tasks_require_explicit_empty_scheduler(self):
+        path = self.root / "sessions/session/background.json"
+        path.parent.mkdir(parents=True)
+        path.write_text('{"version":2,"tasks":null}')
+        self.assertIsNone(self.telemetry.background())
+        self.assertEqual(self.telemetry.background(scheduler_empty=True)["tasks"], [])
+        for bad in ['{}', 'invalid', '{"version":2}', '{"version":2,"tasks":false}', '{"version":3,"tasks":null}']:
+            path.write_text(bad)
+            self.assertIsNone(self.telemetry.background(scheduler_empty=True))
 
     def test_invalid_background_version_is_unknown(self):
         state = self.root/'sessions/session/background.json'

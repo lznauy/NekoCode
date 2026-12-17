@@ -2,7 +2,7 @@
 
 [简体中文](DATA_DIRECTORY.md)
 
-User data lives under `~/.nekocode/`. Project configuration reads `NEKOCODE.md` and `.nekocode/` in the startup directory. The index searches parent directories for a project marker, so its root can differ when starting in a subdirectory. [Path helpers](../../../util/fs/fs.go)
+User data lives under `~/.nekocode/`. Project configuration reads `NEKOCODE.md` and `.nekocode/` in the startup directory. The index searches parent directories for a project marker, so its root can differ when starting in a subdirectory. [Path helpers](../../../internal/fs/fs.go)
 
 ## User directory
 

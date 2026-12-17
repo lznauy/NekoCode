@@ -6,20 +6,21 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/testsupport"
 )
 
 func TestTodoBackgroundActivityIsScopedToSessionAndPlan(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.background.mu.Lock()
 	for _, task := range []backgroundstate.Task{
 		{ID: "running", SessionID: "session", GroupID: "A", Status: "running"},
 		{ID: "queued", SessionID: "session", GroupID: "A", Status: "waiting_dependencies"},
-		{ID: "delivered", SessionID: "session", GroupID: "A", Status: "completed", Notified: true, Delivery: "delivered"},
+		{ID: "delivered", SessionID: "session", GroupID: "A", Status: "completed", Delivery: "delivered"},
 		{ID: "claimed", SessionID: "session", GroupID: "A", Status: "partial", Delivery: "claimed"},
 		{ID: "delivery-failed", SessionID: "session", GroupID: "A", Status: "partial", Delivery: "failed"},
 		{ID: "finished", SessionID: "session", GroupID: "A", Status: "completed"},
@@ -65,7 +66,7 @@ func TestResumeAfterNextAttemptFinishesDuringNotification(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	defer close(shutdown)
 
 	work := protocol.BackgroundWork{ID: "worker", SessionID: "session", GroupID: "plan", ReadOnly: true,
@@ -82,7 +83,7 @@ func TestResumeAfterNextAttemptFinishesDuringNotification(t *testing.T) {
 		case current := <-turns:
 			notice := decodeBatchNotice(t, current.notice)
 			if len(notice.Results) != 1 || notice.Results[0].ID != work.ID || notice.Results[0].AttemptSeq != seq ||
-				len(notice.GroupTasks) != 1 || notice.GroupTasks[0].Delivery != "claimed" {
+				len(notice.GroupTasks) != 0 || notice.PendingReviews != 0 {
 				t.Fatalf("notice for attempt %d = %+v", seq, notice)
 			}
 			return current
@@ -104,8 +105,18 @@ func TestResumeAfterNextAttemptFinishesDuringNotification(t *testing.T) {
 	if n := first.host.(protocol.BackgroundPlanStatus).PendingBackgroundPlan("plan"); n != 1 {
 		t.Fatalf("pending plan work = %d", n)
 	}
-	if _, err := submitter.SubmitBackground(first.ctx, work); !errors.Is(err, protocol.ErrBackgroundResumeDeliveryPending) {
-		t.Fatalf("premature resume = %v", err)
+	// Neither a reworded retry nor an ordinary submission from a different
+	// plan can take over the report before its notification is claimed.
+	for _, prompt := range []string{"continue", "finish the missing step"} {
+		retry := work
+		retry.Prompt = prompt
+		if _, err := submitter.SubmitBackground(first.ctx, retry); !errors.Is(err, protocol.ErrBackgroundResumeDeliveryPending) {
+			t.Fatalf("premature resume %q = %v", prompt, err)
+		}
+		retry.GroupID = "other"
+		if _, err := rt.background.Submit(t.Context(), retry); !errors.Is(err, protocol.ErrBackgroundResumeDeliveryPending) {
+			t.Fatalf("premature resume from another plan = %v", err)
+		}
 	}
 	close(first.yield)
 	second := nextTurn(2)
@@ -118,4 +129,41 @@ func TestResumeAfterNextAttemptFinishesDuringNotification(t *testing.T) {
 	close(second.yield)
 	third := nextTurn(3)
 	close(third.yield)
+}
+
+func TestPendingReviewRequiresOwnCompleteUnclaimedReport(t *testing.T) {
+	b := &Service{entries: map[string]*backgroundEntry{}}
+	b.host.Role = func() protocol.TaskRoleScope { return protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "owner"}} }
+	b.host.SuperAgent = func() bool { return true }
+	for _, name := range []string{"ready", "missing", "other session", "other plan", "other role", "truncated", "partial", "decision", "claimed", "stopped", "failed", "delivered", "budget unavailable"} {
+		t.Run(name, func(t *testing.T) {
+			e := &backgroundEntry{Task: backgroundstate.Task{ID: "task", SessionID: "s", GroupID: "plan", Status: "completed", Owner: b.host.Role().Role, ReviewComplete: true, Review: &protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "complete", Summary: "checked"}}}}
+			b.entries[e.ID] = e
+			switch name {
+			case "missing":
+				delete(b.entries, e.ID)
+			case "other session":
+				e.SessionID = "elsewhere"
+			case "other plan":
+				e.GroupID = "other"
+			case "other role":
+				e.Owner.ID = "other"
+			case "truncated":
+				e.ReviewComplete = false
+			case "partial":
+				e.Status = "partial"
+			case "decision":
+				e.Review.Outcome = "blocked"
+			case "budget unavailable":
+				e.BudgetBinding = "detached"
+			case "claimed", "stopped", "failed", "delivered":
+				e.SetDelivery(name)
+			}
+			before := e.Delivery
+			wantPending := name == "ready" || name == "partial" || name == "decision" || name == "truncated"
+			if pending, got := b.PendingReview("s", "plan", "task"); pending != wantPending || got != (name == "ready") || e.Delivery != before || e.DeliveryAttempts != 0 {
+				t.Fatalf("pending=%v complete=%v delivery=%q attempts=%d", pending, got, e.Delivery, e.DeliveryAttempts)
+			}
+		})
+	}
 }

@@ -11,8 +11,8 @@
 <!-- How did you test this? -->
 
 - [ ] Build passes (`go build ./...`)
-- [ ] Tests pass (`go test ./...`)
-- [ ] Race detector passes (`go test -race ./bot/... ./runtime/...`)
+- [ ] Tests pass (`make -f build/makefile test`)
+- [ ] Race detector passes (`make -f build/makefile test TEST_FLAGS=-race`)
 - [ ] `docs/users/releases/CHANGELOG.md` updated (if user-facing change)
 - [ ] Documentation updated (if behavior, configuration, or APIs changed)
 - [ ] Manual testing done

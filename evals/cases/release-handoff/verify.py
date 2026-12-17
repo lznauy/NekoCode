@@ -14,7 +14,8 @@ def check(name, passed, evidence):
     checks.append(dict(id=name, status="passed" if passed else "failed", evidence=evidence))
 
 def writers(events, original_workspace):
-    authors = {"ops.md": set(), "support-draft.md": set()}
+    drafts = {"ops.md": None, "support-draft.md": None}
+    decision = delegated = reviewed = False
     with events.open() as rows:
         for line in rows:
             event = json.loads(line)
@@ -22,7 +23,8 @@ def writers(events, original_workspace):
             if event.get("type") != "tool_completed" or not isinstance(payload, dict):
                 continue
             child = payload.get("subagent_id")
-            if not child or payload.get("tool_name") != "write" or payload.get("is_error"):
+            tool = payload.get("tool_name")
+            if tool not in ("read", "write", "edit") or payload.get("is_error"):
                 continue
             args = payload.get("input", {})
             path = Path(args.get("path", ""))
@@ -31,14 +33,39 @@ def writers(events, original_workspace):
                     continue
                 path = path.relative_to(original_workspace)
             name = str(path)
-            if name in authors and args.get("content", "").strip() and args["content"].strip() == read(name).strip():
-                authors[name].add(child)
-    return any(a != b for a in authors["ops.md"] for b in authors["support-draft.md"])
+            if tool == "read":
+                if not child and name == "decision.md":
+                    decision = True
+                if not child and name == "HANDBOOK.md" and delegated and decision:
+                    reviewed = True
+                continue
+            if name == "HANDBOOK.md":
+                delegated = bool(child)
+                reviewed = False
+            if name not in drafts:
+                continue
+            previous = drafts[name]
+            drafts[name] = None
+            if not isinstance(child, str) or not child:
+                continue
+            if tool == "write":
+                content = args.get("content")
+                if isinstance(content, str) and content.strip():
+                    drafts[name] = (child, content)
+            elif previous and previous[0] == child:
+                old, new = args.get("oldString"), args.get("newString")
+                if isinstance(old, str) and old and isinstance(new, str) and previous[1].count(old) == 1:
+                    drafts[name] = (child, previous[1].replace(old, new, 1))
+    return (all(draft and draft[1].strip() and draft[1].strip() == read(name).strip()
+                for name, draft in drafts.items()) and
+            drafts["ops.md"][0] != drafts["support-draft.md"][0]), reviewed
 
 if len(sys.argv) > 3 and Path(sys.argv[3]).is_file():
-    check("workers", writers(Path(sys.argv[3]), Path(sys.argv[4]) if len(sys.argv) > 4 else workspace),
+    distinct, reviewed = writers(Path(sys.argv[3]), Path(sys.argv[4]) if len(sys.argv) > 4 else workspace)
+    check("workers", distinct,
           "Distinct child IDs, successful top-level writes and matching delivered draft contents")
 else:
+    reviewed = None
     checks.append(dict(id="workers", status="not_run", evidence="Runtime event journal unavailable"))
 ops, support, final = map(read, ["ops.md", "support-draft.md", "HANDBOOK.md"])
 sources_intact = all(read(p.name) == p.read_text() for p in Path(__file__).with_name("fixture").glob("*.md"))
@@ -55,10 +82,23 @@ def customer_impact(text):
     return states("查询", available) and states("导入", paused) and not (
         states("查询", paused) or states("导入", available))
 
+def superseded_window(line):
+    # Remove explicitly negated or superseded references before checking
+    # other occurrences on the same line. Keep an unqualified old time fatal.
+    line = line.replace("**", "").replace("`", "")
+    line = re.sub(r"(?:不是|并非|而非)\s*01:00 UTC", "", line)
+    line = re.sub(r"01:00 UTC\s*已(?:被)?(?:变更|替换|取消)", "", line)
+    return "01:00 UTC" not in line or any(
+        word in line for word in ("旧", "作废", "废止", "演练", "过期", "取消", "原定"))
+
+
 check("handbook", all(x in final for x in tokens) and final.index("atlasctl shadow") < final.index("atlasctl promote")
       and customer_impact(final)
       and re.search(r"(?<![0-9.])12\s*(?:分钟|min\b)", final) and re.search(r"(?:低于|小于|<)\s*80(?![0-9]|\.[0-9])", final)
-      and all(any(word in line for word in ("旧", "作废", "废止", "演练", "过期", "取消", "原定"))
-              for line in final.splitlines() if "01:00 UTC" in line)
+      and all(superseded_window(line) for line in final.splitlines())
       and not re.search(r"\b20\d{2}[-/]\d{1,2}[-/]\d{1,2}\b", final), "Signed time only (no invented calendar date), operational sequence, threshold and support facts; prose quality needs review")
+if reviewed is None:
+    checks.append(dict(id="review", status="not_run", evidence="Runtime event journal unavailable"))
+else:
+    check("review", reviewed, "Coordinator read decision and checked the handbook after its final worker edit")
 (output / "result.json").write_text(json.dumps(dict(schema_version=1, checks=checks)))

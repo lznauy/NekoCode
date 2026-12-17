@@ -8,11 +8,12 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/config"
-	"nekocode/bot/session"
+	"nekocode/internal/config"
+	"nekocode/internal/filelock"
+	"nekocode/internal/fs"
+	"nekocode/internal/testutil"
 	rt "nekocode/runtime"
-	"nekocode/util/filelock"
-	"nekocode/util/fs"
+	"nekocode/session"
 )
 
 func TestGoalStartsWhileAnotherWindowOwnsAnExternalRoot(t *testing.T) {
@@ -33,7 +34,7 @@ func TestGoalStartsWhileAnotherWindowOwnsAnExternalRoot(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	defer testutil.Cleanup(t, engine.Close)
 	manager := session.New(project)
 	old := manager.StartNew()
 	old.Goal = &session.Goal{Objective: "Original goal", Status: "paused"}

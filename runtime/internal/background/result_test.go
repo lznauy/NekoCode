@@ -11,7 +11,8 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/testsupport"
@@ -72,7 +73,7 @@ func TestSavedCompletionDeliveredAfterApprovalModeUpgrade(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.background.Signal()
 	testsupport.Await(t, received)
 	deadline := time.Now().Add(5 * time.Second)
@@ -81,7 +82,7 @@ func TestSavedCompletionDeliveredAfterApprovalModeUpgrade(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if len(tasks) == 1 && tasks[0].Notified && tasks[0].Delivery == "delivered" && tasks[0].DeliveryAttempts == 1 {
+		if len(tasks) == 1 && tasks[0].DeliverySettled() && tasks[0].Delivery == "delivered" && tasks[0].DeliveryAttempts == 1 {
 			return
 		}
 		time.Sleep(time.Millisecond)
@@ -128,7 +129,7 @@ func TestBackgroundCanonicalReportSurvivesPreviewRestartAndResume(t *testing.T) 
 		t.Fatal(err)
 	}
 	recovered := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer recovered.Close()
+	defer testutil.Cleanup(t, recovered.Close)
 	var text strings.Builder
 	q := protocol.ResultQuery{ID: "task", AttemptID: attempt, Ref: ref, Limit: 2000}
 	for {
@@ -153,7 +154,7 @@ func TestBackgroundCanonicalReportSurvivesPreviewRestartAndResume(t *testing.T) 
 		t.Fatal(err)
 	}
 	recovered.background.mu.Lock()
-	recovered.background.entries["task"].Notified = true
+	recovered.background.entries["task"].SetDelivery("delivered")
 	recovered.background.entries["task"].Delivery = "delivered"
 	recovered.background.mu.Unlock()
 	// A new attempt never overwrites a previously issued evidence reference.
@@ -195,7 +196,7 @@ func TestBackgroundResultCommitFailureCannotCompleteDependencies(t *testing.T) {
 	services := testsupport.Services(root)
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.background.load("session"); err != nil {
 		t.Fatal(err)
 	}
@@ -215,7 +216,7 @@ func TestBackgroundResultCommitFailureCannotCompleteDependencies(t *testing.T) {
 	if _, err := rt.background.ReadBackgroundResult(t.Context(), "session", protocol.ResultQuery{ID: "task", Limit: 20}); err == nil || errors.Is(err, protocol.ErrBackgroundResultNotFound) {
 		t.Fatalf("commit failure allowed legacy fallback: %v", err)
 	}
-	if tasks[0].ResultRef != "" || !strings.Contains(tasks[0].Error, "persist background result") {
+	if tasks[0].ResultRef != "" || tasks[0].Review != nil || tasks[0].Result != "" || tasks[0].Evidence != (protocol.ReportedEvidence{}) || !strings.Contains(tasks[0].Error, "persist background result") {
 		t.Fatalf("failed commit reported success: %+v", tasks[0])
 	}
 }
@@ -224,7 +225,7 @@ func TestPendingBackgroundResultCannotFallBackToEarlierText(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ready := make(chan struct{})
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		close(ready)
@@ -246,7 +247,7 @@ func TestReceiptPersistenceFailureDoesNotRewriteCommittedOutcome(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		// Keep the canonical result directory writable, but prevent replacement of
 		// the mutable receipt. The execution itself still has a durable result.
@@ -305,9 +306,9 @@ func TestBackgroundTaskOwnerSurvivesRestartAndGatesListingAndReports(t *testing.
 	if err != nil || len(rows) != 1 || rows[0].Owner != owner.Role {
 		t.Fatalf("ownership: %#v %v", rows, err)
 	}
-	rt.Close()
+	testutil.Cleanup(t, rt.Close)
 	rt = newTestRuntime(runner, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	page, err := rt.background.ReadBackgroundResult(ctx, "session", protocol.ResultQuery{Ref: rows[0].ResultRef, Limit: 10})
 	if err != nil || page.Content != "owned back" {
 		t.Fatalf("owner result: %+v %v", page, err)
@@ -352,7 +353,7 @@ func TestWorkerResultReaderKeepsAdmissionScope(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	owner := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "editor", Revision: "one"}, Mixed: true}
 	other := protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "reviewer"}, Mixed: true}
 

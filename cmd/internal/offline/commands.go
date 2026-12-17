@@ -8,10 +8,10 @@ import (
 	"io"
 	"slices"
 
-	"nekocode/bot/config"
-	"nekocode/bot/session"
 	"nekocode/cmd/internal/rolecmd"
+	"nekocode/internal/config"
 	"nekocode/runtime/standard"
+	"nekocode/session"
 )
 
 func Run(ctx context.Context, args []string, out io.Writer) (bool, error) {

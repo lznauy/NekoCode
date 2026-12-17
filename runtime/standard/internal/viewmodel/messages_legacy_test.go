@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/bot/provider/types"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
 )
 
@@ -35,12 +35,12 @@ func TestRandomPagesMatchLegacyProjection(t *testing.T) {
 			history = append(history, m)
 		}
 		want := legacyDisplayMessages(history)
-		if got := DisplayMessages(history); !reflect.DeepEqual(got, want) {
+		if got := projectMessages(history, false); !reflect.DeepEqual(got, want) {
 			t.Fatalf("trial%d full differs\nhistory=%+v\ngot=%+v\nwant=%+v", trial, history, got, want)
 		}
 		for offset := 0; offset <= len(want); offset++ {
 			limit := rng.Intn(5) + 1
-			page, err := DisplayMessagesPage(history, offset, limit)
+			page, err := transcriptOf(history).Page(offset, limit)
 			if err != nil {
 				t.Fatal(err)
 			}

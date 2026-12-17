@@ -66,6 +66,44 @@ class CapabilityChecks(unittest.TestCase):
         result = verify(case, self.ws, self.root / "missing-trace")
         self.assertEqual(result["checks"][0]["status"], "not_run")
 
+    def test_draft_edits_must_replay_exactly_under_the_original_author(self):
+        case = self.load("release-handoff")
+        (self.ws / "ops.md").write_text("final")
+        (self.ws / "support-draft.md").write_text("support")
+        trace = self.root / "events.jsonl"
+
+        def event(child, tool, path, **args):
+            return json.dumps(dict(type="tool_completed", payload=dict(
+                subagent_id=child, tool_name=tool, input=dict(path=path, **args))))
+
+        for i, (author, old, expected) in enumerate([
+                ("a", "draft", "passed"), ("b", "draft", "failed"),
+                ("a", "missing", "failed"), ("", "draft", "failed")]):
+            trace.write_text("\n".join([
+                event("a", "write", "ops.md", content="draft"),
+                event("b", "write", "support-draft.md", content="support"),
+                event(author, "edit", "ops.md", oldString=old, newString="final")]))
+            result = verify(case, self.ws, self.root / str(i), events_path=trace)
+            self.assertEqual(result["checks"][0]["status"], expected)
+
+    def test_coordinator_must_review_latest_worker_version(self):
+        case = self.load("release-handoff")
+        trace = self.root / "events.jsonl"
+
+        def tool(name, path, child=""):
+            return dict(type="tool_completed", payload=dict(tool_name=name, subagent_id=child, input=dict(path=path)))
+
+        decision = tool("read", "decision.md")
+        write = tool("write", "HANDBOOK.md", "worker")
+        review = tool("read", "HANDBOOK.md")
+        for i, (events, expected) in enumerate([
+                ([decision, write, review], "passed"), ([write, review], "failed"),
+                ([decision, write, review, write], "failed"),
+                ([decision, write, tool("read", "HANDBOOK.md", "worker")], "failed")]):
+            trace.write_text("\n".join(map(json.dumps, events)))
+            result = verify(case, self.ws, self.root / str(i), events_path=trace)
+            self.assertEqual(next(c["status"] for c in result["checks"] if c["id"] == "review"), expected)
+
     def test_handbook_requires_correct_customer_impact(self):
         case = self.load("release-handoff")
         handbook = ("03:40 UTC eu-west atlasctl shadow 连续12分钟低于80 atlasctl promote "
@@ -74,6 +112,10 @@ class CapabilityChecks(unittest.TestCase):
                 ("允许查询，暂停导入。", "passed"), ("查询正常，导入不可用。", "passed"),
                 ("仍可查询，不允许导入。", "passed"), ("可查询，不支持导入。", "passed"),
                 ("查询服务不受影响，暂不能进行数据导入。", "passed"),
+                ("可正常查询，导入暂停。执行时刻为 **03:40 UTC**（不是 01:00 UTC）。", "passed"),
+                ("允许查询，暂停导入。最初 01:00 UTC 已被变更。", "passed"),
+                ("允许查询，暂停导入。执行时刻为 01:00 UTC。", "failed"),
+                ("允许查询，暂停导入。不是 01:00 UTC，改为 01:00 UTC。", "failed"),
                 ("暂停查询，允许导入。", "failed"),
                 ("允许查询，允许导入。", "failed"), ("查询，导入。", "failed")]):
             with self.subTest(notice=notice):

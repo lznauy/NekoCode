@@ -15,15 +15,19 @@ assert_paths() {
 }
 
 assert_paths false false false true 'docs/CI CD.md'
-assert_paths true false false true bot/prompt/system_zh.md
-assert_paths true false false true bot/agent/subagent/prompts/subagent.md
-assert_paths true false false true bot/extension/skill/bundled/meta/SKILL.md
-assert_paths true false false true bot/extension/tool/builtin/filesystem/edit/edit_description.md
-assert_paths true false false true mode/plan.md
+assert_paths true false false true agent/prompt/system_zh.md
+assert_paths true false false true agent/subagent/prompts/subagent.md
+assert_paths true false false true extension/skills/bundled/meta/SKILL.md
+assert_paths true false false true tools/filesystem/edit/edit_description.md
+assert_paths true false false true agent/mode/plan.md
 assert_paths true false false false examples/subagent-demo/reviewer/role.yaml
-assert_paths true false false false bot/modelcatalog/snapshot.json
-assert_paths true false false false bot/extension/roles/builtin/coder/role.yaml
-assert_paths true false false false bot/extension/tool/runtime/sandbox/impl/browser-check.mjs
+assert_paths true false false false provider/catalog/snapshot.json
+assert_paths true false false false extension/roles/builtin/coder/role.yaml
+assert_paths true false false false tools/sandbox/impl/browser-check.mjs
+assert_paths true false false false tools/compose/tools.js
+assert_paths true false false false tools/compose/internal/table/formatter.js
+assert_paths true false true false scripts/test-runtime-sdk.sh
+assert_paths true false true false scripts/test-home.sh
 assert_paths true false false false evals/agent_eval/runner.py
 assert_paths true false false true evals/cases/review-clean/prompt.md
 assert_paths true false false false evals/go.mod
@@ -31,7 +35,7 @@ assert_paths true false false false go.mod
 assert_paths true false false false go.sum
 assert_paths true false false false build/makefile
 assert_paths true false false true docs/developers/RUNTIME_HTTP_API.md
-assert_paths false true false false official/app/page.tsx
+assert_paths false true false false website/app/page.tsx
 assert_paths true false true false .github/workflows/go.yml
 assert_paths false false true true .github/workflows/docs.yml
 assert_paths false false true false scripts/install.sh

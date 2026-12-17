@@ -7,6 +7,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
@@ -16,7 +17,7 @@ func TestRunAdmissionWaitHonorsDeadline(t *testing.T) {
 		t.Error("cancelled input executed")
 		return "", nil
 	}), api.ServiceGroups{})
-	t.Cleanup(func() { rt.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, rt.Close) })
 	rt.mutationMu.Lock()
 	defer rt.mutationMu.Unlock()
 	ctx, cancel := context.WithTimeout(t.Context(), 25*time.Millisecond)
@@ -47,7 +48,7 @@ func TestAddressedSteeringWaitsForAdmissionGate(t *testing.T) {
 		}), api.ServiceGroups{Commands: api.CommandsServices{
 			Steer: func(_ context.Context, text string) error { delivered = append(delivered, text); return nil },
 		}})
-		defer rt.Close()
+		defer testutil.Cleanup(t, rt.Close)
 		id, err := rt.StartRun(t.Context(), core.Input{Text: "work"})
 		if err != nil {
 			t.Fatal(err)

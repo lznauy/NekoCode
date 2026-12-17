@@ -9,15 +9,30 @@ import (
 const RetryMin = 250 * time.Millisecond
 const RetryMax = 5 * time.Second
 
-// Run retries unavailable work with a single bounded timer. Only the owner of
-// Run calls cycle; external submissions may coalesce any number of wakes.
-func Run(ctx context.Context, wake <-chan struct{}, cycle func() (bool, error), report func(error)) {
-	// The service loop owns the timer so retries are bounded, deduplicated and
-	// cancelled with the runtime, without detached timer callbacks.
+// Backoff belongs to the work that was deferred. It never owns a timer.
+type Backoff struct {
+	Until time.Time
+	delay time.Duration
+}
+
+func (b *Backoff) Advance(now time.Time) {
+	b.delay = min(max(RetryMin, 2*b.delay), RetryMax)
+	b.Until = now.Add(b.delay)
+}
+
+// Wake keeps remote observation independent of foreground admission retries.
+type Wake struct {
+	Poll    bool
+	RetryAt time.Time
+}
+
+// Run owns a single timer. Other wakes may recheck work but cannot postpone
+// a scheduled poll or cause an early admission retry.
+func Run(ctx context.Context, wake <-chan struct{}, cycle func() (Wake, error), report func(error)) {
 	var timer *time.Timer
 	var retry <-chan time.Time
-	delay := RetryMin
-	retrying := false
+	var poll Backoff
+	reported := false
 	defer func() {
 		if timer != nil {
 			timer.Stop()
@@ -29,30 +44,36 @@ func Run(ctx context.Context, wake <-chan struct{}, cycle func() (bool, error), 
 			return
 		case <-wake:
 		case <-retry:
-			retry = nil
 		}
-		waiting, err := cycle()
-		if err != nil || waiting {
-			if !retrying && err != nil {
-				report(err)
+		next, err := cycle()
+		if err != nil && !reported {
+			report(err)
+		}
+		reported = err != nil
+		at := next.RetryAt
+		if next.Poll || err != nil {
+			now := time.Now()
+			if !poll.Until.After(now) {
+				poll.Advance(now)
 			}
-			retrying = err != nil
-			if retry == nil {
-				if timer == nil {
-					timer = time.NewTimer(delay)
-				} else {
-					timer.Reset(delay)
-				}
-				retry = timer.C
-				delay = min(2*delay, RetryMax)
+			if at.IsZero() || poll.Until.Before(at) {
+				at = poll.Until
 			}
 		} else {
+			poll = Backoff{}
+		}
+		if at.IsZero() {
 			if timer != nil {
 				timer.Stop()
 			}
 			retry = nil
-			delay = RetryMin
-			retrying = false
+			continue
 		}
+		if timer == nil {
+			timer = time.NewTimer(time.Until(at))
+		} else {
+			timer.Reset(time.Until(at))
+		}
+		retry = timer.C
 	}
 }

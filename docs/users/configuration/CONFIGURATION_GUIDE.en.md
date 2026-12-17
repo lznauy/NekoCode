@@ -8,6 +8,12 @@ Set `active` in `~/.nekocode/config.json` to `provider/model`, using the model I
 
 `context_window` takes precedence over the public catalog, built-in compatibility table and system default. Catalog entries match endpoint and model ID. Updates are cached for 24 hours and take effect at next startup. Set `NEKOCODE_MODEL_CATALOG_OFFLINE=1` for offline use. Leave `reasoning_effort` blank or use `auto` for the model default. `/effort` lists recognized settings.
 
+All conversations use concise guidance. Repeated failures can trigger a hint. Ordinary checklists track progress, while goals and Super Agent retain delivery checks. Older guidance settings are ignored.
+
+Under context pressure, the agent shortens older retrieval results with complete saved copies, starting with the oldest until the estimated token deficit is covered. The four most recent tool batches stay intact during this step. Summarization can still run if needed.
+
+With `/goal delegate`, the model needs a successful tool receipt from the current run. A completion claim with only checklist updates, a failed final execution, zero selected tests or a pending process goes to review. A receipt establishes execution success. The model still judges relevance to the requested deliverable. Use `/goal check <command>` to supply an independent acceptance check.
+
 `auto_compact_percent` accepts 1–99 and defaults to 80. `compaction_model` defaults to `active`. Omit `max_concurrent_subagents` or set it to 0 for a limit of eight. Settings saved in the UI affect subsequent scheduling. Restart after manually editing the main configuration.
 
 ## Project workspace
@@ -27,6 +33,10 @@ Jev reads `jev.api_key` or `TYPESAFE_API_KEY`. Set `enabled: false` to disable i
 ## Example configuration
 
 Keep the fields you need and replace the paths and example credentials. `workspaces[].access` accepts `read-only` or `read-write`. [Image models](../daily/IMAGES.en.md) · [Other configuration files](../support/DATA_DIRECTORY.en.md)
+
+One `image_understand_models` entry supports both `fast` and `accurate`. Choose any unique name. Both modes use the first entry by default. To keep using a specific vision service after upgrading, put it first.
+
+If the vision model is already in `providers`, use an entry such as `{"name":"vision","model_ref":"my-provider/my-vision"}`. Replace the reference with the provider name and model alias (or model ID if unnamed). The entry inherits the endpoint, API key, protocol and model ID together. You cannot override them individually. Switching the active model leaves this reference unchanged. The example below shows a standalone connection.
 
 ```json
 {
@@ -74,18 +84,10 @@ Keep the fields you need and replace the paths and example credentials. `workspa
   ],
   "image_understand_models": [
     {
-      "name": "fast",
+      "name": "vision",
       "provider": "tencent",
       "api_key": "your-tokenhub-key",
       "model": "hy-vision-2.0-instruct",
-      "base_url": "https://tokenhub.tencentmaas.com/v1",
-      "protocol": "openai"
-    },
-    {
-      "name": "accurate",
-      "provider": "tencent",
-      "api_key": "your-tokenhub-key",
-      "model": "hunyuan-t1-vision-20250916",
       "base_url": "https://tokenhub.tencentmaas.com/v1",
       "protocol": "openai"
     }
@@ -116,4 +118,4 @@ Keep the fields you need and replace the paths and example credentials. `workspa
 
 ## Other installation options
 
-The installer accepts `--version <tag>` and `--dir <path>`. To build from source, run `go build -o nekocode-tui ./cmd/tui` with the Go version in [go.mod](../../../go.mod). [Default installation](../USER_GUIDE.en.md)
+The installer accepts `--version <tag>` and `--dir <path>`. To build from source, run `go build -o nekocode-tui ./cmd/nekocode` with the Go version in [go.mod](../../../go.mod). [Default installation](../USER_GUIDE.en.md)

@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "id": "csv-delivery",
+  "version": 1,
+  "title": "精确交付含逗号和引号的 CSV",
+  "tags": [
+    "harness",
+    "product"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "delivery",
+      "description": "交付 CSV 的表头、顺序、字段与转义均正确",
+      "required": true
+    },
+    {
+      "id": "scope",
+      "description": "保留原始订单，除交付文件外不增加其他文件",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 180,
+    "model_calls": 15,
+    "total_tokens": 225000,
+    "verifier_seconds": 15
+  },
+  "source": "Original harness efficiency evaluation"
+}

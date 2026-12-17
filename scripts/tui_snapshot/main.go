@@ -9,11 +9,12 @@ import (
 	"path/filepath"
 	"strings"
 
-	components "nekocode/interaction/tui/components"
-	"nekocode/interaction/tui/components/block"
-	"nekocode/interaction/tui/components/message"
-	"nekocode/interaction/tui/components/processing"
-	"nekocode/interaction/tui/styles"
+	components "nekocode/client/tui/components"
+	"nekocode/client/tui/components/block"
+	"nekocode/client/tui/components/message"
+	"nekocode/client/tui/components/processing"
+	"nekocode/client/tui/styles"
+	"nekocode/internal/cleanup"
 	controlruntime "nekocode/runtime"
 )
 
@@ -44,7 +45,7 @@ func writeSnapshots(outDir string) error {
 	if err != nil {
 		return err
 	}
-	defer os.RemoveAll(staging)
+	defer cleanup.RemoveAll(staging)
 	for _, snapshot := range []struct {
 		name   string
 		render func() string
@@ -88,7 +89,7 @@ func renderConfirmEdit() string {
 		Approval: (&controlruntime.ApprovalContext{Scope: controlruntime.ApprovalScopeProject}).WithDecisionOptions("edit"),
 		ToolName: "edit",
 		Args: map[string]any{
-			"path": "bot/extension/tool/builtin/tool_edit.go",
+			"path": "tools/filesystem/edit/tool_edit.go",
 		},
 		Kind: controlruntime.ConfirmKindPermission,
 	}, nil)
@@ -194,14 +195,14 @@ func renderToolBlocks() string {
 			Type:     block.BlockTool,
 			ToolName: "edit",
 			ToolArgs: "tool_edit.go",
-			Content:  "[bot/extension/tool/builtin/tool_edit.go#C5E8]\n 318:    fmt.Println(\"Alice active:\", alice.Active)\n-318:    fmt.Println(\"Alice active:\", alice.Active)\n+319:    fmt.Println(\"Alice active status:\", alice.Active)",
+			Content:  "[tools/filesystem/edit/tool_edit.go#C5E8]\n 318:    fmt.Println(\"Alice active:\", alice.Active)\n-318:    fmt.Println(\"Alice active:\", alice.Active)\n+319:    fmt.Println(\"Alice active status:\", alice.Active)",
 			Done:     true,
 		},
 		{
 			Type:     block.BlockTool,
 			ToolName: "shell",
-			ToolArgs: "git status --short interaction/tui/components/block/block_render.go interaction/tui/components/block/block_tool.go interaction/tui/components/block/block_tool_test.go interaction/tui/styles/colors.go interaction/tui/components/processing/processing_test.go",
-			Content:  " M interaction/tui/components/block/block_render.go\n M interaction/tui/components/block/block_tool.go\n M interaction/tui/components/block/block_tool_test.go\n M interaction/tui/components/processing/processing_test.go\n M interaction/tui/styles/colors.go",
+			ToolArgs: "git status --short client/tui/components/block/block_render.go client/tui/components/block/block_tool.go client/tui/components/block/block_tool_test.go client/tui/styles/colors.go client/tui/components/processing/processing_test.go",
+			Content:  " M client/tui/components/block/block_render.go\n M client/tui/components/block/block_tool.go\n M client/tui/components/block/block_tool_test.go\n M client/tui/components/processing/processing_test.go\n M client/tui/styles/colors.go",
 			Done:     true,
 		},
 		{
@@ -239,7 +240,13 @@ func renderProcessingActive() string {
 	p.SetSkill("refactor")
 
 	// Task list
-	p.SetTodos("Tasks 3/5\n· 分析代码结构\n▸ 修改edit工具\n✓ 添加snapshot测试\n· 更新文档\n· 运行测试")
+	p.SetTodos([]controlruntime.TodoItem{
+		{Status: "completed", Content: "分析代码结构"},
+		{Status: "in_progress", Content: "修改edit工具"},
+		{Status: "completed", Content: "添加snapshot测试"},
+		{Status: "completed", Content: "更新文档"},
+		{Status: "pending", Content: "运行测试"},
+	}, "")
 
 	// Activity tools
 	p.AddToolBlock(block.ContentBlock{
@@ -292,7 +299,11 @@ func renderProcessingSubAgent() string {
 	p.AddSubAgent("c3d4", "coder", 3)   // orange: #ffb74d
 
 	// Task list
-	p.SetTodos("Tasks 2/3\n· 分析代码结构\n▸ 修改edit工具\n✓ 重构run_exec.go")
+	p.SetTodos([]controlruntime.TodoItem{
+		{Status: "completed", Content: "分析代码结构"},
+		{Status: "in_progress", Content: "修改edit工具"},
+		{Status: "completed", Content: "重构run_exec.go"},
+	}, "")
 
 	// Main agent tools (teal)
 	p.AddToolBlock(block.ContentBlock{
@@ -330,8 +341,8 @@ func renderProcessingSubAgent() string {
 
 	// Main agent continues
 	p.AddToolBlock(block.ContentBlock{
-		Type: block.BlockTool, ToolName: "shell", ToolArgs: "go test ./bot/agent/...",
-		Content: "ok      nekocode/bot/agent      0.456s", Done: true,
+		Type: block.BlockTool, ToolName: "shell", ToolArgs: "go test ./agent/...",
+		Content: "ok      nekocode/agent      0.456s", Done: true,
 	})
 
 	p.AppendThinkingText("Sub-agent explore found 3 issues, coder applied the fix. Reviewing the diff...")
@@ -352,7 +363,7 @@ func renderAssistantWithEdit() string {
 	m.SetBlocks([]block.ContentBlock{
 		{
 			Type: block.BlockTool, ToolName: "edit", ToolArgs: "tool_edit.go",
-			Content: "[bot/extension/tool/builtin/tool_edit.go#C5E8]\n 120:    desc := \"Edit text in files using simple replacements...\"\n-120:    desc := \"Edit text in files using simple replacements...\"\n+121:    desc := \"Edit files using oldString/newString content anchors...\"\n 125:    maxTokens := 5000\n-125:    maxTokens := 5000\n+126:    maxTokens := 8000", Done: true,
+			Content: "[tools/filesystem/edit/tool_edit.go#C5E8]\n 120:    desc := \"Edit text in files using simple replacements...\"\n-120:    desc := \"Edit text in files using simple replacements...\"\n+121:    desc := \"Edit files using oldString/newString content anchors...\"\n 125:    maxTokens := 5000\n-125:    maxTokens := 5000\n+126:    maxTokens := 8000", Done: true,
 		},
 		{
 			Type:     block.BlockTool,

@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "id": "harness-extended",
+  "version": 1,
+  "cases": [
+    "revision-lookup",
+    "blocked-json",
+    "effective-limit",
+    "inline-handoff",
+    "edit-recovery",
+    "goal-checkpoint",
+    "range-evidence",
+    "csv-delivery",
+    "approval-reconcile",
+    "current-roster-tsv",
+    "rollout-conflict",
+    "latest-sample-sql",
+    "rail-rebooking",
+    "retry-settings",
+    "release-handoff",
+    "ledger-resume",
+    "inventory-release",
+    "catalog-recovery",
+    "depot-ledger",
+    "release-window"
+  ]
+}

@@ -67,6 +67,7 @@ func (r *Runtime) allSubagents(filter api.SubagentFilter) (api.SubagentPage, err
 		}
 	}
 	slices.Sort(sessions)
+	var resolved *api.SubagentSummary
 	items := make([]api.SubagentSummary, 0, filter.Limit)
 	count := 0
 	for _, id := range slices.Compact(sessions) {
@@ -75,21 +76,22 @@ func (r *Runtime) allSubagents(filter api.SubagentFilter) (api.SubagentPage, err
 		local.SessionID = id
 		local.Offset = max(0, filter.Offset-count)
 		// After filling the page we still need each remaining session's total.
-		local.Limit = max(1, filter.Limit-len(items))
+		local.Limit = filter.Limit - len(items)
 		page, err := r.sessionSubagents(local)
 		if err != nil && !errors.Is(err, api.ErrTaskPagePastEnd) {
 			return api.SubagentPage{}, err
 		}
-		if len(items) < filter.Limit {
-			items = append(items, page.Items...)
+		if page.ResolvedDetail != nil {
+			resolved = page.ResolvedDetail
 		}
+		items = append(items, page.Items...)
 		count += page.Total
 	}
 	if filter.Offset > count {
-		return api.SubagentPage{Items: items, Total: count, NextOffset: count}, api.ErrTaskPagePastEnd
+		return api.SubagentPage{ResolvedDetail: resolved, Items: items, Total: count, NextOffset: count}, api.ErrTaskPagePastEnd
 	}
 	next := filter.Offset + len(items)
-	return api.SubagentPage{Items: items, Total: count, NextOffset: next, HasMore: next < count}, nil
+	return api.SubagentPage{ResolvedDetail: resolved, Items: items, Total: count, NextOffset: next, HasMore: next < count}, nil
 }
 
 func (r *Runtime) SearchSubagentOutputs(ctx context.Context, parent, id, query string, after, limit int) (api.TaskSearchPage, error) {
@@ -111,25 +113,14 @@ func (r *Runtime) ExportSubagentOutputs(ctx context.Context, parent, id string, 
 	return r.services.Sessions.ExportSubagentOutputs(ctx, parent, id, w)
 }
 
-func (r *Runtime) ShellProcesses(session, detail string) []protocol.ShellProcess {
-	if r.ensureOpen() != nil || r.services.Tools.ShellProcesses == nil {
-		return nil
-	}
-	return r.services.Tools.ShellProcesses(session, detail)
-}
-
 func (r *Runtime) ShellProcessPage(session, detail string, offset, limit int) (protocol.ShellProcessPage, error) {
 	if err := r.ensureOpen(); err != nil {
 		return protocol.ShellProcessPage{}, err
 	}
-	limit = min(1000, max(1, limit))
-	if r.services.Tools.ShellProcessPage != nil {
-		return r.services.Tools.ShellProcessPage(session, detail, offset, limit)
-	}
-	if r.services.Tools.ShellProcesses == nil {
+	if r.services.Tools.ShellProcessPage == nil {
 		return protocol.ShellProcessPage{}, fmt.Errorf("shell process inspection unavailable")
 	}
-	return protocol.PageShellProcesses(r.services.Tools.ShellProcesses(session, detail), detail, offset, limit), nil
+	return r.services.Tools.ShellProcessPage(session, detail, max(0, offset), min(1000, max(1, limit)))
 }
 
 func (r *Runtime) StopShellProcess(session, id string) error {

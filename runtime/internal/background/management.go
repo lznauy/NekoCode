@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 
 	"nekocode/protocol"
@@ -19,25 +20,20 @@ func (b *Service) RetryBackgroundNotification(ctx context.Context, sessionID, id
 	if err := b.host.EnsureOpen(); err != nil {
 		return err
 	}
-	releaseOwner, ownerErr := b.Acquire(sessionID)
-	if ownerErr != nil {
-		return ownerErr
-	}
-	defer releaseOwner()
-	b.lockMutation()
-	defer b.unlockMutation()
-	if err := ctx.Err(); err != nil {
+	done, err := b.beginSessionMutation(ctx, sessionID)
+	if err != nil {
 		return err
 	}
+	defer done()
 	e := b.entries[id]
-	if b.closed || e == nil || e.SessionID != sessionID || e.cancel != nil || e.Delivery != "failed" {
+	if b.closed || e == nil || e.SessionID != sessionID || e.hasWorkLocked() || e.Delivery != "failed" {
 		return fmt.Errorf("only failed result reviews may be retried")
 	}
-	if e.BudgetBinding != "" && e.callBudget == nil {
+	if !e.review().BudgetAvailable() {
 		return fmt.Errorf("this review requires its original connection's model call budget; the saved result is available for inspection")
 	}
 	next := e.Task
-	next.Delivery, next.DeliveryError = "", ""
+	next.SetDelivery("")
 	if err := b.saveTaskLocked(e, next); err != nil {
 		return err
 	}
@@ -47,7 +43,7 @@ func (b *Service) RetryBackgroundNotification(ctx context.Context, sessionID, id
 
 func (b *Service) dependedOnLocked(id string) bool {
 	for _, e := range b.entries {
-		if e.Status != "queued" && e.Status != "waiting_dependencies" && e.cancel == nil {
+		if !e.hasWorkLocked() {
 			continue
 		}
 		for _, upstream := range e.After {
@@ -59,53 +55,120 @@ func (b *Service) dependedOnLocked(id string) bool {
 	return false
 }
 
-type blockedTask struct{ id, session string }
+type dependencyChange struct{ id, session, status string }
 
-func (b *Service) resolveDependenciesLocked() ([]blockedTask, error) {
-	var blocked []blockedTask
-	// Registration only permits backward edges. Iterate so a blocked upstream
-	// cascades in this wake even if admission order changes after recovery.
-	for changed := true; changed; {
-		changed = false
-		for _, e := range b.entries {
-			if e.Status != "waiting_dependencies" {
-				continue
-			}
-			ready, failed := true, false
-			for _, id := range e.After {
-				up := b.entries[id]
-				if up == nil || up.Status == "failed" || up.Status == "partial" || up.Status == "interrupted" || up.Status == "blocked" {
-					failed = true
-					break
-				}
-				if up.Status != "completed" || up.cancel != nil {
-					ready = false
-				}
-			}
-			if !failed && !ready {
-				continue
-			}
-			next := e.Task
-			if failed {
-				next.Status = "blocked"
-				next.Error = "upstream did not complete successfully"
-			} else {
-				next.Status = "queued"
-			}
-			if err := b.saveTaskLocked(e, next); err != nil {
-				return blocked, fmt.Errorf("task %s dependency transition: %w", e.ID, err)
-			}
-			if failed {
-				// Discard execution and release captured resources only after the
-				// terminal dependency outcome is durably committed.
-				e.work.Run = nil
-				releaseBackgroundWork(e)
-				blocked = append(blocked, blockedTask{id: e.ID, session: e.SessionID})
-			}
-			changed = true
+func (b *Service) dependencyStatusLocked(e *backgroundEntry, pending map[string]string) string {
+	ready := true
+	for _, id := range e.After {
+		up := b.entries[id]
+		if up == nil || pending[id] == "blocked" {
+			return "blocked"
+		}
+		switch up.Status {
+		case "failed", "partial", "interrupted", "blocked":
+			return "blocked"
+		case "completed":
+			ready = ready && up.cancel == nil
+		default:
+			ready = false
 		}
 	}
-	return blocked, nil
+	if ready {
+		return "queued"
+	}
+	return ""
+}
+
+// Resumes retain their history position, so a dependent can precede its
+// upstream. Resolve in history order first. A newly queued task cannot
+// unblock another task until the worker finishes.
+func (b *Service) dependencyChangesLocked(pending map[string]string, sessions map[string]bool) {
+	var failures []string
+	waiting := 0
+	mark := func(e *backgroundEntry, status string) {
+		pending[e.ID] = status
+		sessions[e.SessionID] = true
+		if status == "blocked" {
+			failures = append(failures, e.ID)
+		}
+	}
+	for _, id := range b.order {
+		e := b.entries[id]
+		if e.publishingQueue || e.Status != "waiting_dependencies" {
+			continue
+		}
+		if status := b.dependencyStatusLocked(e, pending); status != "" {
+			mark(e, status)
+		} else {
+			waiting++
+		}
+	}
+	if waiting == 0 || len(failures) == 0 {
+		return
+	}
+
+	// Index unresolved edges only when a failure can still propagate.
+	dependents := make(map[string][]string, waiting)
+	for i, id := range b.order {
+		e := b.entries[id]
+		if e.publishingQueue || e.Status != "waiting_dependencies" || pending[id] != "" {
+			continue
+		}
+		for _, up := range e.After {
+			if siblings := dependents[up]; siblings != nil {
+				dependents[up] = append(siblings, id)
+			} else {
+				// Borrow the first ID from history. Clip so appending siblings
+				// can never overwrite subsequent tasks.
+				dependents[up] = slices.Clip(b.order[i : i+1])
+			}
+		}
+	}
+	for i := 0; i < len(failures); i++ {
+		for _, id := range dependents[failures[i]] {
+			if pending[id] == "" {
+				mark(b.entries[id], "blocked")
+			}
+		}
+	}
+}
+
+// Commit the cascade in snapshot order, independent of discovery order.
+func (b *Service) resolveDependenciesLocked(limit int, releases *workReleases) ([]dependencyChange, error) {
+	pending := make(map[string]string)
+	sessions := make(map[string]bool)
+	b.dependencyChangesLocked(pending, sessions)
+	var changes []dependencyChange
+	var err error
+	for session := range sessions {
+		state := b.snapshotLocked(session)
+		for i := range state.Tasks {
+			task := &state.Tasks[i]
+			if status := pending[task.ID]; status != "" {
+				task.Status, task.QueueReason = status, b.slots.Reason(status, limit)
+				if status == "blocked" {
+					task.Error = "upstream did not complete successfully"
+				}
+			}
+		}
+		if saveErr := b.saveStateLocked(session, state); saveErr != nil {
+			err = errors.Join(err, fmt.Errorf("session %s dependency transition: %w", session, saveErr))
+			continue
+		}
+		for i := range state.Tasks {
+			task := &state.Tasks[i]
+			if pending[task.ID] == "" {
+				continue
+			}
+			e := b.entries[task.ID]
+			e.Status, e.QueueReason, e.Error = task.Status, task.QueueReason, task.Error
+			if task.Status == "blocked" {
+				releases.take(e)
+			}
+			changes = append(changes, dependencyChange{id: e.ID, session: session, status: task.Status})
+		}
+	}
+	return changes, err
 }
 
 func (h backgroundHost) Usage(u protocol.BackgroundUsage) error {
@@ -176,14 +239,22 @@ func (b *Service) removeTaskLocked(e *backgroundEntry, historyDeleted bool) erro
 	return err
 }
 
-// Caller owns the task mutex. Every accepted task releases captured resources,
-// including those cancelled or blocked before their execution function starts.
-func releaseBackgroundWork(e *backgroundEntry) {
-	if e.work.Release != nil {
-		release := e.work.Release
-		e.work.Release = nil
+// Detach work once under the task lock. Host callbacks may reenter the
+// scheduler, so invoke them only after releasing all mutation and admission locks.
+type workReleases []func()
+
+func (r *workReleases) take(e *backgroundEntry) {
+	if e.release != nil {
+		*r = append(*r, e.release)
+	}
+	e.run, e.release = nil, nil
+}
+
+func (r *workReleases) run() {
+	for _, release := range *r {
 		release()
 	}
+	*r = nil
 }
 
 // AppendBackgroundTask addresses a particular task, never the foreground agent.
@@ -199,23 +270,16 @@ func (b *Service) AppendBackgroundTask(ctx context.Context, sessionID, id, text 
 	if text == "" || len(text) > protocol.MaxBackgroundUpdateBytes {
 		return fmt.Errorf("task update must contain 1–%d bytes", protocol.MaxBackgroundUpdateBytes)
 	}
-	releaseOwner, ownerErr := b.Acquire(sessionID)
-	if ownerErr != nil {
-		return ownerErr
-	}
-	defer releaseOwner()
-	b.lockMutation()
-	defer b.unlockMutation()
-	if err := ctx.Err(); err != nil {
+	done, err := b.beginSessionMutation(ctx, sessionID)
+	if err != nil {
 		return err
 	}
+	defer done()
 	e := b.entries[id]
 	if b.closed || e == nil || e.SessionID != sessionID {
 		return fmt.Errorf("background task not found in session")
 	}
-	queued := e.Status == "queued" || e.Status == "waiting_dependencies"
-	active := e.cancel != nil && (e.Status == "running" || strings.HasPrefix(e.Status, "waiting_"))
-	if !queued && !active {
+	if !protocol.TaskActive(e.Status) || (e.cancel == nil && !protocol.TaskQueued(e.Status)) {
 		return fmt.Errorf("task has ended; resume it explicitly")
 	}
 	next := e.Task
@@ -231,21 +295,20 @@ func (b *Service) DeleteHistory(ctx context.Context, parent, id string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	releaseOwner, ownerErr := b.Acquire(parent)
-	if ownerErr != nil {
-		return ownerErr
-	}
-	defer releaseOwner()
-	b.lockMutation()
-	defer b.unlockMutation()
-	if err := ctx.Err(); err != nil {
+	done, err := b.beginSessionMutation(ctx, parent)
+	if err != nil {
 		return err
 	}
+	defer done()
 	e := b.entries[id]
 	if e != nil && e.SessionID != parent {
 		return fmt.Errorf("task belongs to another session")
 	}
-	if e != nil && (e.cancel != nil || e.Status == "queued" || e.Status == "waiting_dependencies" || e.Delivery == "claimed") || b.dependedOnLocked(id) {
+	// A committed execution publishes from its own identity. History can
+	// already be removed if the deletion marker will prevent ID reuse. A
+	// queued receipt still needs its entry until publication finishes.
+	reserved := e != nil && (e.publishingQueue || e.cancel != nil && b.host.Storage.Deleted == nil)
+	if reserved || e != nil && e.Activity().InFlight() || b.dependedOnLocked(id) {
 		return fmt.Errorf("task is active or leased; cancel and wait before deletion")
 	}
 	if b.host.Storage.Delete == nil {

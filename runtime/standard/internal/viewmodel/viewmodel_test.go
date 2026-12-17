@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"testing"
 
-	"nekocode/bot/config"
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
+	"nekocode/internal/config"
+	"nekocode/provider/types"
 	controlruntime "nekocode/runtime"
+	"nekocode/session"
 )
 
 func TestModel(t *testing.T) {
@@ -23,7 +23,7 @@ func TestConfigPreservesReasoningEffort(t *testing.T) {
 		AutoCompactPercent: 75,
 		Providers:          []config.ProviderConfig{{Name: "openai", Models: []config.ModelDefinition{{Name: "main", Model: "gpt-5", ReasoningEffort: "medium"}}}},
 	}
-	view := Config(source)
+	view := FromConfigSnapshot(source.Clone())
 	if view.AutoCompactPercent != 75 || ToConfig(view).AutoCompactPercent != 75 {
 		t.Fatalf("auto compaction threshold did not round-trip: %+v", view)
 	}
@@ -47,8 +47,12 @@ func TestProviderViewRoundTripPreservesSourceAndIgnoresCatalogEdits(t *testing.T
 	if err != nil {
 		t.Fatal(err)
 	}
-	view := Config(source)
+	view := FromConfigSnapshot(source.Clone())
 	view.Models[0].APIKey = "catalog-must-not-write-credentials"
+	*view.Models[1].Vision = true
+	if *view.Providers[0].Models[1].Vision {
+		t.Fatal("derived catalog can change editable model settings")
+	}
 	view.Models[1].Vision = nil
 	restored := ToConfig(view)
 	after, err := json.Marshal(restored)
@@ -70,7 +74,7 @@ func TestConfigPreservesImageUnderstandModels(t *testing.T) {
 			Name: "vision", Provider: "anthropic", APIKey: "secret", Model: "claude", BaseURL: "https://example.com", Protocol: "anthropic",
 		}},
 	}
-	view := Config(source)
+	view := FromConfigSnapshot(source.Clone())
 	if len(view.ImageUnderstandModels) != 1 || view.ImageUnderstandModels[0].Model != "claude" {
 		t.Fatalf("unexpected image understand view: %+v", view.ImageUnderstandModels)
 	}

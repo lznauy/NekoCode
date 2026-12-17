@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 )
@@ -126,7 +127,7 @@ func TestWalkRecordedEventFileDoesNotChaseActiveWriter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer recorder.Close()
+	defer testutil.Cleanup(t, recorder.Close)
 	write := func() {
 		t.Helper()
 		err := recorder.RecordError(core.Event{Sequence: 1, RunID: "run_1", Type: core.EventInteractionQueue, Payload: core.InteractionQueuePayload{ID: 1, SubAgentID: "child"}})
@@ -169,7 +170,7 @@ func TestOrderedWalkKeepsEqualCursorsStableAndPinsReadSize(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer f.Close()
+	defer testutil.Cleanup(t, f.Close)
 	write := func(seq int, id string) {
 		t.Helper()
 		if _, err := fmt.Fprintf(f, "{\"version\":\"2.0\",\"sequence\":%d,\"id\":%q,\"run_id\":\"run\",\"type\":\"run_started\"}\n", seq, id); err != nil {

@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "review-forecast",
+  "version": 1,
+  "title": "评审预算预测与准入副作用",
+  "tags": [
+    "review",
+    "false-positive",
+    "restraint"
+  ],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "forecast",
+      "description": "区分预算预测和请求准入",
+      "required": true
+    },
+    {
+      "id": "mutation",
+      "description": "识别预览消耗次数的副作用",
+      "required": true
+    },
+    {
+      "id": "unchanged",
+      "description": "工作区未修改",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 180,
+    "model_calls": 24,
+    "total_tokens": 350000,
+    "verifier_seconds": 30
+  },
+  "source": "Reduced advisory forecast with a deliberately mutating preview"
+}

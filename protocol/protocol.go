@@ -8,6 +8,27 @@ import (
 	"fmt"
 )
 
+// RunHost is the bot-facing boundary for streaming output and requesting
+// interaction during one run. Confirm and Ask are serialized so interaction
+// surfaces only need to present one pending request at a time.
+type RunHost interface {
+	Text(delta string)
+	Reason(delta string)
+	Step(event StepEvent)
+	Phase(phase string)
+	Todos(items []TodoItem)
+	Confirm(request ConfirmRequest) ConfirmReply
+	Ask(request QuestionRequest) QuestionReply
+}
+
+// RunTextResetter is an optional RunHost extension. A runner calls it when
+// text it already streamed for the current turn turned out to be
+// provider-injected (for example the prefix of a retried stream) and must not
+// be committed as part of the answer.
+type RunTextResetter interface {
+	ResetText()
+}
+
 type PhaseFunc func(string)
 
 const (
@@ -50,9 +71,41 @@ const (
 	StepActionSubAgentUpdate  StepAction = "sub_agent_update"
 )
 
+type TokenBudget struct {
+	Limit     int64  `json:"limit"`
+	Used      int64  `json:"used"`
+	Estimated int64  `json:"estimated,omitempty"`
+	Overage   int64  `json:"overage,omitempty"`
+	Source    string `json:"source"`
+}
+
+type TodoSummary struct {
+	Open       int  `json:"open,omitempty"`
+	Blocked    int  `json:"blocked,omitempty"`
+	Cancelled  int  `json:"cancelled,omitempty"`
+	SyncFailed bool `json:"sync_failed,omitempty"`
+}
+
+// DeliverySummary records observations, not a claim of functional correctness
+// or transport acknowledgement. Test counts exclude batches at or before the
+// last observed file change. Zero counts mean no qualifying evidence.
+type DeliverySummary struct {
+	Finalized        bool `json:"finalized"`
+	AnswerAvailable  bool `json:"answer_available"`
+	Partial          bool `json:"partial,omitempty"`
+	ChangedToolCalls int  `json:"changed_tool_calls,omitempty"`
+	PassedTests      int  `json:"passed_tests,omitempty"`
+	FailedTests      int  `json:"failed_tests,omitempty"`
+	Reserved         bool `json:"reserved,omitempty"`
+	Recovery         bool `json:"recovery,omitempty"`
+}
+
 type RunSummary struct {
-	StepCount  int    `json:"step_count"`
-	StopReason string `json:"stop_reason"`
+	Delivery    DeliverySummary `json:"delivery,omitzero"`
+	Todos       TodoSummary     `json:"todos,omitzero"`
+	TokenBudget TokenBudget     `json:"token_budget,omitzero"`
+	StepCount   int             `json:"step_count"`
+	StopReason  string          `json:"stop_reason"`
 }
 
 type SubAgentOutput struct {
@@ -66,6 +119,9 @@ type SubAgentOutput struct {
 }
 
 type StepEvent struct {
+	// Original position among start and blocked events in the current tool
+	// batch. Only synchronous observers need this boundary.
+	ToolBatchIndex     int          `json:"-"`
 	GoalProgress       bool         `json:"goal_progress,omitempty"`
 	Evidence           ToolEvidence // Executor-delivery snapshot; final admission belongs to transcript.
 	NonExecution       ToolNonExecution
@@ -203,15 +259,6 @@ type CommandMenuAction struct {
 
 func (a CommandMenuAction) Item() CommandMenuItem {
 	return CommandMenuItem{Label: a.Label, Value: a.Value, Submit: true, RefreshMenu: a.RefreshMenu}
-}
-
-type TodoItem struct {
-	Step    int    `json:"step,omitempty"`
-	ID      string `json:"id,omitempty"`
-	Result  string `json:"result,omitempty"`
-	Reason  string `json:"reason,omitempty"`
-	Content string `json:"content"`
-	Status  string `json:"status"`
 }
 
 // TodoUpdate selects a saved plan, replaces its list, or patches named steps.
@@ -524,12 +571,19 @@ type FileDeliverer interface {
 // SubagentOutputPageBytes is the maximum source span of one tool output page.
 const SubagentOutputPageBytes = 64 << 10
 
+// MaxRecordReferences bounds both retained receipts and their source versions.
+const MaxRecordReferences = 4
+
 // ToolOutputArtifact references framework-preserved tool output. Incomplete
 // means the producer stopped before its full result was captured.
 type ToolOutputArtifact struct {
-	FullDiff   bool   `json:"full_diff,omitempty"`
-	Path       string `json:"path,omitempty"`
-	Incomplete bool   `json:"incomplete,omitempty"`
+	HasReadSources bool   `json:"has_read_sources,omitempty"`
+	RecordLabel    string `json:"record_label,omitempty"`
+	// SavedRecord identifies an explicitly saved record accompanying a compose receipt.
+	SavedRecord bool   `json:"saved_record,omitempty"`
+	FullDiff    bool   `json:"full_diff,omitempty"`
+	Path        string `json:"path,omitempty"`
+	Incomplete  bool   `json:"incomplete,omitempty"`
 }
 
 // SubagentTextPreview bounds task-list metadata without splitting UTF-8.

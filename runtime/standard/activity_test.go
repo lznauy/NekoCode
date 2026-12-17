@@ -6,11 +6,13 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/bot/provider/types"
-	"nekocode/bot/session"
+	"nekocode/internal/i18n"
+	"nekocode/internal/testutil"
+	"nekocode/provider/types"
+	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundresult"
-	"nekocode/util/i18n"
+	backgroundresult "nekocode/runtime/internal/background/result"
+	"nekocode/session"
 )
 
 func TestSessionTurnsInspectResumedCalls(t *testing.T) {
@@ -70,6 +72,39 @@ func TestSessionTurnsInspectResumedCalls(t *testing.T) {
 	}
 }
 
+func TestSessionCallOwnershipSurvivesReusedIDs(t *testing.T) {
+	call := types.ToolCall{ID: "same", Function: types.FunctionCall{Name: "shell", Arguments: `{"command":"echo hello"}`}}
+	one, two := types.MessageActor{RunID: "a"}, types.MessageActor{RunID: "b"}
+	messages := []types.Message{
+		{Role: "user", Actor: one, Content: "ask a"},
+		{Role: "assistant", Actor: one, ToolCalls: []types.ToolCall{call}},
+		{Role: "tool", Actor: one, ToolCallID: call.ID, Content: "first"},
+		{Role: "user", Actor: two, Content: "ask b"},
+		{Role: "assistant", Actor: two, ToolCalls: []types.ToolCall{call}},
+		{Role: "tool", Actor: one, ToolCallID: call.ID, Content: "late"},
+		{Role: "tool", Actor: two, ToolCallID: call.ID, Content: "second"},
+	}
+	reader, id := activityFixture(t, messages)
+	turns, err := reader.SessionTurns(t.Context(), id)
+	if err != nil || len(turns) != 2 || len(turns[0].Calls) != 1 || len(turns[1].Calls) != 1 {
+		t.Fatalf("turns = %+v, err = %v", turns, err)
+	}
+	a, b := turns[0].Calls[0], turns[1].Calls[0]
+	if got, err := reader.SessionCallDetail(id, b); err != nil || got.Content != "second" {
+		t.Fatalf("delayed result displaced current call: %+v %v", got, err)
+	}
+	stale := a
+	stale.Sequence = b.Sequence
+	stale.ResultSequence = b.ResultSequence
+	if _, err := reader.SessionCallDetail(id, stale); err == nil {
+		t.Error("stale selection returned another run's call")
+	}
+	a.ResultSequence = b.ResultSequence
+	if _, err := reader.SessionCallDetail(id, a); err == nil {
+		t.Error("tool call paired with another run's result")
+	}
+}
+
 func TestSessionToolPreviewSummarizesBeforeClipping(t *testing.T) {
 	args := `{"prompt":"` + strings.Repeat("长说明", 200) + `","title":"检查工作区"}`
 	reader, id := activityFixture(t, []types.Message{
@@ -95,6 +130,12 @@ func TestSessionToolPreviewSummarizesBeforeClipping(t *testing.T) {
 
 func activityFixture(t *testing.T, messages []types.Message) (api.SessionActivityReader, string) {
 	t.Helper()
+	rt, id := historyFixture(t, messages)
+	return rt.SessionActivityReader(), id
+}
+
+func historyFixture(t *testing.T, messages []types.Message) (*controlruntime.Runtime, string) {
+	t.Helper()
 	t.Setenv("HOME", t.TempDir())
 	t.Chdir(t.TempDir())
 	cwd, err := os.Getwd()
@@ -116,12 +157,11 @@ func activityFixture(t *testing.T, messages []types.Message) (api.SessionActivit
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { rt.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, rt.Close) })
 	if err := rt.ResumeSession(saved.ID); err != nil {
 		t.Fatal(err)
 	}
-	reader := rt.SessionActivityReader()
-	return reader, saved.ID
+	return rt, saved.ID
 }
 
 func TestCompletionTurnsFollowOriginalDemandAcrossQuestions(t *testing.T) {
@@ -130,7 +170,12 @@ func TestCompletionTurnsFollowOriginalDemandAcrossQuestions(t *testing.T) {
 		return types.Message{Actor: types.MessageActor{RunID: id}, Role: role, Source: source, Content: content}
 	}
 	review := func(id, owner string) types.Message {
-		return msg(id, "user", types.MessageSourceRuntimeEvent, notice(owner))
+		event := msg(id, "user", types.MessageSourceRuntimeEvent, notice(owner))
+		if id == "review2" {
+			event.ReviewPlanID = owner
+			event.Content = notice("B") // Persisted identity takes precedence over rendered text.
+		}
+		return event
 	}
 	call := msg("review1", "assistant", "", "")
 	call.ToolCalls = []types.ToolCall{{ID: "lookup", Function: types.FunctionCall{Name: "read", Arguments: "{}"}}}

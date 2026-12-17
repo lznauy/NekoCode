@@ -12,7 +12,8 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/bot/config"
+	"nekocode/internal/config"
+	"nekocode/internal/testutil"
 	rt "nekocode/runtime"
 )
 
@@ -40,7 +41,7 @@ func TestFirstManualSkillReachesModelAfterHostToolRegistration(t *testing.T) {
 		}
 		out <- sb.String()
 		w.Header().Set("Content-Type", "text/event-stream")
-		fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
+		_, _ = fmt.Fprint(w, "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n")
 	}))
 	defer srv.Close()
 	cfg := config.Config{Active: "local/test", Providers: []config.ProviderConfig{{Name: "local", Protocol: "openai", BaseURL: srv.URL, APIKey: "local-test", Models: []config.ModelDefinition{{Name: "test", Model: "gpt-4o"}}}}}
@@ -51,7 +52,7 @@ func TestFirstManualSkillReachesModelAfterHostToolRegistration(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer engine.Close()
+	defer testutil.Cleanup(t, engine.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
 	id, err := engine.StartRun(ctx, rt.Input{Text: "$tracer review the outline", EnsureSessionIdentity: true})

@@ -5,7 +5,7 @@ import statistics
 from .storage import EVALUATION_CONTRACT_VERSION, read_json, write_json, write_text_atomic
 from .catalog import valid_budgets
 from .layout import outcome_evidence, read_trial_metadata, trial_directory
-from .telemetry import MODEL_METRICS, comparable_cost, elapsed_seconds
+from .telemetry import COORDINATOR_TOOLS, MODEL_METRICS, comparable_cost, elapsed_seconds
 
 
 def trials(run):
@@ -30,8 +30,8 @@ def trials(run):
 PAIRED_COST_METRICS = (
     "model_calls", "total_tokens", "input_tokens", "output_tokens", "fresh_tokens", "cached_tokens",
     "tool_requests", "repeated_tool_requests", "tool_rounds", "tool_rounds_before_first_read",
-    "tool_started", "tool_blocked", "tool_result_errors", "context_snapshot_polls", "same_image_rechecks",
-    "image_rate_limits",
+    "tool_started", "tool_blocked", "tool_result_errors", "all_runtime_tool_errors", "context_snapshot_polls", "same_image_rechecks",
+    "image_rate_limits", *COORDINATOR_TOOLS,
 )
 
 
@@ -58,9 +58,9 @@ def delivery_cost(outcomes):
     result = {"attempts": len(outcomes), "deliveries": successes}
     complete = all(has_complete_calls(o) for o in outcomes)
     costs = [comparable_cost(o) for o in outcomes]
-    for metric in ("model_calls", "total_tokens"):
+    for metric in ("model_calls", "total_tokens", "task_submit"):
         values = [cost.get(metric) for cost in costs]
-        known = complete and all(v is not None for v in values)
+        known = (complete or metric not in MODEL_METRICS) and all(v is not None for v in values)
         result[metric + "_per_delivery"] = sum(values) / successes if successes and known else None
     return result
 
@@ -121,6 +121,8 @@ def compare(baseline, candidate, output):
             row["reasons"].append("invalid budgets")
         elif budgets[0] != budgets[1]:
             row["reasons"].append("budgets differs")
+        if br.get("harness") != cr.get("harness"):
+            row["reasons"].append("session harness differs")
         sharing = [receipt.get("parallel_step_sharing", False) for receipt in (br, cr)]
         if not all(isinstance(value, bool) for value in sharing):
             row["reasons"].append("invalid parallel_step_sharing")
@@ -169,6 +171,7 @@ def compare(baseline, candidate, output):
                                     for case, group in comparable.items()},
               "limitations": ["A small number of repeats does not establish statistical significance.",
                               "External config fingerprints are operator assertions; requested model names do not pin provider deployments.",
+                              "Coordinator counts include resumed tasks, failed calls and intentional checks.",
                               "Only successful matched trials contribute cost deltas; timeouts remain delivery failures.",
                               "Metrics from unreadable logs are excluded. Missing or rotated logs can still undercount."]}
     lines = ["# Harness comparison", "", f"Baseline: {base_run['run_id']}; candidate: {cand_run['run_id']}", "", "| Case | Repeat | Outcome | Reasons |", "|---|---:|---|---|"]
@@ -176,14 +179,16 @@ def compare(baseline, candidate, output):
     lines += ["", "## Cost on matched successful trials", "", "| Metric | Samples | Median delta (candidate − baseline) |", "|---|---:|---:|"]
     lines += [f"| {k} | {v['paired_success_samples']} | {v['median_candidate_minus_baseline']} |" for k, v in aggregate.items()]
     lines += ["", "## Cost per accepted delivery, including failed attempts", "",
-              "| Case | Version | Delivered / attempts | Model calls / delivery | Tokens / delivery |",
-              "|---|---|---:|---:|---:|"]
+              "| Case | Version | Delivered / attempts | Model calls / delivery | Tokens / delivery | Submissions / delivery |",
+              "|---|---|---:|---:|---:|---:|"]
     for case, versions in result["cost_per_delivery"].items():
         for side, value in versions.items():
             calls = value["model_calls_per_delivery"]
             tokens = value["total_tokens_per_delivery"]
+            submissions = value["task_submit_per_delivery"]
             costs = [format(calls, ".2f") if calls is not None else "—",
-                     format(tokens, ",.1f") if tokens is not None else "—"]
+                     format(tokens, ",.1f") if tokens is not None else "—",
+                     format(submissions, ".2f") if submissions is not None else "—"]
             lines.append(f"| {case} | {side} | {value['deliveries']} / {value['attempts']} | " + " | ".join(costs) + " |")
     lines += ["", *["- " + note for note in result["limitations"]]]
     report = "\n".join(lines) + "\n"

@@ -7,11 +7,12 @@ import (
 	"testing"
 	"time"
 
-	tools "nekocode/bot/extension/tool"
-	toolcore "nekocode/bot/extension/tool/runtime/core"
-	"nekocode/bot/extension/tool/runtime/permission"
-	"nekocode/bot/extension/tool/runtime/runner"
+	"nekocode/internal/testutil"
 	"nekocode/runtime"
+	tools "nekocode/tools"
+	toolcore "nekocode/tools/core"
+	runner "nekocode/tools/executor"
+	"nekocode/tools/permission"
 )
 
 type approvalObserverFixture struct{}
@@ -47,7 +48,7 @@ func TestRuntimeApprovalObserverDistinguishesCancellation(t *testing.T) {
 				executor.ExecuteBatch(ctx, []toolcore.ToolCallItem{{ID: "call", Name: "shell", Args: map[string]any{"command": "fixture"}}})
 				return "", nil
 			}), runtime.ServiceGroups{})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			events, err := rt.Events(t.Context(), runtime.EventFilter{Reliable: true, Types: []runtime.EventType{runtime.EventApprovalRequested}})
 			if err != nil {
 				t.Fatal(err)

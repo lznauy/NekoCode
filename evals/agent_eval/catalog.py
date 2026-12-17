@@ -35,7 +35,7 @@ def load_case(name, root=ROOT, case_dir=None, *, include_directories=True):
     directory = Path(case_dir) if case_dir else Path(root) / "cases" / name
     data = read_json(directory / "case.json")
     allowed = {"schema_version", "id", "version", "title", "tags", "prompt", "fixture", "verifier", "requirements", "budgets", "source", "kind"}
-    if (not isinstance(data, dict) or set(data) - {'repository'} != allowed
+    if (not isinstance(data, dict) or set(data) - {'repository', 'git_layers'} != allowed
             or type(data["schema_version"]) is not int or data["schema_version"] != 1 or data["id"] != name):
         raise ValueError(f"invalid case manifest: {name}")
     if type(data["version"]) is not int or data["version"] < 1:
@@ -60,6 +60,8 @@ def load_case(name, root=ROOT, case_dir=None, *, include_directories=True):
         raise ValueError("budgets must be positive integers")
     paths = {key: inside(directory, data[key]) for key in ['prompt', 'verifier']}
     repository = data.get('repository')
+    if 'git_layers' in data and (data['git_layers'] is not True or repository is not None):
+        raise ValueError('git_layers requires a local fixture and true')
     if repository is not None:
         validate_repository(repository)
         if data['fixture'] is not None or data['kind'] != 'review':
@@ -71,6 +73,8 @@ def load_case(name, root=ROOT, case_dir=None, *, include_directories=True):
         paths['fixture'] = inside(directory, data['fixture'])
         if not paths['fixture'].is_dir():
             raise ValueError('case input missing')
+        if data.get('git_layers') and not all((paths['fixture'] / name).is_dir() for name in ('head', 'index', 'worktree')):
+            raise ValueError('git_layers requires head, index and worktree directories')
         for p in paths['fixture'].rglob('*'):
             if p.is_symlink():
                 raise ValueError('seed fixtures cannot contain symlinks')

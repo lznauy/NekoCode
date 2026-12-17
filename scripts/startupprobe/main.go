@@ -7,7 +7,7 @@ import (
 	"os"
 	"time"
 
-	"nekocode/bot/core"
+	core "nekocode/internal/app"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/standard"
 )

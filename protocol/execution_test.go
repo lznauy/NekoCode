@@ -18,7 +18,9 @@ func TestExecutionScopesAreImmutableAndPreserveCancellation(t *testing.T) {
 	if child.Err() != context.Canceled || ExecutionFromContext(context.WithoutCancel(child)).AttemptID != "attempt" {
 		t.Fatal("execution values changed context cancellation semantics")
 	}
-	if ExecutionFromContext(nil) != (ExecutionIdentity{}) || ExecutionFromContext(t.Context()) != (ExecutionIdentity{}) {
-		t.Fatal("unbound context acquired an execution identity")
+	for _, ctx := range []context.Context{nil, t.Context()} {
+		if ExecutionFromContext(ctx) != (ExecutionIdentity{}) {
+			t.Fatal("unbound context acquired an execution identity")
+		}
 	}
 }

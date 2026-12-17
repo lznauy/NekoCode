@@ -6,7 +6,8 @@ import (
 	"sync/atomic"
 	"testing"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/testutil"
 	"nekocode/runtime"
 )
 
@@ -33,7 +34,7 @@ func TestModeSelectionRequiresRunResolver(t *testing.T) {
 	rt := runtime.New(runtime.RunnerFunc(func(context.Context, string, runtime.RunHost) (string, error) {
 		return "", nil
 	}), runtime.ServiceGroups{Modes: modes})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 
 	if rt.Capabilities().InteractionModes {
 		t.Error("mode selection advertised without a run resolver")
@@ -56,7 +57,7 @@ func TestRunWithUnresolvableSelectedMode(t *testing.T) {
 				called = true
 				return "done", nil
 			}), runtime.ServiceGroups{Modes: runtime.ModesServices{Current: func() mode.ID { return selected }}})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			id, err := rt.StartRun(t.Context(), runtime.Input{Text: "inspect"})
 			if err != nil {
 				t.Fatal(err)
@@ -84,7 +85,7 @@ func TestResolverOnlyHostCanRunPlanButCannotCoordinate(t *testing.T) {
 				called = true
 				return "done", nil
 			}), runtime.ServiceGroups{Modes: modes})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			runID, err := rt.StartRun(t.Context(), runtime.Input{Text: "inspect"})
 			if err != nil {
 				t.Fatal(err)
@@ -149,7 +150,7 @@ func TestUnknownModeCannotReachRunnerButControlCommandsRemainUsable(t *testing.T
 			return runtime.CommandResult{Action: runtime.CommandIgnored}, nil
 		}, CommandMenu: func(context.Context, string) (runtime.CommandMenu, bool) { return runtime.CommandMenu{}, false }},
 	})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	id, err := rt.StartRun(context.Background(), runtime.Input{Text: "execute"})
 	if err != nil {
 		t.Fatal(err)

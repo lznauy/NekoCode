@@ -9,6 +9,7 @@ import (
 
 	"nekocode/protocol"
 	"nekocode/runtime/api"
+	"nekocode/runtime/internal/connectors"
 	"nekocode/runtime/internal/core"
 )
 
@@ -260,6 +261,36 @@ func TestManagerCloseIsIdempotent(t *testing.T) {
 	}
 	if err := rt.Close(); err != nil {
 		t.Fatal(err)
+	}
+}
+
+type closingConnector struct{ statusPublishingConnector }
+
+func (c closingConnector) Stop() error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	if _, ok := c.rt.CommandMenuIfCurrent(ctx, "", "/"); ok {
+		return errors.New("runtime admitted a menu while closing")
+	}
+	return ctx.Err()
+}
+
+func TestShutdownCallbacksCanReenterClosedRuntime(t *testing.T) {
+	var rt *Runtime
+	rt = New(&testBot{}, api.ServiceGroups{Lifecycle: api.LifecycleServices{Close: func() error {
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		_, _ = rt.ReplayEvents(ctx, core.EventFilter{RunID: "missing"})
+		return ctx.Err()
+	}}})
+	rt.RegisterConnector("test", func(host core.ConnectorRuntime) connectors.Connector {
+		return closingConnector{statusPublishingConnector{host}}
+	})
+	if _, err := rt.Connect(t.Context(), "test", nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := rt.Close(); err != nil {
+		t.Fatalf("shutdown blocked host callbacks: %v", err)
 	}
 }
 

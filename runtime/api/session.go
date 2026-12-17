@@ -64,3 +64,12 @@ type SessionHistoryWindow struct {
 	HasMore   bool             `json:"has_more"`
 	Total     int              `json:"total"`
 }
+
+// RetainsToolOutput identifies tools whose results remain visible after the turn.
+func RetainsToolOutput(name string) bool {
+	switch name {
+	case "edit", "diff", "write", "shell", "process", "task_batch":
+		return true
+	}
+	return false
+}

@@ -4,7 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"sort"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -29,19 +30,22 @@ type ConnectorCommandMenu interface {
 
 type ConnectorFactory func(rt core.ConnectorRuntime) Connector
 
+// Registration is also the source of truth for the /im command. Instances
+// are constructed lazily, without holding the registry lock across host code.
+type registration struct {
+	once     sync.Once
+	factory  ConnectorFactory
+	instance Connector
+}
+
 type Manager struct {
-	mu         sync.Mutex
-	runtime    core.ConnectorRuntime
-	factories  map[string]ConnectorFactory
-	connectors map[string]Connector
+	mu      sync.Mutex
+	runtime core.ConnectorRuntime
+	entries map[string]*registration // nil once closed
 }
 
 func NewManager(rt core.ConnectorRuntime) *Manager {
-	return &Manager{
-		runtime:    rt,
-		factories:  make(map[string]ConnectorFactory),
-		connectors: make(map[string]Connector),
-	}
+	return &Manager{runtime: rt, entries: make(map[string]*registration)}
 }
 
 func (m *Manager) Register(name string, factory ConnectorFactory) {
@@ -50,20 +54,20 @@ func (m *Manager) Register(name string, factory ConnectorFactory) {
 		return
 	}
 	m.mu.Lock()
-	m.factories[name] = factory
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	if m.entries == nil {
+		return
+	}
+	if m.entries[name] == nil {
+		m.entries[name] = &registration{}
+	}
+	m.entries[name].factory = factory
 }
 
-func (m *Manager) CommandMenu(ctx context.Context, name string, args []string) (protocol.CommandMenu, bool) {
-	conn, err := m.connector(ctx, strings.ToLower(strings.TrimSpace(name)))
-	if err != nil {
-		return protocol.CommandMenu{}, false
-	}
-	provider, ok := conn.(ConnectorCommandMenu)
-	if !ok {
-		return protocol.CommandMenu{}, false
-	}
-	return provider.CommandMenu(ctx, args)
+func (m *Manager) Available() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return len(m.entries) != 0
 }
 
 func (m *Manager) Handle(ctx context.Context, args []string) (string, error) {
@@ -96,10 +100,8 @@ func (m *Manager) Disconnect(name string) (string, error) {
 	if name == "" {
 		return m.usageFor("im disconnect"), nil
 	}
-	m.mu.Lock()
-	conn, ok := m.connectors[name]
-	m.mu.Unlock()
-	if !ok {
+	conn, _ := m.instance(name)
+	if conn == nil {
 		return "", fmt.Errorf("connector %q is not initialized", name)
 	}
 	if err := conn.Stop(); err != nil {
@@ -120,9 +122,6 @@ func (m *Manager) Devices() string {
 			status = "registered"
 		}
 		lines = append(lines, fmt.Sprintf("%s: %s", conn.Name, status))
-		if len(conn.Devices) == 0 {
-			continue
-		}
 		for _, device := range conn.Devices {
 			label := device.Display
 			if label == "" && device.Username != "" {
@@ -137,77 +136,90 @@ func (m *Manager) Devices() string {
 	return strings.Join(lines, "\n")
 }
 
-func (m *Manager) View() core.ConnectView {
+func (m *Manager) instance(name string) (Connector, bool) {
 	m.mu.Lock()
-	names := m.namesLocked()
-	connectors := make(map[string]Connector, len(m.connectors))
-	for name, conn := range m.connectors {
-		connectors[name] = conn
+	defer m.mu.Unlock()
+	if entry := m.entries[name]; entry != nil {
+		return entry.instance, true
+	}
+	return nil, false
+}
+
+type namedConnector struct {
+	name string
+	conn Connector
+}
+
+// Copy names and instances together. Sorting and all host calls happen outside the lock.
+func (m *Manager) snapshot() []namedConnector {
+	m.mu.Lock()
+	result := make([]namedConnector, 0, len(m.entries))
+	for name, entry := range m.entries {
+		result = append(result, namedConnector{name, entry.instance})
 	}
 	m.mu.Unlock()
+	slices.SortFunc(result, func(a, b namedConnector) int { return strings.Compare(a.name, b.name) })
+	return result
+}
 
-	views := make([]core.ConnectorView, 0, len(names))
-	for _, name := range names {
-		conn := connectors[name]
-		view := core.ConnectorView{
-			Name:        name,
-			Registered:  true,
-			Initialized: conn != nil,
-			Status:      "registered",
-		}
-		if viewer, ok := conn.(ConnectorStatusViewer); ok {
+func (m *Manager) View() core.ConnectView {
+	connectors := m.snapshot()
+	views := make([]core.ConnectorView, len(connectors))
+	for i, c := range connectors {
+		view := core.ConnectorView{Status: "registered"}
+		if viewer, ok := c.conn.(ConnectorStatusViewer); ok {
 			view = viewer.ConnectorStatusView()
-			view.Name = name
-			view.Registered = true
-			view.Initialized = true
 		}
-		views = append(views, view)
+		view.Name, view.Registered, view.Initialized = c.name, true, c.conn != nil
+		views[i] = view
 	}
 	return core.ConnectView{Connectors: views}
 }
 
 func (m *Manager) connector(ctx context.Context, name string) (Connector, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
-	if conn, ok := m.connectors[name]; ok {
+	entry := m.entries[name]
+	if entry == nil {
+		names := slices.Sorted(maps.Keys(m.entries))
+		m.mu.Unlock()
+		return nil, fmt.Errorf("unknown connector %q. Available: %s", name, strings.Join(names, ", "))
+	}
+	if conn := entry.instance; conn != nil {
+		m.mu.Unlock()
 		return conn, nil
 	}
-	factory, ok := m.factories[name]
-	if !ok {
-		return nil, fmt.Errorf("unknown connector %q. Available: %s", name, strings.Join(m.namesLocked(), ", "))
+	factory := entry.factory
+	m.mu.Unlock()
+
+	// HandleCommand configures credentials before a connector may Start.
+	entry.once.Do(func() {
+		conn := factory(m.runtime)
+		m.mu.Lock()
+		entry.instance = conn
+		m.mu.Unlock()
+	})
+	conn, _ := m.instance(name)
+	if conn == nil {
+		return nil, fmt.Errorf("connector %q is unavailable", name)
 	}
-	conn := factory(m.runtime)
-	// Do NOT auto-start here: Start requires credentials that are themselves
-	// configured via HandleCommand (e.g. /im connect feishu add ...). Starting
-	// lazily would deadlock first-time setup — the command never runs because
-	// Start fails on missing config. Connectors start themselves from their
-	// command handlers once configured.
-	m.connectors[name] = conn
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	return conn, nil
 }
 
-// runningFileDeliverers returns the running connectors that support file
-// delivery. Connectors are keyed by name.
-func (m *Manager) runningFileDeliverers() map[string]protocol.FileDeliverer {
-	m.mu.Lock()
-	snapshot := make(map[string]Connector, len(m.connectors))
-	for name, conn := range m.connectors {
-		snapshot[name] = conn
+func fileDeliverer(conn Connector) protocol.FileDeliverer {
+	d, ok := conn.(protocol.FileDeliverer)
+	if !ok {
+		return nil
 	}
-	m.mu.Unlock()
-
-	deliverers := make(map[string]protocol.FileDeliverer)
-	for name, conn := range snapshot {
-		deliverer, ok := conn.(protocol.FileDeliverer)
-		if !ok {
-			continue
-		}
-		if viewer, ok := conn.(ConnectorStatusViewer); ok && !viewer.ConnectorStatusView().Running {
-			continue
-		}
-		deliverers[name] = deliverer
+	if viewer, ok := conn.(ConnectorStatusViewer); ok && !viewer.ConnectorStatusView().Running {
+		return nil
 	}
-	return deliverers
+	return d
 }
 
 // DeliverFile sends a local file to the named connector's paired chats.
@@ -218,52 +230,48 @@ func (m *Manager) DeliverFile(ctx context.Context, name, path string) ([]string,
 	if name == "" {
 		return nil, errors.New("specify a delivery connector; * explicitly broadcasts")
 	}
-	deliverers := m.runningFileDeliverers()
-	if name != "*" {
-		deliverer, ok := deliverers[name]
-		if !ok {
-			m.mu.Lock()
-			_, registered := m.factories[name]
-			m.mu.Unlock()
-			if !registered {
-				return nil, fmt.Errorf("unknown connector %q", name)
-			}
-			return nil, fmt.Errorf("connector %q is not running or does not support file delivery", name)
-		}
-		deliverers = map[string]protocol.FileDeliverer{name: deliverer}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
-	if len(deliverers) == 0 {
-		return nil, errors.New("no running connector supports file delivery (telegram and feishu do when configured)")
+	var recipients []namedConnector
+	if name == "*" {
+		recipients = m.snapshot()
+	} else {
+		conn, registered := m.instance(name)
+		if !registered {
+			return nil, fmt.Errorf("unknown connector %q", name)
+		}
+		recipients = []namedConnector{{name, conn}}
 	}
 	var sent []string
 	var errs []error
-	names := make([]string, 0, len(deliverers))
-	for name := range deliverers {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	for _, connectorName := range names {
+	for _, dest := range recipients {
+		deliverer := fileDeliverer(dest.conn)
+		if deliverer == nil {
+			continue
+		}
 		if err := ctx.Err(); err != nil {
 			errs = append(errs, err)
 			break
 		}
-		deliverer := deliverers[connectorName]
 		if err := deliverer.DeliverFile(ctx, path); err != nil {
-			errs = append(errs, fmt.Errorf("%s: %w", connectorName, err))
+			errs = append(errs, fmt.Errorf("%s: %w", dest.name, err))
 			continue
 		}
-		sent = append(sent, connectorName)
+		sent = append(sent, dest.name)
 	}
-	sort.Strings(sent)
-	if len(sent) == 0 {
-		return nil, errors.Join(errs...)
+	if len(sent) == 0 && len(errs) == 0 {
+		if name != "*" {
+			return nil, fmt.Errorf("connector %q is not running or does not support file delivery", name)
+		}
+		return nil, errors.New("no running connector supports file delivery (telegram and feishu do when configured)")
 	}
 	return sent, errors.Join(errs...)
 }
 
 func (m *Manager) usageFor(command string) string {
 	m.mu.Lock()
-	names := m.namesLocked()
+	names := slices.Sorted(maps.Keys(m.entries))
 	m.mu.Unlock()
 	if len(names) == 0 {
 		return "No connectors registered."
@@ -273,31 +281,22 @@ func (m *Manager) usageFor(command string) string {
 
 func (m *Manager) Close() error {
 	m.mu.Lock()
-	connectors := make(map[string]Connector, len(m.connectors))
-	for name, conn := range m.connectors {
-		connectors[name] = conn
-	}
-	m.connectors = make(map[string]Connector)
-	m.factories = make(map[string]ConnectorFactory)
+	entries := m.entries
+	m.entries = nil
 	m.mu.Unlock()
 
 	var errs []error
-	for _, conn := range connectors {
-		if err := conn.Stop(); err != nil {
-			errs = append(errs, err)
+	for _, entry := range entries {
+		// Drain an in-flight factory without initializing unused connectors.
+		entry.once.Do(func() {})
+		if entry.instance != nil {
+			if err := entry.instance.Stop(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	if len(errs) > 0 {
-		return fmt.Errorf("failed to stop connectors: %v", errs)
+		return fmt.Errorf("failed to stop connectors: %w", errors.Join(errs...))
 	}
 	return nil
-}
-
-func (m *Manager) namesLocked() []string {
-	names := make([]string, 0, len(m.factories))
-	for name := range m.factories {
-		names = append(names, name)
-	}
-	sort.Strings(names)
-	return names
 }

@@ -11,8 +11,9 @@ import (
 
 	"github.com/google/uuid"
 
+	"nekocode/internal/cleanup"
+	"nekocode/internal/fs"
 	"nekocode/runtime/internal/core"
-	"nekocode/util/fs"
 )
 
 // Older temporary-session runs could write a single restoration diagnostic
@@ -53,7 +54,7 @@ func readCleanupEvent(ctx context.Context, path string) (core.Event, bool) {
 	if err != nil {
 		return core.Event{}, false
 	}
-	defer f.Close()
+	defer cleanup.Close(f)
 	stop := context.AfterFunc(ctx, func() { _ = f.Close() })
 	defer stop()
 	info, err := f.Stat()

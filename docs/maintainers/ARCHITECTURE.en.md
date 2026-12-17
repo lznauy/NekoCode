@@ -1,6 +1,6 @@
 # NekoCode architecture
 
-[简体中文](ARCHITECTURE.md)
+[简体中文](ARCHITECTURE.md) · [Maintenance baseline](ARCHITECTURE_BASELINE.en.md)
 
 A request enters through a client, passes through Runtime and reaches the agent through a Runner. The agent calls the model, executes tools and consumes results. Runtime publishes events to clients and the bot persists session and workspace state.
 
@@ -11,12 +11,29 @@ TUI / IM / Headless / ACP / HTTP / A2A
                   |
         runtime/standard or agentrunner
                   |
-       bot/core -> bot/agent
+       internal/app -> agent
                      |-- contextmgr -> provider/llm
                      |-- policy
-                     |-- extension/tool
+                     |-- tools
                      +-- subagent
 ```
+
+## Directory migration
+
+| Current directory | Responsibility | Previous location |
+| --- | --- | --- |
+| [cmd](../../cmd) | Launch nekocode, daemon and headless | cmd/tui moved to cmd/nekocode |
+| [client/tui](../../client/tui) | Terminal interactions, internal task panel and transcript | interaction/tui |
+| [adapter](../../adapter) | ACP, Headless, IM, HTTP and A2A transports | acp, headless, interaction/connect, runtime/{httpapi,a2aapi} |
+| [agent](../../agent) | Loop, subagents, context, policy, prompts, modes and budgets | bot/{agent,contextmgr,policy,decision,prompt}, mode, util/modelbudget |
+| [tools](../../tools) | Registry, executor, permissions, sandbox and implementations | runtime and builtin under bot/extension/tool |
+| [provider](../../provider) | Model interfaces, clients, catalog and reasoning options | bot/{provider,modelcatalog,reasoning} |
+| [extension](../../extension) | Roles, skills, MCP and A2A integration | Remaining packages under bot/extension |
+| [session](../../session) | Persistence and checkpoints | bot/{session,checkpoint} |
+| [internal](../../internal) | Application wiring, configuration, project services, logging and shared helpers | bot/core and related services, logger, util |
+| [website](../../website) | Website sources and build | official |
+
+The legacy `bot/*` and top-level `mode` packages have been removed. External projects should use `nekocode/runtime/standard` for runtime construction and configuration and `nekocode/agent/mode` for mode definitions. Go restricts access to `internal` packages. Run `go test ./internal/architecture` to check dependency boundaries.
 
 ## Where to read the code
 
@@ -24,10 +41,29 @@ TUI / IM / Headless / ACP / HTTP / A2A
 | --- | --- |
 | [protocol](../../protocol) | Shared events, values and execution identities. |
 | [runtime](../../runtime) | Run admission and cancellation, session selection, approval queues, events, recordings and connector lifecycle. `standard` assembles the full bot and `agentrunner` adapts a standalone agent. |
-| [bot/core](../../bot/core) | Builds the model, context and constrained toolset. Wires configuration, sessions, extensions, subtasks and lifecycle. |
-| [bot/agent](../../bot/agent) | Main loop, reasoning stream, tool feedback and final delivery. `internal/kernel` controls the loop and `subagent` runs independent tasks with resolved roles. |
-| [bot/contextmgr](../../bot/contextmgr), [bot/session](../../bot/session) | Manage the model’s working context and durable session history, respectively. |
-| [bot/extension](../../bot/extension), [bot/policy](../../bot/policy/README.md) | The extension manager assembles roles, skills, MCP and tools. Policy owns hooks, decisions and the tool ledger. |
+| [internal/app](../../internal/app) | Builds the model, context and constrained toolset. Wires configuration, sessions, extensions, subtasks and lifecycle. |
+| [agent](../../agent) | Main loop, reasoning stream, tool feedback and final delivery. `internal/kernel` controls the loop and `subagent` runs independent tasks with resolved roles. |
+| [agent/contextmgr](../../agent/contextmgr), [session](../../session) | Manage the model’s working context and durable session history, respectively. |
+| [extension](../../extension), [agent/policy](../../agent/policy/README.md) | The extension manager assembles roles, skills, MCP and tools. Policy owns hooks, decisions and the tool ledger. |
+
+## Agent file layout
+
+Both agents use `loop.go`, `model.go` and `tools.go` for the execution loop, model calls and tool execution. Use lowercase filenames with underscores between words. Name files for their responsibility within a package, as in `contextmgr/history.go`. Group related files with a common prefix, as in `delivery_format.go` and `delivery_recovery.go`.
+
+- The [subagent engine](../../agent/subagent/engine.go) creates each run. [Submission](../../agent/subagent/submission.go) handles corrections, [result](../../agent/subagent/result.go) builds return values and [checkpoint](../../agent/subagent/checkpoint.go) handles persistence and interrupted runs.
+- [Request](../../agent/contextmgr/request.go) assembles model input. [Usage](../../agent/contextmgr/usage.go) tracks tokens and cache statistics. [Configuration](../../agent/contextmgr/configuration.go) manages model and prompt settings.
+- Name package tests `<topic>_test.go`. Tests that need a live model use `<topic>_live_test.go` and the `harness_live` build tag. Put tests that exercise multiple modules through public APIs in [integration](../../agent/integration).
+
+## Where to change behavior
+
+| Question | Entry point |
+| --- | --- |
+| Can this turn finish? | [reviewAnswer and closeAnswer](../../agent/turn.go) handle candidate answers and forced delivery. [delivery](../../agent/delivery_format.go) interprets interactive formats. [modelbudget](../../agent/budget/delivery.go) estimates the final reply reserve. |
+| How does the host configure a run? | [RunOptions](../../agent/run_options.go) resolves compatibility defaults at entry. Explicit fields take precedence. |
+| Who owns a checklist? | [todo](../../protocol/todo) validates transitions. [Context manager](../../agent/contextmgr/todo.go) commits them. [Agent](../../agent/todo.go) bounds corrections per plan and checks worker activity before reopening an answer. |
+| What does a worker submit? | [schema.go](../../agent/subagent/internal/handoff/schema.go) defines the fields for this run. [Validation](../../agent/subagent/internal/handoff/decode.go) and [correction](../../agent/subagent/internal/handoff/correction.go) share that definition. [Report text](../../protocol/handoff_text.go) owns the saved format and summary extraction. |
+| Which task attempt is current? | [taskview](../../runtime/internal/taskview) merges recorded, live and scheduler state. Clients use `CurrentAttempt()` for current work and `LatestAttempt` for history. |
+| Where do tool-specific rules belong? | [runner](../../tools/executor) separates execution, authorization, risk assessment and confirmation. [Compose table handling](../../tools/compose/internal/table) can be tested independently of JS. |
 
 ## Inside one turn
 

@@ -6,21 +6,23 @@ import (
 	"testing"
 	"time"
 
+	modelbudget "nekocode/agent/budget"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
 )
 
 func TestBackgroundFullHistoryStillAllowsExistingTaskResume(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
 	for i := range backgroundstate.HistoryLimit {
 		id := fmt.Sprintf("task-%d", i)
-		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: "session", Status: "completed", Notified: true, PendingUpdates: []string{"unread instruction"}, UpdateSequence: 1}}
+		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: "session", Status: "completed", Delivery: "delivered", PendingUpdates: []string{"unread instruction"}, UpdateSequence: 1}}
 		b.order = append(b.order, id)
 	}
 	b.mu.Unlock()
@@ -45,7 +47,7 @@ func TestBackgroundFullHistoryStillAllowsExistingTaskResume(t *testing.T) {
 
 func TestBackgroundCancellationOverridesPartialHandoff(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	events, err := rt.Events(ctx, core.EventFilter{SubAgentID: "task", Types: []core.EventType{core.EventSubAgentEnded}})
@@ -87,7 +89,7 @@ func TestBackgroundCancellationOverridesPartialHandoff(t *testing.T) {
 
 func TestBackgroundAdmissionPrunesEnoughLoadedTerminalHistory(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
 	// Session history can be loaded independently, exceeding the admission cache.
@@ -97,7 +99,7 @@ func TestBackgroundAdmissionPrunesEnoughLoadedTerminalHistory(t *testing.T) {
 		if i >= backgroundstate.HistoryLimit {
 			sessionID = "previous-session"
 		}
-		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: sessionID, Status: "completed", Notified: true}}
+		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: sessionID, Status: "completed", Delivery: "delivered"}}
 		b.order = append(b.order, id)
 	}
 	b.mu.Unlock()
@@ -117,7 +119,7 @@ func TestBackgroundAdmissionPrunesEnoughLoadedTerminalHistory(t *testing.T) {
 
 func TestPendingBackgroundPlanScopesActiveTasks(t *testing.T) {
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), testsupport.Services(t.TempDir()))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	b.mu.Lock()
 	for i, status := range []string{"queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question", "completed", "failed", "interrupted"} {
@@ -139,7 +141,7 @@ func TestPendingBackgroundPlanScopesActiveTasks(t *testing.T) {
 func TestAdmissionAtHistoryLimitKeepsItsSelectedDependency(t *testing.T) {
 	services := testsupport.Services(t.TempDir())
 	rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "reviewed", nil }), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	release, err := b.Acquire("session")
 	if err != nil {
@@ -149,7 +151,7 @@ func TestAdmissionAtHistoryLimitKeepsItsSelectedDependency(t *testing.T) {
 	b.lockMutation()
 	for i := range backgroundstate.HistoryLimit {
 		id := fmt.Sprintf("done-%03d", i)
-		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: "session", Status: "completed", Notified: true}}
+		b.entries[id] = &backgroundEntry{Task: backgroundstate.Task{ResultVersion: 1, ID: id, SessionID: "session", Status: "completed", Delivery: "delivered"}}
 		b.order = append(b.order, id)
 	}
 	b.unlockMutation()
@@ -174,4 +176,30 @@ func TestAdmissionAtHistoryLimitKeepsItsSelectedDependency(t *testing.T) {
 		t.Fatalf("admission discarded the wrong task: dependency=%v unrelated=%v dependent=%v", seen["done-000"], seen["done-001"], seen["new"])
 	}
 	waitBackgroundStatus(t, rt, "new", "completed")
+}
+
+func TestBudgetPeersFollowLedgerAcrossPlans(t *testing.T) {
+	budget, _ := modelbudget.New(36)
+	other, _ := modelbudget.New(36)
+	self := &backgroundEntry{Task: backgroundstate.Task{ID: "a", Status: "running", GroupID: "first"}, callBudget: budget}
+	sibling := &backgroundEntry{Task: backgroundstate.Task{ID: "b", Status: "running", GroupID: "second"}, callBudget: other}
+	h := backgroundHost{id: "a", tasks: &Service{entries: map[string]*backgroundEntry{"a": self, "b": sibling}}}
+	if h.HasBudgetPeer() {
+		t.Fatal("independent ledger reduced share")
+	}
+	sibling.callBudget = budget
+	for _, status := range []string{"queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question"} {
+		sibling.Status = status
+		if !h.HasBudgetPeer() {
+			t.Fatalf("missing peer in %s", status)
+		}
+	}
+	sibling.Status = "completed"
+	if h.HasBudgetPeer() {
+		t.Fatal("settled task still holds a share")
+	}
+	self.settling = true
+	if !h.HasBudgetPeer() {
+		t.Fatal("stale host claimed exclusive use")
+	}
 }

@@ -20,6 +20,8 @@
 
 本地 stdio 服务用 `command`、`args`、`env` 和可选 `cwd`，默认从项目根目录启动。远程 Streamable HTTP 服务用 `url` 和可选 `headers`。配置文件最多 1 MiB，空配置写 `{"mcpServers":{}}`。远程默认 HTTPS，非回环 HTTP 需显式 `allow_insecure_http`，流量将以明文传输。
 
+模型可用 `capability(action=list, query="关键词")` 搜索当前可见且就绪的工具。多个词必须全部命中服务名、工具名或描述，最多返回 12 项。唯一命中时会在大小预算内附带参数 schema；缺少 schema 时仍可用 `inspect` 获取。省略 `query` 可列出完整目录。
+
 ### 远程 MCP 与 OAuth
 
 在 `/mcp` 中查看、启停服务，重载后重试连接错误。用 `/mcp-login documents` 授权，`/mcp-cancel documents` 取消等待，`/mcp-logout documents` 删除本机凭据。OAuth 使用 PKCE，浏览器须与 NekoCode 同机，回调路径为 `/oauth/callback`，等待限 5 分钟。预注册客户端可设 `oauth_client_id`、`oauth_client_secret`、`oauth_callback_port` 或 `oauth_client_metadata_url`。凭据按服务和来源隔离，存于用户私有目录。

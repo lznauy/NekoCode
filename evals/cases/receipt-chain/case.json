@@ -1,0 +1,38 @@
+{
+  "schema_version": 1,
+  "id": "receipt-chain",
+  "version": 1,
+  "title": "跨步数检查点的发布回执核对",
+  "tags": [
+    "multi-agent-project",
+    "continuity"
+  ],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "answer",
+      "description": "完整有序的回执及最终负责人",
+      "required": true
+    },
+    {
+      "id": "continuity",
+      "description": "同一执行者依次只读各回执",
+      "required": true
+    },
+    {
+      "id": "unchanged",
+      "description": "原件不变",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 240,
+    "model_calls": 36,
+    "total_tokens": 650000,
+    "verifier_seconds": 30
+  },
+  "source": "Original synthetic receipt chain based on observed step-limit handoffs"
+}

@@ -5,6 +5,7 @@ import (
 	"sync"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/connectors"
@@ -24,7 +25,7 @@ type testRuntime struct {
 
 func newTestRuntime(runner api.Runner, services api.ServiceGroups) *testRuntime {
 	rt := &testRuntime{events: eventbus.NewEventBus()}
-	rt.Runtime, rt.background = foreground.Assemble(runner, services, rt.events, connectors.NewManager(rt), New)
+	rt.Runtime, rt.background, _ = foreground.Assemble(runner, services, rt.events, connectors.NewManager(rt), New)
 	// Background scenarios seed receipts directly before exercising the scheduler.
 	rt.background.initMapsLocked()
 	rt.TaskControl = rt.background
@@ -39,8 +40,8 @@ func storageHost(root string) coordination.Host {
 func TestLightweightRuntimeStartsSchedulerOnFirstTask(t *testing.T) {
 	runner := api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "ok", nil })
 	rt := &testRuntime{events: eventbus.NewEventBus()}
-	rt.Runtime, rt.background = foreground.Assemble(runner, api.ServiceGroups{}, rt.events, connectors.NewManager(rt), New)
-	defer rt.Close()
+	rt.Runtime, rt.background, _ = foreground.Assemble(runner, api.ServiceGroups{}, rt.events, connectors.NewManager(rt), New)
+	defer testutil.Cleanup(t, rt.Close)
 	id, err := rt.StartRun(t.Context(), core.Input{Text: "hello"})
 	if err != nil {
 		t.Fatal(err)

@@ -5,129 +5,126 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync/atomic"
 	"time"
 
-	"nekocode/mode"
+	modelbudget "nekocode/agent/budget"
+	"nekocode/agent/mode"
+	"nekocode/internal/filelock"
+	"nekocode/internal/slash"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/runhost"
 	"nekocode/runtime/internal/scheduler"
-	"nekocode/util/filelock"
-	"nekocode/util/modelbudget"
 )
 
 type submissionWriter interface {
 	BeginSubmission(context.Context, string) (context.Context, func(), error)
 }
 
-type runHost struct {
-	*runhost.Host
-	runtime *Runtime
-	lease   *runcontrol.Lease
+// Automatic turns acquire the writer before they can claim work. For an
+// interactive turn the run goroutine does it after resolving local commands.
+// A successful writer can have nothing to release.
+type runSubmission struct {
+	input     core.Input
+	sessionID string
+	pending   submissionWriter
+	release   func()
 }
 
-func (r *Runtime) newRunHost(id core.RunID, lease *runcontrol.Lease, images []core.ImageAttachment) runHost {
-	services := runhost.Services{Events: r.events, Approvals: r.approvals, Questions: r.questions,
-		Step: r.publishStep, BeginWaiting: r.beginWaiting, Resume: r.resumeRun}
-	return runHost{Host: runhost.New(&services, id, lease, images), runtime: r, lease: lease}
+func (s *runSubmission) begin(ctx context.Context) (context.Context, error) {
+	if s.pending == nil {
+		return ctx, nil
+	}
+	admitted, release, err := s.pending.BeginSubmission(ctx, s.input.Text)
+	if err != nil {
+		return ctx, err
+	}
+	s.pending, s.release = nil, release
+	return admitted, nil
 }
 
-func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
+func (s *runSubmission) close() {
+	if release := s.release; release != nil {
+		s.release = nil
+		release()
+	}
+}
+
+// Once a run has an ID it owns any one-shot downloads. The accepted
+// attachments are already handled by staging. Drafts stay with the caller.
+func (s *runSubmission) releaseDownloads(accepted bool) {
+	for _, img := range s.input.Images {
+		if img.DiscardOnReject && img.Release != nil && (!accepted || !img.BoundTo(s.input.Text)) {
+			img.Release()
+		}
+	}
+}
+
+func (r *Runtime) newRunHost(id core.RunID, lease *runcontrol.Lease, images []core.ImageAttachment) *runhost.Host {
+	return runhost.New(&runhost.Services{
+		Events: r.events, Approvals: r.approvals, Questions: r.questions,
+		Step: r.publishStep, BeginWaiting: r.beginWaiting, Resume: r.resumeRun,
+		Tasks: r.background, CurrentSessionID: r.CurrentSessionID, SuperAgent: r.superAgent,
+	}, id, lease, images)
+}
+
+// A terminal event can immediately trigger another submission. Return the
+// writer and settle the input first, including on errors and panics.
+func (r *Runtime) run(turn foregroundTurn, submission runSubmission) {
+	var next func()
+	defer func() {
+		r.contextView.invalidate()
+		if recovered := recover(); recovered != nil {
+			r.finishRun(turn.id, "", fmt.Errorf("runtime: run %s panicked: %v", turn.id, recovered))
+		}
+		close(turn.execution.settled)
+		if r.endRun(turn) == core.RunDone && next != nil {
+			next()
+		}
+	}()
+
+	output, next, err := r.executeTurn(turn, &submission)
+	turn.execution.roleChanged = errors.Is(err, protocol.ErrTaskRoleChanged)
+	r.finishRun(turn.id, output, err)
+}
+
+// A successful agent response may request a continuation. Only the turn that
+// wins terminal publication can run it after the foreground slot is free.
+func (r *Runtime) executeTurn(turn foregroundTurn, submission *runSubmission) (string, func(), error) {
+	sessionID, input := submission.sessionID, submission.input
 	runID, execution := turn.id, turn.execution
 	lease := execution.lease
-	ctx := execution.ctx
-	ctx = protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{RunID: string(runID)})
-	stopMetricsUpdates := func() {}
-	withMetrics := false
+	ctx := protocol.WithExecutionIdentity(execution.ctx, protocol.ExecutionIdentity{RunID: string(runID)})
 	goalHost, supportsGoal := r.runner.(interface{ PendingGoalRun(string) bool })
-	interactiveGoal := supportsGoal && execution.finishSession == nil && input.ScheduleGoalContinuations && !protocol.CoordinationFromContext(ctx).Notification
-	var checkGoal bool
-	var goalRole protocol.TaskRoleScope
+	interactiveGoal := supportsGoal && execution.scope == nil && input.ScheduleGoalContinuations && !protocol.CoordinationFromContext(ctx).Notification
 	if interactiveGoal {
 		ctx = protocol.WithGoalScheduling(ctx)
 	}
-	defer func() {
-		stopMetricsUpdates()
-		r.invalidateContext()
-		if recovered := recover(); recovered != nil {
-			r.finishRun(runID, "", fmt.Errorf("runtime: run %s panicked: %v", runID, recovered), withMetrics)
-		}
-		if checkGoal {
-			r.mu.Lock()
-			checkGoal = r.turn.status == core.RunDone && r.turn.id == runID
-			r.mu.Unlock()
-		}
-		execution.withMetrics = withMetrics
-		close(execution.settled)
-		r.endRun(turn)
-		if checkGoal {
-			r.continueGoal(execution.admissionContext, runID, sessionID, input.Source, goalRole, goalHost.PendingGoalRun)
-		}
-	}()
 
-	// Drafts stay with their caller on rejection. Connectors hand over one-shot
-	// downloads as soon as StartRun returns a run ID, before writer admission.
-	originalImages := input.Images
 	accepted := false
-	defer func() {
-		if !accepted {
-			for _, img := range originalImages {
-				if img.DiscardOnReject && img.Release != nil {
-					img.Release()
-				}
-			}
-		}
-	}()
-
-	releaseWrite := execution.releaseWriter
-	releaseWriter := func() {
-		if releaseWrite != nil {
-			releaseWrite()
-			releaseWrite = nil
-		}
-	}
-	defer releaseWriter()
-	finish := func(output string, err error, metrics bool) {
-		if errors.Is(err, protocol.ErrTaskRoleChanged) {
-			if changed, ok := ctx.Value(coordinatorRoleChangeKey{}).(*atomic.Bool); ok {
-				changed.Store(true)
-			}
-		}
-		// A terminal event can immediately trigger a submission in another
-		// process. Publish it after the committed session is available.
-		releaseWriter()
-		r.finishRun(runID, output, err, metrics)
-	}
-	if writer, ok := r.runner.(submissionWriter); ok && releaseWrite == nil && !r.commands.Contains(input.Text) {
-		admitted, release, err := writer.BeginSubmission(ctx, input.Text)
+	defer func() { submission.releaseDownloads(accepted) }()
+	defer submission.close()
+	args, connectorCommand := r.connectors.Command(input.Text)
+	if !connectorCommand {
+		var err error
+		ctx, err = submission.begin(ctx)
 		if err != nil {
-			finish("", err, false)
-			return
+			return "", nil, err
 		}
-		releaseWrite = release
-		ctx = admitted
 	}
 
-	// Connector-downloaded images move into session attachment storage before
-	// anything consumes them. This is file I/O, so it deliberately runs here —
-	// in the run goroutine, outside StartRun's mutation lock — rather than
-	// blocking capability changes (model/config switches) on large copies.
+	// Copy downloads outside the admission lock before any consumer sees them.
 	input, finishAttachments, attachmentErr := r.stageImageAttachments(ctx, input)
-	defer func() {
-		if !accepted {
-			finishAttachments(false)
-		}
-	}()
+	defer finishAttachments(false)
 	if attachmentErr != nil {
-		finish("", attachmentErr, false)
-		return
+		return "", nil, attachmentErr
 	}
 	host := r.newRunHost(runID, lease, input.Images)
+	continuation := protocol.IsGoalContinuation(ctx)
 	source := input.Source
-	if protocol.IsGoalContinuation(ctx) {
+	if continuation {
 		source = core.SourceRef{Kind: "goal_continuation"}
 	} else if source.Kind == "" {
 		source = core.SourceRef{Kind: "runtime"}
@@ -135,144 +132,156 @@ func (r *Runtime) run(turn foregroundTurn, input core.Input, sessionID string) {
 	if !lease.Guard(func() {
 		r.events.Publish(core.Event{RunID: runID, SessionID: sessionID, Type: core.EventRunStarted, Source: source})
 	}) {
-		return
+		return "", nil, context.Canceled
 	}
-	if handled, err := r.handleRuntimeCommand(ctx, input, host); handled {
-		finish("", err, false)
-		return
+	if connectorCommand {
+		response, err := r.connectors.Execute(ctx, args)
+		if err != nil {
+			response = err.Error()
+		}
+		runhost.System(host, response, core.SourceRef{Kind: "runtime"})
+		return "", nil, err
 	}
 
 	agentInput := input.Text
-	if !protocol.IsGoalContinuation(ctx) {
+	if !continuation {
 		var proceed bool
 		var err error
-		agentInput, proceed, err = r.handleBotCommand(ctx, runID, input.Text, host)
+		agentInput, proceed, err = r.handleBotCommand(ctx, input.Text, host)
 		if !proceed {
-			finish("", err, false)
-			return
+			return "", nil, err
 		}
 	}
-	if resolve := r.services.Modes.Resolve; resolve != nil {
-		snapshot, err := resolve(input.Text)
-		if err != nil {
-			finish("", err, false)
-			return
-		}
-		if err := validateSessionRunMode(ctx, snapshot.ID); err != nil {
-			finish("", err, false)
-			return
-		}
-		ctx = mode.WithSnapshot(ctx, snapshot)
-		if snapshot.ID == mode.SuperAgent {
-			if !r.superAgent() {
-				finish("", api.NewError(api.ErrorUnsupported, "start_run", "Super Agent execution requires Modes.Current to select Super Agent"), false)
-				return
-			}
-			release, err := r.background.Acquire(r.CurrentSessionID())
-			if release != nil {
-				defer release()
-			}
-			if err != nil && !errors.Is(err, filelock.ErrSessionActive) {
-				finish("", err, false)
-				return
-			}
-		}
-	} else if current := r.services.Modes.Current; current != nil {
-		// A restored selection also needs its execution policy, even when
-		// the host exposes mode selection as read-only.
-		if id := current(); id != "" && id != mode.Standard {
-			finish("", api.NewError(api.ErrorUnsupported, "start_run", fmt.Sprintf("interaction mode %q requires Modes.Resolve", id)), false)
-			return
-		}
+	ctx, releaseMode, err := r.resolveRunMode(ctx, input.Text, execution.scope)
+	if releaseMode != nil {
+		defer releaseMode()
+	}
+	if err != nil {
+		return "", nil, err
 	}
 	if !lease.Guard(func() {
 		// A turn supersedes the waiting foreground goal when it is accepted
 		// in that session. A scoped run may temporarily select another session.
-		if foreground, scoped := ctx.Value(sessionRunKey{}).(string); !scoped || sessionID == foreground {
+		if execution.scope == nil || sessionID == execution.scope.foreground {
 			r.mu.Lock()
 			r.goalTurn = runID
 			r.mu.Unlock()
 		}
-		if !protocol.IsGoalContinuation(ctx) {
-			r.publishAcceptedInput(ctx, runID, input)
+		if !continuation {
+			r.publishAcceptedInput(ctx, runID, input, false)
 			accepted = true
 			finishAttachments(true)
 		}
 	}) {
-		return
+		return "", nil, context.Canceled
 	}
 
-	withMetrics = true
-	stopMetricsUpdates = r.startMetricsUpdates(runID, lease)
+	execution.withMetrics = true
+	defer r.startMetricsUpdates(runID, lease)()
 	agentInput += input.ModelPromptSuffix
 	agentInput = protocol.InputWithImageAttachments(agentInput, input.Images, r.VisionEnabled())
 	if modelbudget.FromContext(ctx) != nil {
 		ctx = modelbudget.WithHandoffSettlement(ctx, r.background.ReleaseIdleHandoffs)
 	}
 	result, err := r.runner.Run(ctx, agentInput, host)
-	checkGoal = interactiveGoal && err == nil && ctx.Err() == nil && goalHost.PendingGoalRun(string(runID))
-	if checkGoal {
-		goalRole = r.currentTaskRole()
+	if interactiveGoal && err == nil && ctx.Err() == nil && goalHost.PendingGoalRun(string(runID)) {
+		// Capture the role and any newly allocated session while we own the writer.
+		role := r.currentTaskRole()
+		if sessionID == "" {
+			sessionID = r.CurrentSessionID()
+		}
+		source := input.Source
+		return result, func() {
+			r.continueGoal(execution.admissionContext, runID, sessionID, source, role, goalHost.PendingGoalRun)
+		}, nil
 	}
-	if checkGoal && sessionID == "" {
-		// The first goal command may create the session after run admission.
-		// Capture its identity while this run still owns the foreground.
-		sessionID = r.CurrentSessionID()
+	return result, nil, err
+}
+
+// resolveRunMode runs only after commands have had a chance to change the mode.
+// The caller holds a Super Agent reservation through the agent turn.
+func (r *Runtime) resolveRunMode(ctx context.Context, text string, scope *scopedSession) (context.Context, func(), error) {
+	modes := r.services.Modes
+	if modes.Resolve == nil {
+		// A restored selection still needs its execution policy.
+		if modes.Current != nil {
+			if id := modes.Current(); id != "" && id != mode.Standard {
+				return ctx, nil, api.NewError(api.ErrorUnsupported, "start_run", fmt.Sprintf("interaction mode %q requires Modes.Resolve", id))
+			}
+		}
+		return ctx, nil, nil
 	}
-	finish(result, err, true)
+	snapshot, err := modes.Resolve(text)
+	if err != nil {
+		return ctx, nil, err
+	}
+	if err := scope.validateMode(snapshot.ID); err != nil {
+		return ctx, nil, err
+	}
+	ctx = mode.WithSnapshot(ctx, snapshot)
+	if snapshot.ID != mode.SuperAgent {
+		return ctx, nil, nil
+	}
+	if !r.superAgent() {
+		return ctx, nil, api.NewError(api.ErrorUnsupported, "start_run", "Super Agent execution requires Modes.Current to select Super Agent")
+	}
+	release, err := r.background.Acquire(r.CurrentSessionID())
+	if errors.Is(err, filelock.ErrSessionActive) {
+		err = nil
+	}
+	return ctx, release, err
 }
 
 // publishAcceptedInput records only inputs that continue to the agent. Runtime
 // and bot commands are control-plane operations: their system response is
 // visible, but the command text is not projected as a conversation message.
-func (r *Runtime) publishAcceptedInput(ctx context.Context, runID core.RunID, input core.Input) {
-	snapshot, _ := mode.FromContext(ctx)
-	r.events.Publish(core.Event{
-		RunID: runID, Type: core.EventInputAccepted, Source: input.Source,
-		Payload: core.MessagePayload{
-			InteractionMode: snapshot,
-			Role:            "user", Content: acceptedInputContent(ctx, input.Text),
-			Source: input.Source, Sender: input.Sender,
-			Images: protocol.ValidImageAttachments(input.Text, input.Images),
-		},
-	})
+func (r *Runtime) publishAcceptedInput(ctx context.Context, runID core.RunID, input core.Input, steering bool) {
+	msg := core.MessagePayload{
+		Role: "user", Steering: steering, Content: RedactInputText(input.Text),
+		Source: input.Source, Sender: input.Sender, Images: input.Images,
+	}
+	if !steering {
+		msg.InteractionMode, _ = mode.FromContext(ctx)
+		if protocol.CoordinationFromContext(ctx).Notification {
+			msg.Content = "后台任务已返回结果，正在验收。"
+		}
+	}
+	r.events.Publish(core.Event{RunID: runID, Type: core.EventInputAccepted, Source: input.Source, Payload: msg})
 }
 
-// IsSlashCommand checks both registries without executing a command or opening a picker.
+// IsSlashCommand checks connector and host commands without executing a command or opening a picker.
 func (r *Runtime) IsSlashCommand(input string) bool {
+	_, connector := r.connectors.Command(input)
+	return connector || isBotCommand(r.services.Commands, input)
+}
+
+func isBotCommand(commands api.CommandsServices, input string) bool {
 	if !protocol.IsSlashCommandInput(input) {
 		return false
 	}
-	if r.commands.Contains(input) {
-		return true
-	}
-	if lookup := r.services.Commands.IsSlashCommand; lookup != nil {
-		return lookup(input)
+	if commands.IsSlashCommand != nil {
+		return commands.IsSlashCommand(input)
 	}
 	// Custom command handlers without a lookup keep their existing control
 	// admission rules, including hidden commands that a menu cannot list.
-	return r.services.Commands.ExecuteCommand != nil
+	return commands.ExecuteCommand != nil
 }
 
-func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input string, host runHost) (string, bool, error) {
-	if r.IsSlashCommand(input) {
-		fields := strings.Fields(input)
+func (r *Runtime) handleBotCommand(ctx context.Context, input string, host *runhost.Host) (string, bool, error) {
+	if isBotCommand(r.services.Commands, input) {
+		policy := slash.PolicyFor(slash.Split(input))
 		var busy bool
-		switch strings.ToLower(fields[0]) {
-		case "/goal":
-			if len(fields) > 1 && !protocol.IsGoalPauseCommand(input) {
-				var err error
-				busy, err = r.background.GoalBusy(r.CurrentSessionID())
-				if err != nil {
-					return "", false, err
-				}
+		switch policy.Background {
+		case slash.CheckGoal:
+			if protocol.IsGoalPauseCommand(input) {
+				break
 			}
-		case "/help", "/tasks", "/sessions", "/new", "/mode", "/model", "/reasoning", "/rewind":
-			// These controls are available during background work.
-		case "/worktree":
-			safe := len(fields) == 1 || fields[1] == "list" || fields[1] == "diff" || (fields[1] == "apply" && len(fields) == 3)
-			busy = !safe && r.background.Busy()
-		default:
+			var err error
+			busy, err = r.background.GoalBusy(r.CurrentSessionID())
+			if err != nil {
+				return "", false, err
+			}
+		case slash.RequireIdle:
 			busy = r.background.Busy()
 		}
 		if busy {
@@ -282,20 +291,23 @@ func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input 
 	if r.services.Commands.ExecuteCommand == nil {
 		return input, true, nil
 	}
-	sessionID := ""
-	if r.services.Sessions.CurrentSessionID != nil {
-		sessionID = r.services.Sessions.CurrentSessionID()
+	sessionID := r.selectedSessionID()
+	current := r.services.Modes.Current
+	var previousMode mode.ID
+	if current != nil {
+		previousMode = current()
 	}
-	previousMode := r.InteractionMode().Selected
 	result, err := r.services.Commands.ExecuteCommand(ctx, input, host)
-	if r.services.Modes.Current != nil && r.InteractionMode().Selected != previousMode {
-		r.publishInteractionModeChanged()
+	if current != nil {
+		if id := current(); id != previousMode {
+			r.events.Publish(interactionModeEvent(id))
+		}
 	}
 	if err != nil {
 		return "", false, err
 	}
 	if result.Output != "" {
-		runhost.System(host.Host, result.Output, core.SourceRef{Kind: "bot"})
+		runhost.System(host, result.Output, core.SourceRef{Kind: "bot"})
 	}
 	if r.services.Sessions.CurrentSessionID != nil {
 		nextSessionID := r.services.Sessions.CurrentSessionID()
@@ -304,12 +316,10 @@ func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input 
 		// saveSession's no-message cleanup; announcing that would wipe the
 		// command's own system output from the UI.
 		if nextSessionID != "" && nextSessionID != sessionID {
-			host.lease.Guard(func() {
-				r.events.Publish(core.Event{
-					RunID: runID, Type: core.EventSessionChanged, Source: core.SourceRef{Kind: "bot"},
-					Payload: r.sessionChangedPayload("resume", nextSessionID, true),
-				})
-			})
+			r.mu.Lock()
+			delete(r.sessionDrafts, nextSessionID)
+			r.mu.Unlock()
+			runhost.SessionChanged(host, nextSessionID)
 		}
 	}
 	switch result.Action {
@@ -325,24 +335,12 @@ func (r *Runtime) handleBotCommand(ctx context.Context, runID core.RunID, input 
 	}
 }
 
-func (r *Runtime) handleRuntimeCommand(ctx context.Context, input core.Input, host runHost) (bool, error) {
-	response, handled, err := r.commands.Execute(ctx, input.Text)
-	if !handled {
-		return false, nil
-	}
-	if err != nil {
-		response = err.Error()
-	}
-	runhost.System(host.Host, response, core.SourceRef{Kind: "runtime"})
-	return true, err
-}
-
 func (r *Runtime) publishStep(runID core.RunID, step protocol.StepEvent) {
 	r.publishStepForSession(runID, step, r.CurrentSessionID())
 }
 
 func (r *Runtime) publishTaskStep(recordingID core.RunID, step protocol.StepEvent, sessionID string) {
-	event, _ := runhost.StepEvent(core.RunID("task_"+step.SubAgentID), step, sessionID)
+	event, _ := runhost.StepEvent(core.TaskRunID(step.SubAgentID), step, sessionID)
 	if event.Type != "" {
 		event.SessionID = sessionID
 		r.events.PublishTaskStep(event, recordingID)
@@ -358,16 +356,9 @@ func (r *Runtime) publishStepForSession(runID core.RunID, step protocol.StepEven
 		event.SessionID = sessionID
 	}
 	r.events.Publish(event)
-	if refresh && !strings.HasPrefix(string(runID), "task_") {
+	if refresh && !runID.IsBackground() {
 		r.publishMetrics(runID)
 	}
-}
-
-func acceptedInputContent(ctx context.Context, text string) string {
-	if protocol.CoordinationFromContext(ctx).Notification {
-		return "后台任务已返回结果，正在验收。"
-	}
-	return RedactInputText(text)
 }
 
 // Recheck identity and goal state inside normal admission. A competing user

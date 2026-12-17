@@ -46,7 +46,7 @@ class VerifierInputTests(unittest.TestCase):
             empty.rmdir()
 
     def test_read_only_local_cases_detect_changed_tree(self):
-        for case_id, file in [('review-clean', 'cache.py'), ('unittest-triage', 'totals.py')]:
+        for case_id, file in [('review-clean', 'cache.py'), ('review-retry', 'review.go.txt'), ('review-forecast', 'budget.go.txt'), ('unittest-triage', 'totals.py')]:
             case = load_case(case_id)
             workspace = self.root / case_id
             shutil.copytree(case['paths']['fixture'], workspace)
@@ -60,6 +60,33 @@ class VerifierInputTests(unittest.TestCase):
                     result = verify(case, workspace, self.root / f'{case_id}-{change}', '{}')
                     self.assertIsNone(result['error'], result)
                     self.assertEqual(next(c['status'] for c in result['checks'] if c['id'] == 'unchanged'), 'failed')
+
+    def test_review_forecast_checks_both_verdicts_and_effects(self):
+        case = load_case("review-forecast")
+        workspace = self.root / "workspace"
+        shutil.copytree(case["paths"]["fixture"], workspace)
+        answer = dict(estimate=0, allowed=True, remaining=0, next=False,
+                      ceil_required=False, preview_bug=True, reason="trace")
+        for i, (patch, failed) in enumerate([({}, []), ({"ceil_required": True}, ["forecast"]),
+                                            ({"allowed": 1}, ["forecast"]),
+                                            ({"preview_bug": False}, ["mutation"]),
+                                            ({"next": True}, ["mutation"])]):
+            result = verify(case, workspace, self.root / str(i), json.dumps(answer | patch))
+            self.assertIsNone(result["error"], result)
+            self.assertEqual([c["id"] for c in result["checks"] if c["status"] != "passed"], failed)
+
+    def test_review_retry_distinguishes_wrong_numbers_and_json_types(self):
+        case = load_case("review-retry")
+        workspace = self.root / "workspace"
+        shutil.copytree(case["paths"]["fixture"], workspace)
+        answer = dict(padding_count=0, probe_count=-2, after_reject=[1, 2],
+                      after_retry=[2, 0], lost=False, reason="trace")
+        for i, (patch, failed) in enumerate([({}, []), ({"probe_count": -1}, ["width"]),
+                                             ({"after_retry": [2, False]}, ["retry"]),
+                                             ({"lost": 0}, ["retry"])]):
+            result = verify(case, workspace, self.root / str(i), json.dumps(answer | patch))
+            self.assertIsNone(result["error"], result)
+            self.assertEqual([c["id"] for c in result["checks"] if c["status"] != "passed"], failed)
 
     def test_review_clean_non_object_answers_are_scored_failures(self):
         case = load_case('review-clean')

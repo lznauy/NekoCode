@@ -6,6 +6,7 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime"
 )
@@ -126,7 +127,7 @@ func TestCompletedMessageAndStructuredToolInput(t *testing.T) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionToolStart, CallID: "tool", ToolArgs: "n=3", ToolInput: []byte(`{"n":3}`)})
 		return "done", nil
 	}), runtime.ServiceGroups{})
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	id, err := r.StartRun(context.Background(), runtime.Input{Text: "run"})
 	if err != nil {
 		t.Fatal(err)

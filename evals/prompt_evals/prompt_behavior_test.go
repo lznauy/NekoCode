@@ -160,11 +160,11 @@ type behaviorComparison struct {
 func currentBehaviorVariant(t *testing.T) behaviorVariant {
 	t.Helper()
 	root := behaviorRepoRoot(t)
-	system, err := os.ReadFile(filepath.Join(root, "bot/prompt/system_zh.md"))
+	system, err := os.ReadFile(filepath.Join(root, "agent/prompt/system_zh.md"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	manager, err := loadWorkflows(filepath.Join(root, "bot/extension/skill/bundled"))
+	manager, err := loadWorkflows(filepath.Join(root, "extension/skills/bundled"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -205,14 +205,19 @@ func behaviorVariantAt(t *testing.T, root, ref string) (behaviorVariant, string)
 		}
 		return data
 	}
-	system := string(read("bot/prompt/system_zh.md"))
+	systemPath, skillsPath := "agent/prompt/system_zh.md", "extension/skills/bundled/"
+	// Baselines from before the package migration use the original layout.
+	if exec.Command("git", "-C", root, "cat-file", "-e", commit+":"+systemPath).Run() != nil {
+		systemPath, skillsPath = "bot/prompt/system_zh.md", "bot/extension/skill/bundled/"
+	}
+	system := string(read(systemPath))
 	dir := t.TempDir()
 	for _, name := range []string{"hunt", "check"} {
 		path := filepath.Join(dir, name, "SKILL.md")
 		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(path, read("bot/extension/skill/bundled/"+name+"/SKILL.md"), 0600); err != nil {
+		if err := os.WriteFile(path, read(skillsPath+name+"/SKILL.md"), 0600); err != nil {
 			t.Fatal(err)
 		}
 	}

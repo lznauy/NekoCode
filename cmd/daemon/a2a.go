@@ -3,14 +3,14 @@ package main
 import (
 	"fmt"
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"nekocode/bot/extension/roles"
+	"nekocode/extension/roles"
 	"net"
 	"net/http"
 	"strings"
 
+	"nekocode/adapter/a2a"
+	"nekocode/adapter/http"
 	controlruntime "nekocode/runtime"
-	"nekocode/runtime/a2aapi"
-	"nekocode/runtime/httpapi"
 )
 
 // newDaemonHandler keeps the existing HTTP/CORS surface unchanged unless A2A

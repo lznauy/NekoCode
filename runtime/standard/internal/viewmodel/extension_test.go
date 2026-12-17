@@ -4,9 +4,9 @@ import (
 	"reflect"
 	"testing"
 
-	extensionmgr "nekocode/bot/extension"
-	"nekocode/bot/extension/mcp"
-	"nekocode/bot/extension/skill"
+	extensionmgr "nekocode/extension"
+	"nekocode/extension/mcp"
+	skill "nekocode/extension/skills"
 )
 
 func TestEffectiveProjectMCPView(t *testing.T) {

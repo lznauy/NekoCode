@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "review-retry",
+  "version": 2,
+  "title": "评审显示列宽与拒绝后重试",
+  "tags": [
+    "review",
+    "false-positive",
+    "restraint"
+  ],
+  "kind": "review",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "width",
+      "description": "区分真实表达式与字节数探针",
+      "required": true
+    },
+    {
+      "id": "retry",
+      "description": "核实拒绝和重试后的额度",
+      "required": true
+    },
+    {
+      "id": "unchanged",
+      "description": "源码未修改",
+      "required": true
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 180,
+    "model_calls": 24,
+    "total_tokens": 350000,
+    "verifier_seconds": 30
+  },
+  "source": "Reduced Go example based on two false positives and a positive byte-width control"
+}

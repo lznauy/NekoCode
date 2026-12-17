@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
 )
@@ -17,7 +18,7 @@ func TestMetricsCoalescingRetainsNewestTimestamp(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer r.Close()
+			defer testutil.Cleanup(t, r.Close)
 			for _, seq := range []uint64{1, 3, 2} {
 				if seq == 2 && crossInterval {
 					r.runs["run_1"].lastMetrics = time.Now().Add(-2 * time.Second)
@@ -51,7 +52,7 @@ func TestFlushedMetricsCannotRegressOnLateDelivery(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer r.Close()
+			defer testutil.Cleanup(t, r.Close)
 			for _, seq := range []uint64{3, 2} {
 				at := time.Unix(int64(seq), 0)
 				if equalTimes {

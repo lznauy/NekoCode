@@ -6,7 +6,7 @@ package agentrunner
 import (
 	"context"
 
-	agentcore "nekocode/bot/agent"
+	agentcore "nekocode/agent"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 )
@@ -25,23 +25,7 @@ func New(agent *agentcore.Agent) *Runner {
 }
 
 func (r *Runner) Run(ctx context.Context, input string, host api.RunHost) (string, error) {
-	output := agentcore.Output{
-		Text:   host.Text,
-		Reason: host.Reason,
-		Phase:  host.Phase,
-		ResetText: func() {
-			if resetter, ok := host.(api.RunTextResetter); ok {
-				resetter.ResetText()
-			}
-		},
-	}
-	interaction := agentcore.Interaction{
-		Confirm: host.Confirm,
-		Ask:     host.Ask,
-		Todos:   host.Todos,
-	}
-
-	result := r.agent.RunWithCallbacks(ctx, input, nil, host.Step, output, interaction)
+	result := r.agent.RunWithOptions(ctx, input, nil, host.Step, agentcore.HostOptions(host))
 	return result.FinalOutput, result.Error
 }
 

@@ -1,8 +1,7 @@
 package runtime
 
 import (
-	"errors"
-
+	"nekocode/protocol"
 	"nekocode/runtime/api"
 )
 
@@ -25,29 +24,29 @@ type SkillView = api.SkillView
 type MCPServerView = api.MCPServerView
 
 type ConfigView = api.ConfigView
-type JevConfig = api.JevConfig
+type JevConfig = protocol.JevConfig
 type ProviderConfig = api.ProviderConfig
 type ModelConfig = api.ModelConfig
 type ModelProfile = api.ModelProfile
 type ModelSpec = api.ModelSpec
-type ImageGenConfig = api.ImageGenConfig
-type ImageUnderstandConfig = api.ImageUnderstandConfig
-type MCPServerConfig = api.MCPServerConfig
+type ImageGenConfig = protocol.ImageGenConfig
+type ImageUnderstandConfig = protocol.ImageUnderstandConfig
+type MCPServerConfig = protocol.MCPServerConfig
 type MCPServerSpec = api.MCPServerSpec
-type PermissionsConfig = api.PermissionsConfig
-type SandboxConfig = api.SandboxConfig
-type WorkspaceConfig = api.WorkspaceConfig
+type PermissionsConfig = protocol.PermissionsConfig
+type SandboxConfig = protocol.SandboxConfig
+type WorkspaceConfig = protocol.WorkspaceConfig
 
 type Runner = api.Runner
 type RunnerFunc = api.RunnerFunc
-type RunHost = api.RunHost
+type RunHost = protocol.RunHost
 type RunImageSource = api.RunImageSource
-type RunTextResetter = api.RunTextResetter
-type CommandAction = api.CommandAction
-type CommandResult = api.CommandResult
-type CommandMenu = api.CommandMenu
-type CommandMenuItem = api.CommandMenuItem
-type CommandMenuAction = api.CommandMenuAction
+type RunTextResetter = protocol.RunTextResetter
+type CommandAction = protocol.CommandAction
+type CommandResult = protocol.CommandResult
+type CommandMenu = protocol.CommandMenu
+type CommandMenuItem = protocol.CommandMenuItem
+type CommandMenuAction = protocol.CommandMenuAction
 
 type ServiceGroups = api.ServiceGroups
 type CommandsServices = api.CommandsServices
@@ -74,10 +73,7 @@ type SubagentPage = api.SubagentPage
 // TaskPageForDisplay lets a paged view recover after another window deletes
 // tasks. The empty page carries the current count for choosing a valid offset.
 func TaskPageForDisplay(page SubagentPage, err error) (SubagentPage, error) {
-	if errors.Is(err, api.ErrTaskPagePastEnd) {
-		return page, nil
-	}
-	return page, err
+	return api.TaskPageForDisplay(page, err)
 }
 
 type SubagentAttemptPage = api.SubagentAttemptPage

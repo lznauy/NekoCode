@@ -6,13 +6,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strings"
 	"sync"
 	"time"
 
+	"nekocode/internal/cleanup"
+	"nekocode/internal/fs"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/runstore"
-	"nekocode/util/fs"
 )
 
 // list.json is a discardable index. The journal remains authoritative.
@@ -32,7 +32,7 @@ func (a *listingAccumulator) observe(ev core.Event) {
 	if ev.Time.After(a.UpdatedAt) {
 		a.UpdatedAt = ev.Time
 	}
-	if !strings.HasPrefix(string(ev.RunID), "task_") {
+	if !ev.RunID.IsBackground() {
 		return
 	}
 	p, ok := ev.Payload.(core.SubAgentPayload)
@@ -78,7 +78,7 @@ func inspectListingFile(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer f.Close()
+	defer cleanup.Close(f)
 	return journalRevision(f), nil
 }
 
@@ -200,7 +200,7 @@ func walkListingHeaders(ctx context.Context, path string, maxBytes int64, visit 
 				return false, nil
 			}
 			ev := core.Event{RunID: header.RunID, Type: header.Type, Sequence: header.Sequence, Time: header.Time}
-			taskLifecycle := strings.HasPrefix(string(ev.RunID), "task_") &&
+			taskLifecycle := ev.RunID.IsBackground() &&
 				(ev.Type == core.EventSubAgentStarted || ev.Type == core.EventSubAgentUpdated || ev.Type == core.EventSubAgentEnded)
 			if taskLifecycle || header.Version != core.ProtocolVersion || header.Sequence == 0 {
 				var err error

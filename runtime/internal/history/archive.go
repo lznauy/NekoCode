@@ -10,7 +10,6 @@ import (
 	"sort"
 	"strings"
 	"sync"
-	"time"
 
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/eventbus"
@@ -61,48 +60,52 @@ func (a *Archive) RestoreIndex(runs []recording.RecordedRun) uint64 {
 	return maxID
 }
 
-// Current keeps the local runtime's current identity. Before its first run,
-// the latest retainable journal can still be written by another window.
-func (a *Archive) Current() (core.RunSnapshot, bool) {
-	if snapshot, ok := a.live.Current(); ok {
-		return snapshot, true
-	}
-	a.mu.RLock()
-	id := a.startupLatest
-	a.mu.RUnlock()
-	if id == "" {
-		return core.RunSnapshot{}, false
-	}
-	return a.Lookup(id)
-}
+// Current follows the live run, or the most recent retainable journal
+// before the first run in this process.
+func (a *Archive) Current() (core.RunSnapshot, bool) { return a.Lookup("") }
 
 func (a *Archive) Lookup(runID core.RunID) (core.RunSnapshot, bool) {
-	if runID == "" {
-		return a.Current()
+	return Project(a, runID, core.CloneSnapshot)
+}
+
+// Project reads a live run or an exact revision of its journal. A cold
+// journal is replayed even for a compact projection. See runstore.ProjectRevision
+// for the ownership requirements on project.
+func Project[T any](a *Archive, runID core.RunID, project func(core.RunSnapshot) T) (T, bool) {
+	if result, ok := runstore.ProjectRevision(a.live, runID, "", project); ok {
+		return result, true
 	}
-	if snapshot, ok := a.live.LookupRevision(runID, ""); ok {
-		return snapshot, true
+	var zero T
+	if runID == "" {
+		a.mu.RLock()
+		runID = a.startupLatest
+		a.mu.RUnlock()
+		if runID == "" {
+			return zero, false
+		}
 	}
 	run, ok := a.Record(runID)
 	if !ok {
-		return core.RunSnapshot{}, false
+		return zero, false
 	}
 	revision := run.Revision()
 	if revision != "" {
-		if snapshot, ok := a.live.LookupRevision(runID, revision); ok {
-			return snapshot, true
+		if result, ok := runstore.ProjectRevision(a.live, runID, revision, project); ok {
+			return result, true
 		}
 	}
 	temporary := runstore.NewRunStore(1)
 	settled := run.Settled()
 	if err := run.WalkOrdered(context.Background(), temporary.Record); err != nil {
-		return core.RunSnapshot{}, false
+		return zero, false
 	}
-	snapshot, ok := temporary.Lookup(runID)
-	if ok && settled && revision != "" && revision == run.Revision() {
-		a.live.CacheRestored(snapshot, revision)
-	}
-	return snapshot, ok
+	cache := settled && revision != "" && revision == run.Revision()
+	return runstore.ProjectRevision(temporary, runID, "", func(snapshot core.RunSnapshot) T {
+		if cache {
+			a.live.CacheRestored(snapshot, revision)
+		}
+		return project(snapshot)
+	})
 }
 
 // A journal discovered at startup can keep growing in its original process.
@@ -118,50 +121,49 @@ func newestFirst(index map[core.RunID]recording.RecordedRun) []core.RunID {
 	return ids
 }
 
-func (a *Archive) List(limit int) []core.RunSnapshot {
+func (a *Archive) ranked() ([]core.RunListEntry, map[core.TaskAttempt]core.RunID) {
 	// Archive cache insertion order is not run chronology. Apply the caller's
 	// limit only after merging and sorting, so an old lookup cannot hide a
 	// newer live run that has no archive file yet.
 	current := a.live.LiveEntries()
-	if limit <= 0 {
-		limit = runstore.DefaultLimit
-	}
 	a.mu.RLock()
-	archived := maps.Clone(a.index)
-	a.mu.RUnlock()
-	seen := make(map[core.RunID]bool, len(current))
-	for _, run := range current {
-		seen[run.ID] = true
+	var archived map[core.RunID]recording.RecordedRun
+	if len(a.index) != 0 {
+		archived = maps.Clone(a.index)
 	}
-	for id, record := range archived {
-		if !seen[id] {
-			if entry, ok := record.ListEntry(id); ok {
-				current = append(current, entry)
+	a.mu.RUnlock()
+	if len(archived) != 0 {
+		seen := make(map[core.RunID]bool, len(current))
+		for _, run := range current {
+			seen[run.ID] = true
+		}
+		for id, record := range archived {
+			if !seen[id] {
+				if entry, ok := record.ListEntry(id); ok {
+					current = append(current, entry)
+				}
 			}
 		}
 	}
-	archivedAttempts := make(map[core.TaskAttempt]core.RunID)
-	for _, run := range current {
-		if strings.HasPrefix(string(run.ID), "task_scope_") && run.ID != core.RunID("task_"+run.Task.TaskID) && run.Task.AttemptID != "" {
+	var archivedAttempts map[core.TaskAttempt]core.RunID
+	for i := range current {
+		run := &current[i]
+		if run.Task.AttemptID != "" && run.ID.IsTaskScope() && run.ID != core.TaskRunID(run.Task.TaskID) {
+			if archivedAttempts == nil {
+				archivedAttempts = make(map[core.TaskAttempt]core.RunID)
+			}
 			archivedAttempts[run.Task] = run.ID
 		}
-	}
-	// Old journals can still grow in another window without supplying any
-	// event timestamps. Refresh their filesystem fallback once per listing.
-	for _, run := range current {
+		// Old untimed journals may grow in another window. Compute their
+		// fallback once for this ranking, without changing the live record.
 		if record, ok := archived[run.ID]; ok && run.UpdatedAt.IsZero() {
 			record.Modified = record.ModifiedTime()
 			archived[run.ID] = record
+			run.UpdatedAt = record.Modified
 		}
-	}
-	activityTime := func(run core.RunListEntry) time.Time {
-		if run.UpdatedAt.IsZero() {
-			return archived[run.ID].Modified
-		}
-		return run.UpdatedAt
 	}
 	slices.SortFunc(current, func(a, b core.RunListEntry) int {
-		if order := activityTime(b).Compare(activityTime(a)); order != 0 {
+		if order := b.UpdatedAt.Compare(a.UpdatedAt); order != 0 {
 			return order
 		}
 		// Older journals can lack event timestamps. Break ties using their
@@ -175,35 +177,74 @@ func (a *Archive) List(limit int) []core.RunSnapshot {
 		}
 		return strings.Compare(string(b.ID), string(a.ID))
 	})
-	out := make([]core.RunSnapshot, 0, min(len(current), limit))
-	// A header can be readable even when a later payload is damaged. Hide
-	// the public ID only after its matching journal yields a full snapshot.
-	readable := make(map[core.RunID]bool)
-	for _, entry := range current {
-		archivedID := archivedAttempts[entry.Task]
-		if archivedID != "" && entry.ID == core.RunID("task_"+entry.Task.TaskID) {
-			if _, checked := readable[archivedID]; !checked {
-				_, readable[archivedID] = a.Lookup(archivedID)
-			}
-			if readable[archivedID] {
+	return current, archivedAttempts
+}
+
+func (a *Archive) List(limit int) []core.RunSnapshot {
+	rows := Scan(a, limit, core.CloneSnapshot)
+	out := make([]core.RunSnapshot, 0, rows.Capacity())
+	for row := range rows.All {
+		out = append(out, row)
+	}
+	return out
+}
+
+// Scan ranks live runs and journals once. Only project runs under the store
+// lock. Each iteration of All yields at most limit readable projections,
+// so callers can filter or stop early without holding the lock.
+func Scan[T any](a *Archive, limit int, project func(core.RunSnapshot) T) scan[T] {
+	if limit <= 0 {
+		limit = runstore.DefaultLimit
+	}
+	entries, attempts := a.ranked()
+	return scan[T]{archive: a, entries: entries, attempts: attempts, limit: limit, project: project}
+}
+
+type scan[T any] struct {
+	archive  *Archive
+	entries  []core.RunListEntry
+	attempts map[core.TaskAttempt]core.RunID
+	limit    int
+	project  func(core.RunSnapshot) T
+}
+
+// Capacity is an upper bound. Damaged or duplicate records can yield fewer rows.
+func (s scan[T]) Capacity() int { return min(s.limit, len(s.entries)) }
+
+func (s scan[T]) All(yield func(T) bool) {
+	// A readable header can still have an unreadable payload. Reuse the
+	// same result for a public task and its journal, at either rank.
+	type result struct {
+		row T
+		ok  bool
+	}
+	checked := make(map[core.RunID]result)
+	read := func(id core.RunID, attempt core.TaskAttempt) (T, bool) {
+		if id != s.attempts[attempt] {
+			return Project(s.archive, id, s.project)
+		}
+		if cached, seen := checked[id]; seen {
+			return cached.row, cached.ok
+		}
+		row, ok := Project(s.archive, id, s.project)
+		checked[id] = result{row, ok}
+		return row, ok
+	}
+	n := 0
+	for _, entry := range s.entries {
+		archiveID := s.attempts[entry.Task]
+		if archiveID != "" && entry.ID == core.TaskRunID(entry.Task.TaskID) {
+			if _, ok := read(archiveID, entry.Task); ok {
 				continue
 			}
 		}
-		if ok, checked := readable[entry.ID]; checked && !ok {
-			continue
-		}
-		snapshot, ok := a.Lookup(entry.ID)
-		if entry.ID == archivedID {
-			readable[entry.ID] = ok
-		}
-		if ok {
-			out = append(out, snapshot)
-			if len(out) == limit {
-				break
+		if row, ok := read(entry.ID, entry.Task); ok {
+			n++
+			if !yield(row) || n == s.limit {
+				return
 			}
 		}
 	}
-	return out
 }
 
 func (a *Archive) Warm(runs []recording.RecordedRun) error {
@@ -227,7 +268,7 @@ func (a *Archive) Warm(runs []recording.RecordedRun) error {
 		}
 		if restored {
 			a.events.ImportHistory(history.History(core.EventFilter{}), through)
-			if latest, ok := projected.Current(); ok {
+			if latest, ok := projected.Lookup(""); ok {
 				a.Remember(latest.ID, runs[i])
 				if settled && revision != "" && revision == runs[i].Revision() {
 					a.live.CacheRestored(latest, revision)

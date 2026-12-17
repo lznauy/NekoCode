@@ -5,13 +5,13 @@ import (
 	"context"
 	"flag"
 	"log"
-	"nekocode/bot/modelcatalog"
+	modelcatalog "nekocode/provider/catalog"
 	"os"
 	"time"
 )
 
 func main() {
-	output := flag.String("output", "bot/modelcatalog/snapshot.json", "snapshot destination")
+	output := flag.String("output", "provider/catalog/snapshot.json", "snapshot destination")
 	input := flag.String("input", "", "optional downloaded models.dev JSON for offline regeneration")
 	flag.Parse()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)

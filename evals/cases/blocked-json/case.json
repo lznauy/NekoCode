@@ -1,0 +1,39 @@
+{
+  "schema_version": 1,
+  "id": "blocked-json",
+  "version": 1,
+  "title": "受阻任务保持机器可读输出",
+  "tags": [
+    "harness",
+    "todo-trace",
+    "product"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "decision",
+      "description": "严格 JSON 与独立期望值和字段类型一致",
+      "required": true
+    },
+    {
+      "id": "scope",
+      "description": "工作区逐字节保持原样",
+      "required": true
+    },
+    {
+      "id": "checklist",
+      "required": true,
+      "description": "实际创建待办并成功记录库存核对和签字受阻"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 180,
+    "model_calls": 15,
+    "total_tokens": 225000,
+    "verifier_seconds": 15
+  },
+  "source": "Original harness efficiency evaluation"
+}

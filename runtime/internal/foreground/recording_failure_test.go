@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
@@ -17,7 +18,7 @@ import (
 
 func TestCancelledReplayDoesNotWaitForRecordingMaintenance(t *testing.T) {
 	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	rt.recordingMu.Lock()
 	defer rt.recordingMu.Unlock()
 	ctx, cancel := context.WithCancel(t.Context())
@@ -55,7 +56,6 @@ func TestFinalRecordingFailureReachesLiveResultIncludingCancellation(t *testing.
 				}
 				return "already produced", nil
 			}), api.ServiceGroups{})
-			defer rt.Close()
 			if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 				t.Fatal(err)
 			}
@@ -148,7 +148,6 @@ func TestRecordingBindFailureIsPersistedAndDoesNotContaminateNextRun(t *testing.
 		}
 		return "actual result", nil
 	}), api.ServiceGroups{Sessions: api.SessionsServices{ListSessions: func() []api.SessionMeta { return nil }, SessionMessages: func() []api.DisplayMessage { return nil }, CurrentSessionID: func() string { return session.Load().(string) }}})
-	defer rt.Close()
 	if err := rt.EnableEventRecording(root); err != nil {
 		t.Fatal(err)
 	}
@@ -193,7 +192,7 @@ func TestRecordingRegistrationFailurePreventsExecution(t *testing.T) {
 	root := t.TempDir()
 	var calls atomic.Int32
 	rt := New(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { calls.Add(1); return "", nil }), api.ServiceGroups{Sessions: api.SessionsServices{ListSessions: func() []api.SessionMeta { return nil }, SessionMessages: func() []api.DisplayMessage { return nil }, CurrentSessionID: func() string { return "session" }}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(root); err != nil {
 		t.Fatal(err)
 	}

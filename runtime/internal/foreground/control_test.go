@@ -12,15 +12,16 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/attachment"
+	"nekocode/internal/filelock"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/broker"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/recording"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/attachment"
-	"nekocode/util/filelock"
 )
 
 func TestRedactInputText(t *testing.T) {
@@ -40,6 +41,10 @@ func TestRedactInputText(t *testing.T) {
 		{"/connect telegram status", "/connect telegram status"},
 		{"/plugin install https://token:secret@github.com/owner/repo --yes", "/plugin install https://github.com/owner/repo --yes"},
 		{"/plugin install token@github.com:owner/repo --yes", "/plugin install github.com:owner/repo --yes"},
+		{"  CoNnEcT\tdemo token secret", "CoNnEcT demo token [redacted]"},
+		{"/IM\u3000/connect demo add name secret", "/IM /connect demo add name [redacted]"},
+		{"plugin install https://user:pass@github.com/org/repo", "plugin install https://github.com/org/repo"},
+		{"/plan keep  original\ntext", "/plan keep  original\ntext"},
 		{"hello world", "hello world"},
 	}
 
@@ -289,7 +294,9 @@ func TestCancelDeadlineDefersTerminalUntilLeaseDrains(t *testing.T) {
 	}
 
 	close(runner.invoke)
-	<-steered
+	if err := <-steered; err != nil {
+		t.Logf("steer during cancellation: %v", err)
+	}
 	waitForRun(t, rt, runID)
 	events := rt.events.History(core.EventFilter{RunID: runID})
 	if len(events) == 0 {
@@ -824,7 +831,7 @@ func TestCancelDuringInteractionRegistration(t *testing.T) {
 				}
 				return "", nil
 			}), api.ServiceGroups{})
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			// Registration has entered the run lease, but the broker has not
 			// inserted the request into its pending map yet.
 			current := func() core.RunID {
@@ -886,7 +893,7 @@ func TestConcurrentChildApprovalsAndQuestions(t *testing.T) {
 		}
 		return "done", nil
 	}), api.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -993,7 +1000,7 @@ func TestSteeredImagesAreAdoptedOnlyOnAcceptance(t *testing.T) {
 	runner := &steerCaptureRunner{started: make(chan struct{})}
 	var target core.RunID
 	var copied string
-	released, accept := false, false
+	released, accept, panicking := false, false, false
 	rt := New(runner, api.ServiceGroups{
 		Sessions: api.SessionsServices{
 			CurrentSessionID: func() string { return sessionID },
@@ -1011,6 +1018,9 @@ func TestSteeredImagesAreAdoptedOnlyOnAcceptance(t *testing.T) {
 				if filepath.Dir(copied) != dir || !strings.Contains(message, copied) {
 					return errors.New("image and message do not point to the adopted file")
 				}
+				if panicking {
+					panic("steering receiver failed")
+				}
 				if !accept {
 					return errors.New("queue full")
 				}
@@ -1018,7 +1028,7 @@ func TestSteeredImagesAreAdoptedOnlyOnAcceptance(t *testing.T) {
 			},
 		},
 	})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var err error
 	target, err = rt.StartRun(t.Context(), core.Input{Text: "run"})
 	if err != nil {
@@ -1032,6 +1042,19 @@ func TestSteeredImagesAreAdoptedOnlyOnAcceptance(t *testing.T) {
 	if _, err := os.Stat(copied); !os.IsNotExist(err) || released {
 		t.Fatalf("rejection lost source ownership or kept a copy: %v", err)
 	}
+	panicking = true
+	func() {
+		defer func() {
+			if value := recover(); value != "steering receiver failed" {
+				t.Fatalf("unexpected callback outcome: %v", value)
+			}
+		}()
+		_ = rt.SteerRun(t.Context(), target, input)
+	}()
+	if _, err := os.Stat(copied); !os.IsNotExist(err) || released {
+		t.Fatalf("panic lost source ownership or kept a copy: %v", err)
+	}
+	panicking = false
 	accept = true
 	if err := rt.SteerRun(t.Context(), target, input); err != nil {
 		t.Fatal(err)
@@ -1065,7 +1088,7 @@ func TestCloseSettlesRunWhileScopedMenuWaitsForIt(t *testing.T) {
 			return api.CommandMenu{}, false
 		},
 	}})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	var err error
 	runID, err = rt.StartRun(t.Context(), core.Input{Text: "work"})
 	if err != nil {
@@ -1101,7 +1124,7 @@ func TestFirstDraftCanRequestSessionIdentityDuringWorkspaceContention(t *testing
 		<-ctx.Done()
 		return "", ctx.Err()
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	recordings := t.TempDir()
 	if err := rt.EnableEventRecording(recordings); err != nil {
 		t.Fatal(err)
@@ -1119,5 +1142,48 @@ func TestFirstDraftCanRequestSessionIdentityDuringWorkspaceContention(t *testing
 	}
 	if _, err := os.Stat(filepath.Join(recordings, "allocated", "runs", string(id))); err != nil {
 		t.Fatalf("first run is not recorded under its session while active: %v", err)
+	}
+}
+
+func TestUnnamedSteerCannotFollowNextRunDuringImageCheck(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	firstDone := make(chan struct{})
+	var rt *Runtime
+	var first core.RunID
+	var delivered bool
+	rt = New(api.RunnerFunc(func(ctx context.Context, text string, _ api.RunHost) (string, error) {
+		if text == "first" {
+			select {
+			case <-firstDone:
+			case <-ctx.Done():
+			}
+		} else {
+			<-ctx.Done()
+		}
+		return "", nil
+	}), api.ServiceGroups{
+		Commands: api.CommandsServices{Steer: func(context.Context, string) error { delivered = true; return nil }},
+		Models: api.ModelsServices{ImageAttachmentsEnabled: func() bool {
+			close(firstDone)
+			if err := rt.WaitRun(ctx, first); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := rt.StartRun(ctx, core.Input{Text: "second"}); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		}},
+	})
+	defer testutil.Cleanup(t, rt.Close)
+	var err error
+	first, err = rt.StartRun(ctx, core.Input{Text: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = rt.SteerRun(ctx, "", core.Input{Text: "[Image #1]", Images: []core.ImageAttachment{{Label: "[Image #1]", Path: "image.png"}}})
+	var failure *api.ProtocolError
+	if !errors.As(err, &failure) || failure.Code != api.ErrorConflict || delivered {
+		t.Fatalf("steer crossed a run boundary: delivered=%t err=%v", delivered, err)
 	}
 }

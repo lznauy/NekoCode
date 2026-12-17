@@ -10,14 +10,16 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
+	"nekocode/internal/filelock"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/core"
+	"nekocode/runtime/internal/runcontrol"
 	"nekocode/runtime/internal/sessionlease"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/filelock"
 )
 
 func TestInboxWriteFailureReleasesConsistentStateToOtherWindow(t *testing.T) {
@@ -42,7 +44,7 @@ func TestInboxWriteFailureReleasesConsistentStateToOtherWindow(t *testing.T) {
 				return "", nil
 			})
 			other := newTestRuntime(runner, services)
-			defer other.Close()
+			defer testutil.Cleanup(t, other.Close)
 			var fail atomic.Bool
 			var attempts atomic.Int32
 			retried := make(chan struct{})
@@ -56,7 +58,7 @@ func TestInboxWriteFailureReleasesConsistentStateToOtherWindow(t *testing.T) {
 				return path
 			}
 			first := newTestRuntime(runner, services)
-			defer first.Close()
+			defer testutil.Cleanup(t, first.Close)
 			// Inject the write failure only after acquisition and recovery.
 			release, err := first.background.Acquire(sessionID)
 			if err != nil {
@@ -166,7 +168,7 @@ func TestBackgroundInboxPersistsAcceptanceAndRequiresExplicitRecovery(t *testing
 		ran <- struct{}{}
 		return "done", nil
 	}), services)
-	defer recovered.Close()
+	defer testutil.Cleanup(t, recovered.Close)
 	inbox, err := recovered.BackgroundDemands("session")
 	if err != nil {
 		t.Fatal(err)
@@ -219,7 +221,7 @@ func TestBackgroundInboxNeverReplaysClaimedTurn(t *testing.T) {
 		t.Error("claimed turn replayed")
 		return "", nil
 	}), testsupport.Services(root))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	inbox, err := rt.BackgroundDemands("session")
 	if err != nil {
 		t.Fatal(err)
@@ -248,7 +250,7 @@ func TestBackgroundInboxAdmissionFailureDoesNotCreateGhostReceipt(t *testing.T) 
 		t.Error("failed acceptance executed")
 		return "", nil
 	}), testsupport.Services(root))
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	b := rt.background
 	if err := b.load("session"); err != nil {
 		t.Fatal(err)
@@ -265,7 +267,7 @@ func TestBackgroundInboxAdmissionFailureDoesNotCreateGhostReceipt(t *testing.T) 
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if len(b.pending) != 0 || len(b.inputs) != 0 || len(b.demands) != 0 || len(b.demandOrder) != 0 {
+	if len(b.inputs) != 0 || len(b.demands) != 0 || len(b.demandOrder) != 0 {
 		t.Fatal("failed admission left a ghost")
 	}
 }
@@ -281,7 +283,7 @@ func TestDefaultRoleCannotAdoptUnownedDemand(t *testing.T) {
 		t.Error("unexpected execution")
 		return "", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	err := rt.background.ResumeDemand(t.Context(), "session", "queued_unowned", protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "builtin/default"}})
 	if !errors.Is(err, protocol.ErrTaskRoleChanged) {
 		t.Fatalf("resumed unowned receipt: %v", err)
@@ -303,7 +305,6 @@ func TestCancelledRequestWaitingForBackgroundMutation(t *testing.T) {
 				ctx:     t.Context(),
 				owners:  map[string]*sessionlease.Lease{session: owner},
 				demands: map[core.RunID]*backgroundstate.Demand{demandID: demand},
-				pending: map[core.RunID]*backgroundInput{},
 				entries: map[string]*backgroundEntry{entry.ID: entry},
 			}
 			b.host.EnsureOpen = func() error { return nil }
@@ -334,7 +335,7 @@ func TestCancelledRequestWaitingForBackgroundMutation(t *testing.T) {
 				if time.Now().After(deadline) {
 					cancel()
 					b.mutationMu.Unlock()
-					<-done
+					t.Logf("worker returned after timeout: %v", <-done)
 					t.Fatal("request did not acquire session")
 				}
 				time.Sleep(time.Millisecond)
@@ -344,9 +345,56 @@ func TestCancelledRequestWaitingForBackgroundMutation(t *testing.T) {
 			if err := <-done; !errors.Is(err, context.Canceled) {
 				t.Errorf("request returned %v", err)
 			}
-			if demand.Status != "pending" || len(b.pending) != 0 || len(entry.PendingUpdates) != 0 || (operation == "retry" && entry.Delivery != "failed") {
-				t.Errorf("cancelled request modified state: demand=%s pending=%d updates=%v delivery=%s", demand.Status, len(b.pending), entry.PendingUpdates, entry.Delivery)
+			if demand.Status != "pending" || len(b.inputs) != 0 || len(entry.PendingUpdates) != 0 || (operation == "retry" && entry.Delivery != "failed") {
+				t.Errorf("cancelled request modified state: demand=%s pending=%d updates=%v delivery=%s", demand.Status, len(b.inputs), entry.PendingUpdates, entry.Delivery)
 			}
 		})
+	}
+}
+
+func TestOwnerPinDuringHandoffKeepsInputLocal(t *testing.T) {
+	host := storageHost(t.TempDir())
+	host.Gate = runcontrol.NewGate()
+	host.Session = func() string { return "session" }
+	host.Role = func() protocol.TaskRoleScope { return protocol.TaskRoleScope{} }
+	host.SuperAgent = func() bool { return false }
+	host.IsSlashCommand = func(string) bool { return false }
+	// Drive owner release explicitly, without a concurrent scheduler.
+	b := &Service{host: host, ctx: t.Context(), wake: make(chan struct{}, 1)}
+	id, err := b.QueueInput(t.Context(), core.Input{Text: "queued"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := b.inputs.find(id)
+	defer in.finish()
+	defer func() {
+		for _, owner := range b.owners {
+			owner.Close()
+		}
+	}()
+	// The activity guard is opened with the state lock released. A reader
+	// joining at this point prevents the session from changing owners.
+	var unpin func()
+	b.host.Storage.StatePath = func(session string) string {
+		unpin, err = b.Acquire(session)
+		return host.Storage.StatePath(session)
+	}
+	if _, releaseErr := b.coordinate(); releaseErr != nil || err != nil || unpin == nil {
+		t.Fatalf("pin during release: %v, %v", releaseErr, err)
+	}
+	b.host.Storage = host.Storage
+	unpin()
+	if in.handedOff || b.nextDemandLocked("session", host.Role()) != in || b.owners["session"] == nil {
+		t.Fatal("owner retained a queued demand but made it unavailable for admission")
+	}
+	if _, err := b.coordinate(); err != nil {
+		t.Fatal(err)
+	}
+	if !in.handedOff || b.owners["session"] != nil || b.DemandDone(id) != in.done {
+		t.Fatal("handoff did not keep the original waiter after the reader left")
+	}
+	foreign := backgroundstate.Demand{ID: id, SessionID: "other"}
+	if err := b.checkConflictsLocked("other", backgroundstate.Snapshot{Demands: []backgroundstate.Demand{foreign}}); err == nil {
+		t.Fatal("another session reused an outstanding waiter ID")
 	}
 }

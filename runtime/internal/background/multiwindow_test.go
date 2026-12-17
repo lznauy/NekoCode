@@ -14,15 +14,16 @@ import (
 	"testing"
 	"time"
 
-	"nekocode/mode"
+	modelbudget "nekocode/agent/budget"
+	"nekocode/agent/mode"
+	"nekocode/internal/filelock"
+	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
-	"nekocode/runtime/internal/backgroundstate"
+	backgroundstate "nekocode/runtime/internal/background/state"
 	"nekocode/runtime/internal/coordination"
 	"nekocode/runtime/internal/core"
 	"nekocode/runtime/internal/testsupport"
-	"nekocode/util/filelock"
-	"nekocode/util/modelbudget"
 )
 
 // Fixtures that directly install workers own the scheduler until Close.
@@ -41,8 +42,8 @@ func TestBackgroundObserverCannotRecoverAnotherWindowsWorker(t *testing.T) {
 		return api.BackgroundUsage{}, nil
 	}
 	other := newTestRuntime(runner, services)
-	defer owner.Close()
-	defer other.Close()
+	defer testutil.Cleanup(t, owner.Close)
+	defer testutil.Cleanup(t, other.Close)
 	started, finish := make(chan struct{}), make(chan struct{})
 	_, err := owner.background.Submit(t.Context(), protocol.BackgroundWork{ID: "reader", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, _ protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		close(started)
@@ -94,7 +95,7 @@ func TestBackgroundObserverCannotRecoverAnotherWindowsWorker(t *testing.T) {
 	close(finish)
 	waitBackgroundStatus(t, owner, "reader", "completed")
 	observer := newTestRuntime(runner, services)
-	defer observer.Close()
+	defer testutil.Cleanup(t, observer.Close)
 	tasks, err := observer.BackgroundTasks("session")
 	if err != nil || len(tasks) != 1 || tasks[0].Status != "completed" || tasks[0].Result != "finished" {
 		t.Fatalf("completed result: %+v %v", tasks, err)
@@ -106,6 +107,7 @@ type coordinatedTestWriter struct {
 	stale      atomic.Bool
 	attempts   atomic.Int32
 	modelCalls atomic.Int32
+	ceiling    atomic.Int64
 }
 
 func (w *coordinatedTestWriter) BeginSubmission(ctx context.Context, _ string) (context.Context, func(), error) {
@@ -118,7 +120,8 @@ func (w *coordinatedTestWriter) BeginSubmission(ctx context.Context, _ string) (
 	}
 	return ctx, func() {}, nil
 }
-func (w *coordinatedTestWriter) Run(context.Context, string, api.RunHost) (string, error) {
+func (w *coordinatedTestWriter) Run(ctx context.Context, _ string, _ api.RunHost) (string, error) {
+	w.ceiling.Store(modelbudget.TokenCeiling(ctx))
 	w.modelCalls.Add(1)
 	return "complete", nil
 }
@@ -137,7 +140,7 @@ func TestBackgroundCoordinatorRetriesBeforePublishingAnyTurn(t *testing.T) {
 			var refreshed atomic.Int32
 			services.Sessions.ResumeSession = func(string) error { refreshed.Add(1); runner.stale.Store(false); return nil }
 			rt := newTestRuntime(runner, services)
-			defer rt.Close()
+			defer testutil.Cleanup(t, rt.Close)
 			if demand {
 				if _, err := rt.background.QueueInput(t.Context(), core.Input{Text: "review the plan"}); err != nil {
 					t.Fatal(err)
@@ -190,7 +193,7 @@ func TestBackgroundCoordinatorRetriesBeforePublishingAnyTurn(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					if len(tasks) == 1 && tasks[0].Notified {
+					if len(tasks) == 1 && tasks[0].DeliverySettled() {
 						break
 					}
 				}
@@ -272,7 +275,7 @@ func TestBackgroundObserversCanReadOrphanWhileAWriterTakesOver(t *testing.T) {
 		return api.BackgroundUsage{}, nil
 	}
 	slow := newTestRuntime(runner, slowServices)
-	defer slow.Close()
+	defer testutil.Cleanup(t, slow.Close)
 	done := make(chan error, 1)
 	go func() {
 		tasks, err := slow.BackgroundTasks("session")
@@ -285,13 +288,13 @@ func TestBackgroundObserversCanReadOrphanWhileAWriterTakesOver(t *testing.T) {
 	defer unblock()
 	testsupport.Await(t, entered)
 	second := newTestRuntime(runner, services)
-	defer second.Close()
+	defer testutil.Cleanup(t, second.Close)
 	tasks, err := second.BackgroundTasks("session")
 	if err != nil || len(tasks) != 1 || tasks[0].Status != "interrupted" {
 		t.Fatalf("second observer: %+v %v", tasks, err)
 	}
 	writer := newTestRuntime(runner, services)
-	defer writer.Close()
+	defer testutil.Cleanup(t, writer.Close)
 	release, err := writer.background.Acquire("session")
 	if err != nil {
 		t.Fatalf("slow observer blocked the writer: %v", err)
@@ -314,7 +317,7 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 		window := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
 			return "", nil
 		}), services)
-		defer window.Close()
+		defer testutil.Cleanup(t, window.Close)
 		id, err := window.StartRun(t.Context(), core.Input{Text: "edit from another process"})
 		if err != nil {
 			t.Fatalf("process admission: %v", err)
@@ -327,7 +330,7 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	root := t.TempDir()
 	services := testsupport.Services(root)
 	worker := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer worker.Close()
+	defer testutil.Cleanup(t, worker.Close)
 	services.Modes.Current = func() mode.ID { return mode.Standard }
 	services.Modes.Resolve = func(string) (mode.Snapshot, error) { d, err := mode.Resolve(mode.Standard); return d.Snapshot, err }
 	services.Sessions.CurrentSessionID = func() string { return "second" }
@@ -340,7 +343,7 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 		}
 		return "", nil
 	}), services)
-	defer foreground.Close()
+	defer testutil.Cleanup(t, foreground.Close)
 	submit := func(id string, readOnly bool, isolation string) (chan struct{}, chan struct{}) {
 		t.Helper()
 		start, finish := make(chan struct{}), make(chan struct{})
@@ -377,7 +380,7 @@ func TestSharedWorkspaceAdmissionAcrossWindows(t *testing.T) {
 	other := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
 		return "", nil
 	}), services)
-	defer other.Close()
+	defer testutil.Cleanup(t, other.Close)
 	if _, err := other.StartRun(t.Context(), core.Input{Text: "another edit"}); err != nil {
 		t.Fatalf("competing foreground admission: %v", err)
 	}
@@ -412,7 +415,7 @@ func TestQueuedDemandWaitsForSubmittingRole(t *testing.T) {
 	w := new(coordinatedTestWriter)
 	w.busy.Store(true)
 	rt := newTestRuntime(w, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	id, err := rt.background.QueueInput(t.Context(), core.Input{Text: "continue the draft"})
 	if err != nil {
 		t.Fatal(err)
@@ -421,7 +424,7 @@ func TestQueuedDemandWaitsForSubmittingRole(t *testing.T) {
 		t.Fatal(err)
 	}
 	w.busy.Store(false)
-	if err = rt.background.coordinate(); err != nil && !errors.Is(err, errObserveBackground) {
+	if _, err = rt.background.coordinate(); err != nil {
 		t.Fatal(err)
 	}
 	// Let any pre-change selection finish admission before inspecting its receipt.
@@ -455,7 +458,7 @@ func TestDeleteIdleSessionWhileOtherDemandWaits(t *testing.T) {
 	w := new(coordinatedTestWriter)
 	w.busy.Store(true)
 	rt := newTestRuntime(w, services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if _, err := rt.background.QueueInput(t.Context(), core.Input{Text: "wait for the draft"}); err != nil {
 		t.Fatal(err)
 	}
@@ -490,7 +493,7 @@ func TestReviewWaitsWhenRoleChangesBeforeModelStart(t *testing.T) {
 		close(delivered)
 		return "reviewed", nil
 	}), services)
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	_, err := rt.background.Submit(protocol.WithTaskRole(t.Context(), owner), protocol.BackgroundWork{ID: "edit", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: "complete"}, nil
 	}})
@@ -521,8 +524,8 @@ func TestOtherWindowResumesDemandUnderSubmittingRole(t *testing.T) {
 	firstWriter := new(coordinatedTestWriter)
 	firstWriter.busy.Store(true)
 	first := newTestRuntime(firstWriter, services)
-	defer first.Close()
-	id, err := first.background.QueueInput(t.Context(), core.Input{Text: "continue the same draft"})
+	defer testutil.Cleanup(t, first.Close)
+	id, err := first.background.QueueInput(modelbudget.WithTokenCeiling(t.Context(), 1234), core.Input{Text: "continue the same draft"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -536,20 +539,20 @@ func TestOtherWindowResumesDemandUnderSubmittingRole(t *testing.T) {
 	secondWriter := new(coordinatedTestWriter)
 	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return manual }
 	second := newTestRuntime(secondWriter, services)
-	defer second.Close()
+	defer testutil.Cleanup(t, second.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	// The scheduler lease can move, but another window cannot delete the
 	// conversation while either window is responsible for the queued input.
 	guard, probeErr := filelock.SessionActivity(filepath.Dir(services.Sessions.BackgroundStatePath("session")), true)
 	if guard != nil {
-		guard.Close()
+		testutil.Cleanup(t, guard.Close)
 	}
 	if !errors.Is(probeErr, filelock.ErrSessionActive) {
 		t.Fatalf("pending session lost deletion guard: %v", probeErr)
 	}
 	for {
-		err = second.ResumeBackgroundDemand(ctx, "session", id)
+		err = second.ResumeBackgroundDemand(modelbudget.WithTokenCeiling(ctx, 9999), "session", id)
 		if !errors.Is(err, filelock.ErrSessionActive) {
 			break
 		}
@@ -564,6 +567,9 @@ func TestOtherWindowResumesDemandUnderSubmittingRole(t *testing.T) {
 	}
 	if err = second.WaitRun(ctx, id); err != nil {
 		t.Fatal(err)
+	}
+	if got := secondWriter.ceiling.Load(); got != 1234 {
+		t.Fatalf("resumed ceiling = %d", got)
 	}
 	if err = first.SetFullAccess(false); err != nil {
 		t.Fatal(err)
@@ -583,7 +589,7 @@ func TestFailedClaimRollbackCanHandOffTheUnstartedDemand(t *testing.T) {
 	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return owner }
 	writer := new(coordinatedTestWriter)
 	other := newTestRuntime(writer, services)
-	defer other.Close()
+	defer testutil.Cleanup(t, other.Close)
 	var changedRole, writeFault atomic.Bool
 	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope {
 		if changedRole.Load() {
@@ -603,7 +609,7 @@ func TestFailedClaimRollbackCanHandOffTheUnstartedDemand(t *testing.T) {
 		writeFault.Store(true)
 		return "", protocol.ErrTaskRoleChanged
 	}), services)
-	defer first.Close()
+	defer testutil.Cleanup(t, first.Close)
 	failed := make(chan struct{}, 1)
 	first.events.AddOrderedObserver(func(e core.Event) {
 		if msg, ok := e.Payload.(core.MessagePayload); ok && e.Type == core.EventSystemMessage && strings.Contains(msg.Content, "save demand receipt") {
@@ -661,7 +667,7 @@ func TestObservingWindowReviewsRemoteWorkerCompletion(t *testing.T) {
 		t.Error("review delivered under changed role")
 		return "", nil
 	}), services)
-	defer owner.Close()
+	defer testutil.Cleanup(t, owner.Close)
 	services.Sessions.TaskRoleScope = func() protocol.TaskRoleScope { return manual }
 	seedWriter := new(coordinatedTestWriter)
 	seedWriter.busy.Store(true)
@@ -680,11 +686,11 @@ func TestObservingWindowReviewsRemoteWorkerCompletion(t *testing.T) {
 		}
 		return "reviewed", nil
 	}), services)
-	defer observer.Close()
+	defer testutil.Cleanup(t, observer.Close)
 	if err := observer.ResumeSession("session"); err != nil {
 		t.Fatal(err)
 	}
-	if err := observer.background.coordinate(); !errors.Is(err, errObserveBackground) {
+	if next, err := observer.background.coordinate(); err != nil || !next.Poll {
 		t.Fatalf("did not start observing the open session: %v", err)
 	}
 	// Discard takes over the scheduler briefly. Once released, the same
@@ -769,7 +775,7 @@ func TestCompletionRetainsOriginatingBudgetAfterSessionSwitch(t *testing.T) {
 		}})
 		return "submitted", err
 	}), services)
-	defer r.Close()
+	defer testutil.Cleanup(t, r.Close)
 	ctx, cancel := context.WithTimeout(modelbudget.WithBudget(t.Context(), budget), 5*time.Second)
 	defer cancel()
 	id, err := r.StartRun(ctx, core.Input{Text: "submit task"})
@@ -794,7 +800,7 @@ func TestCompletionRetainsOriginatingBudgetAfterSessionSwitch(t *testing.T) {
 		foreignReports <- input
 		return "reviewed", nil
 	}), testsupport.Services(root))
-	defer foreign.Close()
+	defer testutil.Cleanup(t, foreign.Close)
 	_, err = foreign.background.Submit(t.Context(), protocol.BackgroundWork{ID: "unbudgeted", SessionID: "session", ReadOnly: true, Run: func(context.Context, protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		return protocol.BackgroundResult{Text: "foreign report"}, nil
 	}})
@@ -817,7 +823,7 @@ func TestCompletionRetainsOriginatingBudgetAfterSessionSwitch(t *testing.T) {
 	var pending bool
 	for _, task := range tasks {
 		if task.ID == "task" {
-			pending = !task.Notified && task.Delivery == ""
+			pending = !task.DeliverySettled() && task.Delivery == ""
 		}
 	}
 	if !pending {
@@ -862,7 +868,7 @@ func TestHandedOffDemandRetainsItsConnectionBudget(t *testing.T) {
 		got <- modelbudget.FromContext(ctx)
 		return "handled", nil
 	}), services)
-	defer original.Close()
+	defer testutil.Cleanup(t, original.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	id, err := original.background.QueueInput(modelbudget.WithBudget(ctx, budget), core.Input{Text: "finish my draft"})
@@ -874,7 +880,7 @@ func TestHandedOffDemandRetainsItsConnectionBudget(t *testing.T) {
 	}
 	waitBackgroundOwnerReleased(t, original, "session")
 	foreign := newTestRuntime(new(coordinatedTestWriter), testsupport.Services(root))
-	defer foreign.Close()
+	defer testutil.Cleanup(t, foreign.Close)
 	replacement, _ := modelbudget.New(100)
 	err = foreign.ResumeBackgroundDemand(modelbudget.WithBudget(ctx, replacement), "session", id)
 	if err == nil || !strings.Contains(err.Error(), "original connection") {
@@ -930,7 +936,7 @@ func TestPartialChildDeletionCannotRestoreOrReviewOldReport(t *testing.T) {
 		return statePath
 	}
 	first := newTestRuntime(new(coordinatedTestWriter), services)
-	defer first.Close()
+	defer testutil.Cleanup(t, first.Close)
 	_, err := first.background.Submit(t.Context(), protocol.BackgroundWork{ID: "task", SessionID: "session", ReadOnly: true, Run: func(_ context.Context, host protocol.BackgroundHost) (protocol.BackgroundResult, error) {
 		err := host.(protocol.BackgroundUsageSink).Usage(protocol.BackgroundUsage{TotalTokens: 37})
 		return protocol.BackgroundResult{Text: "deleted original report"}, err
@@ -956,7 +962,7 @@ func TestPartialChildDeletionCannotRestoreOrReviewOldReport(t *testing.T) {
 	if err = first.DeleteSubagent(t.Context(), "session", "task"); err == nil || !strings.Contains(err.Error(), "receipt cleanup failed") {
 		t.Fatalf("retry acknowledged a receipt that still cannot be saved: %v", err)
 	}
-	if err = first.background.claimCoordinator("session", nil, map[string]*backgroundEntry{"task": selected}); err == nil {
+	if err = first.background.claimCoordinator(&coordinatorTurn{sessionID: "session", reviews: map[string]*backgroundEntry{"task": selected}}); err == nil {
 		t.Fatal("deleted task still admitted")
 	}
 	guard, err := filelock.BackgroundOwner(filepath.Dir(statePath))
@@ -988,7 +994,7 @@ func TestPartialChildDeletionCannotRestoreOrReviewOldReport(t *testing.T) {
 		}
 		return "processed demand", nil
 	}), services)
-	defer second.Close()
+	defer testutil.Cleanup(t, second.Close)
 	check(second)
 	if _, err = second.background.ReadBackgroundResult(t.Context(), "session", protocol.ResultQuery{Ref: task.ResultRef, Limit: 100}); !errors.Is(err, protocol.ErrBackgroundResultNotFound) {
 		t.Fatalf("old result is readable: %v", err)
@@ -1047,9 +1053,9 @@ func TestTaskListDistinguishesRemoteAttemptFromLocalForegroundQueue(t *testing.T
 		<-ctx.Done()
 		return "", ctx.Err()
 	}), services)
-	defer observer.Close()
+	defer testutil.Cleanup(t, observer.Close)
 	other := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil }), services)
-	defer other.Close()
+	defer testutil.Cleanup(t, other.Close)
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	observer.background.host.PublishStep("", queued, "session")
@@ -1118,8 +1124,8 @@ func checkRemoteAttemptBeforeCheckpoint(t *testing.T, resume bool) {
 	services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) { return stored, nil }
 	runner := api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) { return "", nil })
 	owner, observer := newTestRuntime(runner, services), newTestRuntime(runner, services)
-	defer owner.Close()
-	defer observer.Close()
+	defer testutil.Cleanup(t, owner.Close)
+	defer testutil.Cleanup(t, observer.Close)
 	if resume {
 		b := owner.background
 		release, err := b.Acquire("session")
@@ -1129,7 +1135,7 @@ func checkRemoteAttemptBeforeCheckpoint(t *testing.T, resume bool) {
 		defer release()
 		b.lockMutation()
 		b.entries["worker"] = &backgroundEntry{Task: backgroundstate.Task{
-			ID: "worker", SessionID: "session", ResultVersion: 1, Status: "completed", Notified: true, AttemptSeq: 1, AttemptID: "previous",
+			ID: "worker", SessionID: "session", ResultVersion: 1, Status: "completed", Delivery: "delivered", AttemptSeq: 1, AttemptID: "previous",
 		}}
 		b.order = append(b.order, "worker")
 		b.unlockMutation()
@@ -1153,7 +1159,7 @@ func checkRemoteAttemptBeforeCheckpoint(t *testing.T, resume bool) {
 		t.Fatal(err)
 	}
 	testsupport.Await(t, started)
-	check := func(rt *testRuntime, want backgroundstate.Task) {
+	check := func(rt *testRuntime, want core.BackgroundTask) {
 		t.Helper()
 		page, err := rt.Subagents(api.SubagentFilter{SessionID: "session", Status: want.Status, Limit: 1})
 		if err != nil || len(page.Items) != 1 {
@@ -1209,7 +1215,7 @@ func newTransferredDemandRuntime(t *testing.T, writer api.Runner) (*testRuntime,
 		return mode.Plan
 	}
 	rt := newTestRuntime(writer, services)
-	t.Cleanup(func() { rt.Close() })
+	t.Cleanup(func() { testutil.Cleanup(t, rt.Close) })
 	return rt, func() core.RunID {
 		t.Helper()
 		id, err := rt.background.QueueInput(t.Context(), core.Input{Text: "outline the next chapter"})
@@ -1257,9 +1263,9 @@ func TestResumeTransferredDemandWhileAutomaticResumeStarts(t *testing.T) {
 		close(started)
 		<-ready
 	})
-	rt.background.host.RunCoordinator = func(ctx, lifetime context.Context, input core.Input, claim func() error) (coordination.Outcome, error) {
+	rt.background.host.RunCoordinator = func(ctx, lifetime context.Context, input core.Input, admission coordination.Admission) (coordination.Outcome, error) {
 		pause()
-		return run(ctx, lifetime, input, claim)
+		return run(ctx, lifetime, input, admission)
 	}
 	id := transfer()
 	testsupport.Await(t, started)
@@ -1278,5 +1284,108 @@ func TestResumeTransferredDemandWhileAutomaticResumeStarts(t *testing.T) {
 	receipts, err := rt.BackgroundDemands("session")
 	if err != nil || len(receipts) != 1 || receipts[0].Status != "done" || writer.modelCalls.Load() != 1 {
 		t.Fatalf("resumed demand: calls=%d receipts=%+v err=%v", writer.modelCalls.Load(), receipts, err)
+	}
+}
+
+func TestWaitingTaskAfterProcessRestart(t *testing.T) {
+	const fixture = "NEKOCODE_WAITING_TASK_CRASH_ROOT"
+	for _, kind := range []string{"question", "approval"} {
+		t.Run(kind, func(t *testing.T) {
+			root := os.Getenv(fixture)
+			child := root != ""
+			if !child {
+				root = t.TempDir()
+				cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestWaitingTaskAfterProcessRestart$/^"+kind+"$")
+				cmd.Env = append(os.Environ(), fixture+"="+root)
+				if output, err := cmd.CombinedOutput(); err != nil {
+					t.Fatalf("worker process: %v\n%s", err, output)
+				}
+			}
+			services := testsupport.Services(root)
+			services.Modes.Current = func() mode.ID { return mode.Standard }
+			services.Sessions.Subagents = func(string) ([]api.SubagentSummary, error) { return nil, nil }
+			rt := newTestRuntime(api.RunnerFunc(func(context.Context, string, api.RunHost) (string, error) {
+				return "", errors.New("unexpected foreground run")
+			}), services)
+			defer testutil.Cleanup(t, rt.Close)
+			task := func() api.SubagentSummary {
+				t.Helper()
+				page, err := rt.Subagents(api.SubagentFilter{SessionID: "session", Limit: 5, PrioritizeActive: true})
+				if err != nil || len(page.Items) != 1 || page.Items[0].LatestAttempt == nil {
+					t.Fatalf("task list: %+v, %v", page, err)
+				}
+				return page.Items[0]
+			}
+			question := protocol.QuestionRequest{Questions: []protocol.QuestionItem{{Question: "Continue?", Custom: true}}}
+			approval := protocol.ConfirmRequest{ToolName: "read", Approval: (&protocol.ApprovalContext{Scope: protocol.ApprovalScopeProject}).WithDecisionOptions("read")}
+			path := filepath.Join(root, "observed.json")
+			var observed struct{ Request, Attempt string }
+			if child {
+				_, err := rt.background.Submit(t.Context(), protocol.BackgroundWork{ID: "worker", SessionID: "session", ReadOnly: true, Run: func(ctx context.Context, h protocol.BackgroundHost) (protocol.BackgroundResult, error) {
+					if kind == "question" {
+						h.Ask(question)
+					} else {
+						h.Confirm(approval)
+					}
+					return protocol.BackgroundResult{}, ctx.Err()
+				}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				waitBackgroundStatus(t, rt, "worker", "waiting_"+kind)
+				row := task()
+				if row.Status != "waiting_"+kind || row.LatestAttempt.ID == "" {
+					t.Fatalf("live decision missing: %+v", row)
+				}
+				observed.Attempt = row.LatestAttempt.ID
+				if kind == "question" {
+					observed.Request = rt.background.host.Questions.Pending()[0].ID
+				} else {
+					observed.Request = rt.background.host.Approvals.Pending()[0].ID
+				}
+				data, err := json.Marshal(observed)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, data, 0600); err != nil {
+					t.Fatal(err)
+				}
+				os.Exit(0) // leave the worker blocked without a graceful shutdown
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := json.Unmarshal(data, &observed); err != nil {
+				t.Fatal(err)
+			}
+			row := task()
+			if row.Status != "interrupted" || row.LatestAttempt.ID != observed.Attempt || row.Error == "" {
+				t.Fatalf("recovery lost interruption or attempt identity: %+v", row)
+			}
+			qs, as := rt.background.host.Questions, rt.background.host.Approvals
+			if len(qs.Pending())+len(as.Pending()) != 0 {
+				t.Fatal("recovered an expired request")
+			}
+			if kind == "question" {
+				wait := qs.RegisterForRun("new", question)
+				current := qs.Pending()[0].ID
+				if err := rt.AnswerQuestion(t.Context(), observed.Request, protocol.QuestionReply{Rejected: true}); err == nil {
+					t.Fatal("old reply matched the new question")
+				}
+				if err := rt.AnswerQuestion(t.Context(), current, protocol.QuestionReply{Answers: [][]string{{"yes"}}}); err != nil || wait().Rejected {
+					t.Fatalf("new question failed: %v", err)
+				}
+			} else {
+				wait := as.RegisterForRun("new", approval)
+				current := as.Pending()[0].ID
+				if err := rt.DecideApproval(t.Context(), observed.Request, core.ApprovalDecision{}); err == nil {
+					t.Fatal("old reply matched the new approval")
+				}
+				if err := rt.DecideApproval(t.Context(), current, core.ApprovalDecision{Allowed: true}); err != nil || !wait().Allowed {
+					t.Fatalf("new approval failed: %v", err)
+				}
+			}
+		})
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/testutil"
 	"nekocode/runtime/internal/core"
 )
 
@@ -14,7 +15,7 @@ func TestCompletedRunEvictedByBytesRemainsReadable(t *testing.T) {
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for i := 1; i <= 4; i++ {
 		id := core.RunID(fmt.Sprintf("run_%d_test", i))
 		if err := rt.beginRecordedRun(id); err != nil {
@@ -42,7 +43,7 @@ func TestCompletedRunEvictedByBytesRemainsReadable(t *testing.T) {
 
 func TestRunListKeepsLiveRunAfterArchiveLookup(t *testing.T) {
 	rt := newTestRuntime(&testBot{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
@@ -69,7 +70,7 @@ func TestLargeSingleEventEvictedRunRemainsReadable(t *testing.T) {
 	if err := rt.EnableEventRecording(t.TempDir()); err != nil {
 		t.Fatal(err)
 	}
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	for i := 1; i <= 2; i++ {
 		id := core.RunID(fmt.Sprintf("run_%d_large", i))
 		if err := rt.beginRecordedRun(id); err != nil {

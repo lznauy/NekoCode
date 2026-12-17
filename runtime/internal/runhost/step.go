@@ -1,9 +1,9 @@
 package runhost
 
 import (
+	textutil "nekocode/internal/text"
 	"nekocode/protocol"
 	"nekocode/runtime/internal/core"
-	textutil "nekocode/util/text"
 )
 
 // StepEvent projects one worker step into the transport contract. The flag

@@ -3,16 +3,17 @@ package foreground
 import (
 	"context"
 
-	"nekocode/mode"
+	"nekocode/agent/mode"
 	"nekocode/runtime/api"
 	"nekocode/runtime/internal/core"
 )
 
-type InteractionMode = api.InteractionMode
-
-func (r *Runtime) InteractionMode() InteractionMode {
+func (r *Runtime) InteractionMode() api.InteractionMode {
 	s := r.services.Modes
-	view := InteractionMode{Selected: mode.Standard}
+	view := api.InteractionMode{Selected: mode.Standard}
+	if r.isClosed() {
+		return view
+	}
 	if s.Current != nil {
 		view.Selected = s.Current()
 	}
@@ -36,15 +37,14 @@ func (r *Runtime) canSetInteractionMode() bool {
 }
 
 func (r *Runtime) setInteractionMode(expected *string, id mode.ID) error {
-	return r.mutationForSession(context.Background(), expected, "set_interaction_mode", allowBackgroundWork, r.canSetInteractionMode(), func() error {
+	return r.mutate(context.Background(), expected, "set_interaction_mode", allowBackgroundWork, r.canSetInteractionMode(), func(context.Context) (core.Event, error) {
 		if err := r.services.Modes.Set(id); err != nil {
-			return err
+			return core.Event{}, err
 		}
-		r.publishInteractionModeChanged()
-		return nil
+		return interactionModeEvent(r.services.Modes.Current()), nil
 	})
 }
 
-func (r *Runtime) publishInteractionModeChanged() {
-	r.events.Publish(core.Event{Type: core.EventInteractionModeChanged, Source: core.SourceRef{Kind: "runtime"}, Payload: r.services.Modes.Current()})
+func interactionModeEvent(id mode.ID) core.Event {
+	return core.Event{Type: core.EventInteractionModeChanged, Source: core.SourceRef{Kind: "runtime"}, Payload: id}
 }

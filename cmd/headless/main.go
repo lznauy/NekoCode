@@ -4,14 +4,14 @@ package main
 import (
 	"context"
 	"fmt"
-	"nekocode/bot/modelcatalog"
-	utilfs "nekocode/util/fs"
+	utilfs "nekocode/internal/fs"
+	modelcatalog "nekocode/provider/catalog"
 	"os"
 	"os/signal"
 	"syscall"
 
+	"nekocode/adapter/headless"
 	"nekocode/cmd/internal/offline"
-	"nekocode/headless"
 )
 
 func main() {

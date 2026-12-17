@@ -10,10 +10,11 @@ import (
 	"testing"
 
 	"github.com/a2aproject/a2a-go/v2/a2a"
-	"nekocode/bot/extension/roles"
 
+	httpapi "nekocode/adapter/http"
+	"nekocode/extension/roles"
+	"nekocode/internal/testutil"
 	controlruntime "nekocode/runtime"
-	"nekocode/runtime/httpapi"
 )
 
 func TestA2AMigrationPreservesExistingDaemonAPI(t *testing.T) {
@@ -141,7 +142,7 @@ func TestA2ARequiresExplicitEnablement(t *testing.T) {
 
 func TestA2AAdvertisesOnlyRolePublicMetadata(t *testing.T) {
 	rt := controlruntime.New(controlruntime.RunnerFunc(func(context.Context, string, controlruntime.RunHost) (string, error) { return "", nil }), controlruntime.ServiceGroups{})
-	defer rt.Close()
+	defer testutil.Cleanup(t, rt.Close)
 	p := &roles.Profile{Name: "reviewer", DisplayName: "Reviewer", Description: "Reviews code", SystemPrompt: "private-instructions", Model: "private-model", Tools: []string{"private-tool"}, PublicSkills: []roles.PublicSkill{{ID: "review", Name: "Review", Description: "Review changes", Tags: []string{"coding"}}}}
 	h, err := newDaemonHandler(rt, "127.0.0.1:8765", httpapi.Options{}, true, "", p)
 	if err != nil {

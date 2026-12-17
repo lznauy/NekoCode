@@ -127,6 +127,12 @@ func InputWithImageAttachments(text string, images []ImageAttachment, vision boo
 	return text + imageAttachmentsStart + string(payload) + imageAttachmentsEnd
 }
 
+// BoundTo reports whether this host-supplied attachment has a path and a
+// corresponding marker in the user's visible input.
+func (image ImageAttachment) BoundTo(text string) bool {
+	return strings.TrimSpace(image.Label) != "" && strings.TrimSpace(image.Path) != "" && strings.Contains(text, image.Label)
+}
+
 // ValidImageAttachments returns only attachments that can be represented in
 // the model input. It is also used by input-accepted events so UI ownership is
 // transferred for exactly the files that reached the agent.
@@ -136,7 +142,7 @@ func ValidImageAttachments(text string, images []ImageAttachment) []ImageAttachm
 		if len(valid) == MaxImageAttachments {
 			break
 		}
-		if strings.TrimSpace(image.Label) == "" || strings.TrimSpace(image.Path) == "" || !strings.Contains(text, image.Label) {
+		if !image.BoundTo(text) {
 			continue
 		}
 		valid = append(valid, image)
@@ -164,7 +170,7 @@ func VisibleInputText(text string) string {
 	}
 	visible := text[:index]
 	for _, image := range envelope.Images {
-		if strings.TrimSpace(image.Label) == "" || strings.TrimSpace(image.Path) == "" || !strings.Contains(visible, image.Label) {
+		if !image.BoundTo(visible) {
 			return text
 		}
 	}
