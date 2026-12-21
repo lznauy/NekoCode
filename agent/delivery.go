@@ -6,6 +6,7 @@ import (
 	modelbudget "nekocode/agent/budget"
 	"nekocode/agent/contextmgr"
 	"nekocode/agent/internal/llmstream"
+	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
 )
@@ -20,7 +21,7 @@ func (r *modelRunner) prepareWorkingRequest(ctx context.Context, req contextmgr.
 	recovery := a.run.recovery
 	firstRecovery := recovery.active() && !a.run.hasToolResults
 	initial := !a.run.hasToolResults && !recovery.active()
-	if !initial && (recovery.mode == ReceiptOnly || modelbudget.LastCoordinatorCall(ctx)) {
+	if !initial && (recovery.mode == ReceiptOnly || a.reserveFinalReply(ctx)) {
 		return r.prepareDeliveryRequest(ctx, req, firstRecovery)
 	}
 
@@ -40,7 +41,7 @@ func (r *modelRunner) prepareWorkingRequest(ctx context.Context, req contextmgr.
 		return call, err
 	}
 	// Compaction may have spent the last ordinary call.
-	if tooLarge || modelbudget.LastCoordinatorCall(ctx) {
+	if tooLarge || a.reserveFinalReply(ctx) {
 		return r.prepareDeliveryRequest(ctx, req, firstRecovery)
 	}
 
@@ -57,6 +58,21 @@ func (r *modelRunner) prepareWorkingRequest(ctx context.Context, req contextmgr.
 		return call, nil
 	}
 	return r.prepareDeliveryRequest(ctx, req, firstRecovery)
+}
+
+func (a *Agent) reserveFinalReply(ctx context.Context) bool {
+	if modelbudget.LastCoordinatorCall(ctx) {
+		return true
+	}
+	if !a.run.reserve.SharedDeliveryDue(ctx) {
+		return false
+	}
+	c := protocol.CoordinationFromContext(ctx)
+	group := c.GroupID
+	if group == "" {
+		group, _ = a.deps.ctxMgr.ActivePlanStatus()
+	}
+	return !a.planBusy(c, group)
 }
 
 func (r *modelRunner) prepareDeliveryRequest(ctx context.Context, req contextmgr.ModelRequest, firstRecovery bool) (llmstream.LLMCallOptions, error) {

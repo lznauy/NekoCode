@@ -217,7 +217,7 @@ func (m *Model) requestSessionDelete() bool {
 	m.Suggestions.Hide()
 	m.confirmDeletion(
 		m.language.Text("删除会话", "Delete session"),
-		fmt.Sprintf(m.language.Text("确定删除会话 %s？会话记录和检查点将被永久删除。", "Permanently delete session %s, its history and checkpoints?"), sessionID),
+		fmt.Sprintf(m.language.Text("确定删除会话 %s？会话记录和检查点将被永久删除。仅回收未改动且未应用过补丁的工作树，保留的副本可用 /worktree prune 查看。", "Permanently delete session %s, its history and checkpoints? Only unchanged worktrees with no prior application will be reclaimed. Review retained copies with /worktree prune."), sessionID),
 		m.language.Text("删除", "Delete"),
 		func(confirmed bool) {
 			if !confirmed {

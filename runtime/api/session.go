@@ -33,6 +33,7 @@ type DisplayBlock struct {
 	Args        string `json:"args,omitempty"`
 	Content     string `json:"content"`
 	IsError     bool   `json:"isError,omitempty"`
+	ErrorKind   string `json:"errorKind,omitempty"`
 	FileChanged bool   `json:"fileChanged,omitempty"`
 }
 

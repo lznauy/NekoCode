@@ -1,0 +1,12 @@
+{
+  "w01": {"on_hand": 12, "reserved": 1, "damaged": 2},
+  "w02": {"on_hand": 4, "reserved": 3, "damaged": 1},
+  "w03": {"on_hand": 0, "reserved": 2, "damaged": 0},
+  "w04": {"on_hand": 139, "reserved": 12, "damaged": 0},
+  "w05": {"on_hand": 18, "reserved": 2, "damaged": 3},
+  "w06": {"on_hand": 21, "reserved": 20, "damaged": 4},
+  "w07": {"on_hand": 1, "reserved": 0, "damaged": 0},
+  "w08": {"on_hand": 51, "reserved": 9, "damaged": 2},
+  "w09": {"on_hand": 8, "reserved": 0, "damaged": 8},
+  "w10": {"on_hand": 125, "reserved": 11, "damaged": 6}
+}

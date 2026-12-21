@@ -21,22 +21,29 @@ func (s *server) idle() error {
 }
 
 type managementRequest struct {
-	IncludeBackground bool   `json:"include_background"`
-	AttentionOnly     bool   `json:"attention_only"`
-	GroupID           string `json:"group_id"`
-	Kind              string `json:"kind"`
-	TaskID            string `json:"task_id"`
-	Model             string `json:"model"`
-	SessionID         string `json:"session_id"`
-	CheckpointID      string `json:"checkpoint_id"`
-	FullAccess        *bool  `json:"full_access"`
-	Text              string `json:"text"`
-	Offset            int    `json:"offset"`
-	Limit             int    `json:"limit"`
-	Mode              string `json:"mode"`
-	State             string `json:"state"`
-	Source            string `json:"source"`
-	RunID             string `json:"run_id"`
+	Execute           bool    `json:"execute"`
+	DiscardTarget     string  `json:"discard_target"`
+	All               bool    `json:"all"`
+	Cursor            string  `json:"cursor"`
+	PatchID           string  `json:"patch_id"`
+	Discard           bool    `json:"discard"`
+	IncludeBackground bool    `json:"include_background"`
+	AttentionOnly     bool    `json:"attention_only"`
+	GroupID           string  `json:"group_id"`
+	Kind              string  `json:"kind"`
+	TaskID            string  `json:"task_id"`
+	Model             string  `json:"model"`
+	Name              *string `json:"name"`
+	SessionID         string  `json:"session_id"`
+	CheckpointID      string  `json:"checkpoint_id"`
+	FullAccess        *bool   `json:"full_access"`
+	Text              string  `json:"text"`
+	Offset            int     `json:"offset"`
+	Limit             int     `json:"limit"`
+	Mode              string  `json:"mode"`
+	State             string  `json:"state"`
+	Source            string  `json:"source"`
+	RunID             string  `json:"run_id"`
 }
 
 func (s *server) manage(ctx context.Context, f frame, method string) error {

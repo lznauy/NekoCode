@@ -53,6 +53,7 @@ type ExecutionReceipt struct {
 	StartedAt     int64              `json:"started_at"`
 	EndedAt       int64              `json:"ended_at"`
 	Status        string             `json:"status"`
+	ErrorKind     string             `json:"error_kind,omitempty"`
 	OutputHash    string             `json:"output_hash"`
 	ErrorHash     string             `json:"error_hash,omitempty"`
 	RawComplete   bool               `json:"raw_complete"`
@@ -82,6 +83,7 @@ type TaskObservation struct {
 	AttemptID  string `json:"attempt_id,omitempty"`
 	AttemptSeq int    `json:"attempt_seq,omitempty"`
 	Status     string `json:"status,omitempty"`
+	Isolation  string `json:"isolation,omitempty"`
 }
 
 // ToolEvidence is authoritative on the tool transcript record. Completion

@@ -28,6 +28,7 @@ type ProcessingItem struct {
 	compactions      []*message.CompactionItem
 	sty              *styles.Styles
 	spinnerView      string
+	animFrame        int
 	statusText       string
 	skill            string
 	tokenUsage       string
@@ -111,7 +112,16 @@ func NewProcessingItem(sty *styles.Styles) *ProcessingItem {
 	return &ProcessingItem{sty: sty, cachedTodosW: -1, cachedOutputW: -1, cachedThinkingW: -1}
 }
 
-func (p *ProcessingItem) SetSpinnerView(view string) { p.spinnerView = view; p.invalidateLight() }
+func (p *ProcessingItem) SetSpinnerView(view string) {
+	p.spinnerView = view
+	p.animFrame++
+	// Repaint live rows on pulse/progress cadence when an active tool or todo bar is visible.
+	if (p.activity.running != nil && p.animFrame%4 == 0) || (len(p.todos) > 0 && p.animFrame%6 == 0) {
+		p.liveRowsWidth = -1
+		p.activity.rows = nil
+	}
+	p.invalidateLight()
+}
 func (p *ProcessingItem) SetStatusText(text string) {
 	if p.statusText != text {
 		p.statusText = text
@@ -294,10 +304,10 @@ func (p *ProcessingItem) RemoveSubAgent(id string) {
 }
 
 func (p *ProcessingItem) FinishToolCall(callID, subID, output string, isError bool) {
-	p.FinishToolResult(callID, subID, output, isError, block.ShellOK)
+	p.FinishToolResult(callID, subID, output, isError, block.ShellOK, "")
 }
 
-func (p *ProcessingItem) FinishToolResult(callID, subID, output string, isError bool, failure block.ShellFailure) {
+func (p *ProcessingItem) FinishToolResult(callID, subID, output string, isError bool, failure block.ShellFailure, errorKind string) {
 	for i := 0; i < len(p.blocks); i++ {
 		b := &p.blocks[i]
 		if b.Type != block.BlockTool || b.Done || callID == "" || b.CallID != callID {
@@ -310,6 +320,7 @@ func (p *ProcessingItem) FinishToolResult(callID, subID, output string, isError 
 		// render the exact committed diff.
 		b.Content = output
 		b.ShellFailure = failure
+		b.ErrorKind = errorKind
 		b.IsError = isError || failure != block.ShellOK
 		b.Done = true
 		p.invalidate()

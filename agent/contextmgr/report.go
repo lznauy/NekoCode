@@ -9,7 +9,6 @@ import (
 const clearedMarker = "[Old tool result cleared]"
 
 type (
-	PrefixMiss      = prefix.Miss
 	PrefixCallStats = prefix.CallStats
 	PrefixTurnStats = prefix.TurnStats
 	PrefixBaseline  = prefix.Baseline

@@ -36,6 +36,7 @@ func (e *Executor) executeOne(ctx context.Context, tc core.ToolCallItem) (result
 	}
 
 	record.stage = "mode"
+	entry = e.toolPolicy().bindEntry(entry)
 	ctx, tool, err := e.bindTool(ctx, &record.call, entry)
 	result.Name, _ = record.call.Effective()
 	if err != nil {

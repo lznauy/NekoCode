@@ -68,7 +68,7 @@ func (r *toolRunner) reserveTask(args map[string]any, callback RunCallback) *tas
 	var mu sync.Mutex
 	var admitted, started bool
 	var result protocol.TaskObservation
-	var attempt string
+	var attempt, isolation string
 	var seq int
 	begin := func(ctx context.Context) error {
 		mu.Lock()
@@ -106,10 +106,17 @@ func (r *toolRunner) reserveTask(args map[string]any, callback RunCallback) *tas
 		if attempt == "" && ev.SubAgentAttemptID != "" {
 			attempt, seq = ev.SubAgentAttemptID, ev.SubAgentAttemptSeq
 		}
+		if isolation == "" && ev.SubAgentIsolation != "" {
+			isolation = ev.SubAgentIsolation
+		}
 		ev.SubAgentID = id
 		ev.SubAgentAttemptID, ev.SubAgentAttemptSeq = attempt, seq
 		if ending {
-			result = protocol.TaskObservation{ID: id, AttemptID: attempt, AttemptSeq: seq, Status: ev.SubAgentStatus}
+			if !started && !admitted && resume == "" {
+				result = protocol.TaskObservation{Status: "not_started"}
+			} else {
+				result = protocol.TaskObservation{ID: id, AttemptID: attempt, AttemptSeq: seq, Status: ev.SubAgentStatus, Isolation: isolation}
+			}
 		}
 		started = started || !ending || admitted
 		running := started

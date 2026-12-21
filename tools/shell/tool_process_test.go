@@ -35,6 +35,48 @@ func TestSandboxFailureRecoveryForShellAndManagedProcesses(t *testing.T) {
 	}
 }
 
+func TestManagedWorktreeReadOnlyHint(t *testing.T) {
+	for _, result := range []processResult{
+		{info: processInfo{status: "failed", exitCode: 1, command: "git worktree remove /home/u/.nekocode/worktrees/s/t/tree"}, output: "error: Read-only file system"},
+		{info: processInfo{status: "failed", exitCode: 1, command: "rm -rf foo"}, output: "rm: cannot remove '/home/u/.nekocode/worktrees/s/t/tree': Read-only file system"},
+	} {
+		text := processToolOutput(result).Text
+		for _, want := range []string{"worktree_remove", "/worktree remove <id> --discard", "Do not remove them with shell commands"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("missing %q in %s", want, text)
+			}
+		}
+		if strings.Contains(text, "retry shell with the minimal required") {
+			t.Errorf("unexpected escalation hint: %s", text)
+		}
+	}
+	indexErr := processResult{
+		info:   processInfo{status: "failed", exitCode: 128, command: "git checkout -- main.go"},
+		output: "fatal: Unable to create '/home/u/.nekocode/worktrees/s/t/.git/worktrees/tree/index.lock': Read-only file system",
+	}
+	text := processToolOutput(indexErr).Text
+	for _, want := range []string{"index.lock", "git show HEAD:<path> > <path>", "Do not request writable_roots/host"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("missing %q in %s", want, text)
+		}
+	}
+	if strings.Contains(text, "retry shell with the minimal required") {
+		t.Errorf("unexpected escalation hint: %s", text)
+	}
+	for _, status := range []string{"failed", "timeout"} {
+		pnpmErr := processResult{
+			info:   processInfo{status: status, exitCode: 124, command: "pnpm run lint"},
+			output: "Verifying lockfile against supply-chain policies ...",
+		}
+		pnpmText := processToolOutput(pnpmErr).Text
+		for _, want := range []string{"pnpm_config_verify_deps_before_run=false", "--frozen-store --offline --frozen-lockfile", ".pnpm-store"} {
+			if !strings.Contains(pnpmText, want) {
+				t.Errorf("status=%s missing %q in %s", status, want, pnpmText)
+			}
+		}
+	}
+}
+
 func TestProcessWaitTimeoutLeavesTaskRunning(t *testing.T) {
 	tool := testShellTool()
 	processTool := NewProcessTool(tool)
@@ -221,11 +263,22 @@ func TestWaitReadyPreservesOutputAndExitResult(t *testing.T) {
 func TestPipefailGuidancePreservesExit(t *testing.T) {
 	result := processResult{info: processInfo{status: "failed", exitCode: 141, command: "git status | head -50"}}
 	text := formatProcessResult(result)
-	if !strings.Contains(text, "exit_code: 141") || !strings.Contains(text, "SIGPIPE") {
+	if !strings.Contains(text, "exit_code: 141") || !strings.Contains(text, "SIGPIPE") || !strings.Contains(text, "do not retry") {
 		t.Fatal(text)
 	}
 	result.info.exitCode = 1
 	if strings.Contains(formatProcessResult(result), "SIGPIPE") {
 		t.Fatal("non-SIGPIPE failure mislabeled")
+	}
+}
+
+func TestSystemMountRestrictionDoesNotSuggestWritableRoots(t *testing.T) {
+	result := processResult{
+		info:   processInfo{status: "failed", exitCode: 1, command: "nix shell nixpkgs#gtk3"},
+		output: `error: remounting "/nix/store" writable: Operation not permitted`,
+	}
+	text := formatProcessResult(result)
+	if !strings.Contains(text, `sandbox_mode="host"`) || !strings.Contains(text, "cannot be unlocked via writable_roots") {
+		t.Fatalf("unexpected system mount hint:\n%s", text)
 	}
 }

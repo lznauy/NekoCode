@@ -26,6 +26,7 @@ type ServiceGroups struct {
 
 // CommandsServices contains optional commands callbacks supplied by the application.
 type CommandsServices struct {
+	Worktree            func(context.Context, protocol.WorktreeRequest) (protocol.WorktreeResult, error)
 	IsSlashCommand      func(string) bool
 	ExecuteCommand      func(ctx context.Context, input string, host RunHost) (CommandResult, error)
 	ExecuteLocalCommand func(context.Context, string) (string, protocol.LocalCommandResult)

@@ -1,7 +1,9 @@
 package viewmodel
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"image"
 	_ "image/gif"
 	_ "image/jpeg"
@@ -200,7 +202,7 @@ func (p *messageProjection) tool(result *types.Message, call types.FunctionCall)
 		return
 	}
 	if call.Name == "task" {
-		t.recordTask(*result)
+		t.recordTask(*result, call.Arguments)
 	}
 	if isImageTool(call.Name) && t.seenImages == nil {
 		t.seenImages = make(map[string]bool)
@@ -274,7 +276,7 @@ func savedTask(result types.Message) protocol.TaskObservation {
 	return child
 }
 
-func (t *assistantTurn) recordTask(result types.Message) {
+func (t *assistantTurn) recordTask(result types.Message, callArgs string) {
 	child := savedTask(result)
 	key := taskIdentity{childID: child.ID}
 	if child.ID == "" {
@@ -285,9 +287,28 @@ func (t *assistantTurn) recordTask(result types.Message) {
 	}
 	t.tasks[key] = api.LatestTask(t.tasks[key], child)
 	if detail := api.TaskResultBlock(child, result.ToolCallID, result.Content, result.IsError); detail.IsError {
+		detail.Args = taskDetailLabel(callArgs, child)
 		detail.Content = textutil.NormalizeTerminalOutput(detail.Content)
 		t.blocks = append(t.blocks, detail)
 	}
+}
+
+func taskDetailLabel(callArgs string, child protocol.TaskObservation) string {
+	var parsed struct {
+		Title string `json:"title"`
+	}
+	if callArgs != "" {
+		_ = json.Unmarshal([]byte(callArgs), &parsed)
+	}
+	title := strings.Join(strings.Fields(textutil.NormalizeTerminalOutput(parsed.Title)), " ")
+	var parts []string
+	if title != "" {
+		parts = append(parts, title)
+	}
+	if child.AttemptSeq > 1 {
+		parts = append(parts, fmt.Sprintf("第 %d 轮", child.AttemptSeq))
+	}
+	return strings.Join(parts, " · ")
 }
 
 func displayToolOutput(name string, failed bool) bool {
@@ -311,11 +332,23 @@ func appendDisplayToolResult(blocks []api.DisplayBlock, images []api.ImageRef, s
 				text = header + text
 			}
 		}
+		var errKind string
+		if n := len(msg.ToolEvidence.Executions); n > 0 {
+			last := msg.ToolEvidence.Executions[n-1]
+			errKind = last.ErrorKind
+			if errKind == "" && last.Status == "blocked" {
+				errKind = "permission"
+			}
+		}
+		if errKind == "" && msg.NonExecution.Outcome == "blocked" && msg.NonExecution.Stage == "permission" {
+			errKind = "permission"
+		}
 		blocks = append(blocks, api.DisplayBlock{
 			ToolName: name, CallID: msg.ToolCallID,
 			Args:        args,
 			Content:     textutil.NormalizeTerminalOutput(text),
 			IsError:     msg.IsError,
+			ErrorKind:   errKind,
 			FileChanged: msg.ToolEvidence.FileChanged,
 		})
 	}

@@ -100,7 +100,7 @@ func TestCoordinatorReadsFullResultAndSharesPinnedInputWithWorker(t *testing.T) 
 			}
 			finish = "tool_calls"
 		} else {
-			if !visible["task_result"] || !visible["read"] || visible["shell"] || visible["write"] || visible["grep"] {
+			if !visible["task_result"] || !visible["read"] || !visible["shell"] || !visible["write"] || !visible["edit"] || visible["grep"] {
 				t.Error("coordinator result/execution policy wrong")
 			}
 			switch stage {

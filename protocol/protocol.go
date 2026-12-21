@@ -140,6 +140,7 @@ type StepEvent struct {
 	SubAgentSkills     []string
 	SubAgentColor      int
 	SubAgentStatus     string
+	SubAgentIsolation  string
 	SubAgentPhase      string
 	SubAgentPrompt     string
 	SubAgentAttemptID  string
@@ -263,11 +264,12 @@ func (a CommandMenuAction) Item() CommandMenuItem {
 
 // TodoUpdate selects a saved plan, replaces its list, or patches named steps.
 type TodoUpdate struct {
-	Sequential *bool // Set by todo_create; fixed for the lifetime of a plan.
-	Patch      bool
-	PlanID     string
-	Items      []TodoItem
-	SelectOnly bool
+	Sequential     *bool // Set by todo_create; fixed for the lifetime of a plan.
+	Patch          bool
+	PlanID         string
+	Items          []TodoItem
+	SelectOnly     bool
+	OptionalResult bool // Ordinary chats allow completing steps without a result note.
 }
 type TodoPlan struct {
 	Sequential bool       `json:"sequential,omitempty"`

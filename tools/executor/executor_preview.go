@@ -10,10 +10,6 @@ import (
 	"nekocode/tools/workspace"
 )
 
-func (e *Executor) PreparePreviews(calls []core.ToolCallItem) {
-	e.PreparePreviewsContext(context.Background(), calls)
-}
-
 // PreparePreviewsContext detaches each call's arguments before storing authorized
 // previews. Callers must use the updated slice rather than earlier map aliases.
 func (e *Executor) PreparePreviewsContext(ctx context.Context, calls []core.ToolCallItem) {
@@ -58,6 +54,7 @@ func (e *Executor) preparePreview(ctx context.Context, call core.ToolCallItem, d
 			return
 		}
 		access := e.toolPolicy()
+		entry = access.bindEntry(entry)
 		if access.check(call.Name, entry) != nil {
 			return
 		}

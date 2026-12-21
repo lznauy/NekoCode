@@ -20,6 +20,7 @@ type runs interface {
 	SubagentReader
 	SubagentAttemptReader
 	SubagentOutputReader
+	WorktreeManager
 
 	// Run admission, events and cancellation
 	StartRunIfCurrent(context.Context, string, Input) (RunID, error)

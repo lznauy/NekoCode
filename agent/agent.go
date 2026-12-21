@@ -290,10 +290,6 @@ func (a *Agent) drainSteering() error {
 	}
 }
 
-func (a *Agent) PhaseFn() protocol.PhaseFunc {
-	return a.stream.Phase
-}
-
 func (a *Agent) Governance() *aggov.Policy {
 	return a.deps.gov
 }
@@ -443,6 +439,9 @@ func (a *Agent) updateTodos(update protocol.TodoUpdate) (protocol.TodoPlan, erro
 		if update.PlanID != current && a.planBusy(coordination, update.PlanID) {
 			return protocol.TodoPlan{}, fmt.Errorf("plan_id %q has pending background work. Keep this request on plan_id %q. To explicitly reopen the other plan, send its plan_id alone first. No changes were applied", update.PlanID, current)
 		}
+	}
+	if a.advisoryTodos() {
+		update.OptionalResult = true
 	}
 	plan, err := a.deps.ctxMgr.ApplyTodos(update, a.deps.persistTodos)
 	if err != nil {

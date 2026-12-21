@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"nekocode/protocol"
 	"nekocode/tools/core"
@@ -35,8 +36,8 @@ func (t *WriteTool) Description() string {
 func (t *WriteTool) Parameters() []core.Parameter {
 	return []core.Parameter{
 		{Name: "path", Type: "string", Required: true, Description: "File path"},
-		{Name: "content", Type: "string", Description: "Complete file content, including empty string to clear. Supply content or reuse."},
-		{Name: "reuse", Type: "string", Description: "Draft ID from a blocked write in this run. After reading the same path, use instead of content if the proposed replacement still fits."},
+		{Name: "content", Type: "string", Description: "Complete file content, including empty string to clear. Omit reuse when supplying content."},
+		{Name: "reuse", Type: "string", Description: "Draft ID from a blocked write in this run. After reading the same path, pass this and omit content if the proposed replacement still fits."},
 	}
 }
 
@@ -68,8 +69,10 @@ func (t *WriteTool) PreviewContext(ctx context.Context, args map[string]any) str
 }
 
 func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.ToolOutput, error) {
-	if _, unresolved := args["reuse"]; unresolved {
-		return core.ToolOutput{}, fmt.Errorf("unresolved write draft; supply full content")
+	if raw, hasReuse := args["reuse"]; hasReuse && raw != nil {
+		if ref, ok := raw.(string); !ok || strings.TrimSpace(ref) != "" {
+			return core.ToolOutput{}, fmt.Errorf("unresolved write draft; supply full content")
+		}
 	}
 	path, err := toolutil.RequireStringArg(args, "path")
 	if err != nil {
@@ -114,7 +117,7 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 	}
 	reads := execution.FileReadsFromContext(ctx)
 	if readErr == nil {
-		if err := reads.Check(safePath, data); err != nil {
+		if err := execution.CheckFileRead(ctx, safePath, data); err != nil {
 			return core.ToolOutput{}, err
 		}
 	} else if err := reads.CheckMissing(safePath); err != nil {
@@ -136,8 +139,7 @@ func (t *WriteTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 			return core.ToolOutput{ChangedPath: safePath}, publishErr
 		}
 	}
-	// Record snapshot for read/edit continuity within the session.
-	tag := execution.RecordSnapshotInContext(ctx, safePath, content)
+	tag := toolutil.ComputeFileHash(content)
 
 	diffOutput := formatWriteDiff(safePath, existing, content)
 	confirmation := fmt.Sprintf("Written: %s (%d bytes).", safePath, len(content))

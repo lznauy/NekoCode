@@ -59,15 +59,23 @@ func (h *RoleHistory) clip(value string) string {
 }
 
 type historyFact struct {
-	Kind     string `json:"kind"`
-	Role     string `json:"role_id"`
-	Run      string `json:"run_id,omitempty"`
-	Sequence int    `json:"sequence"`
-	Content  string `json:"content,omitempty"`
-	CallID   string `json:"call_id,omitempty"`
-	Tool     string `json:"tool,omitempty"`
-	Status   string `json:"status,omitempty"`
-	Receipt  string `json:"receipt_id,omitempty"`
+	Kind             string `json:"kind"`
+	Role             string `json:"role_id"`
+	Run              string `json:"run_id,omitempty"`
+	Sequence         int    `json:"sequence"`
+	Content          string `json:"content,omitempty"`
+	CallID           string `json:"call_id,omitempty"`
+	Tool             string `json:"tool,omitempty"`
+	Status           string `json:"status,omitempty"`
+	ErrorKind        string `json:"error_kind,omitempty"`
+	Receipt          string `json:"receipt_id,omitempty"`
+	ProcessState     string `json:"process_state,omitempty"`
+	TaskHandle       string `json:"task_handle,omitempty"`
+	ExitCode         *int   `json:"exit_code,omitempty"`
+	SubtaskID        string `json:"subtask_id,omitempty"`
+	SubtaskAttempt   int    `json:"subtask_attempt,omitempty"`
+	SubtaskStatus    string `json:"subtask_status,omitempty"`
+	SubtaskIsolation string `json:"subtask_isolation,omitempty"`
 }
 
 func (h *RoleHistory) fact(actor types.MessageActor, f historyFact) {
@@ -149,8 +157,20 @@ func (h *RoleHistory) AddForRole(m types.Message, owner types.RoleIdentity) erro
 			}
 			for _, r := range m.ToolEvidence.Executions {
 				if m.ToolEvidence.Schema == 1 && r.ID != "" && r.CallID == call.ID && r.Execution.RunID == m.Actor.RunID {
-					f.Status, f.Receipt, f.Tool = r.Status, r.ID, r.Tool
-					h.fact(m.Actor, f)
+					entry := f
+					entry.Status, entry.ErrorKind, entry.Receipt, entry.Tool = r.Status, r.ErrorKind, r.ID, r.Tool
+					entry.ProcessState, entry.TaskHandle = r.Process.State, r.Process.Task
+					if r.Process.ExitCodeKnown {
+						code := r.Process.ExitCode
+						entry.ExitCode = &code
+					}
+					if entry.Status == "unknown" && r.Process.State == "running" {
+						entry.Status = "running"
+					}
+					if t := m.ToolEvidence.Task; t.ID != "" {
+						entry.SubtaskID, entry.SubtaskAttempt, entry.SubtaskStatus, entry.SubtaskIsolation = t.ID, t.AttemptSeq, t.Status, t.Isolation
+					}
+					h.fact(m.Actor, entry)
 					h.receipts[call.ID] = true
 				}
 			}

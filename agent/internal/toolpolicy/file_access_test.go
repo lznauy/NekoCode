@@ -183,6 +183,48 @@ func TestDraftRecoveryRequiresReadAndOriginalActorAndPath(t *testing.T) {
 	}
 }
 
+func TestWriteDraftsIgnoreBlankMutualFields(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "draft.txt")
+	if err := os.WriteFile(path, []byte("original"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	manager := workspace.New(filepath.Dir(path), nil)
+	gov := policy.New()
+	builtin.Register(gov)
+	var drafts WriteDrafts
+	proposal := core.ToolCallItem{Name: "write", Args: map[string]any{"path": path, "content": "replacement"}}
+	rejected := drafts.Check(t.Context(), gov, manager, &proposal)
+	if !strings.Contains(rejected.Reason, "省略 content") || !strings.Contains(rejected.Reason, "省略 reuse") {
+		t.Fatalf("unexpected draft hint: %q", rejected.Reason)
+	}
+	ref := drafts.recent[0].id
+	gov.RecordTool(policy.ToolResult{Name: "read", Args: map[string]any{"path": path}})
+
+	// Blank/nil reuse should be ignored so normal content writes succeed.
+	for _, blank := range []any{"", "   ", nil} {
+		call := core.ToolCallItem{Name: "write", Args: map[string]any{"path": path, "content": "updated", "reuse": blank}}
+		d := drafts.Check(t.Context(), gov, manager, &call)
+		if d.Action != policy.Continue || call.Args["content"] != "updated" {
+			t.Fatalf("blank reuse=%#v blocked: %+v %+v", blank, d, call.Args)
+		}
+		if _, exists := call.Args["reuse"]; exists {
+			t.Fatalf("blank reuse=%#v was not stripped: %+v", blank, call.Args)
+		}
+	}
+
+	// nil content paired with a valid draft ID should reuse the draft.
+	reused := core.ToolCallItem{Name: "write", Args: map[string]any{"path": path, "content": nil, "reuse": ref}}
+	if d := drafts.Check(t.Context(), gov, manager, &reused); d.Action != policy.Continue || reused.Args["content"] != "replacement" {
+		t.Fatalf("nil content + reuse failed: %+v %+v", d, reused.Args)
+	}
+
+	// Empty string content is intentional (clear file) and must still conflict with reuse.
+	conflict := core.ToolCallItem{Name: "write", Args: map[string]any{"path": path, "content": "", "reuse": ref}}
+	if d := drafts.Check(t.Context(), gov, manager, &conflict); d.Action != policy.Reject || !strings.Contains(d.Reason, "omit reuse") || !strings.Contains(d.Reason, "omit content") {
+		t.Fatalf("expected conflict for empty string content + reuse: %+v", d)
+	}
+}
+
 func TestOtherRejectionsDoNotOfferDraftReuse(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "existing")
 	if err := os.WriteFile(path, nil, 0600); err != nil {
@@ -199,5 +241,38 @@ func TestOtherRejectionsDoNotOfferDraftReuse(t *testing.T) {
 	decision := drafts.Check(t.Context(), gov, manager, &call)
 	if decision.Reason == "" || len(drafts.recent) != 0 {
 		t.Fatalf("unexpected decision or saved draft: %+v", decision)
+	}
+}
+
+func TestCheckHonorsCurrentReadEvidenceAcrossRunReset(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "tasks.js")
+	original := []byte("export const x = 1\n")
+	if err := os.WriteFile(path, original, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	manager := workspace.New(dir, nil)
+	gov := policy.New()
+	builtin.Register(gov)
+
+	state := execution.NewExecutionState()
+	ctx := execution.WithExecutionState(t.Context(), state)
+	preview := "1:export const x = 1"
+	readID := state.Reads.Record(path, original, preview)
+	ObserveReadContext(ctx, []types.Message{{Role: "tool", ReadID: readID, Content: preview}})
+
+	// Simulate starting a follow-up user turn ("继续"), which clears ledger.ReadFiles.
+	gov.ResetRun()
+	call := core.ToolCallItem{Name: "edit", Args: map[string]any{"path": "tasks.js"}}
+	if got := Check(ctx, gov, manager, call); got.Action != policy.Continue {
+		t.Fatalf("unchanged file with visible ReadEvidence should pass after ResetRun, got %+v", got)
+	}
+
+	// If the file changes on disk, the prior read hash no longer matches and must be rejected.
+	if err := os.WriteFile(path, []byte("export const x = 2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := Check(ctx, gov, manager, call); got.Action != policy.Reject {
+		t.Fatalf("modified file must be rejected after ResetRun, got %+v", got)
 	}
 }

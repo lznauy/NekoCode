@@ -12,6 +12,9 @@ import (
 	"strings"
 )
 
+// MaxPatchBytes bounds both individual Git output and combined patch reviews.
+const MaxPatchBytes = 64 << 20
+
 // Management operations must not execute repository hooks, filters or helpers.
 // User shell commands remain governed by the normal execution permission layer.
 func git(ctx context.Context, cwd string, input []byte, extraEnv []string, args ...string) ([]byte, error) {
@@ -37,6 +40,9 @@ func openGit(ctx context.Context, cwd string) (*gitRepo, error) {
 	}
 	env = append(env, "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1", "GIT_NO_LAZY_FETCH=1", "GIT_NO_REPLACE_OBJECTS=1")
 	base := []string{"-C", cwd, "-c", "protocol.allow=never", "-c", "core.hooksPath=" + os.DevNull, "-c", "core.fsmonitor=false", "-c", "core.sparseCheckout=false", "-c", "submodule.recurse=false", "-c", "core.untrackedCache=false", "-c", "commit.gpgSign=false"}
+	// Whitespace can be significant inside literals and indentation. Both
+	// verification and application must reject a concurrently edited line.
+	base = append(base, "-c", "apply.ignoreWhitespace=no")
 	repo := &gitRepo{base: base, env: env}
 	// Config querying does not invoke filters. Exit 1 means no matching keys.
 	config, configErr := repo.run(ctx, []string{"config", "--null", "--get-regexp", `^filter\..*\.(clean|smudge|process|required)$`}, nil, nil)
@@ -91,7 +97,7 @@ func (repo *gitRepo) command(ctx context.Context, args []string, input []byte, e
 func (repo *gitRepo) run(ctx context.Context, args []string, input []byte, extraEnv []string) ([]byte, error) {
 	cmd := repo.command(ctx, args, input, extraEnv)
 	var out, stderr bytes.Buffer
-	cmd.Stdout = &boundedBuffer{buffer: &out, limit: 64 << 20}
+	cmd.Stdout = &boundedBuffer{buffer: &out, limit: MaxPatchBytes}
 	cmd.Stderr = &boundedBuffer{buffer: &stderr, limit: 64 << 10}
 	if err := cmd.Run(); err != nil {
 		return nil, fmt.Errorf("git %s: %w: %s", args[0], err, strings.TrimSpace(stderr.String()))

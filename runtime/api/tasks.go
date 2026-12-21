@@ -141,13 +141,14 @@ type SubagentRecord struct {
 }
 
 type SubagentHistoryPage struct {
-	SessionID  string           `json:"session_id"`
-	SubagentID string           `json:"subagent_id"`
-	Records    []SubagentRecord `json:"records"`
-	Before     int              `json:"before"`
-	End        int              `json:"end"`
-	Total      int              `json:"total"`
-	HasMore    bool             `json:"has_more"`
+	SessionID   string           `json:"session_id"`
+	SubagentID  string           `json:"subagent_id"`
+	Records     []SubagentRecord `json:"records"`
+	Before      int              `json:"before"`
+	End         int              `json:"end"`
+	Total       int              `json:"total"`
+	ToolsBefore *int             `json:"tools_before,omitempty"`
+	HasMore     bool             `json:"has_more"`
 }
 
 type SubagentOutputPage struct {

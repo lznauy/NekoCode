@@ -7,6 +7,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"nekocode/agent/prompt"
 	"nekocode/agent/subagent"
@@ -23,6 +25,7 @@ import (
 // workerTools owns a task-local toolbox and, for isolated work, its checkout.
 // Shared foreground tasks use the parent's selected tools instead.
 type workerTools struct {
+	stop  func() error
 	box   *catalog.Toolbox
 	info  worktree.Info
 	lease *worktree.Lease
@@ -45,12 +48,13 @@ func openWorkerTools(ctx context.Context, cwd, parentID, id string, media catalo
 	}
 	t.box = catalog.NewToolboxWithConfig(media)
 	t.box.SetSessionID(id)
+	t.stop = sync.OnceValue(t.box.Close)
 	return t, nil
 }
 
 func (t *workerTools) Close() error {
 	// Stop the task's processes before releasing the checkout to another writer.
-	err := t.box.Close()
+	err := t.stop()
 	if t.lease != nil {
 		err = errors.Join(err, t.lease.Close())
 	}
@@ -76,11 +80,16 @@ func (t *workerTools) bind(cfg *subagent.RunConfig) {
 func checkoutPrompt(info worktree.Info, task string) string {
 	// Resolve the execution location before presenting a task which may
 	// quote an absolute parent path. Only Git metadata may be visible there.
-	location := "[Worktree isolation] Work only in " + info.Cwd + ". Use relative paths and run git here. Never cd or git -C into the parent repository. Its files may be hidden even when .git is visible. Leave results here for review. Do not apply or remove this worktree yourself."
+	location := "[Worktree isolation] Work only in " + info.Cwd + ". Use relative paths and run Git read-only here (shared .git/index.lock is read-only; restore files with edit/write or git show HEAD:<path> > <path> instead of git checkout/add/apply). Put temporary scripts in $NEKOCODE_SCRATCH or /tmp, and avoid leaving unignored cache dirs (e.g. .pnpm-store/) inside the checkout. Leave your edits here for the parent agent to integrate. Do not enter the parent repository or remove this checkout."
 	if info.Snapshot {
-		location += " This snapshot preserves staged, unstaged and non-ignored untracked changes. Compare both sides of the diff, using git diff -w HEAD for alignment and git show HEAD:<path> for moved definitions. /worktree diff shows only changes since this snapshot."
+		location += " This snapshot includes inherited staged, unstaged and non-ignored untracked changes. Preserve them and report only your own changes. Untracked files present at startup belong to the user. Never clean them up to make git status look clean."
 	} else {
 		location += " This checkout starts at " + info.Base + ". Parent uncommitted changes are excluded."
+		if info.Repository != "" {
+			if c := worktree.Changes(info.Repository); c.Available && (c.Added > 0 || c.Deleted > 0 || c.Untracked > 0) {
+				location += fmt.Sprintf(" [Parent workspace notice: parent repository has uncommitted/untracked changes (+%d/-%d lines, %d untracked) NOT present here. Do not inspect or copy them from the parent repository. If your task depends on existing uncommitted edits or any assigned file is missing/outdated here, stop immediately without editing and hand off as blocked requesting isolation=\"snapshot\".]", c.Added, c.Deleted, c.Untracked)
+			}
+		}
 	}
 
 	return location + "\n\n" + task
@@ -148,4 +157,23 @@ func (b *Bot) WorkspaceWriteRoots() []string {
 
 func (b *Bot) WorkspaceChanges() protocol.WorkspaceChanges {
 	return worktree.Changes(b.cwd)
+}
+
+// Stop task processes before measuring the handoff, while the checkout
+// lease is still exclusive. A failed observation never implies no edits.
+func (t *workerTools) handoff(ctx context.Context) (protocol.WorktreeChanges, string) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	stats := protocol.WorktreeChanges{State: "unknown"}
+	if err := t.stop(); err == nil {
+		stats, _ = t.lease.Summarize(ctx)
+	}
+	label := stats.State
+	if stats.Files > 0 {
+		label += fmt.Sprintf(" · %d files +%d -%d", stats.Files, stats.Added, stats.Deleted)
+		if stats.Binary > 0 {
+			label += fmt.Sprintf(" · %d binary", stats.Binary)
+		}
+	}
+	return stats, fmt.Sprintf("\n[Worktree retained: task=%s · changes=%s]", t.info.TaskID, label)
 }

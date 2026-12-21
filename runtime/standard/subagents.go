@@ -106,7 +106,7 @@ func subagentHistory(parentID, id string, before, limit int) (controlruntime.Sub
 	if err != nil {
 		return controlruntime.SubagentHistoryPage{}, err
 	}
-	out := controlruntime.SubagentHistoryPage{SessionID: parentID, SubagentID: id, Before: page.Before, End: page.End, Total: page.Total, HasMore: page.HasMore, Records: make([]controlruntime.SubagentRecord, 0, len(page.Messages))}
+	out := controlruntime.SubagentHistoryPage{SessionID: parentID, SubagentID: id, Before: page.Before, End: page.End, Total: page.Total, ToolsBefore: page.ToolsBefore, HasMore: page.HasMore, Records: make([]controlruntime.SubagentRecord, 0, len(page.Messages))}
 	contextHeader := len(page.Messages) > page.End-page.Before+1
 	for i, msg := range page.Messages {
 		record := controlruntime.SubagentRecord{Role: msg.Role, RuntimeEvent: msg.Source == types.MessageSourceRuntimeEvent, Content: msg.Content, Reasoning: msg.ReasoningContent, ToolCallID: msg.ToolCallID, IsError: msg.IsError, OutputPath: msg.ToolOutput.Path, OutputIncomplete: msg.ToolOutput.Incomplete}

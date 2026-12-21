@@ -262,3 +262,16 @@ func TestBatchPermissionDenialIsBlockedInPostHooks(t *testing.T) {
 		t.Fatalf("post_tool_use=%d blocked=%d result=%+v", after, blocked, results[0])
 	}
 }
+
+func TestBatchItemTitle(t *testing.T) {
+	if got := batchItemTitle(nil, "item-1"); got != "item-1" {
+		t.Fatalf("got %q, want item-1", got)
+	}
+	if got := batchItemTitle("  Audit  ", "item-1"); got != "Audit: item-1" {
+		t.Fatalf("got %q, want Audit: item-1", got)
+	}
+	long := batchItemTitle(strings.Repeat("测", 75), "item-1")
+	if got := len([]rune(long)); got != 80 {
+		t.Fatalf("len(runes) = %d, want 80", got)
+	}
+}

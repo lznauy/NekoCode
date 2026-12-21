@@ -23,9 +23,6 @@ const (
 	DiffGreen = "#98c379"
 	DiffDelBg = "#3d2020"
 	DiffAddBg = "#1e3024"
-	BtnYesBg  = "#1e3024"
-	BtnNoBg   = "#3d2020"
-	BtnNoFg   = "#e06c75"
 )
 
 // MessageWidth returns the unified outer width for every chat message block

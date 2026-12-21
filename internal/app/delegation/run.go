@@ -37,10 +37,13 @@ func ForegroundConfig(ag *agentcore.Agent, id string) subagent.RunConfig {
 // BindEvents stamps every event with the same durable attempt identity.
 // Only the original task prompt belongs in the public start event.
 func BindEvents(cfg *subagent.RunConfig, seq int, prompt string, send taskbridge.TaskCallbackFn) taskbridge.TaskCallbackFn {
-	id, profile, attempt, skills := cfg.SubagentID, cfg.Profile.Name, cfg.AttemptID, cfg.SkillNames
+	id, profile, attempt, skills, isolation := cfg.SubagentID, cfg.Profile.Name, cfg.AttemptID, cfg.SkillNames, cfg.Isolation
 	emit := func(ev protocol.StepEvent) {
 		ev.SubAgentID, ev.SubAgentProfile = id, profile
 		ev.SubAgentAttemptID, ev.SubAgentAttemptSeq = attempt, seq
+		if ev.SubAgentIsolation == "" {
+			ev.SubAgentIsolation = isolation
+		}
 		send(ev)
 	}
 	cfg.OnStarted = func() {

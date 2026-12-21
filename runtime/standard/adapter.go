@@ -268,6 +268,7 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 	return controlruntime.ServiceGroups{
 		Modes: controlruntime.ModesServices{Current: a.bot.InteractionMode, Options: a.bot.InteractionModes, Set: a.bot.SetInteractionMode, Resolve: a.bot.ResolveInteractionMode},
 		Commands: controlruntime.CommandsServices{
+			Worktree:            a.bot.Worktree,
 			ExecuteCommand:      a.bot.ExecuteCommand,
 			ExecuteLocalCommand: a.bot.ExecuteLocalCommand,
 			IsSlashCommand:      a.bot.IsSlashCommand,
@@ -308,7 +309,7 @@ func (a *adapter) services() controlruntime.ServiceGroups {
 		Sessions: controlruntime.SessionsServices{
 			BackgroundStatePath:       a.bot.BackgroundStatePath,
 			SubagentUsage:             subagentUsage,
-			DeleteSubagent:            session.DeleteSubagent,
+			DeleteSubagent:            a.bot.DeleteSubagent,
 			SubagentDeleted:           session.SubagentDeleted,
 			SearchSubagentOutputs:     searchSubagentOutputs,
 			ExportSubagentOutputs:     session.ExportSubagentOutputs,

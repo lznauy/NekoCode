@@ -97,8 +97,19 @@ type BackgroundPlanStatus interface {
 	PendingBackgroundPlan(groupID string) int
 }
 
-// BackgroundReviewStatus reports readiness and completeness of the same
-// task in one snapshot. Sibling tasks cannot establish readiness.
+// BackgroundWait is a scheduler snapshot for one task in the caller's plan.
+// The zero value does not authorize yielding the foreground.
+type BackgroundWait struct {
+	Running        bool
+	ReviewPending  bool
+	ReviewComplete bool
+}
+
+type BackgroundWaitStatus interface {
+	BackgroundWait(groupID, taskID string) BackgroundWait
+}
+
+// BackgroundReviewStatus supports hosts that only report unclaimed reviews.
 type BackgroundReviewStatus interface {
 	PendingBackgroundReview(groupID, taskID string) (pending, complete bool)
 }

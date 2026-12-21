@@ -3,8 +3,10 @@ package worktree
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 
@@ -17,9 +19,31 @@ func (l *Lease) snapshotBaseRef() string {
 	return "refs/nekocode/snapshots/" + filepath.Base(filepath.Dir(l.dir)) + "/" + filepath.Base(l.dir)
 }
 
+func (l *Lease) snapshotRefExists(ctx context.Context) (bool, error) {
+	_, err := git(ctx, l.Info.Repository, nil, nil, "show-ref", "--verify", "--quiet", l.snapshotBaseRef())
+	var exit *exec.ExitError
+	if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 {
+		return false, nil
+	}
+	return err == nil, err
+}
+
+// Never follow a symbolic ref into a branch. Keep the expected OID check
+// even on retry: a replacement ref may now belong to someone else.
+func (l *Lease) removeSnapshotRef(ctx context.Context) error {
+	_, err := git(ctx, l.Info.Repository, nil, nil, "update-ref", "--no-deref", "-d", l.snapshotBaseRef(), l.Info.Base)
+	if err != nil {
+		// A crash can leave the manifest in Removing after the ref is already gone.
+		if exists, probeErr := l.snapshotRefExists(ctx); probeErr == nil && !exists {
+			return nil
+		}
+	}
+	return err
+}
+
 type workspaceSnapshot struct {
-	base, tree string
-	index      []byte
+	base, tree, indexDigest string
+	index                   []byte
 }
 
 func (l *Lease) captureSnapshot(ctx context.Context, root, cwd, head string) (workspaceSnapshot, error) {
@@ -77,6 +101,10 @@ func (l *Lease) captureSnapshot(ctx context.Context, root, cwd, head string) (wo
 	if err != nil {
 		return fail(err)
 	}
+	digest, err := stagedDigest(ctx, root, env)
+	if err != nil {
+		return fail(err)
+	}
 	readTree := func() (string, error) {
 		raw, err := git(ctx, root, nil, env, "write-tree")
 		return string(bytes.TrimSpace(raw)), err
@@ -123,7 +151,7 @@ func (l *Lease) captureSnapshot(ctx context.Context, root, cwd, head string) (wo
 	if err != nil {
 		return fail(err)
 	}
-	return workspaceSnapshot{base: string(bytes.TrimSpace(raw)), tree: tree, index: stagedIndex}, nil
+	return workspaceSnapshot{base: string(bytes.TrimSpace(raw)), tree: tree, index: stagedIndex, indexDigest: digest}, nil
 }
 
 func (l *Lease) restoreSnapshot(ctx context.Context, captured workspaceSnapshot) error {

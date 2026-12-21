@@ -9,7 +9,6 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nekocode/client/tui/components"
-	"nekocode/client/tui/components/message"
 	"nekocode/client/tui/internal/clipboard"
 	"nekocode/internal/attachment"
 	controlruntime "nekocode/runtime"
@@ -43,12 +42,16 @@ func (m *Model) clipboardScope() clipboardScope {
 func (m *Model) readClipboardImage() tea.Cmd {
 	// Capture on the event loop, before the asynchronous command starts.
 	scope := m.clipboardScope()
+	noDataMsg := m.language.Text(
+		"剪贴板中没有可读取的图片或文本；请先复制截图，再按 Alt+V",
+		"No image or text in clipboard; copy a screenshot and press Alt+V",
+	)
 	return func() tea.Msg {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		image, text, err := clipboard.ReadPaste(ctx)
 		if errors.Is(err, clipboard.ErrNoData) {
-			err = errors.New("剪贴板中没有可读取的图片或文本；请先复制截图，再按 Alt+V")
+			err = errors.New(noDataMsg)
 		}
 		return clipboardImageMsg{scope: scope, data: image, text: text, err: err}
 	}
@@ -75,8 +78,10 @@ func (m *Model) handleClipboardImage(msg clipboardImageMsg) tea.Cmd {
 		}
 		return m.panel.Action.UpdateInput(tea.PasteMsg{Content: msg.text}, m.language, m.readClipboardImage)
 	}
+	tr := m.language.Text
 	if msg.err != nil {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "读取剪贴板图片失败：" + msg.err.Error()})
+		m.noticeCopy = ""
+		m.commandNotice = tr("读取剪贴板图片失败：", "Failed to read clipboard image: ") + msg.err.Error()
 		return nil
 	}
 	if msg.text != "" {
@@ -89,35 +94,41 @@ func (m *Model) handleClipboardImage(msg clipboardImageMsg) tea.Cmd {
 		return nil
 	}
 	if m.Input.BrowsingHistory() {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "浏览历史记录时不能粘贴图片，请先按 ↓ 返回当前草稿"})
+		m.noticeCopy = ""
+		m.commandNotice = tr("浏览历史记录时不能粘贴图片，请先按 ↓ 返回当前草稿", "Cannot paste images while browsing history; press ↓ to return to draft")
 		return nil
 	}
 	sessionRuntime, ok := m.Runtime.(attachmentSessionRuntime)
 	if !ok {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "当前运行时不支持图片附件"})
+		m.noticeCopy = ""
+		m.commandNotice = tr("当前运行时不支持图片附件", "Image attachments are not supported by this runtime")
 		return nil
 	}
 	if !sessionRuntime.ImageAttachmentsEnabled() {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "当前模型不支持图片且未配置图片理解模型；可在模型配置中开启 vision，或配置 image_understand_models"})
+		m.noticeCopy = ""
+		m.commandNotice = tr("当前模型不支持图片且未配置图片理解模型", "Current model does not support images and no vision fallback is configured")
 		return nil
 	}
 	sessionID := sessionRuntime.CurrentSessionID()
 	if sessionID == "" {
 		meta, err := sessionRuntime.NewSession()
 		if err != nil {
-			m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "创建图片附件会话失败：" + err.Error()})
+			m.noticeCopy = ""
+			m.commandNotice = tr("创建图片附件会话失败：", "Failed to create session for image attachment: ") + err.Error()
 			return nil
 		}
 		sessionID = meta.ID
 	}
 	path, err := attachment.SaveImage(sessionID, msg.data)
 	if err != nil {
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: "保存剪贴板图片失败：" + err.Error()})
+		m.noticeCopy = ""
+		m.commandNotice = tr("保存剪贴板图片失败：", "Failed to save clipboard image: ") + err.Error()
 		return nil
 	}
 	if !m.Input.AddImage(path) {
 		_ = attachment.DeleteImage(path)
-		m.Messages.AddMessage(message.ChatMessage{Role: "error", Content: fmt.Sprintf("单条消息最多附加 %d 张图片", controlruntime.MaxImageAttachments)})
+		m.noticeCopy = ""
+		m.commandNotice = fmt.Sprintf(tr("单条消息最多附加 %d 张图片", "At most %d images per message"), controlruntime.MaxImageAttachments)
 		return nil
 	}
 	m.refreshSuggestions()

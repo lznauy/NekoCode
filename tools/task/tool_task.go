@@ -38,7 +38,7 @@ func (t *TaskTool) Wire(run taskbridge.TaskRunner) {
 
 func (t *TaskTool) Name() string { return "task" }
 func (t *TaskTool) Description() string {
-	return "Delegate independent work to a worker with its own conversation. Match agent_profiles to required tools. Specify scope, owned paths and expected evidence. Dispatch independent tasks together. Workers cannot delegate or safely wait for queued siblings. The parent waits for the batch, verifies results and can resume partial work."
+	return "Delegate independent work to a worker with its own conversation. Match agent_profiles to required tools. Specify scope, owned paths and expected evidence. Dispatch 2–5 distinct independent tasks in parallel in the same turn (prefer parallel task calls over task_batch when each task has its own instructions); if task B depends on new code or APIs written by task A, finish and integrate A before starting B instead of running both in separate isolated workspaces. Workers cannot delegate or safely wait for queued siblings. The parent waits for the batch, verifies results and can resume partial work."
 }
 
 func (t *TaskTool) Parameters() []core.Parameter { return taskParameters(singleTask) }
@@ -53,23 +53,31 @@ const (
 
 func taskParameters(kind taskKind) []core.Parameter {
 	steps := core.Parameter{Name: "max_steps", Type: "integer", Description: "Optional hard step cap (1–150, within profile limits). At the cap the worker hands off."}
-	isolation := core.Parameter{Name: "isolation", Type: "string", Enum: []string{"shared", "worktree"}, Description: "shared edits the parent workspace. worktree starts at Git HEAD without uncommitted changes and requires explicit integration. Respect profile isolation. Omit on resume."}
+	isolation := core.Parameter{Name: "isolation", Type: "string", Enum: []string{"shared", "worktree", "snapshot"}, Description: "Omit for new writers to auto-select snapshot on dirty repos or worktree on clean Git HEAD. Pass worktree ONLY to exclude uncommitted changes; snapshot keeps staged, unstaged and non-ignored untracked files at creation; shared edits parent directly (single-writer, MCP or ignored files). Integrate isolated edits explicitly. Respect profile isolation. Omit on resume."}
 	resume := core.Parameter{Name: "resume_id", Type: "string", Description: "Full saved task ID from task_list items[].id or the returned Subagent ID. Never use an attempt ID or resume running work. Omit profile and skills to inherit."}
 	prompt := core.Parameter{Name: "prompt", Type: "string", Required: true, Description: "Self-contained task description with exact file paths and expected output."}
+	if kind == batchTask {
+		prompt.Required = false
+		prompt.Description = "Shared task instructions (optional when every item supplies instructions)."
+	}
 	if kind == backgroundTask {
 		steps.Description = "Default adaptive. Explicit cap 1–150 within profile and shared limits."
-		isolation.Enum = append(isolation.Enum, "snapshot")
-		isolation.Description = "shared for parent edits, MCP or ignored files. worktree starts at HEAD. snapshot includes staged, unstaged and non-ignored untracked files. Integrate isolated edits explicitly. Required with inputs, after or fork_from. Omit on resume."
+		isolation.Description = "Omit for new writers to auto-select snapshot on dirty repos or worktree on clean HEAD. Pass worktree ONLY to exclude uncommitted changes; shared for single-writer parent edits, MCP or ignored files. Integrate isolated edits explicitly. Required with inputs, after or fork_from. Omit on resume."
 		resume.Description = "Full task ID (results[].id or task_list items[].id), never attempt_id. Inherits workspace, plan and omitted skills."
 		prompt.Required = false
-		prompt.Description = "Omit for a single first-step inspect task to forward the exact request. Otherwise specify scope, use $request for the full request, or describe missing work on resume."
+		prompt.Description = "Specify this worker's scope and outputs. Use repository-relative paths for isolated tasks. $request on the first line inserts the full request as context. Omit for a single initial inspect task. On resume describe remaining work."
 	}
 	params := []core.Parameter{steps, isolation}
+	title := core.Parameter{Name: "title", Type: "string", Description: "Short task name, up to 80 characters."}
+	if kind == batchTask {
+		title.Description = "Optional batch label prefix, up to 80 characters (combined with each item id)."
+	}
+	params = append(params, title)
 	if kind != batchTask {
-		params = append(params, core.Parameter{Name: "title", Type: "string", Description: "Short task name, up to 80 characters."}, resume)
+		params = append(params, resume)
 	}
 	if kind != backgroundTask {
-		params = append(params, core.Parameter{Name: "profile", Required: kind == batchTask, Type: "string", Description: "Role ID or unique short name from agent_profiles. Required for new tasks."})
+		params = append(params, core.Parameter{Name: "profile", Required: kind == batchTask, Type: "string", Description: "REQUIRED for new tasks (omit ONLY when resume_id is set). Role ID or unique short name from agent_profiles (e.g. coder, explore)."})
 	}
 	return append(params,
 		core.Parameter{Name: "required_tools", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Required role tools, e.g. shell for Git. Checked before dispatch. Grants no extra access."},
@@ -81,6 +89,18 @@ func (t *TaskTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 }
 
 func (t *TaskTool) execute(ctx context.Context, args map[string]any, kind taskKind) (output core.ToolOutput, runErr error) {
+	if t.run == nil {
+		return core.ToolOutput{}, fmt.Errorf("task tool: not wired")
+	}
+	spec, err := parseTaskSpec(args, kind)
+	if err != nil {
+		// Only argument failures qualify for submission guidance. A runner
+		// failure may already have side effects.
+		if kind == backgroundTask {
+			err = &taskbridge.InvalidSubmission{Err: err}
+		}
+		return core.ToolOutput{}, err
+	}
 	invocation := core.InvocationFromContext(ctx)
 	cb := invocation.Task
 	status := "failed"
@@ -110,19 +130,6 @@ func (t *TaskTool) execute(ctx context.Context, args map[string]any, kind taskKi
 		if err := cb.Begin(ctx); err != nil {
 			return core.ToolOutput{}, err
 		}
-	}
-	if t.run == nil {
-		return core.ToolOutput{}, fmt.Errorf("task tool: not wired")
-	}
-
-	spec, err := parseTaskSpec(args, kind)
-	if err != nil {
-		// Only argument failures qualify for submission guidance. A runner
-		// failure may already have side effects.
-		if kind == backgroundTask {
-			err = &taskbridge.InvalidSubmission{Err: err}
-		}
-		return core.ToolOutput{}, err
 	}
 	subCtx := ctx
 	if cb != nil {
@@ -168,32 +175,6 @@ func (t *TaskTool) execute(ctx context.Context, args map[string]any, kind taskKi
 	}
 }
 
-func stringSliceArg(args map[string]any, name string) ([]string, error) {
-	raw, ok := args[name]
-	if !ok || raw == nil {
-		return nil, nil
-	}
-	// Preserve the distinction between an omitted list and an explicit empty list.
-	var out []string
-	switch items := raw.(type) {
-	case []string:
-		out = append([]string{}, items...)
-	case []any:
-		out = make([]string, len(items))
-		for i, item := range items {
-			out[i], _ = item.(string)
-		}
-	default:
-		return nil, fmt.Errorf("%s must be an array of strings", name)
-	}
-	for _, v := range out {
-		if v == "" {
-			return nil, fmt.Errorf("%s must contain non-empty strings", name)
-		}
-	}
-	return out, nil
-}
-
 // parseTaskSpec is the common validation boundary for single, background and batch work.
 func parseTaskSpec(args map[string]any, kind taskKind) (taskbridge.TaskSpec, error) {
 	if kind == singleTask {
@@ -208,9 +189,13 @@ func parseTaskSpec(args map[string]any, kind taskKind) (taskbridge.TaskSpec, err
 	}
 	var spec taskbridge.TaskSpec
 	var err error
-	spec.Prompt, err = toolutil.RequireStringArg(args, "prompt")
-	if err != nil {
-		return taskbridge.TaskSpec{}, err
+	if kind == batchTask {
+		spec.Prompt = toolutil.OptStringArg(args, "prompt", "")
+	} else {
+		spec.Prompt, err = toolutil.RequireStringArg(args, "prompt")
+		if err != nil {
+			return taskbridge.TaskSpec{}, err
+		}
 	}
 	spec.Title = strings.TrimSpace(toolutil.OptStringArg(args, "title", ""))
 	if utf8.RuneCountInString(spec.Title) > 80 {
@@ -224,11 +209,8 @@ func parseTaskSpec(args map[string]any, kind taskKind) (taskbridge.TaskSpec, err
 	}
 	if raw, exists := args["isolation"]; exists {
 		spec.Isolation, _ = raw.(string)
-		if spec.Isolation != "shared" && spec.Isolation != "worktree" && (kind != backgroundTask || spec.Isolation != "snapshot") {
-			if kind == backgroundTask {
-				return taskbridge.TaskSpec{}, fmt.Errorf("isolation must be shared, worktree, or snapshot")
-			}
-			return taskbridge.TaskSpec{}, fmt.Errorf("isolation must be shared or worktree")
+		if spec.Isolation != "shared" && spec.Isolation != "worktree" && spec.Isolation != "snapshot" {
+			return taskbridge.TaskSpec{}, fmt.Errorf("isolation must be shared, worktree, or snapshot")
 		}
 	}
 	if _, supplied := args["stage_steps"]; supplied {
@@ -241,11 +223,11 @@ func parseTaskSpec(args map[string]any, kind taskKind) (taskbridge.TaskSpec, err
 	if spec.MaxSteps > taskbridge.MaxRequestedSteps {
 		return taskbridge.TaskSpec{}, fmt.Errorf("max_steps exceeds %d", taskbridge.MaxRequestedSteps)
 	}
-	spec.Skills, err = stringSliceArg(args, "skills")
+	spec.Skills, err = toolutil.StringSliceArg(args, "skills")
 	if err != nil {
 		return taskbridge.TaskSpec{}, err
 	}
-	spec.RequiredTools, err = stringSliceArg(args, "required_tools")
+	spec.RequiredTools, err = toolutil.StringSliceArg(args, "required_tools")
 	if err != nil {
 		return taskbridge.TaskSpec{}, err
 	}

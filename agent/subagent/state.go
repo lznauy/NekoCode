@@ -23,6 +23,8 @@ type runState struct {
 	lastText         string
 	initialCacheHit  int
 	initialCacheMiss int
+	modifiedFiles    []string
+	modifiedSeen     map[string]bool
 }
 
 func newRunState() *runState {

@@ -38,7 +38,7 @@ func TestStaticPromptBytesAreStable(t *testing.T) {
 	if one != two || runtimeCalls != 0 {
 		t.Fatalf("BuildStatic depends on runtime state: equal=%v runtimeCalls=%d", one == two, runtimeCalls)
 	}
-	const wantSHA256 = "a71f64e1b633985c5274398cf84aa41535e1eae16c7d07aaa3d9856167e93c14"
+	const wantSHA256 = "3dfcc582bcf489e944902a35e9fca41f69643af18555c79b901d63d4ebe9d4eb"
 	if got := fmt.Sprintf("%x", sha256.Sum256([]byte(one))); got != wantSHA256 {
 		t.Fatalf("static prompt bytes changed: sha256=%s, want %s", got, wantSHA256)
 	}

@@ -645,3 +645,58 @@ func TestActivityHistoryDoesNotEvictUncommittedResult(t *testing.T) {
 		t.Fatalf("reading older history lost a live completion: %+v", blocks)
 	}
 }
+
+func TestTaskProcessKeepsStableSequenceNumbersAcrossPages(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.overlay.detail
+	lateBefore := 14
+	d.page = controlruntime.SubagentHistoryPage{
+		Before: 30, End: 31, Total: 31, HasMore: true, ToolsBefore: &lateBefore,
+		Records: []controlruntime.SubagentRecord{
+			{Sequence: 30, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{
+				{ID: "late-1", Name: "write", Arguments: `{"path":"late1.go"}`},
+				{ID: "late-2", Name: "edit", Arguments: `{"path":"late2.go"}`},
+			}},
+			{Sequence: 31, Role: "tool", ToolCallID: "late-1", Content: "ok"},
+		},
+	}
+	processKey(m, "p")
+	before := ansi.Strip(m.taskProcessBody(d, 90, 10))
+	if !strings.Contains(before, "15│write") || !strings.Contains(before, "16│edit") {
+		t.Fatalf("expected global tool ordinals 15 and 16 with parallel bar before paging, got:\n%s", before)
+	}
+	earlyBefore := 4
+	older := controlruntime.SubagentHistoryPage{
+		Before: 10, End: 11, Total: 31, HasMore: true, ToolsBefore: &earlyBefore,
+		Records: []controlruntime.SubagentRecord{
+			{Sequence: 10, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: "early", Name: "read", Arguments: `{"path":"early.go"}`}}},
+			{Sequence: 11, Role: "tool", ToolCallID: "early", Content: "ok"},
+		},
+	}
+	m.Update(taskHistoryMsg{generation: m.overlay.generation, request: d.request, id: d.id, before: 30, page: older})
+	after := ansi.Strip(m.taskProcessBody(d, 90, 10))
+	if !strings.Contains(after, "5 read") || !strings.Contains(after, "15│write") || !strings.Contains(after, "16│edit") {
+		t.Fatalf("expected tool ordinals 5, 15, 16 to stay stable after paging, got:\n%s", after)
+	}
+	// Inspector header exposes both global tool ordinal and transcript message seq.
+	processKey(m, "enter")
+	view := ansi.Strip(m.View(90, 28))
+	if !strings.Contains(view, "#16 · 消息 #30 · edit") {
+		t.Fatalf("expected inspector title with ordinal and message seq, got:\n%s", view)
+	}
+	processKey(m, "esc")
+
+	// When ToolsBefore is unknown and earlier records exist, render placeholder · instead of guessing.
+	d.page = controlruntime.SubagentHistoryPage{
+		Before: 50, End: 50, Total: 50, HasMore: true,
+		Records: []controlruntime.SubagentRecord{
+			{Sequence: 50, Role: "assistant", ToolCalls: []controlruntime.SubagentToolCall{{ID: "unknown", Name: "shell", Arguments: `{"command":"pwd"}`}}},
+		},
+	}
+	m.rebuildTaskProcess()
+	unknownView := ansi.Strip(m.taskProcessBody(d, 90, 10))
+	if !strings.Contains(unknownView, "· shell") {
+		t.Fatalf("expected placeholder · for unanchored call, got:\n%s", unknownView)
+	}
+}

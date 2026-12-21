@@ -12,14 +12,7 @@ import (
 func (b *Bot) registerCommandMenus(p *command.Parser) {
 	p.RegisterMenu("worktree", func(ctx context.Context, action string) (protocol.CommandMenu, bool) {
 		if action == "" {
-			return protocol.CommandMenu{Title: "Manage worktrees", Items: []protocol.CommandMenuItem{
-				{Value: "/worktree list", Label: "list", Description: "List retained worktrees", Submit: true},
-				{Value: "/worktree list --all", Label: "list --all", Description: "Inspect retained worktrees across sessions", Submit: true},
-				{Value: "/worktree diff", Label: "diff", Description: "Show task changes"},
-				{Value: "/worktree verify", Label: "verify", Description: "Check patch against main working copy"},
-				{Value: "/worktree apply", Label: "apply", Description: "Apply task changes"},
-				{Value: "/worktree remove", Label: "remove", Description: "Remove a retained worktree"},
-			}}, true
+			return worktreePanel(ctx, b.sessions.store.CurrentID()), true
 		}
 		if !worktreeTaskAction(action) {
 			return protocol.CommandMenu{}, false

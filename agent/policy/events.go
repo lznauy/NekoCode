@@ -8,9 +8,10 @@ import (
 // ToolRequest describes a tool before execution. TargetExists is supplied by
 // the tool runtime because path resolution belongs to the tool layer.
 type ToolRequest struct {
-	Name         string
-	Args         map[string]any
-	TargetExists bool
+	Name          string
+	Args          map[string]any
+	TargetExists  bool
+	TargetWasRead bool
 }
 
 // ToolResult is the single event recorded after a tool call.

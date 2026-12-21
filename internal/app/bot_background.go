@@ -79,7 +79,11 @@ func (p *taskParent) background(ctx context.Context, spec taskbridge.TaskSpec, p
 	if resultReader != nil || len(spec.After) > 0 {
 		profile.Tools = append(profile.Tools, "task_result")
 	}
-	checkout, err := planBackgroundCheckout(ctx, cwd, requestedIsolation, profile.Isolation, &spec)
+	roleIsolation := profile.Isolation
+	if roleIsolation == "" && requestedIsolation == "" && roleRequiresSharedWorkspace(profile) {
+		roleIsolation = "shared"
+	}
+	checkout, err := planBackgroundCheckout(ctx, cwd, requestedIsolation, roleIsolation, &spec)
 	if err != nil {
 		return nil, protocol.BackgroundWork{}, err
 	}
@@ -190,10 +194,7 @@ func backgroundAcceptance(spec taskbridge.TaskSpec, receipt protocol.BackgroundR
 		workspaceNote += " Continues evidence from " + spec.ForkID + " in a new task; source workspace and history are unchanged."
 	}
 	if spec.ReviewPolicy == protocol.ReviewBatch {
-		workspaceNote += " Batch review."
-	}
-	if spec.Isolation == "worktree" {
-		workspaceNote += " Results stay in the task worktree; review and apply explicitly with /worktree before claiming integration."
+		workspaceNote += " Batch results arrive automatically."
 	}
 	return &taskbridge.TaskResult{ID: receipt.ID, Status: taskbridge.TaskStatusAccepted, Content: "[Background task accepted] plan_id=" + receipt.GroupID + ". Status: " + receipt.Status + "." + workspaceNote}
 }

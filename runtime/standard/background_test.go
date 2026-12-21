@@ -106,6 +106,9 @@ func testSuperAgentBackgroundRealBot(t *testing.T, scope string, dirty, earlyRea
 		if child {
 			for _, tool := range req.Tools {
 				name := tool.Function.Name
+				if strings.HasPrefix(name, "worktree_") {
+					t.Errorf("worker exposed parent tool %s", name)
+				}
 				if !general && (name == "write" || name == "edit" || name == "capability") || scope == "read_tools_only" && name == "shell" {
 					t.Errorf("read-only executor exposed %s", tool.Function.Name)
 				}
@@ -141,12 +144,18 @@ func testSuperAgentBackgroundRealBot(t *testing.T, scope string, dirty, earlyRea
 			}
 			finish = "tool_calls"
 		} else {
+			integrationTools := 0
 			for _, tool := range req.Tools {
 				switch tool.Function.Name {
-				case "read", "task_result", "task_submit", "task_cancel", "task_list", "agent_profiles", "question", "todo_create", "todo_update":
+				case "worktree_diff", "worktree_verify", "worktree_apply", "worktree_remove":
+					integrationTools++
+				case "read", "edit", "write", "shell", "task_result", "task_submit", "task_cancel", "task_list", "agent_profiles", "question", "todo_create", "todo_update":
 				default:
 					t.Errorf("coordinator exposed execution tool %q", tool.Function.Name)
 				}
+			}
+			if integrationTools != 4 {
+				t.Errorf("expected four worktree tools, got %d", integrationTools)
 			}
 			turn := mainCalls.Add(1)
 			if turn == 2 || turn == 4 {
@@ -331,6 +340,9 @@ func testSuperAgentBackgroundRealBot(t *testing.T, scope string, dirty, earlyRea
 			if i < 0 || tasks[i].Review == nil || tasks[i].Review.WorkspaceBase != item.Base || tasks[i].Review.SourceHead != item.SourceHead || tasks[i].ResultRef == "" {
 				t.Fatalf("background result missing workspace baseline for %s: %+v", item.TaskID, tasks)
 			}
+			if stats := tasks[i].Review.WorktreeChanges; stats.State != "changed" || stats.Files != 1 || stats != item.Changes {
+				t.Fatalf("handoff %+v item %+v", stats, item)
+			}
 			if item.Snapshot != dirty {
 				t.Fatalf("wrong snapshot mode: %+v", item)
 			}
@@ -348,5 +360,65 @@ func testSuperAgentBackgroundRealBot(t *testing.T, scope string, dirty, earlyRea
 		if !seen["modified A\n"] || !seen["modified B\n"] {
 			t.Fatalf("parallel edits were not isolated: %v", seen)
 		}
+		if run, ok := rt.CurrentRun(); ok {
+			if err := rt.WaitRun(ctx, run.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		testWorktreeManagement(t, rt, items[0], path)
+
+	}
+}
+
+func testWorktreeManagement(t *testing.T, rt *controlruntime.Runtime, item worktree.Info, path string) {
+	t.Helper()
+	ctx := t.Context()
+	list, err := rt.Worktree(ctx, controlruntime.WorktreeRequest{Action: "list"})
+	if err != nil || len(list.Items) != 2 || list.Items[0].Summary.Files != 1 || list.SessionID == "" {
+		t.Fatalf("list %+v %v", list, err)
+	}
+	q := controlruntime.WorktreeRequest{Action: "diff", SessionID: list.SessionID, TaskID: item.TaskID}
+	diff, err := rt.Worktree(ctx, q)
+	if err != nil || diff.PatchID == "" || !strings.Contains(diff.Patch, "+modified") || strings.Contains(diff.Patch, "parent untracked file") {
+		t.Fatalf("diff %+v %v", diff, err)
+	}
+	q.Action = "apply"
+	q.PatchID = strings.Repeat("0", 64)
+	if _, err := rt.Worktree(ctx, q); err == nil {
+		t.Fatal("stale patch accepted")
+	}
+	q.PatchID = diff.PatchID
+	applied, err := rt.Worktree(ctx, q)
+	if err != nil || applied.Applied == nil || !*applied.Applied {
+		t.Fatalf("apply %+v %v", applied, err)
+	}
+	if content, err := os.ReadFile(path); err != nil || !strings.HasPrefix(string(content), "modified ") {
+		t.Fatalf("parent %s %v", content, err)
+	}
+	list, err = rt.Worktree(ctx, controlruntime.WorktreeRequest{Action: "list"})
+	if err != nil || len(list.Items) != 2 || list.Items[0].AppliedPatchID != diff.PatchID || list.Items[0].Summary.State != "applied" {
+		t.Fatalf("application record %+v %v", list, err)
+	}
+	q.Action, q.PatchID = "verify", ""
+	v, err := rt.Worktree(ctx, q)
+	if err != nil || v.Verification == nil || !v.Verification.Reverse || v.Verification.Forward {
+		t.Fatalf("verify %+v %v", v, err)
+	}
+	q.Action = "remove"
+	if _, err := rt.Worktree(ctx, q); err == nil {
+		t.Fatal("dirty worktree removed without discard")
+	}
+	if item.Snapshot {
+		if err := rt.DeleteSubagent(ctx, list.SessionID, item.TaskID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(item.Path); err != nil {
+			t.Fatalf("applied snapshot lost after task deletion: %v", err)
+		}
+		return
+	}
+	q.Discard = true
+	if removed, err := rt.Worktree(ctx, q); err != nil || !removed.Removed {
+		t.Fatalf("remove %+v %v", removed, err)
 	}
 }

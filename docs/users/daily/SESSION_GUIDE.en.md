@@ -4,7 +4,7 @@
 
 ## Resume or fork a session
 
-Start in the original project directory and enter `/sessions [id]`. In the list, press r to edit a tag (up to 80 characters) or d to confirm deletion. `/new` starts a fresh session. v4 sessions restore against their saved absolute `cwd`. When moving a project, check its path and version on a copy first. Use offline export for the public conversation in a v3 session.
+Start in the original project directory and enter `/sessions [id]`. If a session belongs to another project, the inline notice bar shows its path and lets you press `Ctrl+Y` to copy the `cd` command. In the list, press r to edit a tag (up to 80 characters) or d to confirm deletion. `/new` starts a fresh session. v4 sessions restore against their saved absolute `cwd`. When moving a project, check its path and version on a copy first. Use offline export for the public conversation in a v3 session.
 
 Use `/fork` on an idle, nonempty session. The fork copies conversation history, active context, skills, session-owned images and outputs, and starts a new usage counter. Both sessions share project files. Subtasks, processes, temporary grants, worktrees and file checkpoints stay with the original.
 

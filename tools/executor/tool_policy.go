@@ -14,7 +14,6 @@ import (
 type toolPolicy struct {
 	mode mode.ToolPolicy
 	role map[string]bool
-	plan map[string]bool
 }
 
 func (e *Executor) toolPolicy() toolPolicy {
@@ -32,27 +31,6 @@ func (e *Executor) RestrictToRole(names []string) {
 	e.fnMu.Lock()
 	e.policy.role = allowed
 	e.fnMu.Unlock()
-}
-
-// SetPlanTools replaces the tools allowed while plan mode is active. Registry
-// declarations are used when this method is not called.
-func (e *Executor) SetPlanTools(names ...string) {
-	allowed := make(map[string]bool, len(names))
-	for _, name := range names {
-		if name != "" {
-			allowed[name] = true
-		}
-	}
-	e.fnMu.Lock()
-	e.policy.plan = allowed
-	e.fnMu.Unlock()
-}
-
-func (p toolPolicy) planAllows(name string, registered bool) bool {
-	if p.plan != nil {
-		return p.plan[name]
-	}
-	return registered
 }
 
 func (p toolPolicy) allowsRole(name string) bool {
@@ -83,6 +61,19 @@ func (e *Executor) BindInteractionMode(snapshot mode.Snapshot) (restore func(), 
 	}, nil
 }
 
+// Bind the restricted implementation and its mode ceiling together. Never
+// inherit the standard implementation's privileged retry or permission plan.
+func (p toolPolicy) bindEntry(entry tools.Entry) tools.Entry {
+	if p.mode == mode.CoordinationTools && entry.CoordinatorTool != nil {
+		entry.Tool = entry.CoordinatorTool
+		entry.CoordinatorAllowed = true
+		entry.CoordinatorOnly = true
+		entry.Privileged = nil
+		entry.PermissionPlan = nil
+	}
+	return entry
+}
+
 func (p toolPolicy) check(name string, entry tools.Entry) error {
 	if err := p.checkRole(name); err != nil {
 		return err
@@ -105,7 +96,7 @@ func (p toolPolicy) checkMode(name string, entry tools.Entry) error {
 	case "", mode.AllTools:
 		return nil
 	case mode.ReadOnlyTools:
-		if p.planAllows(name, entry.PlanAllowed) {
+		if entry.PlanAllowed {
 			return nil
 		}
 		return errors.New("plan mode: blocked")
@@ -134,7 +125,7 @@ func (e *Executor) CheckToolPolicy(name string) error {
 		}
 		return err
 	}
-	return p.checkMode(name, entry)
+	return p.checkMode(name, p.bindEntry(entry))
 }
 
 // CheckCallPolicy checks both the wrapper and the resolved target before hooks run.
@@ -151,9 +142,15 @@ func (e *Executor) ToolNames() []string {
 	return e.registry.NamesMatching(e.toolPolicy().visible)
 }
 
-// ToolDescriptors excludes execution tools from the coordinator's model view.
+// ToolDescriptors exposes only the implementation selected by the bound mode.
 func (e *Executor) ToolDescriptors() []core.Descriptor {
-	return e.registry.DescriptorsMatching(e.toolPolicy().visible)
+	p := e.toolPolicy()
+	return e.registry.DescriptorsFor(func(entry tools.Entry) core.Tool {
+		if !p.visible(entry) {
+			return nil
+		}
+		return p.bindEntry(entry).Tool
+	})
 }
 
 func (p toolPolicy) visible(entry tools.Entry) bool {
@@ -165,5 +162,5 @@ func (p toolPolicy) visible(entry tools.Entry) bool {
 	if p.mode != mode.CoordinationTools && !entry.StandardOnly && !entry.ExplicitRoleOnly {
 		return !entry.CoordinatorOnly
 	}
-	return p.checkMode(name, entry) == nil
+	return p.checkMode(name, p.bindEntry(entry)) == nil
 }

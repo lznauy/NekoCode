@@ -120,6 +120,8 @@ type ToolOutput struct {
 	DisplayDiff string `json:"-"`
 	// ChangedPath is the resolved path of a file created or changed by this invocation.
 	ChangedPath string `json:"-"`
+	// WorkspaceChanged records mutations with no single target, even on partial failure.
+	WorkspaceChanged bool `json:"-"`
 	// ReadID is a local delivery receipt, never a provider or persisted field.
 	ReadID   string             `json:"-"`
 	Process  ProcessObservation `json:"process,omitzero"`

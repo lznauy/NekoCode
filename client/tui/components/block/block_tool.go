@@ -28,6 +28,9 @@ func renderToolLine(b ContentBlock, width int, sty *styles.Styles, language i18n
 	nameStyle := sty.Blue.Bold(true)
 	if b.IsError {
 		nameStyle = sty.Red.Bold(true)
+		if IsIncompleteSubtask(b.ToolName) {
+			nameStyle = sty.Yellow.Bold(true)
+		}
 	}
 	headPrefix := fmt.Sprintf("%s %s", railStyle.Render(bullet), nameStyle.Render(toolDisplayName(b)))
 	if b.ToolName == "shell" && !b.FullOutput {

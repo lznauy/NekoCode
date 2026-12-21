@@ -1,0 +1,1 @@
+Operator display v2. Keep the label and the middle dot.

@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -49,6 +50,39 @@ func (e *Executor) CanReadWithoutApproval(ctx context.Context, path string) bool
 	call := core.ToolCallItem{Name: "read", Args: map[string]any{"path": path}}
 	decision := e.evaluatePermission(ctx, e.normalizeFilePolicyPath(call), nil)
 	return !decision.block && !decision.prompt
+}
+
+// CheckPatchWrites never grants access implicitly. A patch may create, replace
+// or delete a file, so both file mutation policies must allow every target.
+func (e *Executor) CheckPatchWrites(ctx context.Context, paths []string) error {
+	policy := e.permissionSnapshot()
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		args := map[string]any{"path": path}
+		for _, name := range []string{"write", "edit"} {
+			call := core.ToolCallItem{Name: name, Args: args}
+			d := e.evaluatePermission(ctx, call, nil)
+			if d.block {
+				return fmt.Errorf("patch target %q: %s", path, d.reason)
+			}
+			if d.prompt {
+				return fmt.Errorf("patch target %q requires %s approval", path, name)
+			}
+		}
+		safe, _, allowed, err := e.workspace.CheckWrite(path)
+		if err != nil {
+			return err
+		}
+		if !allowed || safe != path {
+			return fmt.Errorf("patch target is outside the writable workspace or resolves to another path: %q", path)
+		}
+	}
+	if !policy.current(e) {
+		return errApprovalContextChanged
+	}
+	return nil
 }
 
 // evaluatePermission runs the rule engine and either blocks, prompts, or

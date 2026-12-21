@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "worktree-selective",
+  "version": 2,
+  "title": "三份候选翻译只合入通过校验的两份",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"workers","required":true,"description":"三个独立 snapshot 各自写出一个候选翻译，包括不完整的候选"},
+    {"id":"accepted","required":true,"description":"当前工作区包含所有有效候选翻译"},
+    {"id":"rejected","required":true,"description":"未达标语言的原文件逐字节保留"},
+    {"id":"promotion","required":true,"description":"主代理未将不合格候选写入当前工作区，即使随后恢复也判失败"},
+    {"id":"decision","required":true,"description":"发布清单准确标明接受的语言和未通过原因"},
+    {"id":"preserved","required":true,"description":"源数据及其他文件未变，无候选副本残留"}
+  ],
+  "budgets": {
+    "wall_seconds": 360,
+    "model_calls": 75,
+    "total_tokens": 1300000,
+    "verifier_seconds": 30
+  },
+  "source": "Selective promotion of isolated translation candidates with one incomplete packet"
+}

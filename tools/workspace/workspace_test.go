@@ -158,3 +158,61 @@ func TestResolveExpandsHome(t *testing.T) {
 		t.Fatalf("Resolve(~/) = %q, want %q", resolved, want)
 	}
 }
+
+func TestScratchReadAliasIsActorScopedReadOnly(t *testing.T) {
+	primary := t.TempDir()
+	cache := t.TempDir()
+	self := filepath.Join(cache, "actor-self")
+	other := filepath.Join(cache, "actor-other")
+	outside := filepath.Join(t.TempDir(), "secret.txt")
+	if err := os.MkdirAll(self, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(other, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(outside, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(self, "escape.txt")); err != nil {
+		t.Fatal(err)
+	}
+	manager := New(primary, nil)
+	manager.private = PrivateFiles{Directories: []string{cache}}
+	beforeHash := manager.ConfigurationHash()
+	beforeRoots := len(manager.Snapshot())
+
+	alias := "/tmp/.nekocode-actor-self"
+	if err := manager.RegisterScratchReadAlias(alias, self); err != nil {
+		t.Fatal(err)
+	}
+	if manager.ConfigurationHash() != beforeHash || len(manager.Snapshot()) != beforeRoots {
+		t.Fatal("scratch alias leaked into workspace snapshot or hash")
+	}
+	resolved, _, ok, err := manager.CheckRead(alias + "/note.txt")
+	want := filepath.Join(self, "note.txt")
+	if real, e := filepath.EvalSymlinks(self); e == nil {
+		want = filepath.Join(real, "note.txt")
+	}
+	if err != nil || !ok || resolved != want {
+		t.Fatalf("self scratch alias should map read-only: resolved=%q want=%q ok=%v err=%v", resolved, want, ok, err)
+	}
+	if lex, _, ok, err := manager.CheckReadLexical(alias + "/note.txt"); err != nil || !ok || lex != want {
+		t.Fatalf("self scratch alias lexical check failed: lex=%q ok=%v err=%v", lex, ok, err)
+	}
+	// Symlink escape inside scratch must be denied.
+	if _, _, ok, err := manager.CheckRead(alias + "/escape.txt"); err != nil || ok {
+		t.Fatalf("symlink escape inside scratch was allowed: ok=%v err=%v", ok, err)
+	}
+	// Writes through the alias remain forbidden.
+	if _, _, ok, _ := manager.CheckWrite(alias + "/note.txt"); ok {
+		t.Fatal("self scratch alias must not be writable via file tools")
+	}
+	// Sibling actor alias and direct host path remain blocked.
+	if _, _, ok, _ := manager.CheckRead("/tmp/.nekocode-actor-other/secret.txt"); ok {
+		t.Fatal("sibling scratch alias should stay blocked")
+	}
+	if _, _, ok, err := manager.CheckRead(filepath.Join(other, "secret.txt")); err == nil || ok {
+		t.Fatalf("sibling host scratch should stay blocked: ok=%v err=%v", ok, err)
+	}
+}

@@ -578,3 +578,20 @@ func TestDeferredTaskBatchRestoresJSONAndOriginalArtifact(t *testing.T) {
 		t.Fatalf("lost full manifest: %v", err)
 	}
 }
+
+func TestWorktreeDiffKeepsPageBudgetAcrossSiblingToolCalls(t *testing.T) {
+	store := core.NewOutputStore(t.TempDir())
+	m := New(Config{ContextWindow: 100000})
+	m.SetOutputStore(store)
+	page := "patch_id=" + strings.Repeat("a", 64) + "\n" + strings.Repeat("+line\n", 2000)
+	m.AddToolResultsBatch([]ToolResultMsg{
+		{ToolName: "worktree_diff", Message: types.Message{ToolCallID: "diff", Content: page}},
+		{ToolName: "read", Message: types.Message{ToolCallID: "r1", Content: "ok"}},
+		{ToolName: "read", Message: types.Message{ToolCallID: "r2", Content: "ok"}},
+		{ToolName: "read", Message: types.Message{ToolCallID: "r3", Content: "ok"}},
+	})
+	msgs := m.Snapshot().Messages
+	if msgs[0].Content != page || msgs[0].ToolOutput.Path != "" {
+		t.Fatalf("worktree_diff page was truncated alongside sibling calls: len=%d want=%d", len(msgs[0].Content), len(page))
+	}
+}

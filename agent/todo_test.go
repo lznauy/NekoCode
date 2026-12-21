@@ -429,7 +429,7 @@ func TestEmptyResponseAfterToolResultsReportsUnfinishedWork(t *testing.T) {
 	}
 }
 
-func TestSequentialChecklistRejectsBatchAndRecoversInAgentLoop(t *testing.T) {
+func TestSequentialChecklistRejectsGapAndRecoversInAgentLoop(t *testing.T) {
 	a := newTestAgent()
 	update := &todo.UpdateTool{}
 	update.SetApplyFn(a.updateTodos)
@@ -444,7 +444,7 @@ func TestSequentialChecklistRejectsBatchAndRecoversInAgentLoop(t *testing.T) {
 	for i := 1; i <= 8; i++ {
 		rows = append(rows, fmt.Sprintf(`{"step":%d,"status":"completed","result":"verified %d"}`, i, i))
 	}
-	call("todo_update", `{"updates":[`+strings.Join(rows, ",")+`]}`)
+	call("todo_update", `{"updates":[`+strings.Join(rows[1:], ",")+`]}`)
 	for _, row := range rows {
 		call("todo_update", `{"updates":[`+row+`]}`)
 	}
@@ -455,7 +455,7 @@ func TestSequentialChecklistRejectsBatchAndRecoversInAgentLoop(t *testing.T) {
 	defer restore()
 	result := a.Run("测试下待办，建8个，然后依次完成", nil, nil)
 	if result.Error != nil || fmt.Sprint(progress) != "[0 1 2 3 4 5 6 7 8]" || !messagesContain(a.deps.ctxMgr.Snapshot().Transcript, "current step 1 first") {
-		t.Fatalf("progress=%v error=%v; expected rejected batch followed by separate updates", progress, result.Error)
+		t.Fatalf("progress=%v error=%v; expected rejected gap followed by separate updates", progress, result.Error)
 	}
 }
 
@@ -663,5 +663,35 @@ func TestDispatchCannotPatchAnotherPendingPlanImplicitly(t *testing.T) {
 				t.Fatalf("valid update err=%v saves=%d", err, saves)
 			}
 		})
+	}
+}
+
+func TestTodoCompletionResultPolicyByMode(t *testing.T) {
+	newAgent := func(ctx context.Context) *Agent {
+		a := newTestAgent()
+		a.life.SetRunContext(ctx)
+		if _, err := a.deps.ctxMgr.ApplyTodos(protocol.TodoUpdate{
+			Items: []protocol.TodoItem{{Content: "finish work", Status: "pending"}},
+		}, nil); err != nil {
+			t.Fatal(err)
+		}
+		return a
+	}
+
+	ordinary := newAgent(t.Context())
+	if _, err := ordinary.updateTodos(protocol.TodoUpdate{
+		Patch: true,
+		Items: []protocol.TodoItem{{Step: 1, Status: "completed"}},
+	}); err != nil {
+		t.Fatalf("ordinary chat should allow completed without result: %v", err)
+	}
+
+	goalCtx := protocol.WithGoalContinuation(t.Context())
+	goalAgent := newAgent(goalCtx)
+	if _, err := goalAgent.updateTodos(protocol.TodoUpdate{
+		Patch: true,
+		Items: []protocol.TodoItem{{Step: 1, Status: "completed"}},
+	}); err == nil || !strings.Contains(err.Error(), "requires a brief result") {
+		t.Fatalf("goal run must still require result, got err=%v", err)
 	}
 }

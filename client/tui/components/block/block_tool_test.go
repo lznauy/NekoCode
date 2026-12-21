@@ -331,7 +331,7 @@ func TestShellSummaryKeepsFailuresAndBoundaries(t *testing.T) {
 	full.Content = "full result"
 	calls := FilterFinalBlocks([]ContentBlock{ok, failed, ok, {Type: BlockThought, Content: "hidden"}, ok, {ToolName: "read"}, ok, other, note, full})
 	view := ansi.Strip(RenderConversationTools(calls, 80, &sty, i18n.English, true))
-	if strings.Count(view, "Alt+T → Enter → p view activity") != 1 {
+	if strings.Count(view, "Alt+T view details") != 1 {
 		t.Fatal(view)
 	}
 	if !strings.HasPrefix(view, "  "+styles.ToolSummary+" Shell") || !strings.Contains(view, "  "+styles.SubBullet+" Shell") {
@@ -378,7 +378,7 @@ func TestCommandSummaryTracksManagedProcesses(t *testing.T) {
 	check := func(want string, calls ...ContentBlock) {
 		t.Helper()
 		view := ansi.Strip(RenderConversationTools(FilterFinalBlocks(calls), 100, &sty, i18n.Chinese, true))
-		if view != "  "+styles.ToolSummary+" "+want+"  Alt+T → Enter → p 查看执行过程" {
+		if view != "  "+styles.ToolSummary+" "+want+"  Alt+T 查看详情" {
 			t.Fatalf("want %q, got %q", want, view)
 		}
 	}
@@ -387,12 +387,18 @@ func TestCommandSummaryTracksManagedProcesses(t *testing.T) {
 	check("Shell · 1 次调用 · 1 非零退出", launch, failed, failed)
 	check("Process · 2 次观察", watch, wait)
 	check("Process · 1 次观察 · 1 观察失败", missing)
+	// process list/stop fold cleanly into the compact tool summary without splitting shell groups,
+	// while expanded views still show Listed / Stopped.
 	for action, label := range map[string]string{"list": "Listed", "stop": "Stopped"} {
 		control := wait
 		control.ToolAction = action
-		view := ansi.Strip(RenderConversationTools([]ContentBlock{command, control, command}, 100, &sty, i18n.English, true))
-		if !strings.Contains(view, label) || strings.Count(view, "1 call") != 2 {
-			t.Fatal(view)
+		compact := ansi.Strip(RenderConversationTools([]ContentBlock{command, control, command}, 100, &sty, i18n.English, true))
+		if !strings.Contains(compact, "Shell · 2 calls") || strings.Contains(compact, label) {
+			t.Fatalf("compact should fold process %s into shell summary: %q", action, compact)
+		}
+		expanded := ansi.Strip(RenderConversationTools([]ContentBlock{command, control, command}, 100, &sty, i18n.English, false))
+		if !strings.Contains(expanded, label) {
+			t.Fatalf("expanded should show %s: %q", label, expanded)
 		}
 	}
 	detail := ansi.Strip(RenderLocalizedTools([]ContentBlock{launch, watch, wait}, 100, &sty, i18n.English))
@@ -400,5 +406,130 @@ func TestCommandSummaryTracksManagedProcesses(t *testing.T) {
 		if !strings.Contains(detail, want) {
 			t.Fatalf("missing %q: %q", want, detail)
 		}
+	}
+	// A process finished or stopped after an intervening non-shell tool
+	// must not remain marked running in the earlier summary row.
+	intervening := ContentBlock{Type: BlockTool, ToolName: "read", ToolArgs: "a.go", Done: true}
+	stop := ContentBlock{Type: BlockTool, ToolName: "process", ToolAction: "stop", ToolArgs: "p2", Done: true, Content: "process p2 stopped"}
+	launch2 := ContentBlock{ToolName: "shell", Content: "task: p2\nstatus: running", Done: true}
+	crossGroup := ansi.Strip(RenderConversationTools(FilterFinalBlocks([]ContentBlock{launch, launch2, intervening, wait, stop}), 100, &sty, i18n.Chinese, true))
+	if strings.Contains(crossGroup, "执行中") {
+		t.Fatalf("settled processes remained marked running: %q", crossGroup)
+	}
+	colored := RenderConversationTools(FilterFinalBlocks([]ContentBlock{launch, failed}), 100, &sty, i18n.Chinese, true)
+	if !strings.Contains(colored, " · "+sty.Yellow.Render("1 非零退出")) {
+		t.Fatalf("nonzero summary should be yellow: %q", colored)
+	}
+	truncatedDone := wait
+	truncatedDone.Content = "[Tool output truncated. Full result: /tmp/result.txt. Search this file with grep or read line ranges before rerunning.]\n" + wait.Content
+	check("Shell · 1 次调用", launch, truncatedDone)
+}
+
+func TestIncompleteSubtaskCardUsesYellowHeader(t *testing.T) {
+	sty := styles.DefaultStyles()
+	partial := ContentBlock{Type: BlockTool, ToolName: "子任务未完成", IsError: true, Done: true, Content: "step limit reached"}
+	failed := ContentBlock{Type: BlockTool, ToolName: "子任务失败", IsError: true, Done: true, Content: "could not start"}
+	partialView := RenderConversationTools([]ContentBlock{partial}, 80, &sty, i18n.Chinese, false)
+	if !strings.Contains(partialView, sty.Yellow.Bold(true).Render("子任务未完成")) {
+		t.Fatalf("incomplete subtask header should be yellow: %q", partialView)
+	}
+	failedView := RenderConversationTools([]ContentBlock{failed}, 80, &sty, i18n.Chinese, false)
+	if !strings.Contains(failedView, sty.Red.Bold(true).Render("子任务失败")) {
+		t.Fatalf("failed subtask header should stay red: %q", failedView)
+	}
+}
+
+func TestCompactConversationFoldsToolErrorsAndSubtaskDetails(t *testing.T) {
+	sty := styles.DefaultStyles()
+	blocks := []ContentBlock{
+		{Type: BlockTool, ToolName: "子任务未完成", ToolArgs: "修复前端", Content: "partial handoff", IsError: true, Done: true},
+		{Type: BlockTool, ToolName: "shell", ToolArgs: "go test ./...", Done: true},
+		{Type: BlockTool, ToolName: "worktree_op", Content: "tool not found: worktree_op", IsError: true, Done: true},
+		{Type: BlockTool, ToolName: "edit", ToolArgs: "a.go", Content: "oldString not found", IsError: true, Done: true},
+		{Type: BlockTool, ToolName: "write", ToolArgs: "b.go", Content: "denied by rule write", IsError: true, ErrorKind: "permission", Done: true},
+		{Type: BlockTool, ToolName: "子任务失败", ToolArgs: "第 2 轮", Content: "API error (HTTP 429)", IsError: true, Done: true},
+		{Type: BlockSubtaskSummary, Content: "完成 1 · 失败 1 · 未完成 1", Done: true},
+	}
+	colored := RenderConversationTools(blocks, 100, &sty, i18n.Chinese, true)
+	plain := ansi.Strip(colored)
+	for _, want := range []string{"工具 · Shell 1 · 1 拒绝 · 2 失败  Alt+T 查看详情", "子任务 完成 1 · 失败 1 · 未完成 1", "Ctrl+G 查看任务记录"} {
+		if !strings.Contains(plain, want) {
+			t.Fatalf("missing %q in:\n%s", want, plain)
+		}
+	}
+	for _, unwanted := range []string{"worktree_op", "oldString not found", "HTTP 429", "子任务未完成", "子任务失败"} {
+		if strings.Contains(plain, unwanted) {
+			t.Fatalf("compact conversation leaked %q:\n%s", unwanted, plain)
+		}
+	}
+	for _, wantColor := range []string{sty.Green.Render("完成 1"), sty.Red.Render("失败 1"), sty.Yellow.Render("未完成 1")} {
+		if !strings.Contains(colored, wantColor) {
+			t.Fatalf("subtask summary missing colored status %q in:\n%q", wantColor, colored)
+		}
+	}
+	// Delivery failure stays visible even with a subtask summary row.
+	delivery := ContentBlock{Type: BlockTool, ToolName: "子任务结果交付失败", Content: "delivery failed", IsError: true, Done: true}
+	withDelivery := ansi.Strip(RenderConversationTools([]ContentBlock{delivery, blocks[len(blocks)-1]}, 100, &sty, i18n.Chinese, true))
+	if !strings.Contains(withDelivery, "子任务结果交付失败") {
+		t.Fatalf("subtask delivery failure was hidden:\n%s", withDelivery)
+	}
+}
+
+func TestWorktreeApplyHiddenOnSuccessAndFoldedOnFailure(t *testing.T) {
+	sty := styles.DefaultStyles()
+	okApply := ContentBlock{Type: BlockTool, ToolName: "worktree_apply", ToolArgs: "task-1", Content: "Patch applied to the main working copy.", Done: true}
+	failApply := ContentBlock{Type: BlockTool, ToolName: "worktree_apply", ToolArgs: "task-2", Content: "merge conflict", IsError: true, Done: true}
+	final := FilterFinalBlocks([]ContentBlock{okApply, failApply})
+	if len(final) != 1 || !final[0].IsError {
+		t.Fatalf("expected only failed worktree_apply retained for summary, got %+v", final)
+	}
+	view := ansi.Strip(RenderConversationTools(final, 100, &sty, i18n.Chinese, true))
+	if strings.Contains(view, "worktree_apply") || strings.Contains(view, "merge conflict") || !strings.Contains(view, "工具 · 1 失败") {
+		t.Fatalf("failed worktree_apply should fold into tool summary:\n%s", view)
+	}
+}
+
+func TestCompactConversationEnglishLocalization(t *testing.T) {
+	sty := styles.DefaultStyles()
+	blocks := []ContentBlock{
+		{Type: BlockTool, ToolName: "shell", Done: true},
+		{Type: BlockTool, ToolName: "worktree_op", IsError: true, Content: "not found", Done: true},
+		{Type: BlockTool, ToolName: "write", IsError: true, ErrorKind: "permission", Content: "denied", Done: true},
+		{Type: BlockSubtaskSummary, Content: "完成 1 · 失败 1 · 未完成 1", Done: true},
+	}
+	view := ansi.Strip(RenderConversationTools(blocks, 100, &sty, i18n.English, true))
+	for _, want := range []string{"Tools · Shell 1 · 1 denied · 1 failed  Alt+T view details", "Subtasks Done 1 · Failed 1 · Unfinished 1", "Ctrl+G to view task history"} {
+		if !strings.Contains(view, want) {
+			t.Fatalf("missing %q in:\n%s", want, view)
+		}
+	}
+	obsErr := ansi.Strip(RenderConversationTools([]ContentBlock{{Type: BlockTool, ToolName: "process", IsError: true, Done: true}}, 100, &sty, i18n.English, true))
+	if !strings.Contains(obsErr, "1 observation error") || strings.Contains(obsErr, "1 observation errors") {
+		t.Fatalf("singular observation error mismatch:\n%s", obsErr)
+	}
+	fullPartial := ansi.Strip(RenderConversationTools([]ContentBlock{
+		{Type: BlockTool, ToolName: "子任务未完成", ToolArgs: "Fix UI · 第 2 轮", Content: "full body", IsError: true, FullOutput: true, Done: true},
+	}, 100, &sty, i18n.English, false))
+	if !strings.Contains(fullPartial, "Subtask incomplete") || !strings.Contains(fullPartial, "Fix UI · Attempt 2") || strings.Contains(fullPartial, "第 2 轮") {
+		t.Fatalf("expanded subtask label not localized:\n%s", fullPartial)
+	}
+}
+
+func TestCompactConversationSummarizesTaskBatchJSON(t *testing.T) {
+	sty := styles.DefaultStyles()
+	batch := ContentBlock{
+		Type:     BlockTool,
+		ToolName: "task_batch",
+		ToolArgs: "builtin/explore · 2 items",
+		Content:  `[{"id":"go-store","task_id":"t1","status":"completed","summary":"ok"},{"id":"fe-ui","task_id":"t2","status":"failed","summary":"err"}]`,
+		Done:     true,
+	}
+	zh := ansi.Strip(RenderConversationTools([]ContentBlock{batch}, 100, &sty, i18n.Chinese, true))
+	if !strings.Contains(zh, "子任务 完成 1 · 失败 1") || !strings.Contains(zh, "Ctrl+G 查看任务记录") || strings.Contains(zh, `"task_id"`) {
+		t.Fatalf("task_batch JSON leaked in compact zh view:\n%s", zh)
+	}
+	en := ansi.Strip(RenderConversationTools([]ContentBlock{batch}, 100, &sty, i18n.English, true))
+	if !strings.Contains(en, "Subtasks Done 1 · Failed 1") || !strings.Contains(en, "Ctrl+G to view task history") || strings.Contains(en, `"task_id"`) {
+		t.Fatalf("task_batch JSON leaked in compact en view:\n%s", en)
 	}
 }

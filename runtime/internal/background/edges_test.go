@@ -184,22 +184,22 @@ func TestBudgetPeersFollowLedgerAcrossPlans(t *testing.T) {
 	self := &backgroundEntry{Task: backgroundstate.Task{ID: "a", Status: "running", GroupID: "first"}, callBudget: budget}
 	sibling := &backgroundEntry{Task: backgroundstate.Task{ID: "b", Status: "running", GroupID: "second"}, callBudget: other}
 	h := backgroundHost{id: "a", tasks: &Service{entries: map[string]*backgroundEntry{"a": self, "b": sibling}}}
-	if h.HasBudgetPeer() {
+	if h.BudgetPeers() != 0 {
 		t.Fatal("independent ledger reduced share")
 	}
 	sibling.callBudget = budget
 	for _, status := range []string{"queued", "running", "waiting_dependencies", "waiting_approval", "waiting_question"} {
 		sibling.Status = status
-		if !h.HasBudgetPeer() {
+		if h.BudgetPeers() != 1 {
 			t.Fatalf("missing peer in %s", status)
 		}
 	}
 	sibling.Status = "completed"
-	if h.HasBudgetPeer() {
+	if h.BudgetPeers() != 0 {
 		t.Fatal("settled task still holds a share")
 	}
 	self.settling = true
-	if !h.HasBudgetPeer() {
+	if h.BudgetPeers() != 1 {
 		t.Fatal("stale host claimed exclusive use")
 	}
 }

@@ -119,10 +119,10 @@ func TestPartialTaskDetailsSurviveEmptyParentResponse(t *testing.T) {
 	}})
 	m.handleDone(doneMsg{})
 	view := ansi.Strip(m.Messages.Render())
-	if !strings.Contains(view, "子任务未完成") || !strings.Contains(view, "step limit reached") {
-		t.Fatalf("partial task details were hidden after completion: %s", view)
+	if !strings.Contains(view, "子任务 未完成 1") || !strings.Contains(view, "Ctrl+G 查看任务记录") {
+		t.Fatalf("partial task summary was hidden after completion: %s", view)
 	}
-	for _, metadata := range []string{"[Subagent", "Handoff outcome:", "Next action:", "Verification coverage:"} {
+	for _, metadata := range []string{"子任务未完成", "step limit reached", "[Subagent", "Handoff outcome:", "Next action:", "Verification coverage:"} {
 		if strings.Contains(view, metadata) {
 			t.Fatalf("main chat expanded the handoff: %s", view)
 		}

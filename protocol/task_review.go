@@ -8,10 +8,11 @@ import "slices"
 type TaskReview struct {
 	TaskReport
 	// Workspace metadata is supplied by the host, independently of worker claims.
-	WorkspaceKind string `json:"workspace_kind,omitempty"`
-	WorkspacePath string `json:"workspace_path,omitempty"`
-	WorkspaceBase string `json:"workspace_base,omitempty"`
-	SourceHead    string `json:"source_head,omitempty"`
+	WorktreeChanges WorktreeChanges `json:"worktree_changes,omitzero"`
+	WorkspaceKind   string          `json:"workspace_kind,omitempty"`
+	WorkspacePath   string          `json:"workspace_path,omitempty"`
+	WorkspaceBase   string          `json:"workspace_base,omitempty"`
+	SourceHead      string          `json:"source_head,omitempty"`
 }
 
 // TaskReport is the worker-owned handoff shared by execution and coordination.

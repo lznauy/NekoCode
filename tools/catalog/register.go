@@ -23,17 +23,18 @@ func (e *Toolbox) registerBuiltins() {
 	plan := tools.RegistrationOptions{PlanAllowed: true, DelegationAllowed: true}
 	r.RegisterWithOptions(e.shell, tools.RegistrationOptions{
 		DelegationAllowed: true,
+		CoordinatorTool:   e.shell.VerificationView(),
 		Privileged:        e.shell.ExecuteWithPermission,
 		PermissionPlan:    e.shell.PermissionPlan,
 	})
 	r.RegisterWithOptions(shell.NewProcessTool(e.shell), tools.RegistrationOptions{DelegationAllowed: true})
 	writeTool := &write.WriteTool{}
-	r.RegisterWithOptions(writeTool, tools.RegistrationOptions{Preview: writeTool.PreviewContext, DelegationAllowed: true})
+	r.RegisterWithOptions(writeTool, tools.RegistrationOptions{Preview: writeTool.PreviewContext, DelegationAllowed: true, CoordinatorAllowed: true})
 	r.RegisterWithOptions(&list.ListTool{}, plan)
 	r.RegisterWithOptions(&tree.TreeTool{}, plan)
 	r.RegisterWithOptions(&search.GlobTool{}, plan)
 	editTool := &edit.EditTool{}
-	r.RegisterWithOptions(editTool, tools.RegistrationOptions{Preview: editTool.PreviewContext, DelegationAllowed: true})
+	r.RegisterWithOptions(editTool, tools.RegistrationOptions{Preview: editTool.PreviewContext, DelegationAllowed: true, CoordinatorAllowed: true})
 	r.RegisterWithOptions(&search.GrepTool{}, plan)
 	r.RegisterWithOptions(web.NewWebSearchTool(), plan)
 	r.RegisterWithOptions(web.NewWebFetchTool(), plan)

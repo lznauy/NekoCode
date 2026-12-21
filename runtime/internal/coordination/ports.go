@@ -79,7 +79,7 @@ type RunTasks interface {
 	protocol.BackgroundResultReader
 	Submit(context.Context, protocol.BackgroundWork) (protocol.BackgroundReceipt, error)
 	PendingPlan(string, string) int
-	PendingReview(sessionID, groupID, taskID string) (pending, complete bool)
+	WaitState(sessionID, groupID, taskID string) protocol.BackgroundWait
 }
 
 // Tasks includes session management and scheduling, unavailable to run callbacks.

@@ -9,6 +9,7 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/client/tui/styles"
 	"nekocode/protocol"
 )
 
@@ -33,10 +34,15 @@ func (p *ProcessingItem) liveTodoSection(w int) liveSection {
 		}
 		return section
 	}
+	done := protocol.CountCompleted(p.todos)
 	count, complete := p.todoProgress()
-	row := p.sty.Base.Bold(true).Render(count)
+	bar := ""
+	if w >= 32 {
+		bar = " " + styles.ProgressBar(done, len(p.todos), 6, p.animFrame, p.sty)
+	}
+	row := p.sty.Base.Bold(true).Render(count) + bar
 	if complete {
-		row = p.sty.Green.Render("✓ " + count)
+		row = p.sty.Green.Render("✓ "+count) + bar
 	} else if item, ok := currentTodo(p.todos); ok {
 		if w < 24 {
 			section.short, section.title = "", ""

@@ -49,10 +49,11 @@ type RegistrationOptions struct {
 	PermissionPlan     PermissionPlanFunc
 	PlanAllowed        bool
 	CoordinatorAllowed bool
-	CoordinatorOnly    bool // Hide and reject outside the coordination tool policy.
-	ExplicitRoleOnly   bool // Requires an active role that names the tool.
-	StandardOnly       bool // Hide and reject outside the standard tool policy.
-	Standalone         bool // Must be the only call in its batch.
+	CoordinatorTool    core.Tool // Optional restricted implementation under the same name, without privilege escalation.
+	CoordinatorOnly    bool      // Hide and reject outside the coordination tool policy.
+	ExplicitRoleOnly   bool      // Requires an active role that names the tool.
+	StandardOnly       bool      // Hide and reject outside the standard tool policy.
+	Standalone         bool      // Must be the only call in its batch.
 	DelegationAllowed  bool
 }
 
@@ -183,13 +184,23 @@ func (r *Registry) Descriptors() []core.Descriptor {
 // DescriptorsMatching filters each atomic entry before evaluating its schema.
 // Tool implementations are called outside registry locks.
 func (r *Registry) DescriptorsMatching(allow func(Entry) bool) []core.Descriptor {
+	return r.DescriptorsFor(func(entry Entry) core.Tool {
+		if allow != nil && !allow(entry) {
+			return nil
+		}
+		return entry.Tool
+	})
+}
+
+// DescriptorsFor selects the implementation before reading its schema.
+func (r *Registry) DescriptorsFor(selectTool func(Entry) core.Tool) []core.Descriptor {
 	entries := r.items.List()
 	descs := make([]core.Descriptor, 0, len(entries))
 	for _, entry := range entries {
-		if allow != nil && !allow(entry) {
+		t := selectTool(entry)
+		if t == nil {
 			continue
 		}
-		t := entry.Tool
 		descs = append(descs, core.Descriptor{Name: t.Name(), Description: t.Description(), Parameters: t.Parameters()})
 	}
 	return descs

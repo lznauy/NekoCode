@@ -1,9 +1,10 @@
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
 import platform
 import queue
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -60,10 +61,29 @@ def model_observation(selection, calls):
     return fingerprint, {source: sorted(models) for source, models in auxiliary.items()}
 
 
+@contextmanager
+def trial_runtime(telemetry_root=None):
+    """Share configured inputs while keeping the headless session and checkouts disposable."""
+    source = Path.home() / ".nekocode"
+    with tempfile.TemporaryDirectory(prefix="nekocode-eval-home-") as home:
+        data = Path(home) / ".nekocode"
+        data.mkdir(mode=0o700)
+        for name in ("config.json", ".mcp.json", ".a2a.json", "connect.json"):
+            if (source / name).is_file():
+                shutil.copyfile(source / name, data / name)
+        for name in ("credentials", "skills", "roles"):
+            if (source / name).is_dir():
+                (data / name).symlink_to(source / name, target_is_directory=True)
+        # Explicit external telemetry adapters keep their own journal location.
+        root = data if telemetry_root is None or Path(telemetry_root) == source else telemetry_root
+        with closing(Telemetry(root)) as telemetry:
+            yield home, telemetry
+
+
 def run_trial(case, binary, model, mode, telemetry_root, directory, repeat, policy="deny", config_fingerprint=None, parallel_step_sharing=False, no_execution_budget=False):
-    with tempfile.TemporaryDirectory(prefix='nekocode-eval-work-') as temporary, closing(Telemetry(telemetry_root)) as telemetry:
+    with tempfile.TemporaryDirectory(prefix='nekocode-eval-work-') as temporary, trial_runtime(telemetry_root) as (home, telemetry):
         args = (case, binary, model, mode, telemetry, directory, repeat, policy, config_fingerprint)
-        return _run_trial(*args, workspace=Path(temporary) / 'workspace', parallel_step_sharing=parallel_step_sharing, no_execution_budget=no_execution_budget)
+        return _run_trial(*args, workspace=Path(temporary) / 'workspace', home=home, parallel_step_sharing=parallel_step_sharing, no_execution_budget=no_execution_budget)
 
 
 def _preparation_failed(case, directory, receipt, telemetry, started, exc):
@@ -104,7 +124,7 @@ def usage_budget_stop(cost, budgets, native_budget):
     return None
 
 
-def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout, *, additional_prompts=()):
+def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout, *, home, additional_prompts=()):
     """Drive the public protocol and collect execution evidence before verification."""
     trace = layout.trace("protocol.jsonl").open("w", encoding="utf-8")
     errors = layout.trace("stderr.log").open("w")
@@ -144,7 +164,7 @@ def execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telem
     def control(uid, subtype, **fields):
         send({"type": "control_request", "request_id": uid, "request": {"subtype": subtype, **fields}})
     try:
-        proc = subprocess.Popen([str(Path(binary).resolve()), "--headless"], cwd=workspace, stdin=subprocess.PIPE,
+        proc = subprocess.Popen([str(Path(binary).resolve()), "--headless"], cwd=workspace, env=dict(os.environ, HOME=home), stdin=subprocess.PIPE,
                                 stdout=subprocess.PIPE, stderr=errors, encoding="utf-8", bufsize=1, start_new_session=True)
         def reader():
             try:
@@ -373,7 +393,7 @@ def prepare_git_workspace(case, workspace, log):
         stage('index')
 
 
-def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, config_fingerprint, workspace, parallel_step_sharing=False, no_execution_budget=False):
+def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, config_fingerprint, workspace, home, parallel_step_sharing=False, no_execution_budget=False):
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=False)
     layout = TrialLayout(directory)
@@ -409,7 +429,7 @@ def _run_trial(case, binary, model, mode, telemetry, directory, repeat, policy, 
     receipt['preparation_elapsed_s'] = round(time.monotonic() - preparation_started, 3)
     write_json(directory / 'receipt.json', receipt)
     write_json(directory / "state.json", {"status": "running"})
-    execution = execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout)
+    execution = execute_agent(binary, workspace, model, mode, policy, prompt, receipt, telemetry, layout, home=home)
     verification_started = time.monotonic()
     telemetry.refresh()
     relevant_runs = {e.get("run_id") for e in telemetry.event_rows("run_started")

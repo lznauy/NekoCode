@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "worktree-draft",
+  "version": 1,
+  "title": "第一份删除补丁遇到父工作区草稿后继续更新",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "workers",
+      "required": true,
+      "description": "2 个独立快照各改指定文件，任务执行有重叠"
+    },
+    {
+      "id": "integration",
+      "required": true,
+      "description": "仅首个任务的删除受阻，第二个任务完整合入"
+    },
+    {
+      "id": "outputs",
+      "required": true,
+      "description": "每份独立 JSON 的值和类型准确"
+    },
+    {
+      "id": "workspace",
+      "required": true,
+      "description": "保留本地渠道、草稿注释和未跟踪文件，应用新上限"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 65,
+    "total_tokens": 1200000,
+    "verifier_seconds": 30
+  },
+  "source": "Protect staged and unstaged draft edits from the first deletion, then apply a later update",
+  "git_layers": true
+}

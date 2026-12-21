@@ -13,7 +13,7 @@ import (
 	"nekocode/internal/app/delegation"
 	"nekocode/internal/cleanup"
 	"nekocode/internal/config"
-	"nekocode/internal/worktree"
+
 	"nekocode/protocol"
 	"nekocode/provider"
 	"nekocode/provider/types"
@@ -65,6 +65,9 @@ func (w *backgroundWorker) run(taskCtx context.Context, background protocol.Back
 		}
 		local.Prompt = spec.Prompt + taskContext
 	}
+	if spec.Title != "" {
+		local.Prompt = "Your assignment: " + spec.Title + "\n\n" + local.Prompt
+	}
 	standard, _ := mode.Resolve(mode.Standard)
 	taskCtx = mode.WithSnapshot(taskbridge.WithTaskID(taskCtx, id), standard.Snapshot)
 	taskCtx = protocol.WithExecutionIdentity(taskCtx, protocol.ExecutionIdentity{RunID: protocol.TaskRunPrefix + id, TaskID: id, AttemptID: protocol.ExecutionFromContext(taskCtx).AttemptID})
@@ -85,7 +88,8 @@ func (w *backgroundWorker) run(taskCtx context.Context, background protocol.Back
 			}
 		}()
 	}
-	local.YieldToPeers = backgroundStepYield(taskCtx, background, local.StepCheckpoint)
+	// An explicit max_steps limits this worker but cannot opt it out of shared budgeting.
+	local.YieldToPeers = backgroundStepYield(taskCtx, background)
 
 	if spec.Inspect {
 		local.Prompt += `
@@ -131,11 +135,10 @@ func (w *backgroundWorker) run(taskCtx context.Context, background protocol.Back
 	if err := child.BeginBackgroundWithSetup(setup, protocol.ExecutionFromContext(taskCtx).AttemptID, local.Profile.Name, spec.Prompt, local.SkillNames, spec.Title); err != nil {
 		return protocol.BackgroundResult{}, err
 	}
-	return runBackgroundWorker(taskCtx, background, child, local, spec.Prompt, info, setup.WorkspaceKind, subagent.Config{LLM: workerModel(w.selected), Tools: box.Registry, CompactionModel: w.compaction})
+	return runBackgroundWorker(taskCtx, background, child, local, spec.Prompt, owned, setup.WorkspaceKind, subagent.Config{LLM: workerModel(w.selected), Tools: box.Registry, CompactionModel: w.compaction})
 }
 
-func runBackgroundWorker(taskCtx context.Context, background protocol.BackgroundHost, child *session.SubagentSession, local subagent.RunConfig, promptText string, info worktree.Info, workspaceKind string, engine subagent.Config) (protocol.BackgroundResult, error) {
-	id := local.SubagentID
+func runBackgroundWorker(taskCtx context.Context, background protocol.BackgroundHost, child *session.SubagentSession, local subagent.RunConfig, promptText string, owned *workerTools, workspaceKind string, engine subagent.Config) (protocol.BackgroundResult, error) {
 	var submitted protocol.BackgroundResult
 	sink, _ := background.(protocol.BackgroundUsageSink)
 	seq, err := delegation.BindAttempt(&local, child, sink)
@@ -156,13 +159,18 @@ func runBackgroundWorker(taskCtx context.Context, background protocol.Background
 	if result == nil {
 		return protocol.BackgroundResult{}, errors.Join(err, fmt.Errorf("subagent returned no result"))
 	}
+	info := owned.info
 	output := subagent.FormatResult(result)
 	if result.Handoff != nil {
 		submitted.Review = &protocol.TaskReview{TaskReport: *result.Handoff, WorkspaceKind: workspaceKind, WorkspacePath: info.Path, WorkspaceBase: info.Base, SourceHead: info.SourceHead}
 	}
 
 	if info.Path != "" {
-		output += fmt.Sprintf("\n[Worktree retained: %s; workspace_base=%s; source_head=%s; review and apply explicitly for task %s]", info.Path, info.Base, info.SourceHead, id)
+		stats, summary := owned.handoff(taskCtx)
+		output += summary
+		if submitted.Review != nil {
+			submitted.Review.WorktreeChanges = stats
+		}
 	}
 	status := result.TerminalStatus(taskCtx, err)
 	emit(protocol.StepEvent{Action: protocol.StepActionSubAgentEnd, SubAgentStatus: status, Output: output, Summary: &result.Summary})
@@ -173,16 +181,10 @@ func runBackgroundWorker(taskCtx context.Context, background protocol.Background
 	return submitted, err
 }
 
-// Snapshot the share once. Recomputing it each turn would shrink it as
-// the worker spends calls. Only peer presence changes live.
-func backgroundStepYield(ctx context.Context, host protocol.BackgroundHost, checkpoint int) func(int) bool {
-	budget := modelbudget.FromContext(ctx)
-	if budget == nil || checkpoint == 0 {
-		return nil
+func backgroundStepYield(ctx context.Context, host protocol.BackgroundHost) func(int) bool {
+	peers := func() int { return 1 } // A host without peer counts may share its budget.
+	if counter, ok := host.(interface{ BudgetPeers() int }); ok {
+		peers = counter.BudgetPeers
 	}
-	share := max(checkpoint, budget.Snapshot().WorkRemaining/2)
-	peers, known := host.(interface{ HasBudgetPeer() bool })
-	return func(step int) bool {
-		return step >= share && (!known || peers.HasBudgetPeer())
-	}
+	return modelbudget.FromContext(ctx).BackgroundYield(peers)
 }

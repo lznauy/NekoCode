@@ -124,6 +124,30 @@ Launch the new role in the original working directory and select the session wit
 
 ## Isolated worktrees
 
-`isolation: worktree` snapshots staged, unstaged and non-ignored new files in a repository with an existing commit. The subtask gets its own working directory, index, process and tool state, without MCP. Resume reuses the same copy. `shared` uses the current workspace. Both obey approval and sandbox rules.
+`worktree` starts at Git HEAD. Background `snapshot` also copies staged, unstaged and non-ignored untracked files. Resume reuses the checkout. `shared` operates in the parent workspace.
+
+The main agent reviews and integrates changes with `worktree_diff` and `worktree_apply`. Pass `task_id` for one task or an ordered `task_ids` array with up to 32 distinct tasks. Workers receive the assignment title and prompt. Specify each worker’s files even when forwarding a shared request. Normally have the main agent handle shared registries and imports. Honor explicit requests for overlapping edits.
+
+Follow each `next_cursor` as `cursor`. Apply with the same selection and the final page’s `patch_id`. Review again if the task list, order or patch content changes, including when applying only a subset. The combined review is limited to 64 MiB.
+
+Before writing, the runtime checks every target in the batch against existing writable roots and both write and edit rules. A path outside those roots or requiring further approval stops the entire batch. Application proceeds in order. For divergent text, Git compares the initial task baseline, the current file and the task result in a three-way merge. Both single and batch `worktree_apply` calls skip conflicting files and apply independent files. Git-detected renames keep both paths together. A partial result reports `partially applied` and the conflicting paths. If the combined patch fails its final preflight, the tool skips that task. Other errors stop the batch. Inspect per-task results even on error because successful changes remain in the working copy. Resolve only outstanding changes and test there. No commit is created. All applications share the turn’s rewind checkpoint.
+
+A snapshot can include local additions and edits relative to its source HEAD. If a worker deletes one of these files or Git detects a rename of one, `worktree_apply` preserves the original and reports a conflict. File and directory replacements also stay pending to avoid applying only the deletion. When a patch includes unrelated changes, resume its worker to correct it and review the new patch.
+
+Before applying a patch, the runtime checks that Git's checkout rules for each existing file can reproduce the bytes in the parent workspace. If line ending conversion would change local content, that path conflicts. The agent can still apply independent files. Manual application leaves the whole patch pending for review.
+
+Use `worktree_verify(task_id)` when patch integration is unclear. On task or session deletion, the runtime only reclaims verified unchanged checkouts with no prior application record. Reserve `worktree_remove(task_id)` for explicit cleanup requests. It removes only clean checkouts and prevents resuming the task. Workers never receive these tools.
+
+### External clients
+
+Use the structured [HTTP API](RUNTIME_HTTP_API.md#task-worktrees) or [Headless control requests](STREAM_JSON.en.md#task-worktrees) for integrations. Text commands remain available across transports.
+
+Send one slash command per run in the owning session. Use `/worktree list --all` to find the session and task IDs, then `/worktree diff <id>`, `/worktree apply <id>`, `/worktree verify <id>` or `/worktree remove <id>`. Use the raw task ID. These commands return text. Check the message for conflicts even when the transport reports success. The manual apply command uses the current patch without a digest. Slash commands and structured APIs apply a whole patch and write no files on a preflight conflict.
+
+| Transport | Request | Result |
+| --- | --- | --- |
+| [HTTP](RUNTIME_HTTP_API.md) | POST `/input` with `{"text":"/worktree list"}` | GET `/events?run_id=<run_id>&replay=1`, read `system_message.payload.content` |
+| [Headless](STREAM_JSON.en.md) | `{"type":"user","uuid":"wt-1","message":{"role":"user","content":"/worktree list"}}` | Read `message` on `type=system, subtype=message` before `result` |
+| ACP | `session/prompt` with a single text block containing `/worktree list` | Read `agent_message_chunk` in `session/update` |
 
 Application checks the diff first, retains the copy on conflict and creates a rewind checkpoint for nonempty changes. The diff limit is 64 MiB. `/worktree remove <id>` cleans up only a clean copy. `--discard` explicitly discards its contents. Active copies are locked. [Inspect and apply worktrees](../users/tasks/TASK_GUIDE.en.md) · [Subtask handoff](AGENT_HARNESS.en.md)

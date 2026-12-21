@@ -20,17 +20,17 @@ func (h backgroundHost) owns(e *backgroundEntry) bool {
 	return e != nil && !e.settling && e.SessionID == h.sessionID && e.interactionID == h.interactionID
 }
 
-// HasBudgetPeer includes queued work, even across plans. A stale host
+// BudgetPeers counts other active tasks, including queued work, even across plans. A stale host
 // cannot claim exclusive use of the remaining calls.
-func (h backgroundHost) HasBudgetPeer() bool {
+func (h backgroundHost) BudgetPeers() int {
 	b := h.tasks
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	self := b.entries[h.id]
 	if !h.owns(self) || self.callBudget == nil {
-		return true
+		return 1
 	}
-	return b.budgetInUseLocked(self.callBudget, self)
+	return b.budgetPeersLocked(self.callBudget, self)
 }
 
 func (h backgroundHost) Step(ev protocol.StepEvent) {

@@ -3,6 +3,7 @@ package executor
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"strings"
 	"testing"
 
@@ -11,6 +12,17 @@ import (
 	"nekocode/protocol"
 	"nekocode/tools/core"
 )
+
+func TestWorkspaceChangeRecordedOnPartialFailure(t *testing.T) {
+	executor := newTestExecutor(fakeRegistry{})
+	record := callRecord{call: core.ToolCallItem{ID: "batch", Name: "worktree_apply"}}
+	_, err := record.invoke(executor, t.Context(), func() (core.ToolOutput, error) {
+		return core.ToolOutput{WorkspaceChanged: true}, errors.New("one patch skipped")
+	})
+	if err == nil || !record.evidence.FileChanged {
+		t.Fatalf("partial write lost: %+v", record.evidence)
+	}
+}
 
 func TestReceiptsIdentifyPhysicalRetriesAndPreserveRawFacts(t *testing.T) {
 	tool := processFactTool{fakeTool: fakeTool{name: "fact"}, privileged: true}
@@ -111,5 +123,27 @@ func TestFileReceiptPreservesRelativeRequest(t *testing.T) {
 	r := result.Evidence.Executions[0]
 	if r.RequestHash != core.EvidenceHash(core.JSONArgs(args)) || r.ArgumentsHash == r.RequestHash {
 		t.Fatalf("wrong file hashes %+v", r)
+	}
+}
+
+func TestClassifyErrorKindUsesClosedNonPrivateEnum(t *testing.T) {
+	cases := []struct {
+		out  core.ToolOutput
+		err  error
+		want string
+	}{
+		{core.ToolOutput{}, nil, ""},
+		{core.ToolOutput{Process: core.ProcessObservation{State: "exited", ExitCodeKnown: true, ExitCode: 1}}, nil, "nonzero_exit"},
+		{core.ToolOutput{}, core.RequiredPermissionError{Request: core.PermissionRequest{Reason: "denied"}}, "permission"},
+		{core.ToolOutput{}, context.Canceled, "cancelled"},
+		{core.ToolOutput{}, errors.New("completed step 1 requires a brief result"), "validation"},
+		{core.ToolOutput{}, errors.New("file must be read before editing"), "conflict"},
+		{core.ToolOutput{}, errors.New("file not found: /secret/path"), "not_found"},
+		{core.ToolOutput{}, errors.New("unexpected backend glitch"), "error"},
+	}
+	for _, tc := range cases {
+		if got := classifyErrorKind(tc.out, tc.err); got != tc.want {
+			t.Errorf("classifyErrorKind(%+v, %v) = %q, want %q", tc.out, tc.err, got, tc.want)
+		}
 	}
 }

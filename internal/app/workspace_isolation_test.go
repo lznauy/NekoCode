@@ -2,8 +2,10 @@ package app
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"nekocode/agent/prompt"
@@ -104,5 +106,31 @@ func TestTemporaryWorktreeGitMetadataReadOnly(t *testing.T) {
 	}
 	if len(other.Snapshot()) != 1 {
 		t.Fatalf("unrelated directory included: %+v", other.Snapshot())
+	}
+}
+
+func TestCheckoutPromptWarnsOnDirtyParentForHeadWorktree(t *testing.T) {
+	repo := t.TempDir()
+	run := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s %v", args, out, err)
+		}
+	}
+	run("init", "-q")
+	testutil.Check(t, os.WriteFile(filepath.Join(repo, "a.txt"), []byte("base\n"), 0600))
+	run("add", "a.txt")
+	run("-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
+	testutil.Check(t, os.WriteFile(filepath.Join(repo, "untracked.js"), []byte("new\n"), 0600))
+
+	headPrompt := checkoutPrompt(worktree.Info{Cwd: "/wt", Base: "deadbeef", Repository: repo, Snapshot: false}, "task")
+	if !strings.Contains(headPrompt, "1 untracked") || !strings.Contains(headPrompt, `isolation="snapshot"`) {
+		t.Fatalf("missing dirty parent notice for HEAD worktree: %s", headPrompt)
+	}
+	snapPrompt := checkoutPrompt(worktree.Info{Cwd: "/wt", Base: "deadbeef", Repository: repo, Snapshot: true}, "task")
+	if strings.Contains(snapPrompt, "Parent workspace notice") {
+		t.Fatalf("unexpected dirty parent notice for snapshot worktree: %s", snapPrompt)
 	}
 }

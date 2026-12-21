@@ -25,12 +25,13 @@ type HistoryStore struct {
 	dir string
 }
 type HistoryPage struct {
-	SessionID string // Set by the bot while holding the active conversation's history lock.
-	End       int
-	Messages  []types.Message
-	Before    int // exclusive raw sequence cursor for the next older page
-	HasMore   bool
-	Total     int
+	SessionID   string // Set by the bot while holding the active conversation's history lock.
+	End         int
+	Messages    []types.Message
+	Before      int  // exclusive raw sequence cursor for the next older page
+	ToolsBefore *int // displayable tool calls preceding Messages[0] (including any prepended owner)
+	HasMore     bool
+	Total       int
 }
 
 func newHistoryStore(dir string) *HistoryStore { return &HistoryStore{dir: dir} }
@@ -286,15 +287,6 @@ func pendingHistoryPage(w contextmgr.TranscriptWindow, remaining int) (HistoryPa
 		page.Messages = append([]types.Message{prior.ToolCallHeader()}, page.Messages...)
 	}
 	return page, remaining, false, nil
-}
-
-func (m *Manager) HistoryRange(first, last int) ([]types.Message, error) {
-	s, unlock, err := m.lockedHistory(context.Background())
-	if s == nil || err != nil {
-		return nil, err
-	}
-	defer unlock()
-	return s.ReadRange(first, last)
 }
 
 // HistoryRecords reads exact positions within the confirmed disk prefix.

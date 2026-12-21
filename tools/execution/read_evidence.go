@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"fmt"
+	"os"
 	"sync"
 
 	"github.com/google/uuid"
@@ -166,9 +167,29 @@ func (r *ReadEvidence) Check(path string, data []byte) error {
 		if !entry.missing && entry.version == version {
 			return nil
 		}
-		return fmt.Errorf("file changed since its delivered read: %s; read the current version before modifying it", path)
+		return fmt.Errorf("file changed since its delivered read: %s; read the current version before modifying it (check whether an earlier shell command modified it or whether your last read was truncated)", path)
 	}
-	return fmt.Errorf("no current read was delivered for %s; read it in smaller ranges before modifying it", path)
+	return fmt.Errorf("no current read was delivered for %s (a previous read may have been truncated or dropped from context); read it in smaller startLine/endLine ranges before modifying it", path)
+}
+
+// HasCurrentRead reports whether path has a visible delivered read receipt
+// whose recorded content hash still matches the current on-disk bytes.
+func (r *ReadEvidence) HasCurrentRead(path string) bool {
+	if r == nil || path == "" {
+		return false
+	}
+	norm := normalizePath(path)
+	r.mu.Lock()
+	entry, ok := r.latestVisible(norm)
+	r.mu.Unlock()
+	if !ok || entry.missing {
+		return false
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	return sha256.Sum256(data) == entry.version
 }
 
 // CheckMissing protects previously observed files from unintended recreation,
@@ -228,4 +249,80 @@ func (r *ReadEvidence) Reset() {
 	defer r.mu.Unlock()
 	clear(r.entries)
 	clear(r.observed)
+}
+
+type batchVersionsKey struct{}
+
+// BatchFileVersions tracks versions written by the current actor inside one
+// tool-call batch so sequential edits to the same file can chain safely.
+// It is discarded when the batch ends; cross-turn authorization still depends
+// strictly on delivered receipts via ReadEvidence.Observe.
+type BatchFileVersions struct {
+	mu       sync.Mutex
+	versions map[string][32]byte
+}
+
+func WithBatchFileVersions(ctx context.Context) context.Context {
+	return context.WithValue(ctx, batchVersionsKey{}, &BatchFileVersions{})
+}
+
+func batchFileVersionsFromContext(ctx context.Context) *BatchFileVersions {
+	if ctx == nil {
+		return nil
+	}
+	b, _ := ctx.Value(batchVersionsKey{}).(*BatchFileVersions)
+	return b
+}
+
+func (b *BatchFileVersions) Record(path string, content []byte) {
+	if b == nil {
+		return
+	}
+	path = normalizePath(path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.versions == nil {
+		b.versions = make(map[string][32]byte)
+	}
+	b.versions[path] = sha256.Sum256(content)
+}
+
+func (b *BatchFileVersions) Invalidate(path string) {
+	if b == nil {
+		return
+	}
+	path = normalizePath(path)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	delete(b.versions, path)
+}
+
+func (b *BatchFileVersions) check(path string, data []byte) (found, matched bool) {
+	if b == nil {
+		return false, false
+	}
+	path = normalizePath(path)
+	b.mu.Lock()
+	want, ok := b.versions[path]
+	b.mu.Unlock()
+	if !ok {
+		return false, false
+	}
+	return true, want == sha256.Sum256(data)
+}
+
+// CheckFileRead validates a mutation against the latest version produced in
+// this batch when present, otherwise against the delivered ReadEvidence.
+func CheckFileRead(ctx context.Context, path string, data []byte) error {
+	reads := FileReadsFromContext(ctx)
+	if reads == nil {
+		return nil
+	}
+	if found, matched := batchFileVersionsFromContext(ctx).check(path, data); found {
+		if matched {
+			return nil
+		}
+		return fmt.Errorf("file changed since its previous edit in this batch: %s; read the current version before modifying it", normalizePath(path))
+	}
+	return reads.Check(path, data)
 }

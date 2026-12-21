@@ -348,7 +348,8 @@ func subagentHistory(ctx context.Context, parentID, id string, before, limit int
 		end = min(end, before-1)
 	}
 	if end == 0 {
-		return HistoryPage{Total: header.TranscriptSeq}, nil
+		zero := 0
+		return HistoryPage{Total: header.TranscriptSeq, ToolsBefore: &zero}, nil
 	}
 	return header.historyPage(ctx, d, max(1, end-limit+1), end, display)
 }
@@ -361,7 +362,15 @@ func (h *subagentHeader) historyPage(ctx context.Context, d string, first, end i
 	defer cleanup.Close(f)
 	// An indexed anchor is already decoded. Only open a scanner for the
 	// unindexed tail or for the records following that anchor.
-	record, size, owner := seekSubagentHistory(f, d, first)
+	record, size, owner, anchorTools, indexed := seekSubagentHistory(f, d, first)
+	toolsBefore := 0
+	if indexed {
+		if record.Seq < first {
+			toolsBefore = anchorTools
+		} else {
+			toolsBefore = max(0, anchorTools-countDisplayToolCalls(&record.Message))
+		}
+	}
 	var scanner *bufio.Scanner
 	page := HistoryPage{Before: first, End: end, Total: h.TranscriptSeq}
 	bytes := 0
@@ -388,6 +397,7 @@ func (h *subagentHeader) historyPage(ctx context.Context, d string, first, end i
 		}
 		if sequence < first {
 			owner = precedingToolOwner(owner, &record.Message)
+			toolsBefore += countDisplayToolCalls(&record.Message)
 			continue
 		}
 		if display && record.Message.IsPublicUserInput() {
@@ -400,6 +410,7 @@ func (h *subagentHeader) historyPage(ctx context.Context, d string, first, end i
 			bytes -= sizes[0]
 			sizes = sizes[1:]
 			owner = precedingToolOwner(owner, &page.Messages[0])
+			toolsBefore += countDisplayToolCalls(&page.Messages[0])
 			page.Messages[0] = types.Message{}
 			page.Messages = page.Messages[1:]
 			page.Before++
@@ -407,7 +418,9 @@ func (h *subagentHeader) historyPage(ctx context.Context, d string, first, end i
 	}
 	if len(page.Messages) > 0 && page.Messages[0].ContinuesToolBatch() && owner != nil {
 		page.Messages = append([]types.Message{*owner}, page.Messages...)
+		toolsBefore = max(0, toolsBefore-countDisplayToolCalls(owner))
 	}
+	page.ToolsBefore = &toolsBefore
 	page.HasMore = page.Before > 1
 	return page, nil
 }
@@ -438,53 +451,53 @@ func (h *subagentHeader) projectAssignment(sequence int, message *types.Message)
 // A damaged optional index must produce the same page as a missing index.
 // A stale one can still supply the nearest indexed predecessor. On success
 // source is positioned immediately after that record.
-func seekSubagentHistory(source *os.File, dir string, first int) (transcriptRecord, int, *types.Message) {
+func seekSubagentHistory(source *os.File, dir string, first int) (transcriptRecord, int, *types.Message, int, bool) {
 	idx, err := utilfs.OpenRegularFile(filepath.Join(dir, "transcript.idx"))
 	if err != nil {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	defer cleanup.Close(idx)
 	meta, err := readHistoryMeta(idx)
 	if err != nil || meta.count < 1 {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	identity, revision := historyFileTokens(source)
 	if identity == 0 || meta.identity != identity {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	if meta.revision != revision {
 		info, err := source.Stat()
 		if err != nil || info.Size() <= meta.size {
-			return transcriptRecord{}, 0, nil
+			return transcriptRecord{}, 0, nil, 0, false
 		}
 	}
 	anchor := min(int64(first), meta.count)
 	entry, err := readHistoryEntry(idx, anchor)
 	if err != nil {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	msg, err := readHistoryRecord(source, entry, anchor)
 	if err != nil {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	var owner *types.Message
 	if entry.owner > 0 && entry.owner < anchor {
 		oe, err := readHistoryEntry(idx, entry.owner)
 		if err != nil {
-			return transcriptRecord{}, 0, nil
+			return transcriptRecord{}, 0, nil, 0, false
 		}
 		msg, err := readHistoryRecord(source, oe, entry.owner)
 		if err != nil || msg.Role != "assistant" || len(msg.ToolCalls) == 0 {
-			return transcriptRecord{}, 0, nil
+			return transcriptRecord{}, 0, nil, 0, false
 		}
 		header := msg.ToolCallHeader()
 		owner = &header
 	}
 	if _, err := source.Seek(entry.offset+entry.length, 0); err != nil {
-		return transcriptRecord{}, 0, nil
+		return transcriptRecord{}, 0, nil, 0, false
 	}
 	// The on-disk length includes the newline, unlike scanner.Bytes().
-	return transcriptRecord{Seq: int(anchor), Message: msg}, int(entry.length) - 1, owner
+	return transcriptRecord{Seq: int(anchor), Message: msg}, int(entry.length) - 1, owner, int(entry.tools), true
 }
 
 func readTaskAttempts(root, parentID, id string) (*SubagentMetadata, error) {

@@ -154,7 +154,7 @@ func TestFollowUpGuidanceUsesOnlyCurrentResultsAndSurvivesBudget(t *testing.T) {
 		t.Fatal("worker order changed the guidance")
 	}
 	text := b.Prompt()
-	for _, hint := range []string{"Reconcile reported check", "task_result", `"handoff_outcome":"continue"`, `"handoff_outcome":"blocked"`, `"handoff_outcome":"decision"`} {
+	for _, hint := range []string{"Run focused checks directly", "task_result", `"handoff_outcome":"continue"`, `"handoff_outcome":"blocked"`, `"handoff_outcome":"decision"`} {
 		if strings.Count(text, hint) != 1 {
 			t.Fatalf("guidance %q missing or duplicated: %s", hint, text)
 		}
@@ -169,7 +169,7 @@ func TestIsolatedFileGuidanceSurvivesTruncationWithoutClaimingIntegration(t *tes
 		b := NewNotice("demand")
 		b.remaining = 0
 		b.AddResult(&backgroundstate.Task{ID: "worker", AttemptID: "attempt", Status: "completed", Isolation: isolation, ReviewComplete: true, Review: &protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "complete", Files: []string{"report.txt"}}}})
-		if strings.Contains(b.Prompt(), "/worktree diff") != (isolation != "shared") {
+		if strings.Contains(b.Prompt(), "worktree_diff") != (isolation != "shared") {
 			t.Fatalf("wrong review guidance for %s", isolation)
 		}
 	}
@@ -233,7 +233,7 @@ func TestCloseoutGuidanceWaitsForWorkersAndReviews(t *testing.T) {
 	}{{0, 0, true}, {1, 0, false}, {0, 1, false}} {
 		n := Notice{Results: []Result{{Status: "completed", Evidence: protocol.ReportedEvidence{Failed: 1}}}, PendingTasks: tc.tasks, PendingReviews: tc.reviews}
 		got := n.Prompt()
-		if strings.Contains(got, "optional polish") != tc.close || !strings.Contains(got, "missing verification") {
+		if strings.Contains(got, "optional polish") != tc.close || !strings.Contains(got, "missing verification") || !strings.Contains(got, "Run focused checks directly") {
 			t.Fatalf("pending %d/%d: %s", tc.tasks, tc.reviews, got)
 		}
 	}
@@ -278,6 +278,7 @@ func TestDeliveryGuidanceFollowsCurrentPlan(t *testing.T) {
 			settled := tc.tasks+tc.reviews == 0
 			if strings.Contains(prompt, "deliver its full answer now") != settled ||
 				strings.Contains(prompt, "Report only material progress") == settled ||
+				strings.Contains(prompt, "yield for missing dependencies") == settled ||
 				PromptPlanID(prompt) != "this-plan" {
 				t.Fatal(prompt)
 			}
@@ -363,5 +364,21 @@ func TestCompleteReportOverridesStaleCounts(t *testing.T) {
 	task.ReviewComplete = false
 	if got := task.ReportPreview().Evidence; got != task.Evidence {
 		t.Errorf("incomplete preview lost saved counts: %+v", got)
+	}
+}
+
+func TestNoticeKeepsObservedEditsWithoutReportedFiles(t *testing.T) {
+	for _, budget := range []int{noticeBudget, 0} {
+		b := NewNotice("group")
+		b.remaining = budget
+		stats := protocol.WorktreeChanges{State: "changed", Files: 3}
+		if budget == 0 {
+			stats.State = "pending" // saved before the state was renamed
+		}
+		b.AddResult(&backgroundstate.Task{ID: "worker", Status: "completed", Isolation: "worktree", ReviewComplete: true, Review: &protocol.TaskReview{WorktreeChanges: stats, TaskReport: protocol.TaskReport{Outcome: "complete"}}})
+		got := b.Results[0]
+		if got.Review != nil && got.Review.WorktreeChanges != stats || got.Review == nil && got.WorktreeChanges != stats || !strings.Contains(b.Prompt(), "worktree_diff") {
+			t.Fatalf("lost observed edits at budget %d: %+v", budget, got)
+		}
 	}
 }

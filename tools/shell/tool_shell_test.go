@@ -84,7 +84,8 @@ func TestShellRunCompletesWithinObservation(t *testing.T) {
 	tool := &ShellTool{}
 	cleanupShellTool(t, tool)
 	out, err := tool.ExecuteWithPermission(t.Context(), map[string]any{
-		"command": "echo shell-done",
+		// The standard shell keeps its usual last-command exit semantics.
+		"command": "false; echo shell-done",
 	}, permReq())
 	if err != nil {
 		t.Fatalf("run: %v", err)

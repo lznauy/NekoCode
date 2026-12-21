@@ -81,6 +81,9 @@ func New(input string) *Model {
 			if name == "/a2a" && action == "status" {
 				p.Parent = "/a2a tasks"
 			}
+			if name == "/worktree" && action == "list" && target == "--all" {
+				p.Title += " --all"
+			}
 			if name == "/worktree" && action != "list" {
 				p.Parent += " " + action
 				p.Selection = name + " " + action + " " + target

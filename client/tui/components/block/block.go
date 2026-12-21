@@ -27,8 +27,27 @@ const (
 	ShellOther
 )
 
+// IsIncompleteSubtask reports whether name identifies a partial/continue subtask
+// handoff summary block rather than a hard execution failure.
+func IsIncompleteSubtask(name string) bool {
+	return name == "子任务未完成" || name == "Subtask incomplete"
+}
+
+// IsFailedSubtask reports whether name identifies a subtask failure detail block.
+func IsFailedSubtask(name string) bool {
+	return name == "子任务失败" || name == "Subtask failed"
+}
+
+// IsSubtaskDeliveryFailure reports whether name identifies a subtask result
+// delivery failure where the child may have completed but the parent did not
+// receive its result.
+func IsSubtaskDeliveryFailure(name string) bool {
+	return name == "子任务结果交付失败" || name == "Subtask result delivery failed"
+}
+
 type ContentBlock struct {
 	ShellFailure  ShellFailure
+	ErrorKind     string
 	Type          BlockType
 	Content       string
 	ToolName      string
@@ -44,6 +63,18 @@ type ContentBlock struct {
 	IsError    bool   // true when the tool returned an error (used for rendering)
 	SubID      string // "" = main agent; non-empty = sub-agent UUID
 	SubColor   int    // -1 = main agent; nonnegative slot indices cycle through the palette
+}
+
+// IsDenied reports whether the tool call failed due to a permission or policy denial.
+func (b ContentBlock) IsDenied() bool {
+	if b.ShellFailure == ShellDenied || b.ErrorKind == "permission" {
+		return true
+	}
+	if !b.IsError {
+		return false
+	}
+	return strings.HasPrefix(b.Content, "permission denied by user;") ||
+		strings.HasPrefix(b.Content, "denied by rule ")
 }
 
 // NewTool normalizes tool metadata for both the main conversation and task views.

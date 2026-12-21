@@ -4,34 +4,42 @@ package worktree
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
 	"nekocode/internal/cleanup"
 	"nekocode/internal/filelock"
 	"nekocode/internal/fs"
+	"nekocode/protocol"
 )
+
+// ErrApplyCheck indicates Git rejected the preflight before any target was written.
+var ErrApplyCheck = errors.New("patch preflight failed")
 
 var validBase = regexp.MustCompile(`^[0-9a-f]{40,64}$`)
 
 type Info struct {
-	Snapshot   bool   `json:"snapshot,omitempty"`
-	SourceHead string `json:"source_head,omitempty"`
-	TaskID     string `json:"task_id"`
-	Repository string `json:"repository"`
-	CommonDir  string `json:"common_dir"`
-	Base       string `json:"base"`
-	Path       string `json:"path"`
-	Cwd        string `json:"cwd"`
-	Removing   bool   `json:"removing,omitempty"`
-	Removed    bool   `json:"removed,omitempty"`
+	Changes        protocol.WorktreeChanges `json:"changes,omitzero"`
+	AppliedPatchID string                   `json:"applied_patch_id,omitempty"`
+	IndexDigest    string                   `json:"index_digest,omitempty"`
+	CheckoutDigest string                   `json:"checkout_digest,omitempty"`
+	Snapshot       bool                     `json:"snapshot,omitempty"`
+	SourceHead     string                   `json:"source_head,omitempty"`
+	TaskID         string                   `json:"task_id"`
+	Repository     string                   `json:"repository"`
+	CommonDir      string                   `json:"common_dir"`
+	Base           string                   `json:"base"`
+	Path           string                   `json:"path"`
+	Cwd            string                   `json:"cwd"`
+	Removing       bool                     `json:"removing,omitempty"`
+	Removed        bool                     `json:"removed,omitempty"`
 }
 
 // Git starts a snapshot checkout at the source commit and stores its
@@ -44,6 +52,8 @@ func (i Info) initialHEAD() string {
 }
 
 type Lease struct {
+	// CheckWrites is bound by the application before integrating a task.
+	CheckWrites    func(context.Context, []string) error
 	dir            string
 	workspaceState string
 	lock           *os.File
@@ -189,11 +199,19 @@ func (l *Lease) open(ctx context.Context, cwd, id string, resume, snapshot bool)
 	l.Info = Info{TaskID: id, Repository: root, CommonDir: common, Base: head, Path: path, Cwd: filepath.Join(path, rel)}
 	var captured workspaceSnapshot
 	if snapshot {
+		// Do not publish a manifest or run rollback against a pre-existing
+		// snapshot. The zero-OID update below still guards concurrent creation.
+		if exists, probeErr := l.snapshotRefExists(ctx); probeErr != nil {
+			return Info{}, probeErr
+		} else if exists {
+			return Info{}, fmt.Errorf("snapshot reference already exists: %s", l.snapshotBaseRef())
+		}
 		captured, err = l.captureSnapshot(ctx, root, cwd, head)
 		if err != nil {
 			return Info{}, err
 		}
 		l.Info.Snapshot, l.Info.SourceHead, l.Info.Base = true, head, captured.base
+		l.Info.IndexDigest = captured.indexDigest
 	}
 	// Persist before creation so a crash still leaves an observable recovery record.
 	if err = l.save(); err != nil {
@@ -216,7 +234,7 @@ func (l *Lease) open(ctx context.Context, cwd, id string, resume, snapshot bool)
 		}
 	}()
 	if snapshot {
-		if _, err = git(ctx, root, nil, nil, "update-ref", l.snapshotBaseRef(), l.Info.Base, strings.Repeat("0", len(l.Info.Base))); err != nil {
+		if _, err = git(ctx, root, nil, nil, "update-ref", "--no-deref", l.snapshotBaseRef(), l.Info.Base, strings.Repeat("0", len(l.Info.Base))); err != nil {
 			return Info{}, err
 		}
 	}
@@ -237,9 +255,34 @@ func (l *Lease) open(ctx context.Context, cwd, id string, resume, snapshot bool)
 	if err = l.validate(ctx, root, common, id); err != nil {
 		return Info{}, err
 	}
+	// Record what Git actually checked out, before releasing the workspace
+	// reservation. Attribute and autocrlf settings may change before pruning.
+	l.Info.CheckoutDigest, err = checkoutDigest(ctx, path)
+	if err != nil {
+		return Info{}, err
+	}
+	if err = l.save(); err != nil {
+		return Info{}, err
+	}
 	return l.Info, nil
 }
 func (l *Lease) validate(ctx context.Context, root, common, id string) error {
+	if err := l.validateCheckout(ctx, root, common, id); err != nil {
+		return err
+	}
+	realcwd, err := canonical(l.Info.Cwd)
+	if err != nil || realcwd != l.Info.Cwd {
+		return fmt.Errorf("worktree cwd missing or replaced")
+	}
+	if info, err := os.Lstat(realcwd); err != nil || !info.IsDir() {
+		return fmt.Errorf("worktree cwd is not a directory")
+	}
+	return nil
+}
+
+// Review and cleanup operate on the registered root. The original working
+// subdirectory can disappear when a task renames a package.
+func (l *Lease) validateCheckout(ctx context.Context, root, common, id string) error {
 	i := l.Info
 	if i.Removed || i.Removing {
 		return fmt.Errorf("worktree was removed; start a new task")
@@ -261,10 +304,6 @@ func (l *Lease) validate(ctx context.Context, root, common, id string) error {
 	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("invalid worktree cwd")
 	}
-	realcwd, err := canonical(i.Cwd)
-	if err != nil || realcwd != i.Cwd {
-		return fmt.Errorf("worktree cwd missing or replaced")
-	}
 	actual, actualCommon, err := repository(ctx, i.Path)
 	if err != nil {
 		return err
@@ -285,6 +324,22 @@ func (l *Lease) Load(ctx context.Context, cwd, id string) (Info, error) {
 	return l.Open(ctx, cwd, id, true)
 }
 
+// LoadForReview checks the repository and snapshot without resuming a worker
+// in a directory that the task may have moved or deleted.
+func (l *Lease) LoadForReview(ctx context.Context, cwd, id string) (Info, error) {
+	info, err := l.loadMetadata(ctx, cwd, id, false)
+	if err != nil {
+		return Info{}, err
+	}
+	if err := l.validateCheckout(ctx, info.Repository, info.CommonDir, id); err != nil {
+		return Info{}, err
+	}
+	return info, nil
+}
+
+// PatchID binds a review to the exact binary patch, including new files.
+func PatchID(patch []byte) string { return fmt.Sprintf("%x", sha256.Sum256(patch)) }
+
 // ApplyCheckpoint is called while the repository apply lock is held. Begin
 // runs only after a non-empty patch passes the apply preflight. Every Capture
 // is completed before any working-copy write, and each successful Capture has
@@ -298,14 +353,37 @@ type ApplyCheckpoint interface {
 // Diff uses a temporary index: new files are included without changing the
 // task's staging state. The saved base includes any commits made in the task.
 func (l *Lease) Diff(ctx context.Context) ([]byte, error) {
-	patch, _, err := l.diff(ctx, false)
+	patch, _, err := l.diff(ctx, diffOptions{patch: true})
 	return patch, err
 }
 
-// diff builds both representations from one temporary index. The raw plan is
-// deliberately independent of patch text parsing, including for binary files
-// and paths containing whitespace or newlines.
-func (l *Lease) diff(ctx context.Context, forRemoval bool) (patch, raw []byte, err error) {
+// PreflightDiff checks every member of a batch before the first write.
+// ApplyReviewed rechecks the exact targets under the workspace reservation.
+func (l *Lease) PreflightDiff(ctx context.Context) ([]byte, error) {
+	if l.CheckWrites == nil {
+		return nil, errors.New("worktree write policy unavailable")
+	}
+	patch, raw, err := l.diff(ctx, diffOptions{patch: true, raw: true})
+	if err != nil || len(patch) == 0 {
+		return patch, err
+	}
+	files, err := parseChanges(raw, true)
+	if err != nil {
+		return nil, err
+	}
+	files.markPathCollisions(l.Info.Repository)
+	return patch, l.CheckWrites(ctx, files.paths(l.Info.Repository))
+}
+
+type diffOptions struct {
+	patch, raw bool
+	stats      *protocol.WorktreeChanges
+	forRemoval bool
+}
+
+// Generate only the requested outputs from the same frozen index. Raw paths
+// remain independent of patch text, including for binary files and newlines.
+func (l *Lease) diff(ctx context.Context, opts diffOptions) (patch, raw []byte, err error) {
 	if !validBase.MatchString(l.Info.Base) {
 		return nil, nil, fmt.Errorf("invalid worktree base commit")
 	}
@@ -324,28 +402,49 @@ func (l *Lease) diff(ctx context.Context, forRemoval bool) (patch, raw []byte, e
 	if err != nil {
 		return nil, nil, err
 	}
-	if forRemoval {
+	if opts.forRemoval {
 		if err := checkRemovableSubmodules(l.Info.Path, entries); err != nil {
 			return nil, nil, err
 		}
 	}
 	env := []string{"GIT_INDEX_FILE=" + p}
-	if _, err = git(ctx, l.Info.Path, entries, env, "update-index", "-z", "--index-info"); err != nil {
+	// Preserve every baseline path, including untracked snapshot files that
+	// a later ignore rule would otherwise turn into spurious deletions.
+	if _, err = git(ctx, l.Info.Path, nil, env, "read-tree", l.Info.Base); err != nil {
 		return nil, nil, err
 	}
-	if err = freezeWorkingTreeIndex(ctx, l.Info.Path, env, forRemoval); err != nil {
+	if _, err = git(ctx, l.Info.Path, entries, env, "update-index", "--replace", "-z", "--index-info"); err != nil {
+		return nil, nil, err
+	}
+	if err = freezeWorkingTreeIndex(ctx, l.Info.Path, env, opts.forRemoval); err != nil {
 		return nil, nil, err
 	}
 	base := []string{"diff", "--cached", "--no-color", "--no-relative", "--no-ext-diff", "--no-textconv"}
-	patch, err = git(ctx, l.Info.Path, nil, env, append(append([]string{}, base...), "--binary", "--src-prefix=a/", "--dst-prefix=b/", l.Info.Base, "--")...)
-	if err != nil {
-		return nil, nil, err
+	run := func(flags ...string) ([]byte, error) {
+		args := append(base, flags...)
+		return git(ctx, l.Info.Path, nil, env, append(args, l.Info.Base, "--")...)
 	}
-	raw, err = git(ctx, l.Info.Path, nil, env, append(append([]string{}, base...), "--raw", "-z", "--no-renames", l.Info.Base, "--")...)
-	if err != nil {
-		return nil, nil, err
+	if opts.patch {
+		// Keep patches applicable even when the user prefers zero-context diffs.
+		patch, err = run("--binary", "--find-renames", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/")
+		if err != nil || len(patch) == 0 {
+			return patch, nil, err
+		}
 	}
-	return patch, raw, nil
+	if opts.raw {
+		raw, err = run("--raw", "--no-abbrev", "-z", "--find-renames")
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+	if opts.stats != nil {
+		data, e := run("--numstat", "-z", "--no-renames")
+		if e != nil {
+			return nil, nil, e
+		}
+		*opts.stats, err = numstat(data)
+	}
+	return patch, raw, err
 }
 
 // Git reads every tracked and untracked file for this refresh. Exclude tool
@@ -385,45 +484,28 @@ func checkRemovableSubmodules(root string, entries []byte) error {
 	return nil
 }
 
-func applyPaths(root string, raw []byte, checkpoint bool) ([]string, error) {
-	fields := bytes.Split(raw, []byte{0})
-	paths := make([]string, 0, len(fields)/2)
-	for i := 0; i < len(fields); i++ {
-		if len(fields[i]) == 0 {
-			continue
-		}
-		meta := strings.Fields(string(fields[i]))
-		if len(meta) != 5 || !strings.HasPrefix(meta[0], ":") || i+1 >= len(fields) {
-			return nil, fmt.Errorf("invalid raw worktree diff record")
-		}
-		i++
-		name := string(fields[i])
-		if checkpoint {
-			for _, mode := range []string{strings.TrimPrefix(meta[0], ":"), meta[1]} {
-				if mode == "000000" {
-					continue
-				}
-				value, err := strconv.ParseUint(mode, 8, 32)
-				if err != nil || value&0170000 != 0100000 {
-					return nil, fmt.Errorf("checkpoint does not support worktree path %q with mode %s", name, mode)
-				}
-			}
-		}
-		rel := filepath.FromSlash(name)
-		if name == "" || filepath.IsAbs(rel) || rel == "." {
-			return nil, fmt.Errorf("invalid worktree diff path %q", name)
-		}
-		path := filepath.Join(root, rel)
-		back, err := filepath.Rel(root, path)
-		if err != nil || back == ".." || strings.HasPrefix(back, ".."+string(filepath.Separator)) {
-			return nil, fmt.Errorf("worktree diff path escapes repository: %q", name)
-		}
-		paths = append(paths, path)
-	}
-	return paths, nil
+func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, err error) {
+	return l.apply(ctx, cp, "", false)
 }
 
-func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, err error) {
+// ApplyReviewed checks the patch from the same frozen index used for application.
+func (l *Lease) ApplyReviewed(ctx context.Context, cp ApplyCheckpoint, reviewed string) (bool, error) {
+	if reviewed == "" {
+		return false, errors.New("missing reviewed patch_id")
+	}
+	return l.apply(ctx, cp, reviewed, false)
+}
+
+// ApplyReviewedFiles lets the coordinator integrate independent files even if
+// other files conflict. A partial result reports both changed and ErrApplyCheck.
+func (l *Lease) ApplyReviewedFiles(ctx context.Context, cp ApplyCheckpoint, reviewed string) (bool, error) {
+	if reviewed == "" {
+		return false, errors.New("missing reviewed patch_id")
+	}
+	return l.apply(ctx, cp, reviewed, true)
+}
+
+func (l *Lease) apply(ctx context.Context, cp ApplyCheckpoint, reviewed string, partial bool) (changed bool, err error) {
 	// Git apply does not lock working-copy files. Serialize our integrations
 	// across tasks, sessions and processes before checking or rewriting them.
 	lock, err := os.OpenFile(filepath.Join(l.Info.CommonDir, "nekocode-worktree-apply.lock"), os.O_CREATE|os.O_RDWR, 0600)
@@ -446,17 +528,24 @@ func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, er
 		}
 	}
 
-	patch, raw, err := l.diff(ctx, false)
+	var stats protocol.WorktreeChanges
+	patch, raw, err := l.diff(ctx, diffOptions{patch: true, raw: true, stats: &stats})
 	if err != nil {
 		return false, err
+	}
+	id := PatchID(patch)
+	if reviewed != "" && id != reviewed {
+		return false, fmt.Errorf("patch changed or selection mismatch. No files applied. A batch patch_id cannot apply one task. Run worktree_diff(task_id=%q) again without a cursor, review it, then use its new patch_id for that task", l.Info.TaskID)
 	}
 	if len(patch) == 0 {
 		return false, nil
 	}
-	paths, err := applyPaths(l.Info.Repository, raw, cp != nil)
+	files, err := parseChanges(raw, cp != nil || l.CheckWrites != nil)
 	if err != nil {
 		return false, err
 	}
+	files.markPathCollisions(l.Info.Repository)
+	paths := files.paths(l.Info.Repository)
 	targets := paths
 	if cp == nil {
 		// Without a checkpoint Git can also replace a symlink directory entry.
@@ -470,9 +559,37 @@ func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, er
 		return false, err
 	}
 	defer release()
-	if _, err = git(ctx, l.Info.Repository, patch, nil, "apply", "--check", "--whitespace=nowarn", "--binary", "-"); err != nil {
+	if l.CheckWrites != nil {
+		if err := l.CheckWrites(ctx, paths); err != nil {
+			return false, err
+		}
+	}
+	patch, ready, skipped, err := l.prepareIntegration(ctx, files, patch, partial, false)
+	if err != nil {
 		return false, err
 	}
+	changed, err = l.writePatch(ctx, cp, ready, patch)
+	if !changed {
+		return false, err
+	}
+	stats.State = "applied"
+	if len(skipped) > 0 {
+		stats.State = "changed"
+		id = PatchID(patch) // Never mark the complete reviewed patch as applied.
+	}
+	l.Info.Changes = stats
+	l.Info.AppliedPatchID = id
+	if saveErr := l.save(); saveErr != nil {
+		err = errors.Join(err, fmt.Errorf("persist application record: %w", saveErr))
+	}
+	if len(skipped) > 0 && err == nil {
+		err = conflictError(skipped)
+	}
+	return true, err
+}
+
+func (l *Lease) writePatch(ctx context.Context, cp ApplyCheckpoint, files fileChanges, patch []byte) (changed bool, err error) {
+	paths := files.paths(l.Info.Repository)
 	if cp != nil {
 		if err = cp.Begin(); err != nil {
 			return false, err
@@ -490,6 +607,16 @@ func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, er
 			captured++
 		}
 	}
+	// Checkpoint capture can take time. External editors do not hold our locks.
+	for _, change := range files {
+		same, e := change.matchesParent(ctx, l.Info.Repository)
+		if e != nil && !errors.Is(e, ErrApplyCheck) {
+			return false, e
+		}
+		if !same {
+			return false, fmt.Errorf("parent changed during integration of %q, review again", change.before.name)
+		}
+	}
 	if _, err = git(ctx, l.Info.Repository, patch, nil, "apply", "--whitespace=nowarn", "--binary", "-"); err != nil {
 		return false, err
 	}
@@ -499,6 +626,10 @@ func (l *Lease) Apply(ctx context.Context, cp ApplyCheckpoint) (changed bool, er
 // LoadForRemoval tolerates incomplete creation, but never trusts saved paths
 // outside this task directory. Remove still checks existing files unless discard is explicit.
 func (l *Lease) LoadForRemoval(ctx context.Context, cwd, id string) (Info, error) {
+	return l.loadMetadata(ctx, cwd, id, false)
+}
+
+func (l *Lease) loadMetadata(ctx context.Context, cwd, id string, includeRemoved bool) (Info, error) {
 	root, common, err := repository(ctx, cwd)
 	if err != nil {
 		return Info{}, err
@@ -517,7 +648,7 @@ func (l *Lease) LoadForRemoval(ctx context.Context, cwd, id string) (Info, error
 	if i.TaskID != id || i.Repository != root || i.CommonDir != common || i.Path != filepath.Join(l.dir, "tree") {
 		return Info{}, fmt.Errorf("worktree identity mismatch")
 	}
-	if i.Removed {
+	if i.Removed && !includeRemoved {
 		return Info{}, fmt.Errorf("worktree already removed")
 	}
 	actualDir, err := canonical(l.dir)
@@ -543,11 +674,22 @@ func (l *Lease) Remove(ctx context.Context, discard bool) error {
 
 // The caller owns the checkout's workspace reservation through cleanup.
 func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
+	return l.removeCheckout(ctx, removal{discard: discard})
+}
+
+type removal struct{ discard, prune, preview, orphan bool }
+
+func (l *Lease) removeCheckout(ctx context.Context, opt removal) error {
+	discard := opt.discard
 	_, pathErr := os.Lstat(l.Info.Path)
 	if pathErr != nil && !errors.Is(pathErr, os.ErrNotExist) {
 		return pathErr
 	}
-	if !discard && (!l.Info.Removing || !errors.Is(pathErr, os.ErrNotExist)) {
+	if opt.prune && !discard {
+		if err := l.checkBaseline(ctx); err != nil {
+			return err
+		}
+	} else if !discard && (!l.Info.Removing || !errors.Is(pathErr, os.ErrNotExist)) {
 		status, err := git(ctx, l.Info.Path, nil, nil, "status", "--porcelain=v1", "--ignored=matching", "--untracked-files=all", "--ignore-submodules=none", "-z")
 		if err != nil {
 			return err
@@ -555,12 +697,16 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 		if len(status) > 0 {
 			return fmt.Errorf("worktree contains modified, untracked or ignored files; review before remove <id> --discard")
 		}
-		patch, _, err := l.diff(ctx, true)
+		patch, _, err := l.diff(ctx, diffOptions{patch: true, forRemoval: true})
 		if err != nil {
 			return err
 		}
 		if len(patch) > 0 {
 			return fmt.Errorf("worktree contains changes; use remove <id> --discard only after reviewing or applying them")
+		}
+		// After an index refresh, status and diff can both hide EOL-only edits.
+		if err := l.checkCheckoutBytes(ctx); err != nil {
+			return err
 		}
 	}
 	listed, err := git(ctx, l.Info.Repository, nil, nil, "worktree", "list", "--porcelain", "-z")
@@ -570,7 +716,7 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 	// Git keeps HEAD in the registration even if an interrupted operation
 	// left no checkout on disk. Recheck it on every non-discard retry.
 	var head, mainHead string
-	var registered bool
+	var registered, detached, locked bool
 	// The first record is the main worktree, which Git cannot remove.
 	// Other linked worktrees can be removed or pruned independently.
 	for i, entry := range bytes.Split(listed, []byte{0, 0}) {
@@ -580,17 +726,26 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 		}
 		var oid string
 		for field := range bytes.SplitSeq(fields, []byte{0}) {
+			if string(field) == "detached" {
+				detached = true
+			}
+			if bytes.HasPrefix(field, []byte("locked")) {
+				locked = true
+			}
 			if value, ok := bytes.CutPrefix(field, []byte("HEAD ")); ok {
 				oid = string(value)
-				break
 			}
 		}
 		if i == 0 {
+			detached, locked = false, false
 			mainHead = oid
 			continue
 		}
 		registered, head = true, oid
 		break
+	}
+	if opt.prune && (!registered || locked || !detached || (!discard && head != l.Info.initialHEAD())) {
+		return fmt.Errorf("registration, lock or HEAD needs review")
 	}
 	if !discard && registered && (head == "" || head != mainHead) {
 		if !validBase.MatchString(head) {
@@ -609,6 +764,9 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 	if !registered && !discard && (!l.Info.Removing || pathErr == nil) {
 		return fmt.Errorf("worktree registration missing; review before explicit discard")
 	}
+	if opt.preview {
+		return nil
+	}
 	if !l.Info.Removing {
 		l.Info.Removing = true
 		if err := l.save(); err != nil {
@@ -618,9 +776,9 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 	}
 	if registered {
 		args := []string{"worktree", "remove"}
-		// Git checks for populated submodules even when the parent patch and
-		// status are empty. Only explicit discard may bypass that check.
-		if discard {
+		// Snapshot files can differ from HEAD even at their exact initial
+		// baseline. Pruning verified every file and the index under the writer lock.
+		if discard || opt.prune && l.Info.Snapshot {
 			args = append(args, "--force")
 		}
 		if _, err := git(ctx, l.Info.Repository, nil, nil, append(args, "--", l.Info.Path)...); err != nil {
@@ -637,7 +795,7 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 		return err
 	}
 	if l.Info.Snapshot {
-		if _, err = git(ctx, l.Info.Repository, nil, nil, "update-ref", "-d", l.snapshotBaseRef(), l.Info.Base); err != nil {
+		if err = l.removeSnapshotRef(ctx); err != nil {
 			return err
 		}
 	}
@@ -652,6 +810,10 @@ func (l *Lease) removeLocked(ctx context.Context, discard bool) error {
 }
 
 func List(parent string) ([]Info, error) {
+	return list(parent, false)
+}
+
+func list(parent string, includeRemoved bool) ([]Info, error) {
 	if !fs.ValidWorktreeID(parent) {
 		return nil, fmt.Errorf("invalid session ID")
 	}
@@ -674,7 +836,11 @@ func List(parent string) ([]Info, error) {
 		}
 		b, e := os.ReadFile(filepath.Join(dir, entry.Name(), "meta.json"))
 		var i Info
-		if e == nil && json.Unmarshal(b, &i) == nil && !i.Removed && i.TaskID == entry.Name() {
+		if e == nil && json.Unmarshal(b, &i) == nil && (includeRemoved || !i.Removed) && i.TaskID == entry.Name() {
+			if i.Changes.State == "pending" {
+				// Older handoffs used a delivery term for an observed file delta.
+				i.Changes.State = "changed"
+			}
 			result = append(result, i)
 		}
 	}

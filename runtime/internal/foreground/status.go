@@ -97,6 +97,8 @@ func (r *Runtime) Capabilities() core.CapabilityManifest {
 		SessionHistory:    r.services.Sessions.SessionMessagesPage != nil,
 		SessionCreate:     r.services.Sessions.NewSession != nil,
 		SessionResume:     r.services.Sessions.ResumeSession != nil,
+		SessionRename:     r.services.Sessions.RenameSession != nil,
+		Worktrees:         r.services.Commands.Worktree != nil && r.services.Sessions.CurrentSessionID != nil,
 		SessionDelete:     r.services.Sessions.DeleteSession != nil,
 		Commands:          r.services.Commands.ExecuteCommand != nil || connectors,
 		CommandMenu:       r.services.Commands.CommandMenu != nil || connectors,

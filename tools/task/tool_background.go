@@ -19,7 +19,7 @@ func NewSubmitTool() *SubmitTool                                    { return &Su
 func (*SubmitTool) Name() string                                    { return "task_submit" }
 func (*SubmitTool) ExecutionMode(map[string]any) core.ExecutionMode { return core.ModeSequential }
 func (*SubmitTool) Description() string {
-	return "Start background work in Super Agent mode. Use isolation=shared for original workspace edits, tool_scope=inspect for read-only Git analysis. Dispatch independent work together. End the turn for automatic delivery. Resume with resume_id after the completion notice, not on a task_result read."
+	return "Start background work in Super Agent mode. Use tool_scope=general for edits. For independent read-only review of integrated changes use isolation=shared and tool_scope=inspect. inspect stays read-only on resume. Dispatch independent tasks together; if a task depends on another task's unmerged code/APIs, integrate the upstream work first (after shares reports only, not files). Resume via resume_id after the completion notice."
 }
 func (t *SubmitTool) Parameters() []core.Parameter {
 	return append(taskParameters(backgroundTask), backgroundParameters()...)
@@ -29,7 +29,7 @@ func backgroundParameters() []core.Parameter {
 	return []core.Parameter{
 		{Name: "tool_scope", Type: "string", Enum: []string{"general", "inspect", "read_tools_only"}, Description: "Use inspect for local analysis and offline tests. Linux shell with read-only workspace and optional per-command temporary files, no edits or MCP. read_tools_only excludes commands too. Default general for implementation and tests requiring workspace writes."},
 		{Name: "inputs", Type: "array", Items: &core.Schema{Type: "string"}, Description: fmt.Sprintf("Exact terminal result_ref values. Share reports only. Omit on resume. At most %d inputs and after combined.", protocol.MaxBackgroundInputs)},
-		{Name: "fork_from", Type: "string", Description: "Full terminal executor ID. Start a new task with its saved handoff and tool ceiling, without copying its files. Requires explicit isolation. Excludes resume_id and after."},
+		{Name: "fork_from", Type: "string", Description: "Omit for fresh tasks. To fork, pass a real terminal executor ID to inherit its report and tool ceiling without files. Requires isolation. Excludes resume_id and after."},
 		{Name: "review_policy", Type: "string", Enum: []string{protocol.ReviewImmediate, protocol.ReviewBatch}, Description: "batch groups independent results by default. Use immediate for incremental decisions. Blocks and interaction waits surface immediately. Omit on resume to preserve."},
 		{Name: "after", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Existing task IDs in this session. Start after all succeed and share their reports only. Resume the source task to verify its files."},
 	}
@@ -85,11 +85,11 @@ func parseBackgroundOptions(args map[string]any, spec *taskbridge.TaskSpec) erro
 		}
 	}
 	var err error
-	spec.InputRefs, err = stringSliceArg(args, "inputs")
+	spec.InputRefs, err = toolutil.StringSliceArg(args, "inputs")
 	if err != nil {
 		return err
 	}
-	spec.After, err = stringSliceArg(args, "after")
+	spec.After, err = toolutil.StringSliceArg(args, "after")
 	if err != nil {
 		return err
 	}

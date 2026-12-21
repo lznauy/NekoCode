@@ -14,6 +14,7 @@ import (
 const steeringChBuffer = 4
 
 const defaultMaxRetries = 2
+const maxToolBatchRepairs = 2
 
 // runState holds the mutable state of a single Run.
 type runState struct {
@@ -45,6 +46,8 @@ type runState struct {
 
 	// Consecutive Stop hints without intervening tool calls.
 	consecutiveHints int
+	toolBatchRepairs int
+	lowBudgetWarned  bool
 
 	// Hints staged across phases (UserSubmit/PostToolBatch), merged into the next
 	// turn's transient hints.

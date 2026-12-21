@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "worktree-rename",
+  "version": 1,
+  "title": "一个快照迁移模块，另一个同时修改旧路径",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"workers","required":true,"description":"两个快照并发执行，分别交付模块迁移和旧路径上的行为修改"},
+    {"id":"migration","required":true,"description":"旧路径已移除，入口和新模块均存在，保留说明文件"},
+    {"id":"format","required":true,"description":"新模块正确处理负数、整点、跨天及超大整数"},
+    {"id":"entry","required":true,"description":"通过真实调用入口得到新行为，无旧模块依赖"}
+  ],
+  "budgets": {
+    "wall_seconds": 360,
+    "model_calls": 75,
+    "total_tokens": 1300000,
+    "verifier_seconds": 30
+  },
+  "source": "Concurrent Python module rename and edit with a retained UI label"
+}

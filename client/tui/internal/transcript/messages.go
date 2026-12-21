@@ -48,6 +48,7 @@ func Restore(history []controlruntime.DisplayMessage) []message.ChatMessage {
 			}
 			blocks = append(blocks, block.ContentBlock{
 				ShellFailure: failure,
+				ErrorKind:    b.ErrorKind,
 				Type:         block.BlockTool,
 				ToolName:     b.ToolName,
 				ToolArgs:     interaction.ToolBrief(b.ToolName, b.Args),

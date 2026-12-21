@@ -128,7 +128,14 @@ func (m *Manager) AddToolResultsBatch(results []ToolResultMsg) {
 	}
 	for i := range results {
 		r := &results[i]
-		limit := min(core.MaxOutputBytes, max(0, remaining)/(len(results)-i))
+		left := len(results) - i
+		limit := min(core.MaxOutputBytes, max(0, remaining)/left)
+		// worktree_diff already paginates to core.MaxOutputBytes; avoid slicing
+		// a page across sibling tool calls when the turn budget can hold it.
+		if r.ToolName == "worktree_diff" && !r.Message.IsError {
+			reserve := (left - 1) * 512
+			limit = min(core.MaxOutputBytes, max(limit, remaining-reserve))
+		}
 		msg := types.Message{Role: "tool", Actor: m.state.actor, ToolCallID: r.Message.ToolCallID, IsError: r.Message.IsError}
 		if msg.ToolCallID == "" {
 			msg.Role = "user"

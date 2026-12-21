@@ -131,15 +131,17 @@ func TestResumeAfterNextAttemptFinishesDuringNotification(t *testing.T) {
 	close(third.yield)
 }
 
-func TestPendingReviewRequiresOwnCompleteUnclaimedReport(t *testing.T) {
+func TestWaitStateRespectsTaskOwnershipAndDelivery(t *testing.T) {
 	b := &Service{entries: map[string]*backgroundEntry{}}
 	b.host.Role = func() protocol.TaskRoleScope { return protocol.TaskRoleScope{Role: protocol.RoleIdentity{ID: "owner"}} }
 	b.host.SuperAgent = func() bool { return true }
-	for _, name := range []string{"ready", "missing", "other session", "other plan", "other role", "truncated", "partial", "decision", "claimed", "stopped", "failed", "delivered", "budget unavailable"} {
+	for _, name := range []string{"ready", "running", "queued", "waiting_dependencies", "waiting_question", "waiting_approval", "missing", "other session", "other plan", "other role", "truncated", "partial", "decision", "claimed", "stopped", "failed", "delivered", "budget unavailable"} {
 		t.Run(name, func(t *testing.T) {
 			e := &backgroundEntry{Task: backgroundstate.Task{ID: "task", SessionID: "s", GroupID: "plan", Status: "completed", Owner: b.host.Role().Role, ReviewComplete: true, Review: &protocol.TaskReview{TaskReport: protocol.TaskReport{Outcome: "complete", Summary: "checked"}}}}
 			b.entries[e.ID] = e
 			switch name {
+			case "running", "queued", "waiting_dependencies", "waiting_question", "waiting_approval":
+				e.Status = name
 			case "missing":
 				delete(b.entries, e.ID)
 			case "other session":
@@ -160,9 +162,14 @@ func TestPendingReviewRequiresOwnCompleteUnclaimedReport(t *testing.T) {
 				e.SetDelivery(name)
 			}
 			before := e.Delivery
-			wantPending := name == "ready" || name == "partial" || name == "decision" || name == "truncated"
-			if pending, got := b.PendingReview("s", "plan", "task"); pending != wantPending || got != (name == "ready") || e.Delivery != before || e.DeliveryAttempts != 0 {
-				t.Fatalf("pending=%v complete=%v delivery=%q attempts=%d", pending, got, e.Delivery, e.DeliveryAttempts)
+			state := b.WaitState("s", "plan", "task")
+			want := protocol.BackgroundWait{
+				Running:        name == "running" || name == "queued" || name == "waiting_dependencies",
+				ReviewPending:  name == "ready" || name == "partial" || name == "decision" || name == "truncated",
+				ReviewComplete: name == "ready",
+			}
+			if state != want || e.Delivery != before || e.DeliveryAttempts != 0 {
+				t.Fatalf("state=%+v want=%+v delivery=%q attempts=%d", state, want, e.Delivery, e.DeliveryAttempts)
 			}
 		})
 	}

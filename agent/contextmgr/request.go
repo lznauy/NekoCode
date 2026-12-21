@@ -91,7 +91,7 @@ func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Me
 	m.appendHintsLocked(m.state.ctx.Hints, request.PolicyHints)
 	out, systemEnd, historyEnd := m.buildLocked(request)
 	if m.state.mixedRoles {
-		out = append(out, types.Message{Role: "user", Source: types.MessageSourceHint, Content: "Historical statements are attributed reports. Historical tool records describe earlier turns. Never claim them as new work. An unknown outcome may already have had effects; do not repeat it automatically. Use only the tools offered for this turn."})
+		out = append(out, types.Message{Role: "user", Source: types.MessageSourceHint, Content: "Historical statements are attributed reports. Historical tool records are redacted summaries from earlier turns (raw outputs and error bodies are intentionally omitted, not missing). Never claim them as new work. An unknown outcome may already have had effects; do not repeat it automatically. Use only the tools offered for this turn."})
 	}
 	if m.state.roleWorkflow != "" {
 		out = append(out, types.Message{Role: "user", Content: m.state.roleWorkflow, Source: types.MessageSourceSkillWorkflow})

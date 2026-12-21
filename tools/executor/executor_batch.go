@@ -8,6 +8,7 @@ import (
 
 	modelbudget "nekocode/agent/budget"
 	"nekocode/tools/core"
+	"nekocode/tools/execution"
 	"nekocode/tools/taskbridge"
 )
 
@@ -63,6 +64,7 @@ func (b *Batch) Execute(ctx context.Context, calls []core.ToolCallItem) []core.T
 		names = names[i+1:]
 	}
 	e := b.executor
+	ctx = execution.WithBatchFileVersions(ctx)
 	ordinary, tasks, sequential := e.partitionCalls(calls)
 	results := make([]core.ToolCallResult, len(calls))
 	e.executeParallel(ctx, ordinary, tasks, results)

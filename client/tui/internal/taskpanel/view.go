@@ -91,8 +91,19 @@ func (m *Model) taskDetailView(w, h int) string {
 		footer = m.language.Text("↑↓ 选择 · Enter 查看 · / 收起 · Esc 返回", "↑↓ select · Enter view · / collapse · Esc back")
 	} else if d.inspector != nil {
 		title = m.language.Text("‹ 子任务 / 工具详情", "‹ Subtasks / Tool details")
-		if d.inspectedEntry != nil {
-			title += " / " + d.inspectedEntry.call.Name
+		if e := d.inspectedEntry; e != nil {
+			var meta []string
+			if e.number > 0 {
+				meta = append(meta, fmt.Sprintf("#%d", e.number))
+			}
+			if e.sequence > 0 {
+				meta = append(meta, fmt.Sprintf(m.language.Text("消息 #%d", "msg #%d"), e.sequence))
+			}
+			if len(meta) > 0 {
+				title += " / " + strings.Join(meta, " · ") + " · " + e.call.Name
+			} else {
+				title += " / " + e.call.Name
+			}
 		}
 		body = d.inspector.Render()
 		footer = m.language.Text("↑↓ 滚动 · PgUp/PgDn 翻页 · End 跟随 · Esc 返回", "↑↓ scroll · PgUp/PgDn page · End follow · Esc back")

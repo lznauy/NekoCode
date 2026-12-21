@@ -124,6 +124,30 @@ nekocode-tui role mcp-login user/debugger self/docs
 
 ## 独立工作副本
 
-`isolation: worktree` 基于已有 Git 提交捕获当前暂存、未暂存及非忽略的新文件。子任务保留自己的工作目录、索引、运行进程和工具状态；不继承 MCP。恢复时复用同一副本。`shared` 则使用当前工作区。两者都受审批与沙箱约束。
+`worktree` 从 Git HEAD 创建。后台任务的 `snapshot` 还会复制暂存、未暂存和未被忽略的新文件。恢复任务时复用原副本。`shared` 直接使用主工作区。
+
+主 Agent 用 `worktree_diff` 和 `worktree_apply` 审查、整合结果。单个任务传 `task_id`。批量处理时改传有序的 `task_ids` 数组，最多 32 个不同的任务。传给子 Agent 的任务正文包含分工标题和提示词。共享原始请求时，仍要说明每位子 Agent 负责的文件。通常让主 Agent 统一修改注册表、导入列表等共享文件。用户明确要求多个任务修改同一文件时遵循该分工。
+
+审查时将每页的 `next_cursor` 作为下一次的 `cursor`。应用时传入相同的任务列表和末页的 `patch_id`。列表、次序或补丁发生变化都需要重新审查，包括只想合入其中一部分时。整批审查最多 64 MiB。
+
+批量应用先检查整批目标文件的写入和编辑权限，再按顺序逐个执行。任一路径超出已授权的可写范围或需要额外审批时，预检会拒绝整批操作。当目标文本已有改动时，用任务初始基线、当前文件和任务结果进行三方合并。单项和批量 `worktree_apply` 都会跳过有冲突的文件，继续应用独立文件。Git 识别出的重命名会同时检查新旧路径。部分成功时，工具返回 `partially applied` 和冲突路径。整份预检失败则跳过该任务，其他错误会停止后续应用。即使工具返回错误，也要检查逐项结果，已应用的改动会保留在当前工作区。主 Agent 只补齐未应用的修改并验证，无需提交。整轮沿用同一回退检查点。
+
+快照中相对原始 HEAD 新增或修改的文件可能包含用户尚未提交的内容。若子任务删除这些文件，或 Git 识别出它将这些文件重命名，`worktree_apply` 会保留原文件并报告冲突。文件与目录互换时也会保留冲突路径，避免只执行删除。发现超出分工的改动时，先让原任务修正补丁并重新审查。
+
+合入前，系统会检查 Git 按当前路径的规则检出文件后能否还原父工作区的原始字节。如果换行转换会改写本地内容，该路径会报告冲突。Agent 工具仍可合入其他独立文件，手动应用则保留整份补丁供审查。
+
+补丁是否已生效不明确时，可用 `worktree_verify(task_id)` 辅助判断。删除任务或会话时，只自动回收能确认与初始状态一致且从未应用过补丁的副本。仅在用户要求清理时使用 `worktree_remove(task_id)`，它只移除干净副本，移除后任务无法续跑。子 Agent 无权调用这四个工具。
+
+### 外接应用
+
+应用集成可直接使用结构化 [HTTP API](RUNTIME_HTTP_API.zh-CN.md#子任务工作树) 或 [Headless 控制请求](STREAM_JSON.md#子任务工作树)。各协议仍支持下方文本命令。
+
+每轮发送一条斜杠命令。先用 `/worktree list --all` 查所属会话和任务 ID，切换到该会话后，用原始任务 ID 执行 `/worktree diff <id>`、`/worktree apply <id>`、`/worktree verify <id>` 或 `/worktree remove <id>`。命令返回文本，即使请求成功，也要读取消息判断有无冲突。手动 apply 命令应用当前补丁，不校验审查摘要。斜杠命令和结构化 API 按整份补丁应用，预检发现冲突时不写入任何文件。
+
+| 协议 | 请求 | 读取结果 |
+| --- | --- | --- |
+| [HTTP](RUNTIME_HTTP_API.zh-CN.md) | POST `/input`，请求体为 `{"text":"/worktree list"}` | GET `/events?run_id=<run_id>&replay=1`，读取 `system_message` 事件的 `payload.content` |
+| [Headless](STREAM_JSON.md) | `{"type":"user","uuid":"wt-1","message":{"role":"user","content":"/worktree list"}}` | 在 `result` 前读取 `type=system, subtype=message` 的 `message` |
+| ACP | 用 `session/prompt` 发送单个文本块 `/worktree list` | 读取 `session/update` 中的 `agent_message_chunk` |
 
 应用差异前预检，冲突保留副本，非空应用建立回退检查点。差异上限 64 MiB。`/worktree remove <id>` 仅清理干净副本，`--discard` 显式丢弃内容。活动副本受锁保护。[查看与应用工作树](../users/tasks/TASK_GUIDE.md) · [子任务交接](AGENT_HARNESS.md)

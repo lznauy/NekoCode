@@ -410,3 +410,15 @@ func TestTaskObservationSurvivesDeliveryAndTranscript(t *testing.T) {
 		t.Fatalf("wrong saved result: %+v", msg)
 	}
 }
+
+func TestUnadmittedNewTaskDoesNotRecordPhantomSubtaskID(t *testing.T) {
+	r := newToolRunner(&Agent{})
+	task := r.reserveTask(map[string]any{"prompt": "missing profile"}, nil)
+	if task == nil {
+		t.Fatal("expected reservation")
+	}
+	obs := task.Finish("failed")
+	if obs.ID != "" || obs.Status != "not_started" {
+		t.Fatalf("unadmitted new task recorded phantom subtask ID: %+v", obs)
+	}
+}

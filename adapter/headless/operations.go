@@ -5,8 +5,14 @@ import (
 	"errors"
 	"strings"
 
+	"nekocode/agent/mode"
 	rt "nekocode/runtime"
 )
+
+type interactionModes interface {
+	InteractionMode() rt.InteractionMode
+	SetInteractionModeIfCurrent(string, mode.ID) error
+}
 
 type operation struct {
 	name string
@@ -27,6 +33,14 @@ func (s *server) operations(c rt.CapabilityManifest) []operation {
 	active("interactions.pending", func(_ context.Context, id string, _ managementRequest) error {
 		return s.respond(id, map[string]any{"session_id": s.sessionID, "items": s.pendingDecisions()}, nil)
 	})
+	if m, ok := s.backend.(rt.WorktreeManager); ok && c.Worktrees {
+		for _, action := range []string{"list", "diff", "verify", "apply", "remove", "prune"} {
+			idle("worktrees."+action, func(ctx context.Context, id string, q managementRequest) error {
+				result, err := m.Worktree(ctx, rt.WorktreeRequest{Execute: q.Execute, DiscardTarget: q.DiscardTarget, Action: action, SessionID: q.SessionID, TaskID: q.TaskID, All: q.All, Cursor: q.Cursor, PatchID: q.PatchID, Discard: q.Discard})
+				return s.respond(id, result, err)
+			})
+		}
+	}
 	tasks := s.taskMethods(c)
 	if tasks.workers != nil || tasks.shell != nil {
 		active("tasks.list", func(ctx context.Context, id string, q managementRequest) error {
@@ -55,6 +69,17 @@ func (s *server) operations(c rt.CapabilityManifest) []operation {
 			}
 			result, err := m.SelectSessionModel(q.Model, nil)
 			return s.respond(id, result, err)
+		})
+	}
+	if m, ok := s.backend.(interactionModes); ok && c.InteractionModes {
+		idle("mode.set", func(_ context.Context, id string, q managementRequest) error {
+			if q.SessionID == "" || q.SessionID != s.sessionID || q.Mode == "" {
+				return s.respond(id, nil, errors.New("current session_id and mode are required"))
+			}
+			if err := m.SetInteractionModeIfCurrent(q.SessionID, mode.ID(q.Mode)); err != nil {
+				return s.respond(id, nil, err)
+			}
+			return s.respond(id, m.InteractionMode(), nil)
 		})
 	}
 	if m, ok := s.backend.(interface{ SetFullAccess(bool) error }); ok && c.PermissionControl {
@@ -102,6 +127,16 @@ func (s *server) operations(c rt.CapabilityManifest) []operation {
 				err := s.backend.ResumeSession(q.SessionID)
 				return map[string]any{"session_id": s.backend.CurrentSessionID()}, err
 			})
+		})
+	}
+	if m, ok := s.backend.(interface{ RenameSession(string, string) error }); ok && c.SessionRename {
+		idle("session.rename", func(_ context.Context, id string, q managementRequest) error {
+			if q.SessionID == "" || q.Name == nil {
+				return s.respond(id, nil, errors.New("session_id and name are required"))
+			}
+			name := strings.TrimSpace(*q.Name)
+			err := m.RenameSession(q.SessionID, name)
+			return s.respond(id, map[string]any{"session_id": q.SessionID, "name": name}, err)
 		})
 	}
 	if m, ok := s.backend.(interface{ DeleteSession(string) error }); ok && c.SessionDelete {

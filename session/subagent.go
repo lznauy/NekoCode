@@ -242,17 +242,26 @@ func (m *SubagentMetadata) setIsolation(mode string) error {
 // PrepareHeadWorkspace stages foreground worktree metadata for the first engine
 // checkpoint. A rejected resume must leave the previous committed attempt intact.
 func (s *SubagentSession) PrepareHeadWorkspace(base, head string) error {
+	return s.PreparePrivateWorkspace("head", base, head)
+}
+
+// PreparePrivateWorkspace stages foreground head or snapshot worktree metadata
+// for the first engine checkpoint without altering the committed attempt on failure.
+func (s *SubagentSession) PreparePrivateWorkspace(kind, base, head string) error {
 	if s.lock == nil || s.snapshot == nil || s.snapshot.Subagent == nil {
 		return fmt.Errorf("subagent is not open")
 	}
-	if err := s.snapshot.Subagent.validateWorkspaceKind("head"); err != nil {
+	if kind != "head" && kind != "snapshot" {
+		return fmt.Errorf("invalid private workspace kind %q", kind)
+	}
+	if err := s.snapshot.Subagent.validateWorkspaceKind(kind); err != nil {
 		return err
 	}
-	if err := s.snapshot.Subagent.validateWorkspaceBaseline("head", base, head); err != nil {
+	if err := s.snapshot.Subagent.validateWorkspaceBaseline(kind, base, head); err != nil {
 		return err
 	}
 	meta := s.snapshot.Subagent
-	meta.WorkspaceKind, meta.WorkspaceBase, meta.SourceHead = "head", base, head
+	meta.WorkspaceKind, meta.WorkspaceBase, meta.SourceHead = kind, base, head
 	return nil
 }
 

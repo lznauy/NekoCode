@@ -25,6 +25,19 @@ type batchItemResult struct {
 	DeliveryError string `json:"delivery_error,omitempty"`
 }
 
+func batchItemTitle(shared any, itemID string) string {
+	prefix, _ := shared.(string)
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		return itemID
+	}
+	title := prefix + ": " + itemID
+	if runes := []rune(title); len(runes) > 80 {
+		return string(runes[:80])
+	}
+	return title
+}
+
 func (r *toolRunner) dispatchTaskBatch(ctx context.Context, shared map[string]any, items []taskbridge.BatchItem, callback RunCallback) (core.ToolOutput, error) {
 	calls := make([]core.ToolCallItem, len(items))
 	for i, item := range items {
@@ -33,8 +46,13 @@ func (r *toolRunner) dispatchTaskBatch(ctx context.Context, shared map[string]an
 		if err != nil {
 			return core.ToolOutput{}, err
 		}
-		args["title"] = item.ID
-		args["prompt"] = fmt.Sprintf("Assigned item: %s\n\n%s\n\nItem details (JSON):\n%s", item.ID, shared["prompt"], detail)
+		args["title"] = batchItemTitle(shared["title"], item.ID)
+		sharedPrompt, _ := shared["prompt"].(string)
+		if strings.TrimSpace(sharedPrompt) == "" {
+			args["prompt"] = fmt.Sprintf("Assigned item: %s\n\nItem details (JSON):\n%s", item.ID, detail)
+		} else {
+			args["prompt"] = fmt.Sprintf("Assigned item: %s\n\n%s\n\nItem details (JSON):\n%s", item.ID, sharedPrompt, detail)
+		}
 		calls[i] = core.ToolCallItem{ID: uuid.NewString(), Name: "task", Args: args, Hooks: core.Invocation{BatchMember: true}}
 	}
 	results := r.dispatchChildren(ctx, calls, callback)

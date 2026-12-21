@@ -10,6 +10,7 @@ type Tool struct {
 	Call     *api.SubagentToolCall
 	Result   *api.SubagentRecord
 	Sequence int
+	Number   int // 1-based global tool-call ordinal when known (0 otherwise).
 }
 
 // Tools keeps display order separate from lookup. Handoffs are rendered
@@ -20,7 +21,16 @@ type Tools struct {
 }
 
 func IndexTools(records []api.SubagentRecord, before int, cached map[string]api.SubagentRecord) Tools {
+	return IndexToolsFrom(records, before, cached, nil)
+}
+
+func IndexToolsFrom(records []api.SubagentRecord, before int, cached map[string]api.SubagentRecord, toolsBefore *int) Tools {
 	t := Tools{ByID: make(map[string]Tool)}
+	anchored := toolsBefore != nil
+	next := 0
+	if anchored {
+		next = *toolsBefore
+	}
 	for i := range records {
 		record := &records[i]
 		sequence := record.Sequence
@@ -36,6 +46,10 @@ func IndexTools(records []api.SubagentRecord, before int, cached map[string]api.
 			entry := t.ByID[call.ID]
 			if entry.Call == nil {
 				t.Order = append(t.Order, call.ID)
+				if anchored {
+					next++
+					entry.Number = next
+				}
 			}
 			entry.Call, entry.Sequence = call, sequence
 			t.ByID[call.ID] = entry

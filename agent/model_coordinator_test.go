@@ -13,19 +13,20 @@ import (
 func TestCoordinatorRepairsInitialMalformedBatchOnce(t *testing.T) {
 	bad := []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{ID: "invalid", Name: "task_submit", Arguments: "null"}}}
 	for _, tc := range []struct {
-		name string
-		next []types.StreamToken
-		ok   bool
+		name      string
+		scripts   [][]types.StreamToken
+		wantCalls int
+		ok        bool
 	}{
-		{"corrected", []types.StreamToken{{Content: "corrected answer"}}, true},
-		{"repeated", bad, false},
+		{"corrected", [][]types.StreamToken{bad, {{Content: "corrected answer"}}}, 2, true},
+		{"repeated", [][]types.StreamToken{bad, bad, bad}, 3, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a := newTestAgent()
-			client := &evidenceSequenceLLM{scripts: [][]types.StreamToken{bad, tc.next}}
+			client := &evidenceSequenceLLM{scripts: tc.scripts}
 			a.deps.llmClient = client
 			result := a.RunContext(coordinatorContext(t.Context(), 0), "review", nil, nil)
-			if client.calls != 2 || (result.Error == nil) != tc.ok || (tc.ok && result.FinalOutput != "corrected answer") {
+			if client.calls != tc.wantCalls || (result.Error == nil) != tc.ok || (tc.ok && result.FinalOutput != "corrected answer") {
 				t.Fatalf("calls=%d result=%+v", client.calls, result)
 			}
 			for _, m := range a.deps.ctxMgr.Snapshot().Transcript {
@@ -34,6 +35,21 @@ func TestCoordinatorRepairsInitialMalformedBatchOnce(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestStandardModeRepairsMalformedToolBatchMidRun(t *testing.T) {
+	bad := []types.StreamToken{{ToolCallDelta: &types.ToolCallDelta{ID: "bad-1", Name: "task_batch", Arguments: `{"items":[`}}}
+	a := newTestAgent()
+	a.run.step = 4
+	client := &evidenceSequenceLLM{scripts: [][]types.StreamToken{
+		bad,
+		{{Content: "recovered after malformed batch"}},
+	}}
+	a.deps.llmClient = client
+	result := a.RunContext(t.Context(), "audit modules", nil, nil)
+	if result.Error != nil || client.calls != 2 || result.FinalOutput != "recovered after malformed batch" {
+		t.Fatalf("calls=%d result=%+v", client.calls, result)
 	}
 }
 
@@ -128,7 +144,7 @@ func TestHiddenSubmitLeavesExplicitRequestUntouched(t *testing.T) {
 	}
 }
 
-func TestDirectModesDoNotSpendRepairCall(t *testing.T) {
+func TestDirectModesBoundMalformedBatchRepairs(t *testing.T) {
 	for _, id := range []mode.ID{mode.Standard, mode.Plan} {
 		d, err := mode.Resolve(id)
 		if err != nil {
@@ -136,8 +152,30 @@ func TestDirectModesDoNotSpendRepairCall(t *testing.T) {
 		}
 		a, client := newTestAgentWithLLM(types.StreamToken{ToolCallDelta: &types.ToolCallDelta{ID: "bad", Name: "read", Arguments: "null"}})
 		result := a.RunContext(mode.WithSnapshot(t.Context(), d.Snapshot), "inspect", nil, nil)
-		if client.calls != 1 || result.Error == nil {
+		if client.calls != 1+maxToolBatchRepairs || result.Error == nil {
 			t.Errorf("mode %s calls=%d err=%v", id, client.calls, result.Error)
 		}
+	}
+}
+
+func TestLowBudgetInjectsConvergenceReminderOnce(t *testing.T) {
+	a, llm := newTestAgentWithLLM(types.StreamToken{Content: "ok"})
+	b, err := modelbudget.NewWithLimits(10, false, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.ObserveTokens(850, true) // >= 80% token budget consumed
+	ctx := modelbudget.WithBudget(t.Context(), b)
+	if _, err := a.modelRunner.callLLMForTool(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if !messagesContain(llm.messages, "Session budget is below 20% remaining") {
+		t.Fatalf("expected low-budget reminder in first call, got: %+v", llm.messages)
+	}
+	if _, err := a.modelRunner.callLLMForTool(ctx, ""); err != nil {
+		t.Fatal(err)
+	}
+	if messagesContain(llm.messages, "Session budget is below 20% remaining") {
+		t.Fatalf("low-budget reminder should only be injected once per run")
 	}
 }

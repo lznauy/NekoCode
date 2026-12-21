@@ -146,7 +146,7 @@ func TestLiveCardWithHistoryKeepsFocusAsCallsSettle(t *testing.T) {
 		}, "")
 		p.SetStreamText("line one\nline two\nline three", "hidden reasoning")
 		view := strings.Join(strings.Fields(ansi.Strip(p.Render(60))), " ")
-		for _, want := range []string{"执行中", "12.3s", "已完成 read", "执行中 shell go build", "待办 1/3 ▸ build app", "line two", "line three"} {
+		for _, want := range []string{"执行中", "12.3s", "已完成 read", "执行中 shell go build", "待办 1/3", "▸ build app", "line two", "line three"} {
 			if !strings.Contains(view, want) {
 				t.Fatalf("missing %q:\n%s", want, view)
 			}
@@ -202,17 +202,22 @@ func TestLiveTodoProgressWithoutCurrentTask(t *testing.T) {
 	m.transitionTo(stateProcessing)
 	items := []controlruntime.TodoItem{{Content: "first", Status: "pending"}, {Content: "second", Status: "pending"}}
 	m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
-		for _, tc := range []struct{ status, want string }{
-			{"pending", "待办 0/2 · first"},
-			{"completed", "待办 ✓ 2/2"},
+		for _, tc := range []struct {
+			status string
+			wants  []string
+		}{
+			{"pending", []string{"待办 0/2", "· first"}},
+			{"completed", []string{"待办 ✓ 2/2"}},
 		} {
 			for i := range items {
 				items[i].Status = tc.status
 			}
 			p.SetTodos(items, "")
 			view := strings.Join(strings.Fields(ansi.Strip(p.Render(60))), " ")
-			if !strings.Contains(view, tc.want) {
-				t.Fatalf("%s: missing %q in %q", tc.status, tc.want, view)
+			for _, want := range tc.wants {
+				if !strings.Contains(view, want) {
+					t.Fatalf("%s: missing %q in %q", tc.status, want, view)
+				}
 			}
 		}
 		p.SetTodos(nil, "")
@@ -298,7 +303,8 @@ func TestShellSummaryOnlyInCompletedReplies(t *testing.T) {
 	m.Messages.SetProcessing(false)
 	m.Messages.AddMessage(message.ChatMessage{Role: "assistant", Blocks: block.FilterFinalBlocks(blocks)})
 	check("7 次调用", "echo first")
-	m.Messages.ReplaceMessages(transcript.Restore([]controlruntime.DisplayMessage{{Role: "assistant", Content: "finished", Blocks: history}}))
+	restored := transcript.Restore([]controlruntime.DisplayMessage{{Role: "assistant", Content: "finished", Blocks: history}})
+	m.Messages.ReplaceHistoryWindow(restored, 0, len(restored), len(restored), false, false)
 	check("7 次调用", "original result")
 	check("7 次调用", "Alt+S")
 	m.Update(tea.KeyPressMsg{Code: 's', Mod: tea.ModAlt})
@@ -333,14 +339,12 @@ func TestCancelledShellSummaryMatchesReopenedTurn(t *testing.T) {
 	}
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunCancelled})
 	completed := ansi.Strip(m.Messages.Render())
-	m.Messages.ReplaceMessages(transcript.Restore([]controlruntime.DisplayMessage{{Role: "assistant", Blocks: history}}))
+	restoredMsgs := transcript.Restore([]controlruntime.DisplayMessage{{Role: "assistant", Blocks: history}})
+	m.Messages.ReplaceHistoryWindow(restoredMsgs, 0, len(restoredMsgs), len(restoredMsgs), false, false)
 	reopened := ansi.Strip(m.Messages.Render())
 	for _, text := range []string{completed, reopened} {
-		first := strings.Index(text, "Shell · 1 次调用 · 1 非零退出")
-		between := strings.Index(text, "HTTP 402")
-		last := strings.Index(text, "Shell · 3 次调用")
-		if first < 0 || between <= first || last <= between || strings.Count(text, "Shell ·") != 2 || strings.Contains(text, "intermediate text") {
-			t.Fatalf("inconsistent shell groups after cancellation:\n%s\nreopened:\n%s", completed, reopened)
+		if !strings.Contains(text, "工具 · Shell 4 · 1 非零退出 · 2 失败") || strings.Contains(text, "HTTP 402") || strings.Contains(text, "missing image") || strings.Contains(text, "intermediate text") {
+			t.Fatalf("inconsistent tool summary after cancellation:\n%s\nreopened:\n%s", completed, reopened)
 		}
 	}
 }
@@ -391,7 +395,7 @@ func TestShellSummarySeparatesPermissionExitAndToolError(t *testing.T) {
 		}
 		m.Messages.SetProcessing(false)
 		m.Messages.SetSize(100, 30)
-		m.Messages.ReplaceMessages([]message.ChatMessage{{Role: "assistant", Blocks: group}})
+		m.Messages.ReplaceHistoryWindow([]message.ChatMessage{{Role: "assistant", Blocks: group}}, 0, 1, 1, false, false)
 		if view := ansi.Strip(m.Messages.Render()); !strings.Contains(view, "4 次调用 · 1 拒绝 · 1 非零退出 · 1 失败") {
 			t.Fatal(view)
 		}
@@ -413,14 +417,14 @@ func TestLiveTodoStatusIgnoresMarkersInContent(t *testing.T) {
 	items[1].Status, items[1].Reason = "blocked", "real issue"
 	m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
 		view := ansi.Strip(p.Render(72))
-		if !strings.Contains(view, "1/2 ▸ verify build") || strings.Contains(view, "sample") {
+		if !strings.Contains(view, "1/2") || !strings.Contains(view, "▸ verify build") || strings.Contains(view, "sample") {
 			t.Fatalf("task text changed the live status:\n%s", view)
 		}
 	})
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventTodosUpdated, Payload: items})
 	m.Messages.UpdateProcessing(func(p *processing.ProcessingItem) {
 		view := ansi.Strip(p.Render(72))
-		if !strings.Contains(view, "1/2 ! verify build（real issue）") || strings.Contains(view, "sample") {
+		if !strings.Contains(view, "1/2") || !strings.Contains(view, "! verify build（real issue）") || strings.Contains(view, "sample") {
 			t.Fatalf("a real blocker was lost:\n%s", view)
 		}
 	})

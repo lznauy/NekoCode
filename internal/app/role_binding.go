@@ -27,9 +27,13 @@ func knownRoleTool(reg *tools.Registry, name string) bool {
 	return name == deliver.ToolName || reg.Has(name)
 }
 
+func roleRequiresSharedWorkspace(p roles.Profile) bool {
+	return p.Package != nil && len(p.Package.MCP) > 0
+}
+
 // Validate the declared tools before binding adds the package's skill loader.
 func checkWorktreeRole(p roles.Profile, isolated *tools.Registry) error {
-	if p.Package != nil && len(p.Package.MCP) > 0 {
+	if roleRequiresSharedWorkspace(p) {
 		return fmt.Errorf("role MCP requires a shared workspace")
 	}
 	for _, name := range p.Tools {

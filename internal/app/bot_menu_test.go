@@ -55,12 +55,12 @@ func TestWorktreeMenuDrivesDynamicTaskCommands(t *testing.T) {
 	b.registerCommandMenus(parser)
 
 	root, ok := parser.Menu(t.Context(), "/worktree")
-	if !ok || len(root.Items) != 6 {
+	if !ok || len(root.Items) != 3 {
 		t.Fatalf("worktree root menu = %+v, %v", root, ok)
 	}
-	wantRoot := []string{"/worktree list", "/worktree list --all", "/worktree diff", "/worktree verify", "/worktree apply", "/worktree remove"}
+	wantRoot := []string{"/worktree list", "/worktree list --all", "/worktree prune"}
 	for i, item := range root.Items {
-		if item.Value != wantRoot[i] || item.Submit != (i < 2) {
+		if item.Value != wantRoot[i] || !item.Submit {
 			t.Fatalf("root item %d = %+v", i, item)
 		}
 	}
@@ -75,6 +75,11 @@ func TestWorktreeMenuDrivesDynamicTaskCommands(t *testing.T) {
 	writeWorktreeMenuFixture(t, b.sessions.store.CurrentID(), "first")
 	writeWorktreeMenuFixture(t, b.sessions.store.CurrentID(), "second")
 	writeWorktreeMenuFixture(t, "another-session", "other")
+	root, ok = parser.Menu(t.Context(), "/worktree")
+	if !ok || len(root.Items) != 5 || root.Items[0].Value != "/worktree diff first" || len(root.Items[1].Actions) != 4 || root.Items[1].Actions[2].Value != "/worktree apply second" {
+		t.Fatalf("task panel = %+v", root)
+	}
+
 	for _, action := range []string{"diff", "verify", "apply", "remove"} {
 		menu, ok := parser.Menu(t.Context(), "/worktree "+action)
 		wantItems := 2

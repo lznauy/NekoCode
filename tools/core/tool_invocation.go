@@ -69,7 +69,6 @@ type Composable interface{ ComposePositional() []string }
 
 const (
 	DefaultComposeCalls = composeconfig.DefaultCalls
-	BulkComposeCalls    = 24
 	MaxComposeCalls     = composeconfig.MaxCalls
 )
 

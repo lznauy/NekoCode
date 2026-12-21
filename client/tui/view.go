@@ -64,13 +64,14 @@ func (m *Model) chatView() ([]string, *tea.Cursor) {
 			return parts, cursor
 		}
 	}
+	notice := ""
 	if layout.room >= 0 {
-		notice := ""
 		if m.commandNotice != "" && !m.load.active {
-			notice = styles.MutedStyle.Render(ansi.Truncate(strings.Join(strings.Fields(m.commandNotice), " "), max(1, m.Width), "…"))
+			notice = m.commandNotice
 		}
-		add(notice, nil)
+		add("", nil)
 	}
+	m.Input.SetNotice(notice)
 	if layout.board > 0 {
 		add(m.boardView(), nil)
 	}

@@ -14,6 +14,7 @@ import (
 // bytes are published, even if a later durability check fails.
 func InvalidateFileVersion(ctx context.Context, path string) {
 	FileReadsFromContext(ctx).Invalidate(path)
+	batchFileVersionsFromContext(ctx).Invalidate(path)
 	if cache := FileCacheFromContext(ctx); cache != nil {
 		cache.Invalidate(path)
 	}
@@ -32,6 +33,7 @@ func MutationOutput(ctx context.Context, path string, content []byte, output cor
 			output.Text += "\nJSON syntax: invalid (file saved)."
 		}
 	}
+	batchFileVersionsFromContext(ctx).Record(path, content)
 	output.ReadID = FileReadsFromContext(ctx).Record(path, content, output.Render())
 	return output
 }

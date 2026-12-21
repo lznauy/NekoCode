@@ -5,7 +5,6 @@ import "nekocode/protocol/todo"
 type TodoItem = todo.Item
 
 const (
-	MaxTodoItems        = todo.MaxItems
 	TodoCreateTool      = "todo_create"
 	TodoUpdateTool      = "todo_update"
 	LegacyTodoWriteTool = "todo_write"

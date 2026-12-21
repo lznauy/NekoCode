@@ -242,11 +242,11 @@ func TestImageBatchChecksEveryPathBeforePermissionPlan(t *testing.T) {
 }
 
 func TestExecutorBlocksPermissionDenyAndPlanMode(t *testing.T) {
-	e := newTestExecutor(fakeRegistry{
-		"blocked": fakeTool{name: "blocked", mode: core.ModeParallel},
-		"writer":  fakeTool{name: "writer", mode: core.ModeSequential},
-		"read":    fakeTool{name: "read", mode: core.ModeParallel},
-	})
+	registry := tools.New()
+	registry.Register(fakeTool{name: "blocked", mode: core.ModeParallel})
+	registry.Register(fakeTool{name: "writer", mode: core.ModeSequential})
+	registry.RegisterWithOptions(fakeTool{name: "read", mode: core.ModeParallel}, tools.RegistrationOptions{PlanAllowed: true})
+	e := NewExecutor(registry)
 	e.SetPermissionPolicy(permission.PermissionsDecl{Deny: []string{"blocked"}}, "/repo", "/home/user")
 
 	if got := e.ExecuteBatch(context.Background(), []core.ToolCallItem{{ID: "1", Name: "blocked"}})[0]; got.Error == "" {
@@ -254,7 +254,6 @@ func TestExecutorBlocksPermissionDenyAndPlanMode(t *testing.T) {
 	}
 
 	defer bindTestPlan(t, e)()
-	e.SetPlanTools("read")
 	if got := e.ExecuteBatch(context.Background(), []core.ToolCallItem{{ID: "2", Name: "writer"}})[0]; got.Error == "" {
 		t.Fatal("expected plan mode error")
 	}
@@ -268,14 +267,13 @@ func TestPlanModeToolAllowlist(t *testing.T) {
 	blocked := []string{"write", "edit", "shell", "process", "task", "todo_create", "todo_update", "index", "mcp__unknown"}
 	registry := tools.New()
 	for _, name := range allowed {
-		registry.Register(fakeTool{name: name})
+		registry.RegisterWithOptions(fakeTool{name: name}, tools.RegistrationOptions{PlanAllowed: true})
 	}
 	for _, name := range blocked {
-		registry.RegisterWithOptions(fakeTool{name: name}, tools.RegistrationOptions{PlanAllowed: true})
+		registry.Register(fakeTool{name: name})
 	}
 	e := NewExecutor(registry)
 	defer bindTestPlan(t, e)()
-	e.SetPlanTools(allowed...)
 	for _, name := range allowed {
 		if err := e.CheckToolPolicy(name); err != nil {
 			t.Errorf("%q should be allowed in plan mode: %v", name, err)
@@ -285,10 +283,6 @@ func TestPlanModeToolAllowlist(t *testing.T) {
 		if e.CheckToolPolicy(name) == nil {
 			t.Errorf("%q should be blocked in plan mode", name)
 		}
-	}
-	e.SetPlanTools()
-	if e.CheckToolPolicy("read") == nil || e.CheckToolPolicy("write") == nil {
-		t.Error("empty plan override must deny all tools")
 	}
 }
 

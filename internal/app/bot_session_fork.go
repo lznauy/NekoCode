@@ -49,7 +49,6 @@ func (b *Bot) ForkSession(ctx context.Context) (*session.Snapshot, error) {
 	if ag := b.getAgent(); ag != nil {
 		state := ag.ToolExecutionState()
 		state.FileCache = execution.NewFileStateCache()
-		state.SnapshotStore = execution.NewSnapshotStore()
 	}
 	return restored, nil
 }

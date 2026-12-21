@@ -104,8 +104,7 @@ func (t *EditTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	if plan.SafePath != safePath {
 		return core.ToolOutput{}, fmt.Errorf("edit target changed before reading; retry after reading it")
 	}
-	reads := execution.FileReadsFromContext(ctx)
-	if err := reads.Check(plan.SafePath, plan.Before.Data); err != nil {
+	if err := execution.CheckFileRead(ctx, plan.SafePath, plan.Before.Data); err != nil {
 		first := plan.Hunks[0]
 		return core.ToolOutput{}, fmt.Errorf("%w; read the first match with startLine=%d, endLine=%d", err, first.OldStart, min(first.OldEnd, first.OldStart+7))
 	}
@@ -120,7 +119,7 @@ func (t *EditTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 			return core.ToolOutput{ChangedPath: plan.SafePath}, publishErr
 		}
 	}
-	newTag := execution.RecordSnapshotInContext(ctx, plan.SafePath, plan.NormalizedAfter)
+	newTag := toolutil.ComputeFileHash(plan.NormalizedAfter)
 	msg := formatEditResult(plan.SafePath, plan.NormalizedBefore, plan.NormalizedAfter, plan.Hunks, newTag)
 	if req.ReplaceAll {
 		msg += fmt.Sprintf("\n(%d replacements)", len(plan.Hunks))

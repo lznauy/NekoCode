@@ -10,6 +10,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
+	"nekocode/tools/execution"
 	"nekocode/tools/executor"
 	"nekocode/tools/taskbridge"
 )
@@ -70,25 +71,40 @@ func (a *Agent) BackgroundAccepted(receipt protocol.BackgroundReceipt, resumed b
 }
 
 // Tool policy identifies the task and the scheduler checks readiness. A turn may
-// yield only when it has no local work, corrections or user input to process.
+// yield only for its own dispatch with no corrections or user input pending.
 func (a *Agent) canYieldToBackground(id string, requireComplete bool) bool {
+	ctx := a.getCtx()
+	coordination := protocol.CoordinationFromContext(ctx)
 	plan := a.run.identity.RunID
+	if coordination.Notification {
+		// Follow-up work belongs to the original plan, not the notification run.
+		plan = coordination.GroupID
+	}
 	if !a.run.dispatches(plan)[id] {
 		return false
 	}
-	ctx := a.getCtx()
-	if protocol.CoordinationFromContext(ctx).Notification || a.goalRun() || a.run.recovery.active() || a.run.todoUpdateError != "" ||
+	if a.goalRun() || a.run.recovery.active() || a.run.todoUpdateError != "" ||
 		len(a.run.pendingHints) != 0 || len(a.life.Steering()) != 0 || ctx.Err() != nil {
 		return false
 	}
 	group, actionable := a.deps.ctxMgr.ActivePlanStatus()
 	host, _ := protocol.BackgroundSubmitterFromContext(ctx)
-	review, ok := host.(protocol.BackgroundReviewStatus)
-	if !ok || group != plan || actionable {
+	if group != plan {
 		return false
 	}
-	pending, complete := review.PendingBackgroundReview(plan, id)
-	return pending && (!requireComplete || complete)
+	var state protocol.BackgroundWait
+	switch h := host.(type) {
+	case protocol.BackgroundWaitStatus:
+		state = h.BackgroundWait(plan, id)
+	case protocol.BackgroundReviewStatus:
+		state.ReviewPending, state.ReviewComplete = h.PendingBackgroundReview(plan, id)
+	}
+	// An open checklist may track the running worker itself. Ready reports
+	// still need local review when this turn owns outstanding work.
+	if state.Running {
+		return requireComplete
+	}
+	return !coordination.Notification && !actionable && state.ReviewPending && (!requireComplete || state.ReviewComplete)
 }
 
 // dispatchToolCalls applies the same policy, permissions, admission and evidence
@@ -212,7 +228,8 @@ func (r *toolRunner) filterToolCalls(ctx context.Context, calls []core.ToolCallI
 			out.Blocked[i] = core.NotExecuted(ctx, c, stage, err.Error())
 			continue
 		}
-		decision := r.agent.run.writeDrafts.Check(r.agent.getCtx(), r.agent.deps.gov, r.agent.deps.toolRegistry.Workspace(), &c)
+		checkCtx := execution.WithExecutionState(r.agent.getCtx(), r.agent.deps.toolExecutor.ExecutionState())
+		decision := r.agent.run.writeDrafts.Check(checkCtx, r.agent.deps.gov, r.agent.deps.toolRegistry.Workspace(), &c)
 		out.PreToolHints = append(out.PreToolHints, decision.Hints...)
 		if decision.Action == policy.Terminate {
 			r.agent.stopBeforeAction(decision.StopReason, decision.Reason)

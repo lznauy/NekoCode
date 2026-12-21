@@ -137,7 +137,17 @@ func TestReferenceIndexRebuildAndCorruptionDoNotRewriteSource(t *testing.T) {
 	binary.LittleEndian.PutUint64(v3[:8], 0x334958484f4b454e)
 	clear(v3[48:56])
 	binary.LittleEndian.PutUint32(v3[56:60], crc32.ChecksumIEEE(v3[:56]))
-	for _, legacy := range [][]byte{nil, v1, v2, v3, []byte("invalid cache")} {
+	v4 := make([]byte, historyHeaderSize+100*40)
+	copy(v4[:historyHeaderSize], current[:historyHeaderSize])
+	binary.LittleEndian.PutUint64(v4[:8], 0x344958484f4b454e)
+	binary.LittleEndian.PutUint32(v4[56:60], crc32.ChecksumIEEE(v4[:56]))
+	for i := range 100 {
+		src := current[historyHeaderSize+i*historyEntrySize : historyHeaderSize+i*historyEntrySize+36]
+		dst := v4[historyHeaderSize+i*40 : historyHeaderSize+i*40+40]
+		copy(dst[:36], src)
+		binary.LittleEndian.PutUint32(dst[36:40], crc32.ChecksumIEEE(dst[:36]))
+	}
+	for _, legacy := range [][]byte{nil, v1, v2, v3, v4, []byte("invalid cache")} {
 		if legacy == nil {
 			if err := os.Remove(index); err != nil {
 				t.Fatal(err)

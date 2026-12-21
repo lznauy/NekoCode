@@ -32,9 +32,9 @@ type taskProcessPage struct {
 // location and record positions needed for browsing saved output.
 type taskProcessCall struct {
 	liveTaskTool
-	sequence, outputSequence int
-	outputPath               string
-	outputIncomplete         bool
+	sequence, number, outputSequence int
+	outputPath                       string
+	outputIncomplete                 bool
 }
 
 func (m *Model) enterTaskProcess() {
@@ -219,10 +219,11 @@ func (m *Model) taskProcessBody(d *taskDetail, width, height int) string {
 		} else if !d.active() {
 			status = m.language.Text("未返回", "No result")
 		}
+		parallel := c.sequence > 0 && (i > 0 && p.calls[i-1].sequence == c.sequence || i+1 < len(p.calls) && p.calls[i+1].sequence == c.sequence)
 		row := components.ProcessRow{
-			Number: i + 1, Name: components.CleanText(c.call.Name), Status: status,
+			Number: c.number, Name: components.CleanText(c.call.Name), Status: status,
 			Args:   interaction.ToolActivityBrief(c.call.Name, c.call.Arguments, m.language),
-			Failed: c.isError, Duration: c.duration, Selected: i == index,
+			Failed: c.isError, Duration: c.duration, Selected: i == index, Parallel: parallel,
 		}
 		rows = append(rows, row.Render(width))
 	}

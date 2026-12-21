@@ -18,22 +18,22 @@ TUI / IM / Headless / ACP / HTTP / A2A
                      +-- subagent
 ```
 
-## 目录与迁移
+## 目录结构
 
-| 现目录 | 维护范围 | 原目录 |
-| --- | --- | --- |
-| [cmd](../../cmd) | nekocode、daemon 和 headless 的启动入口 | cmd/tui 更名为 cmd/nekocode |
-| [client/tui](../../client/tui) | 终端交互，任务面板和转录视图在各自的 internal 包 | interaction/tui |
-| [adapter](../../adapter) | ACP、Headless、IM、HTTP、A2A 的传输适配 | acp、headless、interaction/connect、runtime/{httpapi,a2aapi} |
-| [agent](../../agent) | 循环、子任务、上下文、策略、提示词、模式与预算 | bot/{agent,contextmgr,policy,decision,prompt}、mode、util/modelbudget |
-| [tools](../../tools) | 注册表、执行、授权、沙箱与具体工具 | bot/extension/tool 下的 runtime 与 builtin |
-| [provider](../../provider) | 模型接口、客户端、目录与推理参数 | bot/{provider,modelcatalog,reasoning} |
-| [extension](../../extension) | 角色、技能、MCP 和 A2A 集成 | bot/extension 下的非工具模块 |
-| [session](../../session) | 会话存储与检查点 | bot/{session,checkpoint} |
-| [internal](../../internal) | 应用装配、配置、工程服务、日志、共享基础库 | bot/core、bot/config 等服务、logger、util |
-| [website](../../website) | 网站源码与构建 | official |
+| 目录 | 维护范围 |
+| --- | --- |
+| [cmd](../../cmd) | nekocode、daemon 和 headless 的启动入口 |
+| [client/tui](../../client/tui) | 终端交互，任务面板和转录视图在各自的 internal 包 |
+| [adapter](../../adapter) | ACP、Headless、IM、HTTP、A2A 的传输适配 |
+| [agent](../../agent) | 循环、子任务、上下文、策略、提示词、模式与预算 |
+| [tools](../../tools) | 注册表、执行、授权、沙箱与具体工具 |
+| [provider](../../provider) | 模型接口、客户端、目录与推理参数 |
+| [extension](../../extension) | 角色、技能、MCP 和 A2A 集成 |
+| [session](../../session) | 会话存储与检查点 |
+| [internal](../../internal) | 应用装配、配置、工程服务、日志、共享基础库 |
+| [website](../../website) | 网站源码与构建 |
 
-旧版 `bot/*` 和顶层 `mode` 包已移除。外部项目请使用 `nekocode/runtime/standard` 创建运行时、加载配置，使用 `nekocode/agent/mode` 访问模式定义。Go 的 `internal` 包仅供仓库内部使用。运行 `go test ./internal/architecture` 检查依赖方向。
+外部项目请使用 `nekocode/runtime/standard` 创建运行时、加载配置，使用 `nekocode/agent/mode` 访问模式定义。Go 的 `internal` 包仅供仓库内部使用。运行 `go test ./internal/architecture` 检查依赖方向。
 
 ## 阅读源码的入口
 

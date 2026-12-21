@@ -286,6 +286,7 @@ func (b *Bot) initToolRegistry() {
 		})
 		b.processes.bindMain(b.toolbox.Shell())
 		b.toolbox.WireReferences(b.readContextReferences)
+		b.registerWorktreeTools()
 		return
 	}
 	b.toolbox.Workspace().Configure(b.cwd, roots)

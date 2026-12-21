@@ -24,7 +24,7 @@ type BatchTool struct{ toolutil.SequentialSafeTool }
 func (*BatchTool) Name() string { return "task_batch" }
 
 func (*BatchTool) Description() string {
-	return "Run independent Standard tasks with shared instructions and acceptance criteria. Returns ordered previews after all settle. Output paths are destinations only. Verify deliverables, use task_result for details and resume unfinished work by ID."
+	return "Run 5+ homogeneous independent Standard tasks sharing one prompt and acceptance criteria (short per-item id/input). For 2–4 distinct module tasks with separate instructions, prefer parallel task calls instead of nesting long prompts in one task_batch JSON. Only batch tasks that do not depend on each other's unmerged code or APIs. Returns ordered previews after all settle. Output paths are destinations only. Verify deliverables, use task_result for details and resume unfinished work by ID."
 }
 
 func (*BatchTool) Parameters() []core.Parameter {
@@ -53,11 +53,24 @@ func (*BatchTool) Execute(ctx context.Context, args map[string]any) (core.ToolOu
 			return core.ToolOutput{}, fmt.Errorf("unknown task_batch parameter %q", key)
 		}
 	}
-	if _, err := parseTaskSpec(shared, batchTask); err != nil {
-		return core.ToolOutput{}, err
-	}
 	items, err := decodeBatchItems(args["items"])
 	if err != nil {
+		return core.ToolOutput{}, err
+	}
+	if strings.TrimSpace(toolutil.OptStringArg(shared, "prompt", "")) == "" {
+		allHaveInstructions := true
+		for _, item := range items {
+			if strings.TrimSpace(item.Instructions) == "" {
+				allHaveInstructions = false
+				break
+			}
+		}
+		if !allHaveInstructions {
+			return core.ToolOutput{}, fmt.Errorf("missing prompt parameter: task_batch requires a shared top-level prompt unless every item provides instructions")
+		}
+		shared["prompt"] = ""
+	}
+	if _, err := parseTaskSpec(shared, batchTask); err != nil {
 		return core.ToolOutput{}, err
 	}
 	manager, _ := workspace.FromContext(ctx)
@@ -71,7 +84,7 @@ func decodeBatchItems(raw any) ([]taskbridge.BatchItem, error) {
 	// Count the submitted slice before making a second copy for schema decoding.
 	list := reflect.ValueOf(raw)
 	if (list.Kind() != reflect.Slice && list.Kind() != reflect.Array) || list.Len() == 0 || list.Len() > 100 {
-		return nil, fmt.Errorf("items must contain 1–100 entries")
+		return nil, fmt.Errorf("items must contain 1–100 entries (each with id and instructions); for a single task call task instead of task_batch")
 	}
 	if items, ok := raw.([]taskbridge.BatchItem); ok {
 		// Normalizing IDs must not mutate an in-process caller's slice.
@@ -88,7 +101,7 @@ func decodeBatchItems(raw any) ([]taskbridge.BatchItem, error) {
 		return nil, fmt.Errorf("invalid items: %w", err)
 	}
 	if len(items) == 0 || len(items) > 100 {
-		return nil, fmt.Errorf("items must contain 1–100 entries")
+		return nil, fmt.Errorf("items must contain 1–100 entries (each with id and instructions); for a single task call task instead of task_batch")
 	}
 	return items, nil
 }

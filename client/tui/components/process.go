@@ -18,7 +18,8 @@ import (
 type ProcessRow struct {
 	Number                       int
 	Name, Args, Status, Duration string
-	Selected, Failed             bool
+	Header, Selected, Failed     bool
+	Parallel                     bool
 }
 
 // Keep the state on the first line even when a narrow terminal wraps the summary below it.
@@ -41,7 +42,7 @@ func ListBody(body string, width, height int, language i18n.Language) string {
 	if listHeight(width, height) == height {
 		return body
 	}
-	header := ProcessRow{Name: language.Text("工具", "Tool"), Args: language.Text("摘要", "Summary"), Status: language.Text("状态", "Status")}
+	header := ProcessRow{Header: true, Name: language.Text("工具", "Tool"), Args: language.Text("摘要", "Summary"), Status: language.Text("状态", "Status")}
 	return header.Render(width) + "\n" + body
 }
 
@@ -84,12 +85,21 @@ func (r ProcessRow) Render(width int) string {
 	if r.Failed {
 		stateStyle = stateStyle.Foreground(lipgloss.Color(styles.Red))
 	}
-	ordinal := strconv.Itoa(r.Number)
-	if r.Number == 0 {
+	var ordinal string
+	switch {
+	case r.Header:
 		ordinal, base = "#", muted
+	case r.Number > 0:
+		ordinal = strconv.Itoa(r.Number)
+	default:
+		ordinal = "·"
 	}
-	number := lipgloss.PlaceHorizontal(4, lipgloss.Center, ordinal)
-	prefix := accent.Render(marker + number + " ")
+	number := lipgloss.PlaceHorizontal(4, lipgloss.Right, ordinal)
+	sep := accent.Render(" ")
+	if r.Parallel && !r.Header {
+		sep = muted.Render("│")
+	}
+	prefix := accent.Render(marker+number) + sep
 	room := max(0, width-ansi.StringWidth(prefix))
 	stateWidth := min(9, room/2)
 	nameRoom := max(0, room-stateWidth-1)

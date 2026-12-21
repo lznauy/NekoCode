@@ -48,7 +48,7 @@ python3 -m agent_eval run \
   --allow-user-config
 ```
 
-去掉 `--case` 即执行 smoke suite；`--repeat 3` 每个 case 运行三次。`--mode super-agent` 测试协调模式，两版比较必须相同。`--output /absolute/results` 指定持久化目录，默认 evals/runs（Git 忽略）。所有写入命令的输出目录必须位于源码仓库外，或位于 Git 忽略且不含已跟踪文件的目录；校验在写入前执行，不自动修改忽略规则。已有未忽略的历史产物须先移出仓库或明确忽略。`--telemetry-root` 显式选择当前应用数据目录，默认 ~/.nekocode。
+去掉 `--case` 即执行 smoke suite；`--repeat 3` 每个 case 运行三次。`--mode super-agent` 测试协调模式，两版比较必须相同。`--output /absolute/results` 指定持久化目录，默认 evals/runs（Git 忽略）。所有写入命令的输出目录必须位于源码仓库外，或位于 Git 忽略且不含已跟踪文件的目录；校验在写入前执行，不自动修改忽略规则。已有未忽略的历史产物须先移出仓库或明确忽略。每次评测使用临时 HOME，复制用户配置文件，并链接凭据、技能和角色目录。会话、工作树和日志随临时目录回收。报告和跟踪记录仍保存在输出目录。`--telemetry-root` 可指定外部计量目录，默认读取临时会话计量并使用 ~/.nekocode 的配置指纹。
 
 `--allow-user-config` 表示明确使用现有应用模型配置与凭据，可能加载已配置的共享 Skill 和 MCP 服务，并执行产品代码。不会改全局模型或权限设置；选择模型只影响试验会话。应使用专用评测账号/配置；当前应用尚无独立 config-dir 启动入口，评测器不能保证与真实用户配置完全隔离。
 

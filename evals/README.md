@@ -59,6 +59,21 @@ evals/
 | `snake` | 实现并验证贪吃蛇网页 | Node、Chrome、Playwright | `smoke` |
 | `pelican-bicycle` | 绘制鹈鹕骑自行车的 SVG | Node、Chrome、Playwright；画面需要另行复核 | `visual` |
 | `grafana-anonymous-review` | 大型 Grafana 仓库的只读审查 | 执行时拉取固定版本，使用 `super-agent` 模式 | `review-large` |
+| `worktree-fanout` | 十个独立快照交付库存文件，检查分批并发、缺件和汇总 | `super-agent` | `worktree` |
+| `worktree-baselines` | 分别从 HEAD 和本地快照导出配置，对比已删除、未跟踪及多层修改的文件 | `super-agent` | `worktree` |
+| `worktree-rename` | 一人重命名模块，另一人修改旧路径，检查新模块和真实调用入口 | `super-agent` | `worktree` |
+| `worktree-selective` | 三份候选翻译只合入两份，逐字节检查被拒文件，并从工具记录检查途中是否覆盖 | `super-agent` | `worktree` |
+| `worktree-pipeline` | 五个快照任务并发修改同一执行顺序表，隐藏测试检查跨模块计算、边界和输入保护 | `super-agent` | `worktree` |
+| `worktree-delivery` | 三个并发快照任务写同一行注册表，检查冲突后的主工作区交付和本地修改保留 | `super-agent` | `worktree` |
+| `worktree-context` | 两份补丁改同一行，检查另一段相同上下文不受影响，两个独立文件都合入 | `super-agent` | `worktree` |
+| `worktree-nearby` | 两份补丁改同一文件的不同位置，保留中间注释、暂存配置和未跟踪文件 | `super-agent` | `worktree` |
+| `worktree-retire` | 先删后改同一路径，检查旧文件保持删除，两个独立文件都合入 | `super-agent` | `worktree` |
+| `worktree-addadd` | 两个快照同时创建同名文件，检查合入顺序和两份独立产物 | `super-agent` | `worktree` |
+| `worktree-keep` | 先更新后删除同一路径，检查过期删除无法移除新版配置 | `super-agent` | `worktree` |
+| `worktree-mixed` | 三个任务修改同一文件，第二份冲突后第三份仍能合入 | `super-agent` | `worktree` |
+| `worktree-draft` | 第一份删除补丁遇到已有暂存和未暂存修改的草稿，第二份调参仍能合入 | `super-agent` | `worktree` |
+| `worktree-crlf` | 并发改动同一配置的不同行，逐字节检查 Git 指定的 CRLF 换行 | `super-agent` | `worktree` |
+| `worktree-dual` | 两份补丁同时修改路由和限额，只有路由冲突，限额两处修改都生效 | `super-agent` | `worktree` |
 | `release-handoff` | 两位子代理分别写工程、客服草稿，再按签署决定合成发布手册 | `super-agent`，验收读取 运行时工具完成事件 | `capabilities` |
 | `go-embed-path` | 跨 Go 构建器、编译器、标准库追踪 embed 数据流 | 执行时拉取 Go 1.24.0 固定提交 | `capabilities` |
 | `ledger-resume` | 定位 SQLite 投影同时间分页漏计与故障重启多计 | Python 标准库 | `capabilities` |
@@ -88,6 +103,25 @@ evals/
 | `edit-recovery` | 刷新已读配置，检查版本变化后的长文件定向读取与重试；按轨迹复核调用链 | Python 标准库 | `tool-efficiency` |
 
 连续开发小游戏可单独运行 `--case goal-night-shift --mode standard`，浏览器依赖与 `snake` 相同。运行后在 trial 的 `product/` 启动静态 HTTP 服务即可试玩；`verification/v1/results/` 保存桌面和手机截图。九项必测分别覆盖 Goal 轨迹、地图、移动与撤销、暂停与恢复、三关通关、成绩、坏档、触控及离线运行。 `goal-night-shift` v6 与 `goal-checkpoint` v5 从运行时的 `goal_continuation` 事件确认单次请求内的续做，并要求阶段内出现运行时标记为 `goal_progress` 且最后一条执行回执为 success 的工具观察；旧轨迹应使用随 trial 冻结的验收器。检查点计数只能说明调度发生，游戏质量要看浏览器操作后的独立断言。视觉和键盘体验另按 `cases/goal-night-shift/review.md` 复核。
+
+### 工作树交付
+
+在 `evals/` 运行 `python3 -m agent_eval validate --suite worktree` 检查十五题清单。运行 `python3 -m unittest discover -s tests -p 'test_worktree*.py'` 可离线检查验收器。真实运行时，在下方的执行命令中将 `--case review-clean` 换成 `--suite worktree`，并使用 `--mode super-agent`。
+
+单独运行 `--case worktree-context --case worktree-nearby --case worktree-retire --mode super-agent --repeat 2` 可检查重复配置段、相邻修改和先删后改。使用 `--case worktree-addadd --case worktree-keep --case worktree-mixed --mode super-agent --repeat 2` 可检查同名新增、先改后删和中途冲突。
+
+使用 `--case worktree-draft --case worktree-crlf --case worktree-dual --mode super-agent --repeat 2` 可验证首份冲突、CRLF 保留和两个共享文件分别处理。每题都核对整批审查的任务顺序、补丁标识、逐项合入结果和最终文件。主代理用 `write` 或 `edit` 补写文件会导致整合检查失败。
+
+`worktree-mixed` 要求前两份都更改同一个配置值，第三份修改同一文件中的另一行。第一份和第三份须完整合入，第二份只跳过冲突路径。三份独立文件都要保留。可在仓库根目录运行下列命令，离线覆盖三任务的全部六种顺序、回退、跨会话工作树和恢复后的重试。第二条命令还检查部分合入后的恢复、用户在回退前修改已交付文件，以及 SHA-256 仓库中的换行转换。
+
+```sh
+go test -race -shuffle=on -count=5 -run '^Test(WorktreeBatchOrdersAndRewind|MergeLinkedParentsWithSameTaskID|MergeAfterParentEdits|MergeConflictMatrix|MergeRetryAfterResume)$' ./internal/app ./internal/worktree
+go test -race -shuffle=on -count=5 -run '^Test(WorktreeProtectedBatchAndRewind|MergeResumeAfterPartialApply|MergeWithCheckoutLineEndings)$' ./internal/app ./internal/worktree
+```
+
+验收同时检查每位子代理的改动证据和当前工作区的最终产物。十仓库题允许排队，要求十份独立交付且至少两个任务的运行时间重叠。复验并发和隔离方式需要保留 trial 的 `trace/events.jsonl`。产物副本不含 `.git`，文件保全检查只能确认工作区内容，无法证明最终索引未变。
+
+对比主代理时，可在临时副本的 `extension/roles/builtin/executor/role.yaml` 中指定子代理的 `model`，用 `go build -overlay` 构建一次 headless。两组共用该二进制、用例和预算，只切换 `--model`。核对 `receipt.json` 的 `binary_sha256` 和 `trace/calls.jsonl` 中每次调用的 `source`、`model`。分工检查依赖子代理的 `write`、`edit` 或主代理的 `worktree_diff`。若子代理只用 shell 生成文件且主代理未审查补丁，应分开报告分工证据缺失和产物验收结果。
 
 ### Harness 对照评测
 
@@ -248,7 +282,7 @@ python3 -m agent_eval run --suite smoke --repeat 3 \
 | `--interaction-policy` | 默认 `deny`；示例使用 `allow`，逐次批准普通工具审批 |
 | `--allow-user-config` | 真实执行必填，确认使用本机应用配置 |
 | `--output` | 默认 `evals/runs`；也可指定如 `/tmp/nekocode-eval-runs` |
-| `--telemetry-root` | 默认 `~/.nekocode`，用于读取应用配置指纹和会话计量；不会替应用切换配置目录 |
+| `--telemetry-root` | 默认从 `~/.nekocode` 读取配置指纹，评测进程使用临时 HOME 并从临时目录读取会话计量。可指定独立的外部计量目录 |
 | `--label` | 可选，便于在历史中识别运行 |
 | `--no-execution-budget` | 关闭本次 Agent 执行的调用数、token 与墙钟上限，仍记录消耗。Agent 自身的步数上限和独立验收器的超时仍生效。主代理达到步数上限时，评测记录为 `step_limit`，保留已返回的答复并继续验收产物。 |
 | `--config-fingerprint` | 可选，有效外部配置的 SHA256，不是密钥或配置原文 |

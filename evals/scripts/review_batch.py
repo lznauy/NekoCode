@@ -10,8 +10,7 @@ import shutil
 import subprocess
 
 from agent_eval.layout import TrialLayout
-from agent_eval.runner import execute_agent
-from agent_eval.telemetry import Telemetry
+from agent_eval.runner import execute_agent, trial_runtime
 
 BASE = Path(__file__).resolve().parents[1]
 SESSION_REQUESTS = (
@@ -261,8 +260,7 @@ def run(binary, model, budget, replay=None):
     batch = list(SESSION_REQUESTS) if replay else prompts()
     receipt = dict(mode="super-agent", model=model, budgets=BUDGETS[budget],
                    prompts=batch, binary_sha256=hashlib.sha256(binary.read_bytes()).hexdigest())
-    telemetry = Telemetry(Path.home() / ".nekocode")
-    with tempfile.TemporaryDirectory() as folder:
+    with tempfile.TemporaryDirectory() as folder, trial_runtime() as (home, telemetry):
         workspace = Path(folder)
         if replay:
             receipt["status_total"] = copy_review_workspace(replay, workspace)
@@ -278,7 +276,7 @@ def run(binary, model, budget, replay=None):
         receipt["source"] = snapshot(workspace)
         (out / "receipt.json").write_text(json.dumps(receipt, ensure_ascii=False, indent=2))
         result = execute_agent(binary, workspace, model, "super-agent", "allow", batch[0],
-                               receipt, telemetry, layout, additional_prompts=batch[1:])
+                               receipt, telemetry, layout, home=home, additional_prompts=batch[1:])
         telemetry.refresh()
         tasks = telemetry.background() or {}
         layout.trace("tasks.json").write_text(json.dumps(tasks, ensure_ascii=False, indent=2))
@@ -288,7 +286,6 @@ def run(binary, model, budget, replay=None):
         with layout.trace("events.jsonl").open("w") as stream:
             for event in telemetry.event_rows("subagent_started", "subagent_ended"):
                 stream.write(json.dumps(event, ensure_ascii=False) + "\n")
-        telemetry.close()
         (out / "outcome.json").write_text(json.dumps(outcome, ensure_ascii=False, indent=2))
         print(outcome)
     return out

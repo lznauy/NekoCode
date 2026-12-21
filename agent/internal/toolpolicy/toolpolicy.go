@@ -11,6 +11,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
+	"nekocode/tools/execution"
 	"nekocode/tools/workspace"
 )
 
@@ -22,7 +23,8 @@ func Check(ctx context.Context, gov *policy.Policy, manager *workspace.Manager, 
 		return policy.Outcome{Decision: policy.Decision{Action: policy.Continue}}
 	}
 	name, args := call.Effective()
-	request := policy.ToolRequest{Name: name, Args: args, TargetExists: targetExists(manager, name, args)}
+	exists, wasRead := targetStatus(ctx, manager, name, args)
+	request := policy.ToolRequest{Name: name, Args: args, TargetExists: exists, TargetWasRead: wasRead}
 	outcome := policy.Resolve(gov.BeforeTool(request, ctx))
 	if outcome.Action != policy.Continue && outcome.Reason == "" {
 		outcome.Reason = defaultBlockReason
@@ -30,20 +32,25 @@ func Check(ctx context.Context, gov *policy.Policy, manager *workspace.Manager, 
 	return outcome
 }
 
-func targetExists(manager *workspace.Manager, name string, args map[string]any) bool {
+func targetStatus(ctx context.Context, manager *workspace.Manager, name string, args map[string]any) (exists, wasRead bool) {
 	if name != "write" && name != "edit" {
-		return false
+		return false, false
 	}
 	path, _ := args["path"].(string)
 	if path == "" {
-		return false
+		return false, false
 	}
 	resolved, err := manager.Resolve(path)
 	if err != nil {
-		return false
+		return false, false
 	}
-	_, err = os.Stat(resolved)
-	return err == nil
+	if _, err := os.Stat(resolved); err != nil {
+		return false, false
+	}
+	if reads := execution.FileReadsFromContext(ctx); reads != nil && reads.HasCurrentRead(resolved) {
+		return true, true
+	}
+	return true, false
 }
 
 // StartEvent describes the effective target. Only callers that prepared an

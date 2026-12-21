@@ -259,6 +259,14 @@ func TestSnapshotManagementDoesNotRunHooksFiltersOrSigning(t *testing.T) {
 	if _, err := l.OpenSnapshot(t.Context(), root, "safe-snapshot"); err != nil {
 		t.Fatal(err)
 	}
+	// Verification and application also inspect the path's checkout conversion.
+	put(t, filepath.Join(l.Info.Path, "same.txt"), "worker edit\n")
+	if status, err := l.Verify(t.Context()); err != nil || !status.Forward {
+		t.Fatalf("verify with disabled filters: %+v %v", status, err)
+	}
+	if changed, err := l.Apply(t.Context(), nil); !changed || err != nil {
+		t.Fatalf("apply with disabled filters: %v %v", changed, err)
+	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("snapshot management ran helper")
 	}
@@ -461,5 +469,140 @@ func TestCreationDoesNotDiscardPreexistingUnregisteredFiles(t *testing.T) {
 	}
 	if got, err := os.ReadFile(file); err != nil || string(got) != "preserve" {
 		t.Fatal("creation deleted preexisting files")
+	}
+}
+
+func TestSnapshotCleanupAfterRefDeletion(t *testing.T) {
+	ctx := t.Context()
+	root := fixture(t)
+	l, err := Acquire("parent", "interrupted")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Cleanup(t, l.Close)
+	if _, err = l.OpenSnapshot(ctx, root, "interrupted"); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate a crash after Git cleanup but before the final manifest write.
+	l.Info.Removing = true
+	if err = l.save(); err != nil {
+		t.Fatal(err)
+	}
+	rawGit(t, root, "worktree", "remove", l.Info.Path)
+	rawGit(t, root, "update-ref", "-d", l.snapshotBaseRef(), l.Info.Base)
+	testutil.Cleanup(t, l.Close)
+	for _, execute := range []bool{false, true} {
+		rows, err := Prune(ctx, root, "another", execute, "")
+		want := "eligible"
+		if execute {
+			want = "removed"
+		}
+		if err != nil || len(rows) != 1 || rows[0].Status != want {
+			t.Fatalf("execute=%v: %+v %v", execute, rows, err)
+		}
+	}
+	if items, err := List("parent"); err != nil || len(items) != 0 {
+		t.Fatalf("stuck removal: %+v %v", items, err)
+	}
+}
+
+func TestSnapshotCleanupPreservesSymbolicTarget(t *testing.T) {
+	root := fixture(t)
+	l, err := Acquire("parent", "symbolic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Cleanup(t, l.Close)
+	if _, err = l.OpenSnapshot(t.Context(), root, "symbolic"); err != nil {
+		t.Fatal(err)
+	}
+	rawGit(t, root, "branch", "saved-result", l.Info.Base)
+	rawGit(t, root, "symbolic-ref", l.snapshotBaseRef(), "refs/heads/saved-result")
+	if err = l.Remove(t.Context(), false); err != nil {
+		t.Fatal(err)
+	}
+	if head, err := output(t.Context(), root, "rev-parse", "--verify", "refs/heads/saved-result"); err != nil || head != l.Info.Base {
+		t.Fatalf("cleanup changed saved branch: %q %v", head, err)
+	}
+}
+
+func TestSnapshotCreationLeavesExistingRefAlone(t *testing.T) {
+	root := fixture(t)
+	l, err := Acquire("parent", "collision")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer testutil.Cleanup(t, l.Close)
+	ref := l.snapshotBaseRef()
+	head := rawGit(t, root, "rev-parse", "HEAD")
+	rawGit(t, root, "update-ref", ref, head)
+	if _, err = l.OpenSnapshot(t.Context(), root, "collision"); err == nil {
+		t.Fatal("created snapshot over existing ref")
+	}
+	if got := rawGit(t, root, "rev-parse", ref); got != head {
+		t.Fatalf("existing ref changed: %q", got)
+	}
+	if _, err = os.Stat(filepath.Join(l.dir, "meta.json")); !os.IsNotExist(err) {
+		t.Fatalf("failed creation left a manifest for an unrelated ref: %v", err)
+	}
+	rawGit(t, root, "update-ref", "-d", ref, head)
+	if _, err = l.OpenSnapshot(t.Context(), root, "collision"); err != nil {
+		t.Fatalf("same-ID retry: %v", err)
+	}
+}
+
+func TestSnapshotIgnoreRuleDoesNotDeleteInheritedFiles(t *testing.T) {
+	for _, scenario := range []string{"unchanged", "edited", "removed"} {
+		t.Run(scenario, func(t *testing.T) {
+			ctx := t.Context()
+			root := fixture(t)
+			name := "draft.local"
+			original := "untracked user draft\n"
+			put(t, filepath.Join(root, name), original)
+			l, err := Acquire("parent", "ignore")
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer testutil.Cleanup(t, l.Close)
+			info, err := l.OpenSnapshot(ctx, root, "ignore")
+			if err != nil {
+				t.Fatal(err)
+			}
+			put(t, filepath.Join(info.Path, ".gitignore"), "*.local\n")
+			put(t, filepath.Join(info.Path, "generated.local"), "ignored output")
+			want := original
+			switch scenario {
+			case "edited":
+				want = "edited draft\n"
+				put(t, filepath.Join(info.Path, name), want)
+			case "removed":
+				if err := os.Remove(filepath.Join(info.Path, name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			patch, err := l.Diff(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if changed, err := l.ApplyReviewed(ctx, nil, PatchID(patch)); !changed || err != nil {
+				t.Fatalf("apply %v %v", changed, err)
+			}
+			got, err := os.ReadFile(filepath.Join(root, name))
+			if scenario == "removed" {
+				if !os.IsNotExist(err) {
+					t.Fatalf("expected deletion: %v", err)
+				}
+			} else if err != nil || string(got) != want {
+				t.Fatalf("draft = %q, %v; patch:\n%s", got, err, patch)
+			}
+			if _, err := os.Stat(filepath.Join(root, "generated.local")); !os.IsNotExist(err) {
+				t.Fatalf("ignored output leaked: %v", err)
+			}
+			for _, path := range []string{root, info.Path} {
+				if tracked := rawGit(t, path, "ls-files", "--", name); tracked != "" {
+					t.Fatalf("real index changed: %q", tracked)
+				}
+			}
+		})
 	}
 }

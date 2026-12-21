@@ -5,6 +5,7 @@ package todo
 import (
 	"crypto/rand"
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -51,6 +52,10 @@ func Actionable(item Item) bool {
 // New steps omit ID and still require content/status. Settled transitions keep
 // Reconcile' requirement for fresh completion/reopening evidence.
 func Patch(previous, updates []Item) ([]Item, error) {
+	return PatchWithOptions(previous, updates, true)
+}
+
+func PatchWithOptions(previous, updates []Item, requireResult bool) ([]Item, error) {
 	next := append([]Item(nil), previous...)
 	byID, byStep := make(map[string]int, len(previous)), make(map[int]int, len(previous))
 	for i, item := range previous {
@@ -89,11 +94,15 @@ func Patch(previous, updates []Item) ([]Item, error) {
 		}
 		next[i] = item
 	}
-	return Reconcile(previous, next)
+	return ReconcileWithOptions(previous, next, requireResult)
 }
 
 // Reconcile validates one replacement without losing unfinished steps.
 func Reconcile(previous, proposed []Item) ([]Item, error) {
+	return ReconcileWithOptions(previous, proposed, true)
+}
+
+func ReconcileWithOptions(previous, proposed []Item, requireResult bool) ([]Item, error) {
 	if len(proposed) > MaxItems {
 		return nil, fmt.Errorf("at most %d todo items are allowed", MaxItems)
 	}
@@ -116,6 +125,7 @@ func Reconcile(previous, proposed []Item) ([]Item, error) {
 
 	}
 	next := make([]Item, 0, len(proposed))
+	var missingResults, missingReasons []string
 	for _, item := range proposed {
 		item.Content = strings.TrimSpace(item.Content)
 		item.Result = strings.TrimSpace(item.Result)
@@ -143,7 +153,7 @@ func Reconcile(previous, proposed []Item) ([]Item, error) {
 				}
 			}
 			if (prior.Status == "completed" || prior.Status == "cancelled") && item.Status != prior.Status && item.Reason == "" {
-				return nil, fmt.Errorf("reopening step %d requires a reason", item.Step)
+				return nil, fmt.Errorf("reopening step %d requires a reason; no changes applied", item.Step)
 			}
 		}
 		if used[item.ID] {
@@ -160,17 +170,31 @@ func Reconcile(previous, proposed []Item) ([]Item, error) {
 		case "pending":
 		case "in_progress":
 		case "completed":
-			if item.Result == "" && (!exists || prior.Status != "completed") {
-				return nil, fmt.Errorf("completed step %d requires a brief result", item.Step)
+			if requireResult && item.Result == "" && (!exists || prior.Status != "completed") {
+				missingResults = append(missingResults, strconv.Itoa(item.Step))
 			}
 		case "blocked", "cancelled":
 			if item.Reason == "" {
-				return nil, fmt.Errorf("%s step %d requires a reason", item.Status, item.Step)
+				missingReasons = append(missingReasons, fmt.Sprintf("%d (%s)", item.Step, item.Status))
 			}
 		default:
 			return nil, fmt.Errorf("invalid todo status %q", item.Status)
 		}
 		next = append(next, item)
+	}
+	if len(missingResults) > 0 || len(missingReasons) > 0 {
+		var parts []string
+		if len(missingResults) == 1 {
+			parts = append(parts, fmt.Sprintf("completed step %s requires a brief result", missingResults[0]))
+		} else if len(missingResults) > 1 {
+			parts = append(parts, fmt.Sprintf("completed steps %s require a brief result", strings.Join(missingResults, ", ")))
+		}
+		if len(missingReasons) == 1 {
+			parts = append(parts, fmt.Sprintf("step %s requires a reason", missingReasons[0]))
+		} else if len(missingReasons) > 1 {
+			parts = append(parts, fmt.Sprintf("steps %s require a reason", strings.Join(missingReasons, ", ")))
+		}
+		return nil, fmt.Errorf("%s; no changes applied", strings.Join(parts, "; "))
 	}
 	for _, item := range old {
 		if !used[item.ID] && item.Status != "completed" && item.Status != "cancelled" {
@@ -180,32 +204,33 @@ func Reconcile(previous, proposed []Item) ([]Item, error) {
 	return next, nil
 }
 
-// CheckSequentialProgress checks against the committed plan so one atomic batch cannot advance through multiple steps.
+// CheckSequentialProgress allows consecutive results in one atomic update.
+// Use saved step numbers so reordering a replacement cannot bypass an open step.
 func CheckSequentialProgress(previous, next []Item) error {
 	oldStatus := make(map[string]string, len(previous))
-	current := 0
-	for i, it := range previous {
-		oldStatus[it.ID] = it.Status
-		if current == 0 && it.Status != "completed" && it.Status != "cancelled" {
-			current = it.StepNumber(i)
-		}
+	for _, item := range previous {
+		oldStatus[item.ID] = item.Status
 	}
 	firstOpen := 0
 	for i, item := range next {
 		step := item.StepNumber(i)
-		if firstOpen == 0 && item.Status != "completed" && item.Status != "cancelled" {
+		if item.Status != "completed" && item.Status != "cancelled" && (firstOpen == 0 || step < firstOpen) {
 			firstOpen = step
 		}
+	}
+	for i, item := range next {
+		step := item.StepNumber(i)
 		if item.Status == "in_progress" && step != firstOpen {
 			return fmt.Errorf("sequential plan: step %d is ahead of current step %d; no changes applied", step, firstOpen)
 		}
-		// A replay of an already committed completion is safe. Fresh completions
-		// must target the head as it stood before this transaction.
-		if item.Status == "completed" && oldStatus[item.ID] != "completed" && step != current {
-			if current == 0 {
-				return fmt.Errorf("reopen a settled step with a reason before completing it")
-			}
-			return fmt.Errorf("sequential plan: complete current step %d first, one completion per update; no changes applied", current)
+		if item.Status != "completed" || oldStatus[item.ID] == "completed" {
+			continue
+		}
+		if oldStatus[item.ID] == "cancelled" || oldStatus[item.ID] == "" {
+			return fmt.Errorf("sequential plan: open step %d before completing it", step)
+		}
+		if firstOpen != 0 && step > firstOpen {
+			return fmt.Errorf("sequential plan: complete current step %d first; no changes applied", firstOpen)
 		}
 	}
 	return nil

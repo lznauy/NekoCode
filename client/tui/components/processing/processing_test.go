@@ -450,3 +450,74 @@ func TestLocalSubagentColors(t *testing.T) {
 		t.Fatalf("color changed after reuse: %+v", p.subSlots)
 	}
 }
+
+func TestLiveToolRowsFormatShellNonzero(t *testing.T) {
+	sty := styles.DefaultStyles()
+	p := NewProcessingItem(&sty)
+	p.UseHistorySummary(i18n.Chinese)
+	withOutput := &block.ContentBlock{
+		Type:         block.BlockTool,
+		ToolName:     "shell",
+		ToolArgs:     "git checkout -- a.go",
+		IsError:      true,
+		Done:         true,
+		ShellFailure: block.ShellNonzero,
+		Content:      "status: failed\nexit_code: 128\nfatal: Unable to create index.lock: Read-only file system",
+	}
+	quiet := &block.ContentBlock{
+		Type:         block.BlockTool,
+		ToolName:     "shell",
+		ToolArgs:     "grep needle foo.go",
+		IsError:      true,
+		Done:         true,
+		ShellFailure: block.ShellNonzero,
+		Content:      "status: failed\nexit_code: 1\nrecovery_hint: ignore",
+	}
+	rows := p.liveToolRows(100, []*block.ContentBlock{withOutput, quiet})
+	if !strings.Contains(rows[0], sty.Yellow.Render("非零  ")) {
+		t.Fatalf("nonzero state should be yellow: %q", rows[0])
+	}
+	plain0, plain1 := ansi.Strip(rows[0]), ansi.Strip(rows[1])
+	if !strings.Contains(plain0, "exit 128 · fatal: Unable to create index.lock") || strings.Contains(plain0, "status: failed") {
+		t.Fatalf("unexpected row with output: %q", plain0)
+	}
+	if !strings.Contains(plain1, "exit 1 · grep needle foo.go") || strings.Contains(plain1, "status: failed") {
+		t.Fatalf("unexpected quiet row: %q", plain1)
+	}
+}
+
+func TestLiveToolRowsFormatIncompleteSubtaskAsPartial(t *testing.T) {
+	sty := styles.DefaultStyles()
+	p := NewProcessingItem(&sty)
+	p.UseHistorySummary(i18n.Chinese)
+	incomplete := &block.ContentBlock{
+		Type:     block.BlockTool,
+		ToolName: "子任务未完成",
+		ToolArgs: "前端核心逻辑优化",
+		IsError:  true,
+		Done:     true,
+		Content:  "进行中（未完成）。已完成并验证的增量：\n...",
+	}
+	failed := &block.ContentBlock{
+		Type:     block.BlockTool,
+		ToolName: "子任务失败",
+		IsError:  true,
+		Done:     true,
+		Content:  "could not start",
+	}
+	rows := p.liveToolRows(100, []*block.ContentBlock{incomplete, failed})
+	if !strings.Contains(rows[0], sty.Yellow.Render("部分  ")) {
+		t.Fatalf("incomplete subtask should render yellow 部分: %q", rows[0])
+	}
+	if !strings.Contains(ansi.Strip(rows[0]), "前端核心逻辑优化 · 进行中（未完成）") {
+		t.Fatalf("incomplete subtask row should include title: %q", ansi.Strip(rows[0]))
+	}
+	if !strings.Contains(rows[1], sty.Red.Render("失败  ")) {
+		t.Fatalf("failed subtask should stay red 失败: %q", rows[1])
+	}
+	p.UseHistorySummary(i18n.English)
+	enRows := p.liveToolRows(100, []*block.ContentBlock{incomplete})
+	if !strings.Contains(enRows[0], sty.Yellow.Render("Partial")) {
+		t.Fatalf("incomplete subtask should render yellow Partial in English: %q", enRows[0])
+	}
+}

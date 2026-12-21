@@ -21,6 +21,7 @@ import (
 	"nekocode/internal/i18n"
 	logger "nekocode/internal/logging"
 	"nekocode/internal/slash"
+	"nekocode/internal/worktree"
 	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/session"
@@ -379,6 +380,8 @@ func (b *Bot) EnsureSessionIdentity() string {
 	return b.startSession().ID
 }
 
+const worktreeCleanupTimeout = 15 * time.Second
+
 func (b *Bot) DeleteSession(id string) error {
 	b.sessions.mu.Lock()
 	defer b.sessions.mu.Unlock()
@@ -414,6 +417,18 @@ func (b *Bot) DeleteSession(id string) error {
 	}
 	b.forgetPermissionSession(id)
 	var cleanupErrors []error
+	// Deletion has committed. Bound the scan while holding the session lock.
+	ctx, cancel := context.WithTimeout(context.Background(), worktreeCleanupTimeout)
+	rows, pruneErr := worktree.PruneDeleted(ctx, b.cwd, id)
+	cancel()
+	if pruneErr != nil {
+		logger.Log("worktree cleanup incomplete after deleting %s: %v. Review with /worktree prune", id, pruneErr)
+	}
+	for _, row := range rows {
+		if row.Status == "retained" {
+			logger.Log("retained worktree %s/%s after session deletion: %s; review with /worktree prune", id, row.Task, row.Reason)
+		}
+	}
 	if err := attachmentDelete.Commit(); err != nil {
 		cleanupErrors = append(cleanupErrors, err)
 	}

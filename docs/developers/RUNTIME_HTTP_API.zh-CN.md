@@ -91,6 +91,23 @@ data: {"version":"2.0","id":"evt_12","sequence":12,"run_id":"run_1","type":"run_
 
 只读视图省略工具参数、输出和运行错误正文，待办只给数量。子任务摘要可能含自由文本。运行状态为 `idle/running/waiting/done/failed/cancelled`。`context_updated` 只在快照变化时实时发送，不录制。[Headless 对应控制方法](STREAM_JSON.md)
 
+## 子任务工作树
+
+通过 `GET /capabilities` 确认 `worktrees: true`。前台空闲时调用，直接返回 JSON，无需启动模型或订阅事件。用列表中的原始 `task_id` 替换 `{id}`。单项操作必须附加 `?session_id=<当前会话>`。会话不匹配、工作树正在使用或补丁冲突时返回 409。API 会先检查整份补丁，预检发现冲突时不写入任何文件。未提供能力的宿主返回 501。
+
+| 方法 | 路径 | 请求与结果 |
+| --- | --- | --- |
+| GET | `/worktrees` | 返回当前会话的 `session_id` 和 `items`。加 `?all=1` 跨会话查看归属、Git 登记和变更状态。 |
+| GET | `/worktrees/{id}/diff` | 审查 `patch`，缺省为空。非 UTF-8 页使用 `patch_base64`。将 `next_cursor` 作为查询参数 `cursor` 继续读取，末页返回 `patch_id`。 |
+| POST | `/worktrees/{id}/apply` | 请求体为 `{"patch_id":"<diff 返回的摘要>"}`，返回 `applied`。空补丁返回 false。只写入工作区文件，不提交 Git。 |
+| GET | `/worktrees/{id}/verify` | 返回 `verification`，含 `empty`、`forward` 和 `reverse`。仅反向检查通过表示补丁可撤销，功能仍需测试。 |
+| POST | `/worktrees/prune` | 传 `{}` 预览当前仓库的孤立副本。传 `{"execute":true}` 复查并批量回收符合条件的副本，或传 `{"discard_target":"session/task"}` 永久丢弃单个孤立副本。两种操作互斥。返回 `items`，含路径、状态 `status`（`eligible`、`retained` 或 `removed`）和可选的 `reason`。 |
+| DELETE | `/worktrees/{id}` | 默认仅移除干净副本，成功返回 `removed: true`。仅在明确丢弃所有内容时传 JSON 请求体 `{"discard":true}`。删除后任务无法恢复。 |
+
+当前会话列表可包含任务标题 `title`、任务状态 `status`、仓库 `repository` 和交接或应用时记录的 `summary`。其中 `files`、`added`、`deleted`、`binary` 统计相对初始副本的增量。`state` 取 `none`、`changed`、`applied` 或 `unknown`。`changed`（旧版 `pending`）只表示副本存在增量。任务是否完成由 `status` 表示，手动整合后仍可能有副本增量。缺少摘要时按未知处理。`applied_patch_id` 是最近一次应用的补丁摘要。主 Agent 只合入部分文件时，摘要仅覆盖已合入的部分，状态仍为 `changed`。后续编辑不会实时更新记录，请用 `verify` 检查当前文件。
+
+应用前会检查所有目标文件的可写范围和写入、编辑权限。超出范围或需要额外审批时返回 409。补丁每页编码前最多 256 KiB。补丁变化会使游标和摘要失效，发生冲突后重新审查。若提示写入后检查点保存失败，先验证工作区再决定是否重试。[Headless 对应方法](STREAM_JSON.md#子任务工作树)
+
 ## 任务与后台管理
 
 详情和写操作须传 `?session_id=<parent-id>`。列表省略时使用请求开始时的当前会话。`waiting_dependencies` 不占执行槽位，上游未成功时下游为 `blocked`。

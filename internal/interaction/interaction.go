@@ -29,6 +29,9 @@ func WorkspaceApprovalLabel(target string) string {
 // ToolBrief returns a short human-readable summary of a tool call's
 // arguments, suitable for rendering next to the tool name.
 func ToolBrief(toolName, rawArgs string) string {
+	if strings.HasPrefix(toolName, "子任务") || strings.HasPrefix(toolName, "Subtask ") {
+		return text.TruncateByRune(strings.TrimSpace(rawArgs), 60)
+	}
 	if toolName == "todo_create" || toolName == "todo_update" || toolName == "todo_write" {
 		var args struct {
 			Todos   []json.RawMessage `json:"todos"`
@@ -72,10 +75,18 @@ func ToolBrief(toolName, rawArgs string) string {
 		}
 		return text.TruncateByRune(q, 60)
 	case "task", "task_batch":
-		detail := args["description"]
+		detail := args["title"]
+		if detail == "" {
+			detail = args["description"]
+		}
 		if detail == "" {
 			line, _, _ := strings.Cut(args["prompt"], "\n")
 			detail = text.TruncateByRune(strings.Trim(line, " \""), 30)
+		}
+		if detail == "" && toolName == "task_batch" {
+			if n := batchItemCount(rawArgs); n > 0 {
+				detail = fmt.Sprintf("%d items", n)
+			}
 		}
 		return taskBrief(args, detail)
 	default:
@@ -98,7 +109,20 @@ func taskBrief(args map[string]string, detail string) string {
 	if skills := args["skills"]; skills != "" && skills != "[]" {
 		profile += " + " + skills
 	}
+	if strings.TrimSpace(detail) == "" {
+		return profile
+	}
 	return profile + " · " + detail
+}
+
+func batchItemCount(rawArgs string) int {
+	var parsed struct {
+		Items []json.RawMessage `json:"items"`
+	}
+	if json.Unmarshal([]byte(rawArgs), &parsed) != nil {
+		return 0
+	}
+	return len(parsed.Items)
 }
 
 // ActivityPreview produces a single-line, detached preview without building
@@ -139,9 +163,17 @@ func ToolActivityBrief(toolName, rawArgs string, language i18n.Language) string 
 	switch toolName {
 	case "task", "task_batch":
 		args := parseToolArgs(rawArgs)
-		detail := args["description"]
+		detail := args["title"]
+		if detail == "" {
+			detail = args["description"]
+		}
 		if detail == "" {
 			detail = args["prompt"]
+		}
+		if detail == "" && toolName == "task_batch" {
+			if n := batchItemCount(rawArgs); n > 0 {
+				detail = fmt.Sprintf(language.Text("%d 项", "%d items"), n)
+			}
 		}
 		// The activity row knows the available terminal cells after rendering its columns.
 		return strings.Join(strings.Fields(text.NormalizeTerminalOutput(taskBrief(args, detail))), " ")

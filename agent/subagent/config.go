@@ -47,6 +47,7 @@ type RunConfig struct {
 	// References supplies only this task's durable source; Run owns the live tail and actor binding.
 	References        refbridge.Source
 	IsolatedWorkspace bool
+	Isolation         string
 	SubagentID        string
 	// AttemptID is assigned by the application that owns durable attempts.
 	// An empty value means no durable attempt, never an inherited parent attempt.

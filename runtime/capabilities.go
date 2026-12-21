@@ -72,3 +72,8 @@ type SubagentAttemptReader interface {
 type SubagentOutputReader interface {
 	SubagentToolOutput(sessionID, id string, sequence int, offset int64) (SubagentOutputPage, error)
 }
+
+// WorktreeManager manages private task checkouts in the selected session.
+type WorktreeManager interface {
+	Worktree(context.Context, WorktreeRequest) (WorktreeResult, error)
+}

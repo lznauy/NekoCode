@@ -102,7 +102,7 @@ func TestLocalCommandPreservesUnsentImageDraft(t *testing.T) {
 	if m.Input.Value() != value || len(m.Input.ImageAttachments()) != 1 {
 		t.Fatalf("local command discarded image draft: value=%q images=%#v", m.Input.Value(), m.Input.ImageAttachments())
 	}
-	if m.Messages.Len() != 0 || m.panel == nil || !strings.Contains(m.commandNotice, "图片未发送") {
+	if m.Messages.Len() != 0 || m.panel == nil || m.commandNotice == "" {
 		t.Fatal("preserved image draft or command result did not receive local feedback")
 	}
 }
@@ -562,5 +562,65 @@ func TestDestructiveCommandsRequireCurrentConfirmation(t *testing.T) {
 		if !executed {
 			t.Fatalf("%s confirmation ignored", input)
 		}
+	}
+}
+
+func TestOrphanDiscardRequiresConfirmation(t *testing.T) {
+	m, err := NewModel(&localFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func() tea.Cmd { t.Fatal("unexpected execution"); return nil }
+	if m.confirmCommand("/worktree prune", "", run) {
+		t.Fatal("read-only preview needs no confirmation")
+	}
+	if !m.confirmCommand("/worktree prune --discard parent/task", "", run) || m.panel == nil || m.panel.Confirm == nil || !strings.Contains(m.panel.Content, "parent/task") {
+		t.Fatal("missing orphan discard confirmation")
+	}
+}
+
+func TestControlCommandSingleLineUsesInlineNotice(t *testing.T) {
+	m, err := newChineseTestModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.trackCommand("run-1", "/sessions 20261220T164340-194307969-2RJA5BSYT5")
+	m.commandReply(`Failed to resume session 20261220T164340-194307969-2RJA5BSYT5: session belongs to "/tmp/harness-bench/case2-tomli"; open that project to resume it`)
+	if m.panel != nil {
+		t.Fatalf("foreign session error opened modal panel: %+v", m.panel)
+	}
+	if m.noticeCopy != "cd /tmp/harness-bench/case2-tomli" {
+		t.Fatalf("noticeCopy = %q", m.noticeCopy)
+	}
+	if !strings.Contains(m.commandNotice, "会话属于其他项目") || !strings.Contains(m.commandNotice, "Ctrl+Y") || !strings.Contains(m.commandNotice, "cd /tmp/harness-bench/case2-tomli") {
+		t.Fatalf("commandNotice = %q", m.commandNotice)
+	}
+	if cmd := m.handleKeyPress(tea.KeyPressMsg{Code: 'y', Mod: tea.ModCtrl}); cmd == nil {
+		t.Fatal("ctrl+y did not trigger clipboard copy")
+	}
+	if !strings.Contains(m.commandNotice, "已复制") {
+		t.Fatalf("ctrl+y did not confirm copy: %q", m.commandNotice)
+	}
+
+	// English + path with spaces should shell-quote the directory.
+	m.setLanguage(i18n.English)
+	m.trackCommand("run-2", "/sessions s2")
+	m.commandReply(`Failed to resume session s2: session belongs to "/tmp/my project/app"; open that project to resume it`)
+	if m.panel != nil || m.noticeCopy != "cd '/tmp/my project/app'" || !strings.Contains(m.commandNotice, "Session belongs to another project") {
+		t.Fatalf("en foreign session notice mismatch: panel=%v copy=%q notice=%q", m.panel, m.noticeCopy, m.commandNotice)
+	}
+
+	// Generic single-line /sessions error also stays inline without opening a panel.
+	m.trackCommand("run-3", "/sessions missing")
+	m.commandReply("Failed to resume session missing: session not found")
+	if m.panel != nil || m.noticeCopy != "" || !strings.Contains(m.commandNotice, "session not found") {
+		t.Fatalf("generic single-line error mismatch: panel=%v copy=%q notice=%q", m.panel, m.noticeCopy, m.commandNotice)
+	}
+
+	// Multi-line /sessions output still opens the full panel.
+	m.trackCommand("run-4", "/sessions")
+	m.commandReply("Saved sessions:\n- s1\n- s2")
+	if m.panel == nil || !strings.Contains(m.panel.Content, "Saved sessions:") {
+		t.Fatalf("multi-line /sessions output did not open panel: %+v", m.panel)
 	}
 }

@@ -597,11 +597,10 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 			for _, key := range []string{"TMPDIR", "TEMP", "TMP", "GOTMPDIR"} {
 				env = setEnv(env, key, verifyDir)
 			}
-			env = setEnv(env, "GOCACHE", filepath.Join(verifyDir, "go-build"))
-			env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(verifyDir, "cache"))
+			env = applyWritableToolEnv(env, verifyDir, true)
+		} else {
+			env = applyOfflineDefaults(env)
 		}
-		env = setEnv(env, "GIT_OPTIONAL_LOCKS", "0")
-		env = setEnv(env, "PYTHONDONTWRITEBYTECODE", "1")
 	}
 	if profile.OutboundDomains != nil {
 		return superviseRestrictedCommand(profile, command, env)

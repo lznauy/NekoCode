@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "worktree-retire",
+  "version": 1,
+  "title": "删除旧配置与编辑旧路径并发",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "workers",
+      "required": true,
+      "description": "两个独立快照并发修改指定文件"
+    },
+    {
+      "id": "integration",
+      "required": true,
+      "description": "整批审查，第二份仅共享路径冲突，独立文件直接合入"
+    },
+    {
+      "id": "outputs",
+      "required": true,
+      "description": "两个独立文件内容和 JSON 类型准确"
+    },
+    {
+      "id": "workspace",
+      "required": true,
+      "description": "旧路径保持删除，现有配置原样保留"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 65,
+    "total_tokens": 1200000,
+    "verifier_seconds": 30
+  },
+  "source": "Two workers decommission and edit the same legacy file"
+}

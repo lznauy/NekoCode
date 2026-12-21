@@ -111,6 +111,24 @@ func TestInputShortcutsShareTopBorder(t *testing.T) {
 	}
 }
 
+func TestInputTopBorderEmbedsNoticeWithinWidth(t *testing.T) {
+	in := NewInput(90)
+	in.SetLanguage("zh")
+	in.SetActivityHistory(true)
+	in.SetTaskObserver(true)
+	in.SetNotice("界面语言已切换为简体中文")
+	for _, width := range []int{24, 50, 90} {
+		in.SetWidth(width)
+		top := strings.Split(ansi.Strip(in.View()), "\n")[0]
+		if got := ansi.StringWidth(top); got != width {
+			t.Fatalf("width %d: top border width = %d: %q", width, got, top)
+		}
+		if width == 90 && !strings.Contains(top, "界面语言已切换为简体中文") {
+			t.Fatalf("wide top border missing notice: %q", top)
+		}
+	}
+}
+
 func TestInputFooterShowsAutoForUnsetEffortAndFitsNarrowWidth(t *testing.T) {
 	in := NewInput(42)
 	in.SetLanguage("en")

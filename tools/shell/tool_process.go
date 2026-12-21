@@ -181,9 +181,17 @@ func formatProcessResult(result processResult) string {
 		b.WriteString("timeout_hint: The hard lifetime was reached and this process has exited. Waiting cannot resume it. Inspect the cause and partial side effects before deciding whether a changed retry is justified.\n")
 	}
 	appendProcessOutput(&b, result.output)
-	if result.info.status == "failed" && !needsBuildScratch(result) {
+	if (result.info.status == "failed" || result.info.status == "timeout") && strings.Contains(result.output, "Verifying lockfile against supply-chain policies") {
+		b.WriteString("recovery_hint: pnpm attempted an online lockfile supply-chain check in the sandbox. For scripts when node_modules is already present, run with pnpm_config_verify_deps_before_run=false or invoke node_modules/.bin/<tool> directly. For offline installs without creating .pnpm-store in the workspace, pass --frozen-store --offline --frozen-lockfile (or --store-dir \"$NEKOCODE_SCRATCH/pnpm-store\").\n")
+	} else if result.info.status == "failed" && !needsBuildScratch(result) {
 		restricted := possibleSandboxRestriction(result.output)
 		switch {
+		case isWorktreeIndexReadOnly(result):
+			b.WriteString("recovery_hint: Shared Git index metadata (.git/worktrees/.../index.lock) is read-only inside the isolated worktree sandbox. Do not request writable_roots/host access to unlock it. Use read-only git commands (status/diff/show) and restore or edit files with edit/write or git show HEAD:<path> > <path>.\n")
+		case isManagedWorktreeReadOnly(result):
+			b.WriteString("recovery_hint: Managed task worktrees under .nekocode/worktrees are read-only inside the shell sandbox. Do not remove them with shell commands or request writable_roots/host access. Use worktree_remove for clean checkouts, or ask the user to run /worktree remove <id> --discard (or /worktree prune --discard <session>/<task>) when changes remain.\n")
+		case isSystemMountOrDaemonRestriction(result.output):
+			b.WriteString("recovery_hint: System store mounts and host daemons (e.g. /nix/store or nix-daemon) cannot be unlocked via writable_roots inside the sandbox. Either retry with sandbox_mode=\"host\" (subject to user approval) or use already-installed binaries/libraries without invoking the package daemon.\n")
 		case result.info.inspect && (restricted || strings.Contains(result.output, "No such file or directory") && strings.Contains(result.output, "/.nekocode-verify-")):
 			b.WriteString("recovery_hint: Inspection is offline and the workspace stays read-only. Each verify=true command has a fresh $TMPDIR. For temporary files, create them under $TMPDIR and run the check in the same command. If prerequisites are unavailable, report the limitation.\n")
 		case restricted:
@@ -192,6 +200,33 @@ func formatProcessResult(result processResult) string {
 	}
 	b.WriteString(shellCompletionHints(result))
 	return b.String()
+}
+
+func isManagedWorktreeReadOnly(result processResult) bool {
+	if !strings.Contains(result.output, "Read-only file system") {
+		return false
+	}
+	return strings.Contains(result.output, ".nekocode/worktrees") ||
+		strings.Contains(result.info.command, ".nekocode/worktrees") ||
+		strings.Contains(result.info.command, "worktree remove")
+}
+
+func isWorktreeIndexReadOnly(result processResult) bool {
+	if !strings.Contains(result.output, "Read-only file system") {
+		return false
+	}
+	return strings.Contains(result.output, "/worktrees/") && strings.Contains(result.output, "index.lock")
+}
+
+func isSystemMountOrDaemonRestriction(output string) bool {
+	if strings.Contains(output, "remounting \"") && strings.Contains(output, "Operation not permitted") {
+		return true
+	}
+	if strings.Contains(output, "/nix/var/nix/daemon-socket") {
+		return true
+	}
+	return strings.Contains(output, "/nix/store") &&
+		(strings.Contains(output, "Operation not permitted") || strings.Contains(output, "Read-only file system"))
 }
 
 // A final echo can mask an earlier build failure in a successful script.
@@ -241,7 +276,7 @@ func shellCompletionHints(result processResult) string {
 		return "\ntemp_hint: A /tmp input was reported missing. If created in an earlier isolated command, recreate it under $NEKOCODE_SCRATCH and use that path in later calls.\n"
 	}
 	if result.info.status == "failed" && result.info.exitCode == 141 && strings.Contains(result.info.command, "|") {
-		return "\nrecovery_hint: Exit 141 often means SIGPIPE from an early reader. Check which stages finished before retrying. For a finite listing, sed -n '1,50p' drains the pipe.\n"
+		return "\nnote: Exit 141 is SIGPIPE from a downstream command (e.g. head) closing the pipe early under pipefail. If the printed output already has what you need, do not retry; use sed -n '1,50p' only when you need a clean exit 0.\n"
 	}
 	return ""
 }

@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	tea "charm.land/bubbletea/v2"
-	"github.com/charmbracelet/x/ansi"
 
 	controlruntime "nekocode/runtime"
 )
@@ -116,7 +115,7 @@ func TestClipboardResultsStayWithOriginalDraft(t *testing.T) {
 				m.Update(msg)
 				valid := change == "unchanged" || change == "typing"
 				if !valid {
-					if len(m.Input.ImageAttachments()) != 0 || m.Input.Value() != beforeText || len(m.Messages.Items()) != beforeMessages {
+					if len(m.Input.ImageAttachments()) != 0 || m.Input.Value() != beforeText || len(m.Messages.Items()) != beforeMessages || m.commandNotice != "" {
 						t.Fatal("stale clipboard result changed another draft")
 					}
 					dir := os.Getenv("HOME") + "/.nekocode/tmp/images"
@@ -135,8 +134,8 @@ func TestClipboardResultsStayWithOriginalDraft(t *testing.T) {
 						t.Fatal("current text paste lost")
 					}
 				case "error":
-					if len(m.Messages.Items()) != beforeMessages+1 {
-						t.Fatal("current error lost")
+					if m.commandNotice == "" || len(m.Messages.Items()) != beforeMessages {
+						t.Fatalf("current error lost or polluted chat history: notice=%q msgs=%d", m.commandNotice, len(m.Messages.Items()))
 					}
 				}
 			})
@@ -178,12 +177,11 @@ func TestClipboardImageIsRejectedWhileBrowsingHistory(t *testing.T) {
 
 	m.handleClipboardImage(clipboardImageMsg{scope: m.clipboardScope(), data: []byte("image")})
 
-	if len(m.Messages.Items()) != 1 {
-		t.Fatalf("message count = %d, want history warning", len(m.Messages.Items()))
+	if len(m.Messages.Items()) != 0 {
+		t.Fatalf("message count = %d, want clipboard warning in command notice only", len(m.Messages.Items()))
 	}
-	got := ansi.Strip(m.Messages.Items()[0].Render(100))
-	if !strings.Contains(got, "历史") || !strings.Contains(got, "图片") {
-		t.Fatalf("history warning = %q", got)
+	if !strings.Contains(m.commandNotice, "history") && !strings.Contains(m.commandNotice, "历史") {
+		t.Fatalf("history warning = %q", m.commandNotice)
 	}
 	if len(m.Input.ImageAttachments()) != 0 {
 		t.Fatalf("history view received image attachment: %#v", m.Input.ImageAttachments())

@@ -93,7 +93,7 @@ func TestShortHistoryWindowStillShowsGlobalScrollbar(t *testing.T) {
 	if total <= viewport || bar.ViewHorizontal(80) == "" || percent != 0.5 {
 		t.Fatalf("short window lost its global position: height=%d viewport=%d position=%v", total, viewport, percent)
 	}
-	m.ReplaceMessages([]message.ChatMessage{{Role: "user", Content: strings.Repeat("new session\n", 100)}})
+	m.ReplaceHistoryWindow([]message.ChatMessage{{Role: "user", Content: strings.Repeat("new session\n", 100)}}, 0, 0, 0, false, false)
 	total, _, percent = m.ScrollbarMetrics()
 	if total != m.TotalContentHeight() || percent != m.ScrollPercent() {
 		t.Fatal("session replacement retained previous history coordinates")

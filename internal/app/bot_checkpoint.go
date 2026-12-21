@@ -17,7 +17,6 @@ import (
 	"nekocode/provider/types"
 	"nekocode/session"
 	"nekocode/session/checkpoint"
-	"nekocode/tools/execution"
 )
 
 // Close the anchor even if a host callback panics. Only a failed begin
@@ -186,7 +185,6 @@ func (b *Bot) invalidateRewindPaths(changes []checkpoint.RollbackChange) {
 		for _, change := range changes {
 			state.FileCache.Invalidate(change.Path)
 		}
-		state.SnapshotStore = execution.NewSnapshotStore()
 	}
 }
 

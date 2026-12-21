@@ -25,6 +25,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/session"
+	"nekocode/tools/core"
 )
 
 func TestRoleHistoryStdioHelper(t *testing.T) {
@@ -675,5 +676,50 @@ func TestTaskRoleScopeTracksIdlePermissionChange(t *testing.T) {
 	}
 	if got != selected || b.TaskRoleScope() != got {
 		t.Fatalf("selected scope %+v, model scope %+v", selected, got)
+	}
+}
+
+func TestToolContractIgnoresProseDescriptionChanges(t *testing.T) {
+	a := toolContract(core.Descriptor{
+		Name:        "todo_update",
+		Description: "Old description wording.",
+		Parameters: []core.Parameter{{
+			Name:        "status",
+			Type:        "string",
+			Description: "Old parameter wording.",
+			Enum:        []string{"pending", "completed"},
+			Required:    true,
+		}},
+	})
+	b := toolContract(core.Descriptor{
+		Name:        "todo_update",
+		Description: "Completely rewritten description wording.",
+		Parameters: []core.Parameter{{
+			Name:        "status",
+			Type:        "string",
+			Description: "New parameter wording.",
+			Enum:        []string{"pending", "completed"},
+			Required:    true,
+		}},
+	})
+	c := toolContract(core.Descriptor{
+		Name:        "todo_update",
+		Description: "Old description wording.",
+		Parameters: []core.Parameter{{
+			Name:        "status",
+			Type:        "string",
+			Description: "Old parameter wording.",
+			Enum:        []string{"pending", "completed", "blocked"},
+			Required:    true,
+		}},
+	})
+	ea, _ := json.Marshal(a)
+	eb, _ := json.Marshal(b)
+	ec, _ := json.Marshal(c)
+	if string(ea) != string(eb) {
+		t.Fatalf("prose wording changed contract:\n%s\n%s", ea, eb)
+	}
+	if string(ea) == string(ec) {
+		t.Fatalf("enum capability change did not change contract: %s", ea)
 	}
 }

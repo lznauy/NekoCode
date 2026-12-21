@@ -3,6 +3,7 @@ package todo
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"sync"
 
@@ -61,14 +62,14 @@ func (t *CreateTool) Execute(ctx context.Context, args map[string]any) (core.Too
 
 func (*UpdateTool) Name() string { return protocol.TodoUpdateTool }
 func (*UpdateTool) Description() string {
-	return "Before working on a planned step, mark it in_progress, then perform the work. Mark completed with the verified result, or blocked with the reason. If a result already exists when you first track it, record it directly. Batch independent starts or outcomes. In a sequential plan you can complete the current step and start the next in one call. The checklist displays routine progress; report blockers and outcomes without narrating every checkmark. To reopen a saved plan send plan_id alone."
+	return "Before working on a planned step, mark it in_progress, then perform the work. Mark completed (include a brief verified result when helpful; required in goal or delegated runs), or blocked with the reason. If a result already exists when you first track it, record it directly. Batch independent starts or outcomes. You can record consecutive results and start the next step together. Report separately if the user requested step-by-step updates. The checklist displays routine progress; report blockers and outcomes without narrating every checkmark. To reopen a saved plan send plan_id alone."
 }
 func (*UpdateTool) Parameters() []core.Parameter {
 	return []core.Parameter{
 		{Name: "updates", Type: "array", Description: "Only changed steps. Example: [{\"step\":1,\"status\":\"completed\",\"result\":\"Regression test passed\"}].", Items: &core.Schema{Type: "object", Required: []string{"step"}, Properties: map[string]core.Schema{
 			"step":   {Type: "integer", Description: "Stable number from this plan."},
 			"status": {Type: "string", Enum: []string{"pending", "in_progress", "completed", "blocked", "cancelled"}},
-			"result": {Type: "string", Description: "Actual outcome; required for completion."},
+			"result": {Type: "string", Description: "Brief actual outcome (recommended; required in goal or delegated runs)."},
 			"reason": {Type: "string", Description: "Required for blocking, cancellation or reopening."},
 			"title":  {Type: "string", Description: "Only when renaming this step."},
 		}}},
@@ -153,7 +154,23 @@ func (t *UpdateTool) commit(ctx context.Context, update protocol.TodoUpdate) (co
 		return core.ToolOutput{}, err
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Plan %s (sequential=%t, %d/%d completed):", plan.ID, plan.Sequential, protocol.CountCompleted(plan.Items), len(plan.Items))
+	openSuffix := ""
+	if update.Sequential == nil && !update.SelectOnly {
+		var open []string
+		for i, it := range plan.Items {
+			if it.Status == "pending" || it.Status == "in_progress" {
+				if len(open) == 12 {
+					open = append(open, "…")
+					break
+				}
+				open = append(open, strconv.Itoa(it.StepNumber(i)))
+			}
+		}
+		if len(open) > 0 {
+			openSuffix = ", open: " + strings.Join(open, ", ")
+		}
+	}
+	fmt.Fprintf(&b, "Plan %s (sequential=%t, %d/%d completed%s):", plan.ID, plan.Sequential, protocol.CountCompleted(plan.Items), len(plan.Items), openSuffix)
 	changed := map[int]bool{}
 	for _, item := range update.Items {
 		changed[item.Step] = true

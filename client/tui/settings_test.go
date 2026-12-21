@@ -72,14 +72,14 @@ func TestSettingFailureAndBusyStateRemainVisible(t *testing.T) {
 	m, _ := newChineseTestModel(runtime)
 	before := len(m.Messages.Items())
 	m.tryLocalCommand("/model next")
-	if m.Messages.Len() != before || m.panel == nil || !strings.Contains(m.panel.Content, "invalid setting") || runtime.selection.Model != "old" {
-		t.Fatal("failure was hidden or changed selection")
+	if m.Messages.Len() != before || m.panel != nil || !strings.Contains(m.commandNotice, "invalid setting") || runtime.selection.Model != "old" {
+		t.Fatalf("failure was hidden or opened modal panel: panel=%v notice=%q model=%q", m.panel, m.commandNotice, runtime.selection.Model)
 	}
 	m.transitionTo(stateProcessing)
 	beforeBusy := len(m.Messages.Items())
 	m.tryLocalCommand("/effort high")
-	if runtime.efforts != 0 || m.Messages.Len() != beforeBusy || m.panel == nil || m.panel.Title != "/effort" || !strings.Contains(m.panel.Content, "结束") {
-		t.Fatal("busy mutation executed or error hidden")
+	if runtime.efforts != 0 || m.Messages.Len() != beforeBusy || m.panel != nil || !strings.Contains(m.commandNotice, "结束") {
+		t.Fatalf("busy mutation executed or error hidden: panel=%v notice=%q", m.panel, m.commandNotice)
 	}
 }
 
@@ -98,10 +98,21 @@ func TestSettingCommandPreservesImageDraftWithoutNotice(t *testing.T) {
 	}
 }
 
-type silentPermissionRuntime struct{ settingsFakeRuntime }
+type silentPermissionRuntime struct {
+	settingsFakeRuntime
+	perm string
+}
 
-func (*silentPermissionRuntime) ExecuteInteractiveCommandIfCurrent(_ context.Context, _ string, input string) (string, controlruntime.LocalCommandResult, error) {
+func (r *silentPermissionRuntime) PermissionMode() string {
+	if r.perm != "" {
+		return r.perm
+	}
+	return r.settingsFakeRuntime.PermissionMode()
+}
+
+func (r *silentPermissionRuntime) ExecuteInteractiveCommandIfCurrent(_ context.Context, _ string, input string) (string, controlruntime.LocalCommandResult, error) {
 	if input == "/permission full" {
+		r.perm = "full"
 		return "", controlruntime.LocalCommandExecuted, nil
 	}
 	return "", controlruntime.LocalCommandRequiresIdle, nil
@@ -148,6 +159,33 @@ func TestSettingCommandIncludesAllFooterSettings(t *testing.T) {
 	}
 }
 
+func TestPermissionAndModeSwitchShowLocalizedNotices(t *testing.T) {
+	m, err := NewModel(&silentPermissionRuntime{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setLanguage("zh")
+	m.startChat("/permission full", nil)
+	if m.commandNotice != "权限已切换为 完全权限" {
+		t.Fatalf("zh permission notice = %q", m.commandNotice)
+	}
+	m.setLanguage("en")
+	m.startChat("/permission full", nil)
+	if m.commandNotice != "Permission set to Full access" {
+		t.Fatalf("en permission notice = %q", m.commandNotice)
+	}
+	m.setLanguage("zh")
+	m.setModeNotice(mode.Plan)
+	if m.commandNotice != "模式已切换为 规划" {
+		t.Fatalf("zh mode notice = %q", m.commandNotice)
+	}
+	m.setLanguage("en")
+	m.setModeNotice(mode.SuperAgent)
+	if m.commandNotice != "Mode set to Super" {
+		t.Fatalf("en mode notice = %q", m.commandNotice)
+	}
+}
+
 func TestLanguageSwitchFromPickerAndAcrossRestarts(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -187,8 +225,8 @@ func TestLanguageSwitchFromPickerAndAcrossRestarts(t *testing.T) {
 		t.Fatalf("custom metadata changed: %+v", got)
 	}
 	restarted.tryLocalCommand("/language fr")
-	if restarted.language != "zh" || restarted.panel == nil || !strings.Contains(restarted.panel.Content, "用法") {
-		t.Fatal("invalid selection changed the preference or lacked usage feedback")
+	if restarted.language != "zh" || restarted.panel != nil || !strings.Contains(restarted.commandNotice, "用法") {
+		t.Fatalf("invalid selection changed the preference or lacked inline usage feedback: panel=%v notice=%q", restarted.panel, restarted.commandNotice)
 	}
 	restarted.tryLocalCommand("/language EN")
 	if loadLanguage() != "en" {
@@ -207,8 +245,8 @@ func TestLanguageSaveFailureKeepsCurrentPreference(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !m.changeLanguage("/language zh") || m.language != "en" || m.panel == nil || !strings.Contains(m.panel.Content, "Could not save") {
-		t.Fatal("failed save did not preserve the current language and report the error")
+	if !m.changeLanguage("/language zh") || m.language != "en" || m.panel != nil || !strings.Contains(m.commandNotice, "Could not save") {
+		t.Fatalf("failed save did not preserve the current language and report inline error: panel=%v notice=%q", m.panel, m.commandNotice)
 	}
 }
 

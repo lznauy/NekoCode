@@ -200,7 +200,7 @@ func TestRepeatedIssuesAcrossRestartAndSuccessfulVerification(t *testing.T) {
 				if i < 3 && (n.Results[0].ReviewComplete || n.Results[0].ReadResult == nil || n.Results[0].Evidence.Blocked != 1 || n.Results[0].HandoffOutcome != "continue" && (n.Results[0].Review == nil || n.Results[0].Review.Outcome != "continue")) {
 					t.Fatal("partial handoff lost verification or continuation guidance")
 				}
-				if i == 3 && (n.Results[0].ResumeID != "" || strings.Contains(input, "Reconcile reported check")) {
+				if i == 3 && (n.Results[0].ResumeID != "" || strings.Contains(input, "Run focused checks directly")) {
 					t.Fatal("successful verification triggered more work")
 				}
 			case <-time.After(5 * time.Second):

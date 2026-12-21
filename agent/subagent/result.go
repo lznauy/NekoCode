@@ -28,9 +28,6 @@ type Result struct {
 
 type Handoff = protocol.TaskReport
 
-// VerificationCheck records worker-reported coverage, not a host verdict.
-type VerificationCheck = protocol.TaskReviewCheck
-
 // TerminalStatus is shared by the durable checkpoint and both worker hosts.
 // Once a result exists, only the sampled stop reason can mark it cancelled.
 func (r *Result) TerminalStatus(ctx context.Context, err error) string {

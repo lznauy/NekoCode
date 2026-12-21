@@ -33,7 +33,7 @@ type deliveryTool struct{ evidenceCountingTool }
 func (*deliveryTool) Description() string { return strings.Repeat("detailed inspection schema ", 500) }
 
 func TestDeliveryReservePreservesToolResultAndJSON(t *testing.T) {
-	for _, kind := range []string{"last_call", "token_limit", "ample"} {
+	for _, kind := range []string{"last_call", "token_limit", "external_limit", "ample"} {
 		t.Run(kind, func(t *testing.T) {
 			a := newTestAgent()
 			tool := &deliveryTool{}
@@ -48,6 +48,9 @@ func TestDeliveryReservePreservesToolResultAndJSON(t *testing.T) {
 			ctx := t.Context()
 			if kind == "last_call" {
 				b, _ := modelbudget.New(2)
+				ctx = modelbudget.WithRole(modelbudget.WithBudget(ctx, b), modelbudget.Coordinator, "")
+			} else if kind == "external_limit" {
+				b, _ := modelbudget.NewWithLimits(100, false, 130000)
 				ctx = modelbudget.WithRole(modelbudget.WithBudget(ctx, b), modelbudget.Coordinator, "")
 			} else {
 				limit := 50000
@@ -69,6 +72,47 @@ func TestDeliveryReservePreservesToolResultAndJSON(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSharedDeliveryWaitsForPlanAndUsesCoordinatorCost(t *testing.T) {
+	a := newTestAgent()
+	a.deps.llmClient = &deliveryModel{}
+	a.deps.ctxMgr.SelectTodoGroup("active")
+	host := &todoActivityHost{}
+	b, _ := modelbudget.NewWithLimits(100, false, 30000)
+	ctx := modelbudget.WithRole(modelbudget.WithBudget(t.Context(), b), modelbudget.Coordinator, "")
+	ctx = protocol.WithBackgroundSubmitter(ctx, host)
+	a.life.SetRunContext(ctx)
+	a.run.hasToolResults = true
+	a.modelRunner.streamCallbacks().OnUsage(types.StreamUsage{PromptTokens: 9900, CompletionTokens: 100})
+	b.ObserveTokens(10000, true)
+	check := func(ctx context.Context, want bool) {
+		t.Helper()
+		before := b.Snapshot()
+		_, err := a.modelRunner.prepareWorkingRequest(ctx, contextmgr.ModelRequest{})
+		if err != nil || a.run.deliveryOnly != want || b.Snapshot() != before {
+			t.Fatalf("delivery=%v want=%v err=%v budget=%+v", a.run.deliveryOnly, want, err, b.Snapshot())
+		}
+	}
+	check(ctx, false) // Exactly two calls still fit.
+	host.pending = 1
+	b.ObserveTokens(1, true) // A worker's last call contributes only to the shared total.
+	check(ctx, false)
+	if host.group != "active" {
+		t.Fatalf("checked plan %q", host.group)
+	}
+	host.pending = 0
+	check(protocol.WithCoordination(ctx, protocol.Coordination{GroupID: "active", PendingReviews: 1}), false)
+	check(modelbudget.WithRole(ctx, modelbudget.Work, "worker"), false)
+	check(modelbudget.WithRole(ctx, modelbudget.Handoff, "worker"), false)
+	uncapped, _ := modelbudget.New(100)
+	check(modelbudget.WithBudget(ctx, uncapped), false)
+	check(ctx, true)
+	a.run.hasToolResults = false
+	check(ctx, false)
+	a.run.reset()
+	a.run.hasToolResults = true
+	check(ctx, false)
 }
 
 func TestDeliveryRejectsUnexpectedToolWithoutReplayingWork(t *testing.T) {
@@ -189,13 +233,13 @@ func TestDeliveryDropsOversizedToolSchemaOnlyAfterEvidence(t *testing.T) {
 
 func TestDeliveryReserveTracksRecentOutputsAndResets(t *testing.T) {
 	var s runState
-	s.reserve.Observe(80)
-	s.reserve.Observe(400)
-	s.reserve.Observe(0)
+	s.reserve.Observe(0, 80)
+	s.reserve.Observe(0, 400)
+	s.reserve.Observe(0, 0)
 	if s.reserve.Reserve(0) != 720 || s.reserve.Reserve(50) != 150 {
 		t.Fatal(s.reserve)
 	}
-	s.reserve.Observe(900000)
+	s.reserve.Observe(0, 900000)
 	if s.reserve.Reserve(0) > 3072 {
 		t.Fatal(s.reserve)
 	}

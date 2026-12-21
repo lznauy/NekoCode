@@ -1,15 +1,13 @@
 """Paired Super Agent trials with two requests queued in the same session."""
 import argparse
-from contextlib import closing
 import json
 from pathlib import Path
 import re
 import tempfile
 
 from agent_eval.layout import TrialLayout
-from agent_eval.runner import execute_agent
+from agent_eval.runner import execute_agent, trial_runtime
 from agent_eval.storage import digest, read_json, write_json
-from agent_eval.telemetry import Telemetry
 from scripts.review_batch import BASE, audit, snapshot
 
 
@@ -71,7 +69,7 @@ def run(binary, model, scenario):
     layout = TrialLayout(out)
     layout.prepare()
     files, prompts = fixture(scenario)
-    with tempfile.TemporaryDirectory() as folder, closing(Telemetry(Path.home() / ".nekocode")) as tel:
+    with tempfile.TemporaryDirectory() as folder, trial_runtime() as (home, tel):
         workspace = Path(folder)
         for name, data in files.items():
             (workspace / name).write_text(data + "\n")
@@ -80,7 +78,7 @@ def run(binary, model, scenario):
                        budgets=dict(model_calls=24, total_tokens=260000, wall_seconds=110))
         write_json(out / "receipt.json", receipt)
         result = execute_agent(binary, workspace, model, "super-agent", "deny", prompts[0], receipt,
-                               tel, layout, additional_prompts=prompts[1:])
+                               tel, layout, home=home, additional_prompts=prompts[1:])
         tel.refresh()
         write_json(layout.trace("tasks.json"), tel.background() or {})
         with layout.trace("events.jsonl").open("w") as stream:

@@ -373,18 +373,19 @@ func (b *Service) ReleaseIdleHandoffs(budget *modelbudget.Budget) {
 }
 
 func (b *Service) releaseIdleHandoffsLocked(budget *modelbudget.Budget) {
-	if budget != nil && !b.budgetInUseLocked(budget, nil) {
+	if budget != nil && b.budgetPeersLocked(budget, nil) == 0 {
 		budget.ReleaseHandoffs()
 	}
 }
 
 // A budget follows its connection across plans. A terminal worker may still
 // be publishing events, but it cannot spend any more model calls.
-func (b *Service) budgetInUseLocked(budget *modelbudget.Budget, except *backgroundEntry) bool {
+func (b *Service) budgetPeersLocked(budget *modelbudget.Budget, except *backgroundEntry) int {
+	count := 0
 	for _, e := range b.entries {
 		if e != except && e.callBudget == budget && protocol.TaskActive(e.Status) {
-			return true
+			count++
 		}
 	}
-	return false
+	return count
 }

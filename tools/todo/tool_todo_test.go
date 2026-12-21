@@ -39,7 +39,7 @@ func TestPlanProgress(t *testing.T) {
 				return out.Text, err
 			}
 			if sequential {
-				for _, steps := range [][]int{{1, 2, 3, 4, 5, 6, 7, 8}, {2}, {1, 1}} {
+				for _, steps := range [][]int{{1, 2, 4}, {2}, {1, 1}} {
 					if _, err := update(steps...); err == nil || saves != 1 || protocol.CountCompleted(m.Todos()) != 0 {
 						t.Fatal("invalid update committed", steps, err)
 					}
@@ -61,7 +61,7 @@ func TestPlanProgress(t *testing.T) {
 					t.Fatal("partial batch applied")
 				}
 				out, err := update(2, 1)
-				if err != nil || !strings.Contains(out, "2/8 completed") || strings.Count(out, "\n") != 2 {
+				if err != nil || !strings.Contains(out, "2/8 completed, open: 3, 4, 5, 6, 7, 8") || strings.Count(out, "\n") != 2 {
 					t.Fatal(out, err)
 				}
 			}
@@ -138,7 +138,7 @@ func TestMalformedTodoCalls(t *testing.T) {
 	}
 }
 
-func TestSequentialAdvanceCanStartNextStep(t *testing.T) {
+func TestSequentialBatchCanStartNextStep(t *testing.T) {
 	m := contextmgr.New(contextmgr.Config{})
 	m.SelectTodoGroup("ordered")
 	tool := &UpdateTool{}
@@ -146,24 +146,25 @@ func TestSequentialAdvanceCanStartNextStep(t *testing.T) {
 		return m.ApplyTodos(u, nil)
 	})
 	create := &CreateTool{tool}
-	if _, err := create.Execute(t.Context(), map[string]any{"titles": []any{"inspect", "verify"}, "sequential": true}); err != nil {
+	if _, err := create.Execute(t.Context(), map[string]any{"titles": []any{"inspect", "merge", "verify"}, "sequential": true}); err != nil {
 		t.Fatal(err)
 	}
 	var sequential bool
 	for _, msg := range m.BuildRequest(contextmgr.ModelRequest{}) {
-		sequential = sequential || strings.Contains(msg.Content, "Only the current step can be marked completed")
+		sequential = sequential || strings.Contains(msg.Content, "Complete consecutive steps in order")
 	}
 	if !sequential {
-		t.Fatal("request must limit completions to the current step")
+		t.Fatal("request must describe ordered batches")
 	}
 	_, err := tool.Execute(t.Context(), map[string]any{"updates": []any{
 		map[string]any{"step": 1, "status": "completed", "result": "inspected"},
-		map[string]any{"step": 2, "status": "in_progress"},
+		map[string]any{"step": 2, "status": "completed", "result": "merged"},
+		map[string]any{"step": 3, "status": "in_progress"},
 	}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if items := m.Todos(); len(items) != 2 || items[0].Status != "completed" || items[1].Status != "in_progress" {
+	if items := m.Todos(); len(items) != 3 || protocol.CountCompleted(items) != 2 || items[2].Status != "in_progress" {
 		t.Fatalf("unexpected plan: %+v", items)
 	}
 }

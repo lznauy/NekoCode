@@ -19,12 +19,25 @@ Initialization is optional and can succeed once before the first user message. C
 | `server.info`, `context.snapshot` | Server metadata, or context with session and active run binding. Available during a run. |
 | `observe.overview`, `observe.runs`, `observe.run` | Overview, runs filtered by limit/state/source, and details by run_id. [Observation fields](RUNTIME_HTTP_API.md) |
 | `models.list`, `model.set`, `permissions.set` | List models. When idle, set the current session’s model or full_access. |
+| `mode.set` | Pass the current session_id and mode while idle. Returns the updated interaction mode. See interaction_mode.options in server.info. A one-shot /plan sets one_shot_mode in system/init without changing the session selection. |
+| `session.rename` | While idle, pass session_id and name to rename a saved session without switching. Up to 80 characters. An empty string clears the name. |
 | `sessions.list`, `session.new`, `session.resume`, `session.delete` | List sessions or mutate while idle. Resume and delete take session_id. The active session cannot be deleted. A binding change emits `system/session_changed`. |
 | `session.history`, `extensions.list` | Read paged history while idle (offset starts at 0, limit defaults to 100, maximum 1000). Extension discovery returns summaries. |
 | `workspace.checkpoints`, `workspace.rewind` | While idle, list checkpoints or rewind by checkpoint_id. |
 | `run.steer`, `interrupt`, `shutdown` | Steer with text during a run. Interrupt accepts cancel_queued. Shutdown accepts drain or cancel. |
 
 Pass `include_background: true` to `context.snapshot` to read `background_task_count` and `background_settlement` together. The latter is `pending` while work or notifications are outstanding, `delivery_failed` when only notification errors remain, or `settled` otherwise. Missing fields indicate unknown state. Settlement does not establish task quality.
+
+## Task worktrees
+
+Check the advertised methods and wait for an idle connection. Use `worktrees.list` (optional `all: true`) to find the raw task ID. For `worktrees.diff`, `worktrees.apply`, `worktrees.verify` and `worktrees.remove`, send the owning current `session_id` and `task_id`. Pass `cursor`, `patch_id` or explicit `discard` directly in `request`. [Results and safety checks](RUNTIME_HTTP_API.md#task-worktrees) match HTTP.
+
+Use `worktrees.prune` without arguments to preview orphaned copies in the current repository. Pass `execute: true` to remove eligible copies, or `discard_target: "session/task"` to permanently discard a single orphan after review. Read the result of each item.
+
+```json
+{"type":"control_request","request_id":"wt-1","request":{"subtype":"worktrees.list"}}
+{"type":"control_request","request_id":"wt-2","request":{"subtype":"worktrees.diff","session_id":"parent","task_id":"child"}}
+```
 
 ## Input and terminal results
 
@@ -59,6 +72,8 @@ When enabled, `token_budget` reports `limit`, `used`, `source`, `estimated` (the
 
 After a checklist update or coordination notification, the result frame may include `todos`. Counts appear in `open`, `blocked` and `cancelled`. `sync_failed` flags a failed update. Zero values are omitted. Checklist diagnostics may accompany partial reports and sync failures. Valid JSON remains unchanged.
 
-Optional `initialize.model_call_budget` (1–1000000) counts main, subtask, compaction, vision and coordination requests before dispatch, including failures and retries. It reserves up to eight distinct attempt handoffs and four coordination calls, scaled down for small budgets. Exhaustion preserves admitted work. Read balances in `execution_budget`. `external_token_limit` reports a host-enforced token limit. `parallel_step_sharing` enables optional parallel step allocation.
+Optional `initialize.model_call_budget` (1–1000000) counts main, subtask, compaction, vision and coordination requests before dispatch, including failures and retries. It reserves up to eight distinct attempt handoffs and four coordination calls, scaled down for small budgets. Exhaustion preserves admitted work. Read balances in `execution_budget`. `parallel_step_sharing` enables optional parallel step allocation.
+
+With a call budget, the host can also pass its connection-wide token limit in `initialize.external_token_limit`. After tools return and the current plan has no pending workers or reports, the coordinator estimates how many requests remain using its own previous input and output usage. If another tool round and a final reply would likely exceed the balance, it replies from the available evidence and identifies any unfinished work. The balance reflects reported usage only. The host still enforces the limit.
 
 Frames are about 8 MiB maximum and contiguous assistant aggregates are limited to 4 MiB. IDs are limited to 256 bytes. The input queue holds 32 turns or 16 MiB and a connection retains up to 10000 input IDs. The output queue is bounded at 128 frames or 16 MiB. Overflow terminates the connection. Go hosts give `headless.Serve` exclusive use of a backend and closeable streams whose Close unblocks I/O. [Integration examples](../../adapter/headless/README.md)

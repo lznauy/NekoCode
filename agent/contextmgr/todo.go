@@ -55,10 +55,11 @@ func (m *Manager) ApplyTodos(update protocol.TodoUpdate, persist func() error) (
 			}
 		}
 	} else {
+		requireResult := !update.OptionalResult
 		if update.Patch {
-			next, err = todo.Patch(previous, update.Items)
+			next, err = todo.PatchWithOptions(previous, update.Items, requireResult)
 		} else {
-			next, err = todo.Reconcile(previous, update.Items)
+			next, err = todo.ReconcileWithOptions(previous, update.Items, requireResult)
 		}
 	}
 	if err == nil && sequential && !update.SelectOnly {
@@ -106,7 +107,7 @@ func (c *contextContent) todoContext() string {
 		fmt.Fprintf(&b, "Active plan_id: %s\n", c.TodoGroup)
 	}
 	if c.SequentialPlans[c.TodoGroup] {
-		b.WriteString("Sequential plan. Only the current step can be marked completed in each update.\n")
+		b.WriteString("Sequential plan. Complete consecutive steps in order. Do not skip open steps.\n")
 	}
 	b.WriteString(c.TodoText())
 	count := 0
@@ -135,7 +136,10 @@ func (c *contextContent) todoContext() string {
 		fmt.Fprintf(&b, "\n- plan_id=%s: %d unfinished", group, pending)
 		for _, item := range items {
 			if item.Status != "completed" && item.Status != "cancelled" {
-				fmt.Fprintf(&b, "; %s", protocol.SubagentTextPreview(item.Content, 128))
+				fmt.Fprintf(&b, "; next: %s", protocol.SubagentTextPreview(item.Content, 128))
+				if pending > 1 {
+					fmt.Fprintf(&b, " (+%d more)", pending-1)
+				}
 				break
 			}
 		}

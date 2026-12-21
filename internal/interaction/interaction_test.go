@@ -75,6 +75,21 @@ func TestToolBriefTodoWrite(t *testing.T) {
 	if got != "2 items" {
 		t.Fatalf("todo_write args = %q, want 2 items", got)
 	}
+	if label := ToolBrief("子任务未完成", "前端核心逻辑优化 · 第 2 轮"); label != "前端核心逻辑优化 · 第 2 轮" {
+		t.Fatalf("subtask label = %q", label)
+	}
+}
+
+func TestTaskBatchBriefAvoidsTrailingDot(t *testing.T) {
+	if got := ToolBrief("task_batch", `{"profile":"builtin/explore","items":[{"id":"a","input":"x"},{"id":"b","input":"y"}]}`); got != "builtin/explore · 2 items" {
+		t.Fatalf("ToolBrief(task_batch) = %q", got)
+	}
+	if got := ToolActivityBrief("task_batch", `{"profile":"builtin/explore","items":[{"id":"a","input":"x"},{"id":"b","input":"y"}]}`, i18n.Chinese); got != "builtin/explore · 2 项" {
+		t.Fatalf("ToolActivityBrief(task_batch) = %q", got)
+	}
+	if got := ToolBrief("task", `{"profile":"builtin/explore"}`); got != "builtin/explore" {
+		t.Fatalf("ToolBrief(task without prompt) = %q", got)
+	}
 }
 
 func TestToolBriefPreservesFormattedValues(t *testing.T) {

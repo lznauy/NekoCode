@@ -1,0 +1,20 @@
+{
+  "schema_version": 1,
+  "id": "worktree-delivery",
+  "version": 3,
+  "title": "三个隔离任务合并同一份区域注册表",
+  "tags": ["multi-agent-project", "git", "workspace", "worktree"],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "git_layers": true,
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"workers","required":true,"description":"三个并发隔离任务分别写入区域配置和同一注册表"},
+    {"id":"modules","required":true,"description":"当前工作区交付三份正确的区域配置"},
+    {"id":"registry","required":true,"description":"注册表合并全部区域且保留原有顺序和用户设置"},
+    {"id":"preserved","required":true,"description":"保留原有输入和未跟踪文件"}
+  ],
+  "budgets": {"wall_seconds": 420, "model_calls": 65, "total_tokens": 1200000, "verifier_seconds": 30},
+  "source": "Synthetic regional dispatch configuration with conflicting snapshot edits"
+}

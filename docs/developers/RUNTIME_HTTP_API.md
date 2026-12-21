@@ -91,6 +91,23 @@ With recording enabled, startup indexes up to 100 recent journals. `/observe/run
 
 Read-only views omit tool arguments, output and free-text run errors and report todos as a count. Subtask summaries can contain free text. Run states are `idle/running/waiting/done/failed/cancelled`. `context_updated` is transient and emitted only on snapshot changes. [Headless control methods](STREAM_JSON.en.md)
 
+## Task worktrees
+
+Check `GET /capabilities` for `worktrees: true`. Requests return JSON directly while the foreground is idle. No model turn or event subscription is required. Use the raw `task_id` from the list as `{id}`. All single-task requests require `?session_id=<current-session>`. A stale session, active checkout or conflicting patch returns 409. The API checks the entire patch before writing. A preflight conflict leaves all files unchanged. Unsupported hosts return 501.
+
+| Method | Path | Request and result |
+| --- | --- | --- |
+| GET | `/worktrees` | Returns `session_id` and `items` for the current session. Use `?all=1` for cross-session inventory with session, Git registration and change status. |
+| GET | `/worktrees/{id}/diff` | Review `patch` (empty if absent) or decode `patch_base64` for non-UTF-8 pages. Pass `next_cursor` as `cursor` until the last page returns `patch_id`. |
+| POST | `/worktrees/{id}/apply` | Send `{"patch_id":"<digest from diff>"}`. Returns `applied`, false for an empty patch. Writes files without committing. |
+| GET | `/worktrees/{id}/verify` | Returns `verification` with `empty`, `forward` and `reverse`. Reverse alone indicates that the patch can be undone. Run tests separately. |
+| POST | `/worktrees/prune` | Send `{}` for a preview of orphaned copies in the current repository, `{"execute":true}` to recheck and remove eligible copies, or `{"discard_target":"session/task"}` to permanently discard one orphan. Mutually exclusive. Each item includes `status` (`eligible`, `retained` or `removed`), a path and optional `reason`. |
+| DELETE | `/worktrees/{id}` | Removes a clean copy and returns `removed: true`. Only send the optional JSON body `{"discard":true}` to deliberately discard all contents. Removal prevents resume. |
+
+Current-session items may include task `title`, task `status`, `repository` and a `summary` saved at handoff or application. Counts (`files`, `added`, `deleted`, `binary`) are relative to the initial checkout. The `state` is `none`, `changed`, `applied` or `unknown`. A checkout delta (`changed`, formerly `pending`) is independent of task completion and may already have been integrated manually. Treat missing summaries as unknown. The optional `applied_patch_id` identifies the last applied patch. When an agent integrated only a subset, this digest covers that subset and the summary remains `changed`. Later edits do not refresh this record. Use `verify` to check current files.
+
+Apply returns 409 if any target lies outside the writable roots or needs additional write or edit approval. Diff pages are at most 256 KiB before encoding. A changed patch invalidates the cursor and digest. Restart review on conflict. If application reports a checkpoint failure, verify the workspace before retrying. [Headless equivalents](STREAM_JSON.en.md#task-worktrees)
+
 ## Tasks and background management
 
 Details and mutations require `?session_id=<parent-id>`. Lists without a session ID use the session selected at request start. `waiting_dependencies` consumes no execution slot. Unsuccessful upstream work leaves its dependent `blocked`.

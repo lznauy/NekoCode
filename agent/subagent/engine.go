@@ -128,7 +128,10 @@ func (e *Engine) Run(ctx context.Context, cfg RunConfig) (result *Result, runErr
 	if cfg.OnStarted != nil {
 		cfg.OnStarted()
 	}
-	defer func() { runErr = run.saveTerminal(ctx, result, runErr) }()
+	defer func() {
+		run.appendSharedModifiedFiles(result)
+		runErr = run.saveTerminal(ctx, result, runErr)
+	}()
 	run.phase("Waiting")
 
 	if cfg.ForegroundInterval > 0 {

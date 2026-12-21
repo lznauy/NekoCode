@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 
+	"nekocode/agent/mode"
 	"nekocode/internal/slash"
 	"nekocode/runtime/api"
 )
@@ -63,4 +64,44 @@ func (m *Model) changeModelSetting(value string) bool {
 	m.refreshRuntimeStatus()
 	m.resizeMessages()
 	return true
+}
+
+func (m *Model) setPermissionNotice(perm string) {
+	tr := m.language.Text
+	var label string
+	switch strings.ToLower(strings.TrimSpace(perm)) {
+	case "manual":
+		label = tr("手动审批", "Manual")
+	case "auto":
+		label = tr("自动审批", "Automatic")
+	case "full":
+		label = tr("完全权限", "Full access")
+	default:
+		label = strings.TrimSpace(perm)
+	}
+	if label == "" {
+		return
+	}
+	m.noticeCopy = ""
+	m.commandNotice = tr("权限已切换为 ", "Permission set to ") + label
+}
+
+func (m *Model) setModeNotice(id mode.ID) {
+	tr := m.language.Text
+	var label string
+	switch id {
+	case mode.Standard:
+		label = tr("标准", "Standard")
+	case mode.Plan:
+		label = tr("规划", "Plan")
+	case mode.SuperAgent:
+		label = tr("协调", "Super")
+	default:
+		label = strings.TrimSpace(string(id))
+	}
+	if label == "" {
+		return
+	}
+	m.noticeCopy = ""
+	m.commandNotice = tr("模式已切换为 ", "Mode set to ") + label
 }

@@ -97,14 +97,14 @@ func TestReadUTF8AcrossBinarySampleBoundary(t *testing.T) {
 	}
 }
 
-func TestReadToolRecordsSnapshotInExecutionState(t *testing.T) {
+func TestReadToolIncludesContentHashTag(t *testing.T) {
 	td := fstestutil.SetupTemp(t)
 	r := &ReadTool{}
 	p := filepath.Join(td, "a.go")
 	state := execution.NewExecutionState()
 	ctx := execution.WithExecutionState(fstestutil.Context(td), state)
 
-	_, err := r.Execute(ctx, map[string]any{
+	out, err := r.Execute(ctx, map[string]any{
 		"path": p, "startLine": float64(1), "endLine": float64(5),
 	})
 	if err != nil {
@@ -112,8 +112,8 @@ func TestReadToolRecordsSnapshotInExecutionState(t *testing.T) {
 	}
 
 	tag := toolutil.ComputeFileHash("package main\n\nfunc main() {}\n")
-	if snap := state.SnapshotStore.ByHash(p, tag); snap == nil {
-		t.Fatalf("expected snapshot %s in execution state", tag)
+	if !strings.Contains(out.Text, "["+p+"#"+tag+"]") {
+		t.Fatalf("expected content hash tag %s in read output:\n%s", tag, out.Text)
 	}
 }
 

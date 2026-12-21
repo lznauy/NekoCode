@@ -119,6 +119,7 @@ func (m *Model) handleKeyPress(msg tea.KeyPressMsg) tea.Cmd {
 		}
 	}
 	if key == "ctrl+y" && m.noticeCopy != "" {
+		m.commandNotice = m.language.Text("已复制 · ", "Copied · ") + m.noticeCopy
 		return tea.SetClipboard(m.noticeCopy)
 	}
 	if key != "ctrl+y" {

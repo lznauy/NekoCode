@@ -102,6 +102,27 @@ func TestDisplayMessagesKeepsPartialTaskDetailsVisible(t *testing.T) {
 	if summary.ToolName != "子任务" || summary.Content != "未完成 1" || summary.IsError {
 		t.Fatalf("partial task summary = %+v", summary)
 	}
+
+	titled := []types.Message{
+		{Role: "assistant", ToolCalls: []types.ToolCall{
+			{ID: "t1", Function: types.FunctionCall{Name: "task", Arguments: `{"title":"前端核心逻辑优化"}`}},
+			{ID: "t2", Function: types.FunctionCall{Name: "task", Arguments: `{"title":"测试 CI 与文档优化"}`}},
+		}},
+		{Role: "tool", ToolCallID: "t1", IsError: true, Content: "step limit",
+			ToolEvidence: protocol.ToolEvidence{Schema: 1, Task: protocol.TaskObservation{ID: "a", AttemptSeq: 2, Status: "partial"}}},
+		{Role: "tool", ToolCallID: "t2", IsError: true, Content: "incomplete",
+			ToolEvidence: protocol.ToolEvidence{Schema: 1, Task: protocol.TaskObservation{ID: "b", AttemptSeq: 1, Status: "partial"}}},
+	}
+	gotTitled := projectMessages(titled, false)
+	if len(gotTitled) != 1 || len(gotTitled[0].Blocks) < 2 {
+		t.Fatalf("titled tasks = %+v", gotTitled)
+	}
+	if gotTitled[0].Blocks[0].Args != "前端核心逻辑优化 · 第 2 轮" {
+		t.Fatalf("got Args=%q", gotTitled[0].Blocks[0].Args)
+	}
+	if gotTitled[0].Blocks[1].Args != "测试 CI 与文档优化" {
+		t.Fatalf("got Args=%q", gotTitled[0].Blocks[1].Args)
+	}
 }
 
 func TestDisplayMessagesHidesImageAttachmentMetadata(t *testing.T) {

@@ -9,6 +9,22 @@ import (
 	controlruntime "nekocode/runtime"
 )
 
+func toolErrorKind(p controlruntime.ToolPayload) string {
+	if n := len(p.Evidence.Executions); n > 0 {
+		last := p.Evidence.Executions[n-1]
+		if last.ErrorKind != "" {
+			return last.ErrorKind
+		}
+		if last.Status == "blocked" {
+			return "permission"
+		}
+	}
+	if p.NonExecution.Outcome == "blocked" && p.NonExecution.Stage == "permission" {
+		return "permission"
+	}
+	return ""
+}
+
 func ApplyTool(messages *components.Messages, language i18n.Language, kind controlruntime.EventType, p controlruntime.ToolPayload) {
 	switch kind {
 	case controlruntime.EventToolStarted, controlruntime.EventToolBlocked:
@@ -17,6 +33,7 @@ func ApplyTool(messages *components.Messages, language i18n.Language, kind contr
 		tool.Content = p.Preview
 		if kind == controlruntime.EventToolBlocked {
 			tool.Content, tool.Done, tool.IsError = p.Output, true, true
+			tool.ErrorKind = toolErrorKind(p)
 			if tool.ToolName == "shell" {
 				tool.ShellFailure = ShellFailure(p.Output, true, p.Evidence.Executions, p.NonExecution)
 			}
@@ -29,8 +46,9 @@ func ApplyTool(messages *components.Messages, language i18n.Language, kind contr
 		if p.ToolName == "shell" {
 			failure = ShellFailure(p.Output, p.IsError, p.Evidence.Executions, p.NonExecution)
 		}
+		errKind := toolErrorKind(p)
 		messages.UpdateProcessing(func(item *processing.ProcessingItem) {
-			item.FinishToolResult(p.CallID, p.SubAgentID, p.Output, p.IsError, failure)
+			item.FinishToolResult(p.CallID, p.SubAgentID, p.Output, p.IsError, failure, errKind)
 		})
 	}
 }

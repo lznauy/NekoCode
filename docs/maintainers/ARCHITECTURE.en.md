@@ -18,22 +18,22 @@ TUI / IM / Headless / ACP / HTTP / A2A
                      +-- subagent
 ```
 
-## Directory migration
+## Directory layout
 
-| Current directory | Responsibility | Previous location |
-| --- | --- | --- |
-| [cmd](../../cmd) | Launch nekocode, daemon and headless | cmd/tui moved to cmd/nekocode |
-| [client/tui](../../client/tui) | Terminal interactions, internal task panel and transcript | interaction/tui |
-| [adapter](../../adapter) | ACP, Headless, IM, HTTP and A2A transports | acp, headless, interaction/connect, runtime/{httpapi,a2aapi} |
-| [agent](../../agent) | Loop, subagents, context, policy, prompts, modes and budgets | bot/{agent,contextmgr,policy,decision,prompt}, mode, util/modelbudget |
-| [tools](../../tools) | Registry, executor, permissions, sandbox and implementations | runtime and builtin under bot/extension/tool |
-| [provider](../../provider) | Model interfaces, clients, catalog and reasoning options | bot/{provider,modelcatalog,reasoning} |
-| [extension](../../extension) | Roles, skills, MCP and A2A integration | Remaining packages under bot/extension |
-| [session](../../session) | Persistence and checkpoints | bot/{session,checkpoint} |
-| [internal](../../internal) | Application wiring, configuration, project services, logging and shared helpers | bot/core and related services, logger, util |
-| [website](../../website) | Website sources and build | official |
+| Directory | Responsibility |
+| --- | --- |
+| [cmd](../../cmd) | Launch nekocode, daemon and headless |
+| [client/tui](../../client/tui) | Terminal interactions, internal task panel and transcript |
+| [adapter](../../adapter) | ACP, Headless, IM, HTTP and A2A transports |
+| [agent](../../agent) | Loop, subagents, context, policy, prompts, modes and budgets |
+| [tools](../../tools) | Registry, executor, permissions, sandbox and implementations |
+| [provider](../../provider) | Model interfaces, clients, catalog and reasoning options |
+| [extension](../../extension) | Roles, skills, MCP and A2A integration |
+| [session](../../session) | Persistence and checkpoints |
+| [internal](../../internal) | Application wiring, configuration, project services, logging and shared helpers |
+| [website](../../website) | Website sources and build |
 
-The legacy `bot/*` and top-level `mode` packages have been removed. External projects should use `nekocode/runtime/standard` for runtime construction and configuration and `nekocode/agent/mode` for mode definitions. Go restricts access to `internal` packages. Run `go test ./internal/architecture` to check dependency boundaries.
+External projects should use `nekocode/runtime/standard` for runtime construction and configuration and `nekocode/agent/mode` for mode definitions. Go restricts access to `internal` packages. Run `go test ./internal/architecture` to check dependency boundaries.
 
 ## Where to read the code
 

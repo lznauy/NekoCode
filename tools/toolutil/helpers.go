@@ -28,6 +28,33 @@ func (t *WriteModeTool) ExecutionMode(map[string]any) core.ExecutionMode {
 	return core.ModeSequential
 }
 
+// StringSliceArg parses an optional array of non-empty strings.
+func StringSliceArg(args map[string]any, name string) ([]string, error) {
+	raw, ok := args[name]
+	if !ok || raw == nil {
+		return nil, nil
+	}
+	// Preserve the distinction between an omitted list and an explicit empty list.
+	var out []string
+	switch items := raw.(type) {
+	case []string:
+		out = append([]string{}, items...)
+	case []any:
+		out = make([]string, len(items))
+		for i, item := range items {
+			out[i], _ = item.(string)
+		}
+	default:
+		return nil, fmt.Errorf("%s must be an array of strings", name)
+	}
+	for _, v := range out {
+		if v == "" {
+			return nil, fmt.Errorf("%s must contain non-empty strings", name)
+		}
+	}
+	return out, nil
+}
+
 func RequireStringArg(args map[string]any, key string) (string, error) {
 	v, ok := args[key].(string)
 	if !ok || v == "" {

@@ -19,12 +19,25 @@
 | `server.info`、`context.snapshot` | 服务器元数据，或上下文、会话 ID 及活动运行绑定。运行中可查。 |
 | `observe.overview`、`observe.runs`、`observe.run` | 聚合视图、按 limit/state/source 筛选的运行列表、按 run_id 取详情。[观测字段](RUNTIME_HTTP_API.zh-CN.md) |
 | `models.list`、`model.set`、`permissions.set` | 列模型；空闲时用 model 或 full_access 设置当前会话。 |
+| `mode.set` | 空闲时传当前 session_id 和 mode，返回更新后的工作模式。可选项见 server.info 的 interaction_mode.options。单次 /plan 通过 system/init 的 one_shot_mode 标记，不改变会话选择。 |
+| `session.rename` | 空闲时传入 session_id 和 name 修改已保存会话的名称，不切换会话。最多 80 个字符，空字符串清除名称。 |
 | `sessions.list`、`session.new`、`session.resume`、`session.delete` | 列表或空闲时变更会话，恢复和删除传 session_id。禁止删除当前会话。绑定变化发 `system/session_changed`。 |
 | `session.history`、`extensions.list` | 空闲时分页读历史（offset 从 0 开始，limit 默认 100，最大 1000）；扩展只返回摘要。 |
 | `workspace.checkpoints`、`workspace.rewind` | 空闲时列检查点或用 checkpoint_id 回退。 |
 | `run.steer`、`interrupt`、`shutdown` | 运行中以 text 追加；interrupt 可传 cancel_queued；shutdown 选择 drain 或 cancel。 |
 
 请求 `context.snapshot` 时可传 `include_background: true`。读取成功时，`background_task_count` 和 `background_settlement` 来自同一快照。后者取值为 `pending`、`delivery_failed` 或 `settled`。字段缺失表示未知，后台处理结束不代表任务通过验收。
+
+## 子任务工作树
+
+从能力列表确认方法可用后，在空闲时调用 `worktrees.list`，可传 `all: true` 跨会话查询。用列表中的原始任务 ID 调用 `worktrees.diff`、`worktrees.apply`、`worktrees.verify` 和 `worktrees.remove`。传入所属的当前 `session_id` 和 `task_id`。分页的 `cursor`、应用时必需的 `patch_id` 或显式丢弃开关 `discard` 均放在 `request` 中。[结果字段和保护措施](RUNTIME_HTTP_API.zh-CN.md#子任务工作树) 与 HTTP 一致。
+
+空闲时调用 `worktrees.prune` 预览当前仓库的孤立副本。传 `execute: true` 复查并移除符合条件的副本，或在审查后传 `discard_target: "session/task"` 永久丢弃一个指定副本。请逐项检查返回状态。
+
+```json
+{"type":"control_request","request_id":"wt-1","request":{"subtype":"worktrees.list"}}
+{"type":"control_request","request_id":"wt-2","request":{"subtype":"worktrees.diff","session_id":"parent","task_id":"child"}}
+```
 
 ## 输入与终态
 
@@ -59,6 +72,8 @@
 
 当本轮有待办更新或协调通知时，结果帧可包含 `todos`。`open`、`blocked`、`cancelled` 分别统计未结束、受阻、已取消的条目，`sync_failed` 表示同步失败。零值省略。部分交付或清单同步失败时可能附上待办说明，合法 JSON 保持原样。
 
-可选 `initialize.model_call_budget` 为 1–1000000，覆盖该连接的主任务、子任务、压缩、识图和协调请求，发出前计数，失败、重试也占用。最多为不同 attempt 的交接预留 8 次、协调预留 4 次，小预算按比例缩减。额度耗尽保留已受理工作；`execution_budget` 可查余额。`external_token_limit` 仅报告宿主的 token 限额，`parallel_step_sharing` 为可选的并行步数分配。
+可选 `initialize.model_call_budget` 为 1–1000000，覆盖该连接的主任务、子任务、压缩、识图和协调请求，发出前计数，失败、重试也占用。最多为不同 attempt 的交接预留 8 次、协调预留 4 次，小预算按比例缩减。额度耗尽保留已受理工作。`execution_budget` 可查余额。`parallel_step_sharing` 为可选的并行步数分配。
+
+设置调用预算后，还可用 `initialize.external_token_limit` 告知主 Agent 宿主对整个连接执行的 token 上限。工具返回且当前计划没有待处理的子任务或报告时，主 Agent 按自己上次请求的输入和输出用量估算剩余轮次。如果余额预计不足以再调用一次工具并回复，就直接根据已有证据回复，说明未完成项。余额只计入已上报的用量，宿主仍负责执行上限。
 
 单帧约 8 MiB，连续 assistant 聚合块限 4 MiB。ID 限 256 字节。排队最多 32 轮、16 MiB；连接最多保留 10000 个输入 ID。输出队列限 128 帧、16 MiB，超限终止连接。Go 宿主 `headless.Serve` 独占 Backend 与可关闭流，Close 必须解除阻塞读写。[集成示例](../../adapter/headless/README.md)

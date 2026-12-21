@@ -16,6 +16,7 @@ import (
 	"nekocode/provider/types"
 	"nekocode/session"
 	"nekocode/tools"
+	"nekocode/tools/core"
 	"nekocode/tools/permission"
 )
 
@@ -86,7 +87,7 @@ func (b *Bot) historyScope(access permission.Mode, includeReports bool) protocol
 			return b.role.declared == nil || binding != nil && slices.Contains(binding.Profile.Tools, entry.Tool.Name())
 		})
 		for _, tool := range descriptors {
-			_ = enc.Encode(tool)
+			_ = enc.Encode(toolContract(tool))
 		}
 	}
 	scope := protocol.TaskRoleScope{Role: types.RoleIdentity{ID: b.role.declared.HistoryID(), Revision: fmt.Sprintf("%x", current.Sum(nil))}}
@@ -96,6 +97,50 @@ func (b *Bot) historyScope(access permission.Mode, includeReports bool) protocol
 		}
 	}
 	return scope
+}
+
+// toolContract strips prose descriptions so wording edits do not invalidate
+// role history while capability or parameter schema changes still do.
+func toolContract(d core.Descriptor) core.Descriptor {
+	out := core.Descriptor{Name: d.Name}
+	if len(d.Parameters) > 0 {
+		out.Parameters = make([]core.Parameter, len(d.Parameters))
+		for i, p := range d.Parameters {
+			out.Parameters[i] = core.Parameter{
+				Name:       p.Name,
+				Type:       p.Type,
+				Required:   p.Required,
+				Enum:       p.Enum,
+				Items:      schemaContract(p.Items),
+				Properties: schemaMapContract(p.Properties),
+			}
+		}
+	}
+	return out
+}
+
+func schemaContract(s *core.Schema) *core.Schema {
+	if s == nil {
+		return nil
+	}
+	return &core.Schema{
+		Type:       s.Type,
+		Enum:       s.Enum,
+		Items:      schemaContract(s.Items),
+		Properties: schemaMapContract(s.Properties),
+		Required:   s.Required,
+	}
+}
+
+func schemaMapContract(m map[string]core.Schema) map[string]core.Schema {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]core.Schema, len(m))
+	for k, v := range m {
+		out[k] = *schemaContract(&v)
+	}
+	return out
 }
 
 // Capture the role once for the history projection and the execution that

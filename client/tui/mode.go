@@ -103,14 +103,19 @@ func (m *Model) applyModeChange(msg modeChangedMsg) tea.Cmd {
 	m.modeChanging = false
 	// A completed mutation can be queued behind another client's session
 	// switch. Read the current mode instead of replaying the old session's view.
+	var selected mode.ID
 	if source, ok := m.Runtime.(modeRuntime); ok {
-		m.applyModeStatus(source.InteractionMode())
+		state := source.InteractionMode()
+		selected = state.Selected
+		m.applyModeStatus(state)
 	}
 	if msg.generation != m.load.generation {
 		return nil
 	}
 	if msg.err != nil {
 		m.showCommandResult("/mode", msg.err.Error())
+	} else if selected != "" {
+		m.setModeNotice(selected)
 	}
 	// Restoring suggestions reads the draft without replacing text or attachments.
 	m.refreshSuggestions()

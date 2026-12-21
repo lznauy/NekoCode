@@ -435,3 +435,86 @@ func TestTokenCeilingCannotBeRelaxed(t *testing.T) {
 		}
 	}
 }
+
+func TestBackgroundStepYieldReservesIntegrationShare(t *testing.T) {
+	b, _ := NewWithLimits(110, true, 0)
+	ctx := WithBudget(t.Context(), b)
+	peers := 0
+	yield := b.BackgroundYield(func() int { return peers })
+	peers = 4
+	limit := ParallelStepLimit(WithParallelWorkers(ctx, 5))
+	if limit != 15 || yield(limit-1) || !yield(limit) {
+		t.Fatal("expected five workers plus integration, with a report per worker")
+	}
+	for b.Snapshot().WorkRemaining > 5+16 {
+		if err := Admit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !yield(7) || yield(0) {
+		t.Fatal("late worker did not preserve calls for reports and integration")
+	}
+	peers = 0
+	if yield(7) {
+		t.Fatal("finished workers still reserved handoffs")
+	}
+	for b.Snapshot().WorkRemaining > 1+16 {
+		if err := Admit(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !yield(8) {
+		t.Fatal("last worker spent the integration reserve")
+	}
+}
+
+// Replay the call counts from a five-worker delivery. The coordinator uses
+// the same ordinary pool for review and must still be able to start tests.
+func TestBackgroundWorkersLeaveCapacityForVerification(t *testing.T) {
+	b, _ := New(110)
+	ctx := WithBudget(t.Context(), b)
+	spend := func(n int) {
+		t.Helper()
+		for range n {
+			if err := Admit(ctx); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	spend(16)
+	workers := 5
+	yield := b.BackgroundYield(func() int { return workers - 1 })
+	if yield(0) || yield(1) {
+		t.Fatal("first step was blocked")
+	}
+	// Four siblings finish in 8, 9, 11 and 12 calls.
+	spend(8 + 9 + 11 + 12)
+	workers = 1
+	steps := 0
+	for !yield(steps) {
+		spend(1)
+		steps++
+	}
+	spend(1)  // worker report
+	spend(18) // coordinator review, merge and verification dispatch
+	if steps != 12 || b.Snapshot().WorkRemaining != 11 {
+		t.Fatalf("steps=%d budget=%+v", steps, b.Snapshot())
+	}
+	// A prior report still being delivered at startup must not cap a new
+	// verification attempt that runs alone from its first step onward.
+	workers = 2
+	verify := b.BackgroundYield(func() int { return workers - 1 })
+	for step := range 10 {
+		if step == 1 {
+			workers = 1
+		}
+		if verify(step) {
+			t.Fatalf("verification inherited a previous batch limit at %d", step)
+		}
+		spend(1)
+	}
+	spend(1)
+	if s := b.Snapshot(); s.HandoffRemaining != 8 || s.CoordinatorRemaining != 4 || s.WorkRemaining != 0 {
+		t.Fatal(s)
+	}
+}

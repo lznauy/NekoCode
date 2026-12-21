@@ -262,6 +262,28 @@ func TestSafeManagementAndTemporaryIndex(t *testing.T) {
 		t.Fatal("management executed repository hook or filter")
 	}
 }
+func TestResumeRejectsWorkingDirectoryReplacedByFile(t *testing.T) {
+	root := fixture(t)
+	sub := filepath.Join(root, "module")
+	if err := os.Mkdir(sub, 0700); err != nil {
+		t.Fatal(err)
+	}
+	put(t, filepath.Join(sub, "source"), "content")
+	rawGit(t, root, "add", "module")
+	rawGit(t, root, "commit", "-m", "module")
+	task := openTask(t, t.Context(), sub, "moved")
+	if err := os.Rename(task.Info.Cwd, filepath.Join(task.Info.Path, "renamed")); err != nil {
+		t.Fatal(err)
+	}
+	put(t, task.Info.Cwd, "replacement")
+	if _, err := task.Load(t.Context(), sub, "moved"); err == nil {
+		t.Fatal("resumed a worker with a regular file as its working directory")
+	}
+	if _, err := task.LoadForReview(t.Context(), sub, "moved"); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMissingRepositoryAndMissingWorktree(t *testing.T) {
 	root := fixture(t)
 	l, e := Acquire("parent", "missing")
@@ -591,7 +613,7 @@ func TestApplyCheckpointSkippedForEmptyConflictAndUnsupportedType(t *testing.T) 
 
 func TestCheckpointPathsRejectGitlink(t *testing.T) {
 	raw := []byte(":160000 160000 1111111 2222222 M\x00submodule\x00")
-	if _, err := applyPaths(t.TempDir(), raw, true); err == nil || !strings.Contains(err.Error(), "checkpoint does not support") {
+	if _, err := parseChanges(raw, true); err == nil || !strings.Contains(err.Error(), "checkpoint does not support") {
 		t.Fatalf("gitlink plan err=%v", err)
 	}
 }
@@ -899,5 +921,55 @@ func TestRemovalPreservesPopulatedSubmodule(t *testing.T) {
 	}
 	if err := task.Remove(t.Context(), true); err != nil {
 		t.Fatalf("explicit discard: %v", err)
+	}
+}
+
+func TestPatchUnaffectedByDiffContextPreference(t *testing.T) {
+	ctx := t.Context()
+	root := fixture(t)
+	put(t, filepath.Join(root, "same.txt"), "first\nsecond\nthird\n")
+	rawGit(t, root, "commit", "-am", "three lines")
+	l := openTask(t, ctx, root, "context")
+	put(t, filepath.Join(l.Info.Path, "same.txt"), "first\nchanged\nthird\n")
+	patch, err := l.Diff(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawGit(t, root, "config", "diff.context", "0")
+	if s, err := l.Verify(ctx); err != nil || !s.Forward || s.Reverse {
+		t.Fatalf("clean parent: %+v %v", s, err)
+	}
+	if changed, err := l.ApplyReviewed(ctx, nil, PatchID(patch)); !changed || err != nil {
+		t.Fatalf("apply: %v %v", changed, err)
+	}
+	if s, err := l.Verify(ctx); err != nil || s.Forward || !s.Reverse {
+		t.Fatalf("after apply: %+v %v", s, err)
+	}
+}
+
+func TestApplyPreservesConcurrentWhitespaceChanges(t *testing.T) {
+	ctx := t.Context()
+	root := fixture(t)
+	path := filepath.Join(root, "same.txt")
+	put(t, path, "first\nlabel = 'a b'\nlast\n")
+	rawGit(t, root, "commit", "-am", "label")
+	rawGit(t, root, "config", "apply.ignoreWhitespace", "change")
+	l := openTask(t, ctx, root, "whitespace")
+	put(t, filepath.Join(l.Info.Path, "same.txt"), "first\nlabel = 'new'\nlast\n")
+	patch, err := l.Diff(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := "first\nlabel = 'a  b'\nlast\n"
+	put(t, path, local)
+	if s, err := l.Verify(ctx); err != nil || s.Forward {
+		t.Errorf("unexpected verification: %+v %v", s, err)
+	}
+	cp := new(recordingApplyCheckpoint)
+	if changed, err := l.ApplyReviewed(ctx, cp, PatchID(patch)); changed || !errors.Is(err, ErrApplyCheck) || cp.begin != 0 {
+		t.Errorf("unexpected apply: %v %v, checkpoint %d", changed, err, cp.begin)
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != local {
+		t.Fatalf("parent changed: %q %v", got, err)
 	}
 }

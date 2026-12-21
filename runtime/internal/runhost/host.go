@@ -120,8 +120,13 @@ func (h *Host) PendingBackgroundPlan(groupID string) int {
 	return h.services.Tasks.PendingPlan(h.services.CurrentSessionID(), groupID)
 }
 
-func (h *Host) PendingBackgroundReview(groupID, taskID string) (pending, complete bool) {
-	return h.services.Tasks.PendingReview(h.services.CurrentSessionID(), groupID, taskID)
+func (h *Host) BackgroundWait(groupID, taskID string) protocol.BackgroundWait {
+	return h.services.Tasks.WaitState(h.services.CurrentSessionID(), groupID, taskID)
+}
+
+func (h *Host) PendingBackgroundReview(groupID, taskID string) (bool, bool) {
+	state := h.BackgroundWait(groupID, taskID)
+	return state.ReviewPending, state.ReviewComplete
 }
 
 func (h *Host) CancelBackground(ctx context.Context, id string) error {

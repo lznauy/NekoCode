@@ -33,10 +33,11 @@ func reviewPreview(review protocol.TaskReview) (*protocol.TaskReview, bool, int)
 				Outcome:    review.Outcome,
 				NextAction: protocol.SubagentTextPreview(review.NextAction, protocol.MaxNextActionBytes),
 			},
-			WorkspaceKind: review.WorkspaceKind,
-			WorkspacePath: protocol.SubagentTextPreview(review.WorkspacePath, 1024),
-			WorkspaceBase: protocol.SubagentTextPreview(review.WorkspaceBase, 256),
-			SourceHead:    protocol.SubagentTextPreview(review.SourceHead, 256),
+			WorktreeChanges: review.WorktreeChanges,
+			WorkspaceKind:   review.WorkspaceKind,
+			WorkspacePath:   protocol.SubagentTextPreview(review.WorkspacePath, 1024),
+			WorkspaceBase:   protocol.SubagentTextPreview(review.WorkspaceBase, 256),
+			SourceHead:      protocol.SubagentTextPreview(review.SourceHead, 256),
 		}
 		if len(review.Unfinished) > 0 {
 			preview.Unfinished = []string{"Unfinished work recorded; see full canonical report."}

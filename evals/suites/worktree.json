@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "worktree",
+  "version": 5,
+  "cases": [
+    "worktree-fanout",
+    "worktree-baselines",
+    "worktree-rename",
+    "worktree-selective",
+    "worktree-delivery",
+    "worktree-pipeline",
+    "worktree-context",
+    "worktree-nearby",
+    "worktree-retire",
+    "worktree-addadd",
+    "worktree-keep",
+    "worktree-mixed",
+    "worktree-draft",
+    "worktree-crlf",
+    "worktree-dual"
+  ]
+}

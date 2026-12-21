@@ -161,7 +161,7 @@ func (doc *roleManifest) builtinTools(hasTool func(string) bool) ([]string, erro
 			return nil, fmt.Errorf("unknown builtin tool %q", ref)
 		}
 		switch name {
-		case "skill", "capability", "a2a_agents", "a2a_task", "agent_profiles", protocol.SubmitResultTool, "task", "task_batch", "task_list", "task_result", "task_submit", "task_cancel":
+		case "skill", "capability", "a2a_agents", "a2a_task", "agent_profiles", protocol.SubmitResultTool, "task", "task_batch", "task_list", "task_result", "task_submit", "task_cancel", "worktree_diff", "worktree_verify", "worktree_apply", "worktree_remove":
 			return nil, fmt.Errorf("reserved runtime tool %q", name)
 		}
 		tools := []string{name}

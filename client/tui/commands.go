@@ -3,12 +3,15 @@ package tui
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/agent/mode"
+	"nekocode/client/tui/components"
 	"nekocode/client/tui/components/message"
 	"nekocode/client/tui/internal/commandpanel"
 	"nekocode/client/tui/internal/taskpanel"
@@ -25,7 +28,7 @@ func (m *Model) finishLocalCommandInput(value string) {
 		return
 	}
 	if !settingCommand(value) {
-		m.commandNotice = "图片未发送，草稿已保留。"
+		m.commandNotice = m.language.Text("图片未发送，草稿已保留。", "Images were not sent; draft kept.")
 	}
 }
 
@@ -37,7 +40,7 @@ func (m *Model) finishLocalCommandInput(value string) {
 // (e.g. copying an emitted authorization link to the clipboard).
 func (m *Model) tryLocalCommandForSession(value string, sessionID string) (bool, tea.Cmd) {
 	if m.Runtime.CurrentSessionID() != sessionID {
-		m.commandNotice = "会话已切换，消息已保留在输入框中。"
+		m.commandNotice = m.language.Text("会话已切换，消息已保留在输入框中。", "Session changed; message kept in input.")
 		return true, nil
 	}
 	handled, cmd := m.clientCommand(value, sessionID)
@@ -87,7 +90,25 @@ func (m *Model) showLocalCommandResult(value, out string, status controlruntime.
 		}
 		// Local commands emit no runtime events, so status fields they can
 		// change (e.g. the permission mode) must be refreshed here.
-		m.Input.SetPermissionMode(m.Runtime.PermissionMode())
+		perm := m.Runtime.PermissionMode()
+		m.Input.SetPermissionMode(perm)
+		if name, args := slash.Split(value); args != "" {
+			switch name {
+			case "/permission":
+				if perm == "" {
+					perm = args
+				}
+				m.setPermissionNotice(perm)
+			case "/mode":
+				if source, ok := m.Runtime.(modeRuntime); ok {
+					state := source.InteractionMode()
+					m.applyModeStatus(state)
+					m.setModeNotice(state.Selected)
+				} else {
+					m.setModeNotice(mode.ID(strings.ToLower(strings.TrimSpace(args))))
+				}
+			}
+		}
 		return true, nil
 	case controlruntime.LocalCommandRequiresIdle:
 		if m.state == stateProcessing {
@@ -261,6 +282,10 @@ func (m *Model) confirmCommand(value string, owner string, run func() tea.Cmd) b
 	case strings.EqualFold(name, "/worktree"):
 		action, rest := slash.CutWord(args)
 		id, flag := slash.CutWord(rest)
+		if action == "prune" && id == "--discard" && flag != "" {
+			description = fmt.Sprintf(m.language.Text("永久删除孤立工作树 %s，包括未应用的修改和忽略文件。", "Permanently remove orphan %s, including unapplied edits and ignored files."), flag)
+			break
+		}
 		if action != "remove" || flag != "--discard" {
 			return false
 		}
@@ -318,8 +343,74 @@ func (m *Model) showCommandResult(input, content string) bool {
 		return false
 	}
 	p.SetContent(content)
+	if m.showInlineCommandNotice(p.Title, p.Content) {
+		return true
+	}
 	m.openPanel(p)
 	return true
+}
+
+func isNoticeCommand(title string) bool {
+	switch title {
+	case "/plan", "/goal", "/new", "/sessions", "/fork", "/mode", "/model", "/permission", "/effort", "/export", "/language":
+		return true
+	default:
+		return false
+	}
+}
+
+func (m *Model) showInlineCommandNotice(title, content string) bool {
+	if !isNoticeCommand(title) || strings.Contains(content, "\n") {
+		return false
+	}
+	if strings.TrimSpace(content) == "" {
+		return true
+	}
+	if title == "/sessions" {
+		if dir, ok := extractForeignSessionDir(content); ok {
+			m.showCopyNotice(
+				m.language.Text("会话属于其他项目", "Session belongs to another project"),
+				"cd "+shellQuote(dir),
+			)
+			return true
+		}
+	}
+	m.noticeCopy = ""
+	m.commandNotice = components.CleanText(strings.Join(strings.Fields(content), " "))
+	return true
+}
+
+func extractForeignSessionDir(content string) (string, bool) {
+	const prefix = "session belongs to "
+	const suffix = "; open that project to resume it"
+	_, rest, ok := strings.Cut(content, prefix)
+	if !ok {
+		return "", false
+	}
+	quoted, _, ok := strings.Cut(rest, suffix)
+	if !ok {
+		return "", false
+	}
+	dir, err := strconv.Unquote(quoted)
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "", false
+	}
+	return dir, true
+}
+
+func shellQuote(value string) string {
+	if value == "" {
+		return "''"
+	}
+	for i := 0; i < len(value); i++ {
+		c := value[i]
+		safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '/' || c == '.' || c == '_' || c == '-' || c == ':' || c == '@' || c == '+' || c == '=' || c == ','
+		if !safe {
+			return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
+		}
+	}
+	return value
 }
 
 func (m *Model) showInfo(title, content string) {

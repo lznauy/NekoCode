@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 
 	modelbudget "nekocode/agent/budget"
+	"nekocode/agent/mode"
 	"nekocode/internal/cleanup"
 	"nekocode/internal/version"
 	"nekocode/protocol"
@@ -287,6 +288,9 @@ func (s *server) start(ctx context.Context, input userInput) error {
 	// Snapshot configuration before starting the runner, then publish init with
 	// the allocated ID before consuming any of its buffered events.
 	init := s.initFields(ctx)
+	if init != nil && mode.OneShot(input.text) {
+		init["one_shot_mode"] = mode.Plan
+	}
 	reject := func(err error) error {
 		cancel()
 		if sendErr := s.sendTurn("system", init); sendErr != nil {

@@ -135,6 +135,12 @@ func TestSequentialPlanRollbackAndBlockedHead(t *testing.T) {
 	if _, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 1, Status: "blocked", Reason: "needs input"}}}, nil); err != nil || m.Status().TasksActionable {
 		t.Fatalf("queued step after a blocker became actionable: %v", err)
 	}
+	if _, err := m.ApplyTodos(protocol.TodoUpdate{Patch: true, Items: []protocol.TodoItem{{Step: 2, Status: "completed", Result: "done"}}}, nil); err == nil {
+		t.Fatal("completion skipped the blocked step")
+	}
+	if items := m.Todos(); items[0].Status != "blocked" || items[1].Status != "pending" {
+		t.Fatalf("rejected update changed the plan: %+v", items)
+	}
 	m.SelectTodoGroup("other")
 	sequential = false
 	if _, err := m.ApplyTodos(create, nil); err != nil {

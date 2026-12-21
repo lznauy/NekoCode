@@ -384,21 +384,22 @@ func TestTokenLimitIsIncompleteRun(t *testing.T) {
 
 func TestFilteredOrMalformedToolReplyCannotComplete(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		token types.StreamToken
+		name      string
+		token     types.StreamToken
+		wantCalls int
 	}{
-		{"filtered", types.StreamToken{FinishReason: "content_filter"}},
-		{"OpenAI missing calls", types.StreamToken{FinishReason: "tool_calls"}},
-		{"Anthropic missing calls", types.StreamToken{FinishReason: "tool_use"}},
-		{"missing ID", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Name: "read", Arguments: "{}"}}},
-		{"blank name", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{ID: "r", Name: " ", Arguments: "{}"}}},
-		{"invalid JSON", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "r", Name: "read", Arguments: "{"}}},
-		{"null arguments", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "r", Name: "read", Arguments: "null"}}},
+		{"filtered", types.StreamToken{FinishReason: "content_filter"}, 1},
+		{"OpenAI missing calls", types.StreamToken{FinishReason: "tool_calls"}, 1},
+		{"Anthropic missing calls", types.StreamToken{FinishReason: "tool_use"}, 1},
+		{"missing ID", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Name: "read", Arguments: "{}"}}, 1},
+		{"blank name", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{ID: "r", Name: " ", Arguments: "{}"}}, 1},
+		{"invalid JSON", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "r", Name: "read", Arguments: "{"}}, 1 + maxToolBatchRepairs},
+		{"null arguments", types.StreamToken{ToolCallDelta: &types.ToolCallDelta{Index: 0, ID: "r", Name: "read", Arguments: "null"}}, 1 + maxToolBatchRepairs},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			a, llm := newTestAgentWithLLM(types.StreamToken{Content: "."}, tc.token)
 			result := a.RunContext(t.Context(), "check that", nil, nil)
-			if result.Error == nil || result.FinalOutput != "" || result.StopReason != "incomplete" || llm.calls != 1 {
+			if result.Error == nil || result.FinalOutput != "" || result.StopReason != "incomplete" || llm.calls != tc.wantCalls {
 				t.Fatalf("reply=%+v calls=%d", result, llm.calls)
 			}
 			for _, message := range a.deps.ctxMgr.Snapshot().Transcript {

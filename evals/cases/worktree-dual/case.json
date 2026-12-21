@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "worktree-dual",
+  "version": 1,
+  "title": "两个共享文件中只有路由冲突，限额仍需同时更新",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "workers",
+      "required": true,
+      "description": "2 个独立快照各改指定文件，任务执行有重叠"
+    },
+    {
+      "id": "integration",
+      "required": true,
+      "description": "两份补丁按审查顺序合入，第二份只跳过 routes.ini"
+    },
+    {
+      "id": "outputs",
+      "required": true,
+      "description": "每份独立 JSON 的值和类型准确"
+    },
+    {
+      "id": "workspace",
+      "required": true,
+      "description": "路由保留 east，上下限分别更新为 4 和 12，其他文件保持原样"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 65,
+    "total_tokens": 1200000,
+    "verifier_seconds": 30
+  },
+  "source": "Resolve competing routes while merging disjoint edits to a second shared file in the same patches"
+}

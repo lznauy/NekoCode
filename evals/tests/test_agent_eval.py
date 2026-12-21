@@ -21,7 +21,10 @@ from agent_eval.verification import verify, stop_process
 
 FAKE = r'''#!/usr/bin/env python3
 import json,os,pathlib,sys
-root=pathlib.Path(os.environ['EVAL_TEST_TELEMETRY'])
+root=pathlib.Path(os.environ['EVAL_TEST_TELEMETRY']) if os.environ.get('EVAL_TEST_TELEMETRY') else pathlib.Path.home()/'.nekocode'
+if 'EVAL_TEST_HOME_RECORD' in os.environ:
+ pathlib.Path(os.environ['EVAL_TEST_HOME_RECORD']).write_text(str(root))
+ (root/'worktrees'/'fake').mkdir(parents=True)
 sid='test-session'
 polls=0
 def emit(x):
@@ -196,6 +199,19 @@ class EvalTests(unittest.TestCase):
         binary.write_text(FAKE.replace('#!/usr/bin/env python3', '#!'+sys.executable,1))
         binary.chmod(0o700)
         return binary
+
+    def test_disposable_agent_home(self):
+        home = self.root / "user"
+        data = home / ".nekocode"
+        data.mkdir(parents=True)
+        record = self.root / "home-record"
+        with patch.dict(os.environ, HOME=str(home), EVAL_TEST_HOME_RECORD=str(record), EVAL_TEST_TELEMETRY=""):
+            result = run_trial(load_case("review-clean"), self.fake_binary(), "fixed", "standard",
+                               data, self.root / "trial", 1)
+        self.assertTrue(result["success"], result)
+        self.assertEqual(result["cost"]["model_calls"], 1)
+        self.assertFalse(Path(record.read_text()).exists())
+        self.assertEqual(list(data.iterdir()), [])
 
     def test_real_protocol_driver_with_fake_backend_and_product_snapshot(self):
         case=load_case('review-clean')

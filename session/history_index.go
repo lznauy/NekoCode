@@ -15,15 +15,16 @@ import (
 
 	"nekocode/internal/cleanup"
 	"nekocode/internal/fs"
+	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/tools/refbridge"
 )
 
 const historyHeaderSize = 64
-const historyEntrySize = 40
-const historyIndexMagic = 0x344958484f4b454e // v4 binds the index to the transcript identity and revision
+const historyEntrySize = 48
+const historyIndexMagic = 0x354958484f4b454e // v5 tracks cumulative display tool calls per entry
 
-type historyMeta struct{ size, revision, count, owner, reference, identity int64 }
+type historyMeta struct{ size, revision, count, owner, reference, identity, tools int64 }
 
 // Both tokens fit in the fixed-size index header. The identity stays stable on
 // append, while the revision also changes on a same-length in-place restore.
@@ -40,6 +41,21 @@ type historyEntry struct {
 	offset, length, owner int64
 	crc                   uint32
 	reference             int64
+	tools                 int64
+}
+
+func countDisplayToolCalls(msg *types.Message) int {
+	if msg == nil {
+		return 0
+	}
+	count := 0
+	for i := range msg.ToolCalls {
+		call := &msg.ToolCalls[i]
+		if call.ID != "" && call.Function.Name != protocol.SubmitResultTool {
+			count++
+		}
+	}
+	return count
 }
 
 func readHistoryMeta(f *os.File) (historyMeta, error) {
@@ -88,8 +104,15 @@ func readHistoryEntry(f *os.File, seq int64) (historyEntry, error) {
 	}
 	var b [historyEntrySize]byte
 	_, err := f.ReadAt(b[:], historyHeaderSize+(seq-1)*historyEntrySize)
-	e := historyEntry{int64(binary.LittleEndian.Uint64(b[:8])), int64(binary.LittleEndian.Uint64(b[8:16])), int64(binary.LittleEndian.Uint64(b[16:24])), binary.LittleEndian.Uint32(b[24:28]), int64(binary.LittleEndian.Uint64(b[28:36]))}
-	if err == nil && (e.offset < 0 || e.length < 1 || e.owner < 0 || e.owner > seq || e.reference < 0 || e.reference > seq || crc32.ChecksumIEEE(b[:36]) != binary.LittleEndian.Uint32(b[36:40])) {
+	e := historyEntry{
+		offset:    int64(binary.LittleEndian.Uint64(b[:8])),
+		length:    int64(binary.LittleEndian.Uint64(b[8:16])),
+		owner:     int64(binary.LittleEndian.Uint64(b[16:24])),
+		crc:       binary.LittleEndian.Uint32(b[24:28]),
+		reference: int64(binary.LittleEndian.Uint64(b[28:36])),
+		tools:     int64(binary.LittleEndian.Uint64(b[36:44])),
+	}
+	if err == nil && (e.offset < 0 || e.length < 1 || e.owner < 0 || e.owner > seq || e.reference < 0 || e.reference > seq || e.tools < 0 || crc32.ChecksumIEEE(b[:44]) != binary.LittleEndian.Uint32(b[44:48])) {
 		err = errors.New("invalid history index entry")
 	}
 	return e, err
@@ -202,6 +225,9 @@ func (h indexedHistory) refresh(ctx context.Context, confirmed int, repair bool)
 		if eerr == nil && e.offset+e.length == m.size {
 			_, eerr = readHistoryRecord(source, e, m.count)
 			appendable = eerr == nil
+			if appendable {
+				m.tools = e.tools
+			}
 		}
 	}
 	if !appendable {
@@ -286,6 +312,7 @@ func (m *historyMeta) extend(ctx context.Context, h indexedHistory, confirmed in
 		if refbridge.HasReference(r.Message, r.Seq) {
 			m.reference = m.count + 1
 		}
+		m.tools += int64(countDisplayToolCalls(&r.Message))
 		for i, n := range []int64{m.size, length, m.owner} {
 			binary.LittleEndian.PutUint64(b[i*8:(i+1)*8], uint64(n))
 		}
@@ -293,7 +320,8 @@ func (m *historyMeta) extend(ctx context.Context, h indexedHistory, confirmed in
 		checksum := crc32.Update(crc32.ChecksumIEEE(data), crc32.IEEETable, []byte{'\n'})
 		binary.LittleEndian.PutUint32(b[24:28], checksum)
 		binary.LittleEndian.PutUint64(b[28:36], uint64(m.reference))
-		binary.LittleEndian.PutUint32(b[36:40], crc32.ChecksumIEEE(b[:36]))
+		binary.LittleEndian.PutUint64(b[36:44], uint64(m.tools))
+		binary.LittleEndian.PutUint32(b[44:48], crc32.ChecksumIEEE(b[:44]))
 		if _, err := entries.Write(b[:]); err != nil {
 			return err
 		}

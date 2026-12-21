@@ -10,9 +10,11 @@
 | Tab, Shift+Tab | During a run, queue a draft or pause dispatch to manage queued messages. When idle, cycle through suggestions. |
 | Esc, Ctrl+C | Esc stops the foreground task or goes back one menu. Ctrl+C clears the draft and exits if the input is empty. |
 | ↑ / ↓, Space, Enter | Browse history or menu items, select answers and submit. Use y / n to approve or deny. |
-| PgUp / PgDown, End | Scroll history or jump to the latest message. In panels, press c to copy, or Ctrl+Y after export to copy the path. |
+| PgUp / PgDown, End | Scroll history or jump to the latest message. In panels, press c to copy. |
+| Alt+T, Ctrl+G, Alt+P, Ctrl+O | Open turn history, subtasks, todo list, or the mode picker. |
+| Ctrl+Y | Copy the path, authorization URL, or cross-project `cd` command shown in the top notice bar. |
 
-In the queue manager, press Enter to edit, Ctrl+S to save, Delete to remove and Ctrl+Z to undo removal. Esc resumes dispatch. Switching sessions or exiting clears the TUI queue. Type `/help` to browse commands or type a prefix to filter them. Common entries include `/model`, `/effort`, `/permission`, `/context` and `/workspace`. [Task and background controls](../tasks/TASK_GUIDE.en.md)
+In the queue manager, press Enter to edit, Ctrl+S to save, Delete to remove and Ctrl+Z to undo removal. Esc resumes dispatch. Switching sessions or exiting clears the TUI queue. Single-line feedback from permission, mode, language switches and lightweight control commands (such as `/sessions`, `/model`, `/effort`) appears inline on the input top divider. Type `/help` to browse commands or type a prefix to filter them. Common entries include `/model`, `/effort`, `/permission`, `/context` and `/workspace`. [Task and background controls](../tasks/TASK_GUIDE.en.md)
 
 ## Images and equations
 

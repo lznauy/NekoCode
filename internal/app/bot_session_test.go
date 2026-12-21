@@ -684,6 +684,7 @@ func TestResetConversationStopsOldSessionProcesses(t *testing.T) {
 		t.Fatal(err)
 	}
 	shellTool := registered.(*shell.ShellTool)
+	shellTool.SetInitialWait(200 * time.Millisecond)
 	ctx := workspace.WithManager(context.Background(), toolbox.Workspace())
 	if _, err := shellTool.Execute(ctx, map[string]any{"command": "sleep 5", "name": "service"}); err != nil {
 		t.Fatal(err)

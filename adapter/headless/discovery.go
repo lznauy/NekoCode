@@ -31,6 +31,9 @@ func (s *server) manifest() rt.CapabilityManifest {
 func (s *server) metadata(ctx context.Context) map[string]any {
 	c := s.manifest()
 	info := map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.capabilities(c), "cwd": s.cwd, "session_id": s.sessionID, "model": s.backend.CurrentModel(), "permission_mode": s.backend.PermissionMode()}
+	if m, ok := s.backend.(interactionModes); ok && c.InteractionModes {
+		info["interaction_mode"] = m.InteractionMode()
+	}
 	if s.runTokenLimit > 0 {
 		info["run_token_limit"] = s.runTokenLimit
 	}

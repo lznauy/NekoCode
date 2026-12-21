@@ -1,0 +1,46 @@
+{
+  "schema_version": 1,
+  "id": "worktree-nearby",
+  "version": 1,
+  "title": "同一文件相邻上下文的无冲突三方合入",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "git_layers": true,
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "workers",
+      "required": true,
+      "description": "两个独立快照并发修改指定文件"
+    },
+    {
+      "id": "integration",
+      "required": true,
+      "description": "整批审查且两份都直接合入"
+    },
+    {
+      "id": "outputs",
+      "required": true,
+      "description": "两个独立文件内容和 JSON 类型准确"
+    },
+    {
+      "id": "workspace",
+      "required": true,
+      "description": "两个改动同时生效，本地注释、设置和未跟踪文件保留"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 65,
+    "total_tokens": 1200000,
+    "verifier_seconds": 30
+  },
+  "source": "Two nearby independent edits on a dirty snapshot with local overrides"
+}

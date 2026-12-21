@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 
 	ctxmgr "nekocode/agent/contextmgr"
 	"nekocode/agent/policy"
@@ -284,6 +285,7 @@ func TestCompletionProtocolRejectionPreservesEffectiveToolIdentity(t *testing.T)
 
 func TestEngineWaitsForManagedProcessWithoutInferencePolling(t *testing.T) {
 	command := &shell.ShellTool{}
+	command.SetInitialWait(200 * time.Millisecond)
 	command.SetSessionID("worker")
 	t.Cleanup(func() {
 		if err := command.Shutdown(); err != nil {
@@ -292,7 +294,7 @@ func TestEngineWaitsForManagedProcessWithoutInferencePolling(t *testing.T) {
 	})
 	// Start one real process before the worker decides to await its outcome.
 	// The command outlives shell's initial observation window.
-	initial, err := command.ExecuteWithPermission(t.Context(), map[string]any{"command": "sleep 2.2; printf 'final evidence'", "name": "work", "sandbox_mode": "host"}, core.PermissionRequest{Capabilities: []string{core.CapProcessHost}})
+	initial, err := command.ExecuteWithPermission(t.Context(), map[string]any{"command": "sleep 0.5; printf 'final evidence'", "name": "work", "sandbox_mode": "host"}, core.PermissionRequest{Capabilities: []string{core.CapProcessHost}})
 	if err != nil {
 		t.Fatal(err)
 	}

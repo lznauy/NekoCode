@@ -2,7 +2,6 @@
 package components
 
 import (
-	"fmt"
 	"sync"
 
 	tea "charm.land/bubbletea/v2"
@@ -25,8 +24,6 @@ type Messages struct {
 	renderingSuspended bool
 	pendingFollow      bool
 	processingDirty    bool
-	history            []message.ChatMessage
-	historyNotice      *message.SystemMessageItem
 	historyPageOlder   bool
 	historyPageNewer   bool
 	historyBefore      int
@@ -266,76 +263,6 @@ func (m *Messages) invalidateProcessing() {
 	}
 }
 
-const restoredHistoryPageSize = 100
-
-// ReplaceMessages displays the newest page without rendering the entire
-// transcript. Older messages remain available by scrolling to the top.
-func (m *Messages) ReplaceMessages(messages []message.ChatMessage) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	m.historyBefore, m.historyEnd, m.historyTotal = 0, 0, 0
-	m.historySequences = nil
-	start := max(0, len(messages)-restoredHistoryPageSize)
-	m.history = append([]message.ChatMessage(nil), messages[:start]...)
-	m.historyNotice = nil
-	m.onHistoryPage = nil
-	items := make([]Item, 0, len(messages)-start+1)
-	if start > 0 {
-		m.historyNotice = message.NewSystemMessageItem(m.sty, "")
-		m.updateHistoryNotice()
-		items = append(items, m.historyNotice)
-	}
-	for _, msg := range messages[start:] {
-		items = append(items, m.messageItem(msg))
-	}
-	m.Processing = false
-	m.processingItem = nil
-	m.SetItems(items...)
-	m.Follow = true
-	m.followToBottom()
-}
-
-func (m *Messages) updateHistoryNotice() {
-	text := "已加载全部历史消息。"
-	if len(m.history) > 0 {
-		text = fmt.Sprintf("还有 %d 条更早的消息，继续向上滚动加载。", len(m.history))
-	}
-	m.historyNotice.SetRenderedContent(text)
-}
-
-// LoadOlderMessages inserts one page above the current viewport, retaining
-// the rendered cache and the viewport's anchor rather than jumping to bottom.
-func (m *Messages) LoadOlderMessages() bool {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if len(m.history) == 0 {
-		return false
-	}
-	start := max(0, len(m.history)-restoredHistoryPageSize)
-	count := len(m.history) - start
-	for i := len(m.history) - 1; i >= start; i-- {
-		m.InsertItem(1, m.messageItem(m.history[i]))
-	}
-	clear(m.history[start:])
-	m.history = m.history[:start]
-	m.updateHistoryNotice()
-	m.InvalidateItem(0)
-	if m.offsetIdx == 0 {
-		m.offsetIdx = count + 1
-		m.offsetLine = 0
-	}
-	m.recomputePixelsAbove()
-	m.Follow = false
-	return true
-}
-
-func (m *Messages) scrollHistoryBy(lines int) {
-	if lines < 0 && m.offsetIdx <= 1 && m.offsetLine == 0 {
-		m.LoadOlderMessages()
-	}
-	m.ScrollBy(lines)
-}
-
 func (m *Messages) AddMessage(msg message.ChatMessage) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -434,7 +361,7 @@ func (m *Messages) Update(msg tea.Msg) (*Messages, tea.Cmd) {
 		}
 	}
 	if lines < 0 {
-		m.scrollHistoryBy(lines)
+		m.ScrollBy(lines)
 		if m.Processing {
 			m.SetFollow(false)
 		}
@@ -463,8 +390,6 @@ func (m *Messages) ReplaceHistoryWindow(messages []message.ChatMessage, before, 
 	for i, msg := range messages {
 		m.historySequences[i] = msg.Sequence
 	}
-	m.history = nil
-	m.historyNotice = nil
 	m.onHistoryPage = nil
 	items := make([]Item, 0, len(messages))
 	for _, msg := range messages {

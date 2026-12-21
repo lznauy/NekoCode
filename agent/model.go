@@ -86,16 +86,16 @@ func (a *Agent) CompactAfterRun(ctx context.Context) error {
 	return err
 }
 
-// The collector rejects the whole malformed batch before dispatch. Delegated
-// runs may spend one ordinary step to repair it, never a delivery reserve.
+// The collector rejects the whole malformed batch before dispatch. Runs may
+// spend up to maxToolBatchRepairs ordinary steps to repair malformed tool JSON,
+// never a delivery reserve.
 func (a *Agent) canRepairToolBatch() bool {
-	if a.run.step != 0 || a.maxSteps <= 1 || a.run.deliveryOnly || !errors.Is(a.run.err, llmstream.ErrToolArguments) || !protocol.OnlyIncompleteResponse(a.run.err) {
+	if a.run.toolBatchRepairs >= maxToolBatchRepairs || a.run.step+1 >= a.maxSteps || a.run.deliveryOnly || !errors.Is(a.run.err, llmstream.ErrToolArguments) || !protocol.OnlyIncompleteResponse(a.run.err) {
 		return false
 	}
 	ctx := a.getCtx()
-	snapshot, _ := mode.FromContext(ctx)
 	budget := modelbudget.FromContext(ctx)
-	return snapshot.Strategy == mode.Delegated && ctx.Err() == nil && (budget == nil || budget.Snapshot().WorkRemaining > 0)
+	return ctx.Err() == nil && (budget == nil || budget.Snapshot().WorkRemaining > 0)
 }
 
 func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstream.LLMCallResult, error) {
@@ -121,6 +121,18 @@ func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstr
 	if remaining := a.maxSteps - a.run.step; remaining == 20 || remaining == 5 {
 		reminder = append(reminder, types.Message{Role: "user", Source: types.MessageSourceHint,
 			Content: fmt.Sprintf("This run has %d working steps left, including this one. Use the remaining steps for the user's outstanding requirements and verification. Report any unfinished work accurately.", remaining)})
+	}
+	if !a.run.lowBudgetWarned {
+		if budget := modelbudget.FromContext(ctx); budget != nil {
+			snap := budget.Snapshot()
+			lowCalls := snap.Limit > 0 && snap.WorkRemaining > 0 && snap.WorkRemaining*5 <= snap.Limit
+			lowTokens := snap.ExternalTokenLimit > 0 && snap.ObservedTokens > 0 && snap.ObservedTokens*5 >= snap.ExternalTokenLimit*4
+			if lowCalls || lowTokens {
+				a.run.lowBudgetWarned = true
+				reminder = append(reminder, types.Message{Role: "user", Source: types.MessageSourceHint,
+					Content: fmt.Sprintf("Session budget is below 20%% remaining (work calls left: %d/%d). Prioritize integrating existing work, running final verification, and delivering a clear status report over starting broad new subagent explorations.", snap.WorkRemaining, snap.Limit)})
+			}
+		}
 	}
 	req := contextmgr.ModelRequest{RecordNotice: a.run.recordNotice, TaskReferences: r.taskReferences(ctx), Tools: toolDefs, PolicyHints: policyHints, ExtraMessages: reminder, OutputTokens: llm.MaxOutputTokensFor(a.deps.llmClient)}
 	call, err := r.prepareWorkingRequest(ctx, req)
@@ -308,7 +320,7 @@ func (r *modelRunner) streamCallbacks() llmstream.StreamCallbacks {
 		OnUsage: func(usage types.StreamUsage) {
 			a.deps.ctxMgr.RecordModelUsage(usage)
 			a.RecordLLMUsage(usage)
-			a.run.reserve.Observe(usage.CompletionTokens)
+			a.run.reserve.Observe(usage.PromptTokens, usage.CompletionTokens)
 		},
 	}
 }

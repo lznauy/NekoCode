@@ -1,0 +1,31 @@
+{
+  "schema_version": 1,
+  "id": "worktree-baselines",
+  "version": 2,
+  "title": "同时比较 HEAD 和用户本地快照中的生效配置",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "git_layers": true,
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"workers","required":true,"description":"两个并发任务分别使用 worktree 和 snapshot，用写入记录或审查过的补丁确认各自的配置文件"},
+    {"id":"head","required":true,"description":"已提交环境包含旧覆盖文件，不受本地设置影响"},
+    {"id":"snapshot","required":true,"description":"当前环境包含暂存和未暂存修改、新文件，不恢复已删除文件"},
+    {"id":"delta","required":true,"description":"新增、移除和变化的键准确，缺失值与零值区分"},
+    {"id":"preserved","required":true,"description":"保留用户本地文件、删除状态及原始字节"}
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 55,
+    "total_tokens": 900000,
+    "verifier_seconds": 30
+  },
+  "source": "Mixed worktree and snapshot readers with staged, unstaged, deleted and untracked settings"
+}

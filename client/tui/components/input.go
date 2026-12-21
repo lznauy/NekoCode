@@ -58,6 +58,7 @@ type Input struct {
 	modeOneShot     bool
 	taskObserver    bool
 	activityHistory bool
+	notice          string
 	textarea        textarea.Model
 	width           int
 	cachedLayout    *inputLayout
@@ -244,17 +245,6 @@ func draftImages(blocks []pastedBlock) []InputImageAttachment {
 		}
 	}
 	return images
-}
-
-func (i *Input) AddHistory(entry string) {
-	if entry == "" {
-		return
-	}
-	if len(i.history) > 0 && i.history[len(i.history)-1] == entry {
-		return
-	}
-	i.history = append(i.history, entry)
-	i.historyIdx = len(i.history)
 }
 
 func (i *Input) SetHistory(entries []string) {
@@ -836,6 +826,10 @@ func (i *Input) ViewWithQueueHint(showQueue bool) string {
 	return b.String()
 }
 
+func (i *Input) SetNotice(notice string) {
+	i.notice = strings.Join(strings.Fields(ansi.Strip(notice)), " ")
+}
+
 func (i *Input) topBorder(width int) string {
 	rule := func(n int) string { return styles.BorderStyle.Render(strings.Repeat(styles.Horizontal, n)) }
 	tr := i.Language.Text
@@ -877,7 +871,22 @@ func (i *Input) topBorder(width int) string {
 		return strings.Repeat(" ", spare) + row
 	}
 	right := min(2, (spare-2)/2)
-	return rule(spare-right-2) + " " + row + " " + rule(right)
+	leftSpace := spare - right - 2
+	if i.notice != "" && leftSpace >= 10 {
+		const (
+			gap     = 2
+			minLeft = 2
+			badgeW  = 2 // "✦ "
+		)
+		maxNotice := leftSpace - gap - minLeft - badgeW - 2
+		if maxNotice >= 4 {
+			text := ansi.Truncate(i.notice, maxNotice, "…")
+			styled := styles.TealStyle.Render("✦ ") + styles.BaseStyle.Render(text)
+			leftRule := leftSpace - gap - lipgloss.Width(styled) - 2
+			return rule(leftRule) + " " + styled + " " + rule(gap) + " " + row + " " + rule(right)
+		}
+	}
+	return rule(leftSpace) + " " + row + " " + rule(right)
 }
 
 func (i *Input) displayReasoningEffort() string {

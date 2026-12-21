@@ -14,7 +14,7 @@ import (
 // InventoryRow describes a retained checkout even when its parent session or
 // Git registration is gone. Unknown state never implies safe removal.
 type InventoryRow struct {
-	Parent, Task, Session, Registration, Changes string
+	Parent, Task, Repository, Session, Registration, Changes string
 }
 
 func Inventory(ctx context.Context) ([]InventoryRow, error) {
@@ -76,6 +76,7 @@ func inspectCheckout(ctx context.Context, dir string, row *InventoryRow) bool {
 	if err != nil || json.Unmarshal(b, &info) != nil || info.TaskID != row.Task || info.Path != tree {
 		return true
 	}
+	row.Repository = info.Repository
 	if info.Removed {
 		if _, err := os.Lstat(tree); errors.Is(err, os.ErrNotExist) {
 			return false

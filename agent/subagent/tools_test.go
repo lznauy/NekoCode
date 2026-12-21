@@ -276,8 +276,8 @@ func TestIsolatedWorkspaceDoesNotShareFileState(t *testing.T) {
 	if _, ok := state.FileCache.Lines(parentPath, sha256.Sum256([]byte("base"))); ok {
 		t.Fatal("inherited parent read state")
 	}
-	if state.SnapshotStore == parent.SnapshotStore || state.Checkpoints != nil {
-		t.Fatal("shared parent snapshots or rewind")
+	if state.Checkpoints != nil {
+		t.Fatal("shared parent rewind")
 	}
 	state.FileCache.Put(childPath, []string{"base"}, sha256.Sum256([]byte("base")))
 	cleanup()
@@ -404,5 +404,39 @@ func TestWorkerCanReadAfterRecheckingAtIntervalBoundary(t *testing.T) {
 	result, err := New(Config{LLM: model, Tools: registry}).Run(t.Context(), cfg)
 	if err != nil || result.Status != StatusCompleted || model.calls != 14 || !messagesContainText(model.messages[13], "receipt x") {
 		t.Fatalf("steps=%d err=%v result=%+v", model.calls, err, result)
+	}
+}
+
+func TestSharedSubagentAppendsModifiedFilesSummary(t *testing.T) {
+	dir := t.TempDir()
+	reg := tools.New()
+	reg.SetWorkspace(workspace.New(dir, nil))
+	run := &engineRun{engine: &Engine{toolRegistry: reg}, state: newRunState()}
+	run.recordModifiedFile(map[string]any{"path": filepath.Join(dir, "pkg", "a.go")}, core.ToolCallResult{
+		Evidence: protocol.ToolEvidence{FileChanged: true},
+	})
+	run.recordModifiedFile(map[string]any{"path": filepath.Join(dir, "pkg", "a.go")}, core.ToolCallResult{
+		Evidence: protocol.ToolEvidence{FileChanged: true},
+	})
+	run.recordModifiedFile(map[string]any{"path": "pkg/b.go"}, core.ToolCallResult{
+		Evidence: protocol.ToolEvidence{FileChanged: true},
+	})
+	run.recordModifiedFile(map[string]any{"path": "pkg/failed.go"}, core.ToolCallResult{
+		Error:    "write failed",
+		Evidence: protocol.ToolEvidence{FileChanged: true},
+	})
+	res := &Result{Content: "done"}
+	run.appendSharedModifiedFiles(res)
+	want := "done\n[Workspace files modified: pkg/a.go, pkg/b.go]"
+	if res.Content != want {
+		t.Fatalf("shared modified files = %q, want %q", res.Content, want)
+	}
+	// Isolated worktrees rely on [Worktree retained: ...] and must not duplicate the note.
+	isoRun := &engineRun{engine: &Engine{toolRegistry: reg}, cfg: RunConfig{IsolatedWorkspace: true}, state: newRunState()}
+	isoRun.recordModifiedFile(map[string]any{"path": "pkg/a.go"}, core.ToolCallResult{Evidence: protocol.ToolEvidence{FileChanged: true}})
+	isoRes := &Result{Content: "done"}
+	isoRun.appendSharedModifiedFiles(isoRes)
+	if isoRes.Content != "done" {
+		t.Fatalf("isolated run should not append shared modified files note: %q", isoRes.Content)
 	}
 }

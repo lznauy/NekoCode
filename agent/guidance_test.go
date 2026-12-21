@@ -229,7 +229,7 @@ func TestPendingResumeYield(t *testing.T) {
 				}
 			case "notification":
 				ctx = coordinatorContext(ctx, 1)
-			case "open checklist":
+			case "open checklist", "running":
 				a.deps.ctxMgr.SelectTodoGroup("demand")
 				a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{Content: "independent work", Status: "pending"}})
 			}
@@ -288,21 +288,36 @@ func TestBatchResumeOnlyYieldsForAcceptedPlans(t *testing.T) {
 }
 
 type reviewReadyHost struct {
+	running bool
 	todoActivityHost
 	ready bool
 }
 
-func (h *reviewReadyHost) PendingBackgroundReview(group, id string) (bool, bool) {
+func (h *reviewReadyHost) BackgroundWait(group, id string) protocol.BackgroundWait {
 	h.group = group
-	pending := h.ready && group == "demand" && (id == "worker" || id == "waiting")
-	return pending, pending && id == "worker"
+	if group != "demand" {
+		return protocol.BackgroundWait{}
+	}
+	pending := h.ready && (id == "worker" || id == "waiting")
+	return protocol.BackgroundWait{Running: h.running && id == "worker", ReviewPending: pending, ReviewComplete: pending && id == "worker"}
+}
+
+type reviewOnlyHost struct{ todoActivityHost }
+
+func (*reviewOnlyHost) PendingBackgroundReview(group, id string) (bool, bool) {
+	ready := group == "demand" && id == "worker"
+	return ready, ready
 }
 
 func TestDispatchReadLeavesFinalAnswerToReview(t *testing.T) {
-	for _, name := range []string{"ready", "other admission", "foreign", "pinned", "failed read", "not ready", "open checklist", "notification", "mixed", "stop correction"} {
+	for _, name := range []string{"ready", "legacy review", "running", "follow-up", "other admission", "foreign", "pinned", "failed read", "not ready", "open checklist", "notification", "mixed", "stop correction"} {
 		t.Run(name, func(t *testing.T) {
 			a := newTestAgent()
-			host := &reviewReadyHost{todoActivityHost: todoActivityHost{pending: 1}, ready: name != "not ready"}
+			running := name == "running" || name == "follow-up"
+			var host protocol.BackgroundSubmitter = &reviewReadyHost{todoActivityHost: todoActivityHost{pending: 1}, running: running, ready: name != "not ready" && !running}
+			if name == "legacy review" {
+				host = &reviewOnlyHost{todoActivityHost{pending: 1}}
+			}
 			ctx := protocol.WithBackgroundSubmitter(superAgentContext(t.Context()), host)
 			ctx = protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{RunID: "demand"})
 			submit := task.NewSubmitTool()
@@ -316,6 +331,9 @@ func TestDispatchReadLeavesFinalAnswerToReview(t *testing.T) {
 			})
 			read := task.NewResultTool()
 			read.Wire(func(_ context.Context, q taskbridge.ResultQuery) (taskbridge.ResultPage, error) {
+				if running {
+					return taskbridge.ResultPage{}, &taskbridge.ResultNotReadyError{Status: "running"}
+				}
 				if name == "failed read" {
 					return taskbridge.ResultPage{}, errors.New("read failed")
 				}
@@ -329,9 +347,12 @@ func TestDispatchReadLeavesFinalAnswerToReview(t *testing.T) {
 				args = `{"id":"other"}`
 			case "pinned":
 				args = `{"id":"worker","attempt_id":"old"}`
+			case "follow-up":
+				ctx = coordinatorContext(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{RunID: "notice"}), 0)
+				a.deps.ctxMgr.SelectTodoGroup("demand")
 			case "notification":
 				ctx = coordinatorContext(ctx, 0)
-			case "open checklist":
+			case "open checklist", "running":
 				a.deps.ctxMgr.SelectTodoGroup("demand")
 				a.deps.ctxMgr.SetTodos([]protocol.TodoItem{{Content: "remaining work", Status: "pending"}})
 			case "stop correction":
@@ -357,8 +378,12 @@ func TestDispatchReadLeavesFinalAnswerToReview(t *testing.T) {
 			if result.Error != nil {
 				t.Fatal(result.Error)
 			}
-			if name == "ready" {
-				if m.calls != 2 || result.FinalOutput != "后台任务已派发，正在等待完成通知。" || !messagesContain(a.deps.ctxMgr.Snapshot().Messages, "checked report") {
+			if name == "ready" || name == "legacy review" || running {
+				want := "checked report"
+				if running {
+					want = "running"
+				}
+				if m.calls != 2 || result.FinalOutput != "后台任务已派发，正在等待完成通知。" || !messagesContain(a.deps.ctxMgr.Snapshot().Messages, want) {
 					t.Fatalf("calls=%d result=%+v", m.calls, result)
 				}
 			} else if m.calls != 3 || result.FinalOutput != "final answer" {

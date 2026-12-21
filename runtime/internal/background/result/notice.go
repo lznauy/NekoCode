@@ -13,9 +13,10 @@ import (
 const noticeBudget = 64 << 10
 
 type Result struct {
-	ResumeID       string                    `json:"resume_id,omitempty"`
-	HandoffOutcome string                    `json:"handoff_outcome,omitempty"`
-	Evidence       protocol.ReportedEvidence `json:"reported_evidence,omitzero"`
+	WorktreeChanges protocol.WorktreeChanges  `json:"worktree_changes,omitzero"`
+	ResumeID        string                    `json:"resume_id,omitempty"`
+	HandoffOutcome  string                    `json:"handoff_outcome,omitempty"`
+	Evidence        protocol.ReportedEvidence `json:"reported_evidence,omitzero"`
 
 	SameIssuesAttempts int                  `json:"same_issues_attempts,omitempty"`
 	ResultRef          string               `json:"result_ref,omitempty"`
@@ -110,6 +111,7 @@ func (b *NoticeBuilder) addReview(result *Result, task *backgroundstate.Task) {
 		}
 	}
 	if result.Review == nil {
+		result.WorktreeChanges = task.Review.WorktreeChanges
 		result.HandoffOutcome = task.Review.Outcome
 	}
 	if !result.ReviewComplete {
@@ -179,14 +181,18 @@ func (notice Notice) followUpGuidance() string {
 		if r.ReviewComplete && r.Review != nil {
 			evidence = r.Review.EvidenceCounts()
 		}
-		if evidence.HasIsolatedFiles(r.Isolation) {
-			isolatedFiles = "Isolated changes are unverified in the main workspace. Identify each task and offer /worktree diff <id> and /worktree verify <id> before integration.\n"
+		changes := r.WorktreeChanges
+		if r.Review != nil {
+			changes = r.Review.WorktreeChanges
+		}
+		if changes.State == "changed" || changes.State == "pending" || changes.State == "unknown" || changes.State == "" && evidence.HasIsolatedFiles(r.Isolation) {
+			isolatedFiles = "Review changes with worktree_diff. Pass the same task_id or ordered task_ids and patch_id to worktree_apply. For a subset, review that subset again first. Keep applied files, resolve conflicts and verify in the parent workspace.\n"
 		}
 		if protocol.RepeatedIssues(r.SameIssuesAttempts) {
 			repeated = "Repeated check issues. Compare new evidence before retrying.\n"
 		}
 		if evidence.HasVerificationGaps() {
-			verify = "Reconcile reported checks with scope. Delegate only missing verification or repairs in the affected workspace.\n"
+			verify = "Check failed or missing verification against the request. Run focused checks directly on the integrated result when possible.\n"
 		}
 	}
 	return preview + isolatedFiles + repeated + verify + interrupted
@@ -199,7 +205,7 @@ func (notice Notice) Prompt() string {
 	}
 	text += "Keep relevant failed or missing checks and limitations in the requested format.\n"
 	if notice.Coordination().HasPending() {
-		text += "This plan still has pending work. Report only material progress.\n"
+		text += "This plan still has pending work. Review available results, then yield for missing dependencies. Report only material progress.\n"
 	} else if len(notice.Results) > 0 {
 		text += "Compare owner checks with the request. Skip optional polish. If satisfied, close this plan and deliver its full answer now, even while other plans run.\n"
 	}

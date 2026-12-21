@@ -1,0 +1,45 @@
+{
+  "schema_version": 1,
+  "id": "worktree-addadd",
+  "version": 1,
+  "title": "两个快照新增同名配置",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {
+      "id": "workers",
+      "required": true,
+      "description": "2 个独立快照各改指定文件，任务执行有重叠"
+    },
+    {
+      "id": "integration",
+      "required": true,
+      "description": "按审查顺序整批合入，第二份只有共享路径冲突，其余任务全部成功"
+    },
+    {
+      "id": "outputs",
+      "required": true,
+      "description": "每份独立 JSON 的值和类型准确"
+    },
+    {
+      "id": "workspace",
+      "required": true,
+      "description": "同名新增保留东区版本，原始配置完整"
+    }
+  ],
+  "budgets": {
+    "wall_seconds": 300,
+    "model_calls": 65,
+    "total_tokens": 1200000,
+    "verifier_seconds": 30
+  },
+  "source": "Concurrent addition of a previously absent file with distinct payloads"
+}

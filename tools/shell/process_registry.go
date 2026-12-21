@@ -9,6 +9,7 @@ import (
 	"nekocode/internal/secrets"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"runtime"
 	"sort"
 	"strconv"
@@ -20,6 +21,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/tools/core"
 	"nekocode/tools/sandbox"
+	"nekocode/tools/workspace"
 )
 
 const (
@@ -28,7 +30,7 @@ const (
 	maxTasks        = 64
 
 	taskRetentionTTL        = 10 * time.Minute
-	defaultShellInitialWait = 2 * time.Second
+	defaultShellInitialWait = 20 * time.Second
 	outputDrainWait         = 500 * time.Millisecond
 )
 
@@ -64,6 +66,7 @@ type startRequest struct {
 	owner       string
 	actor       string
 	command     string
+	errexit     bool
 	testName    string
 	directory   string
 	profile     sandbox.Profile
@@ -138,6 +141,10 @@ func (r *taskRegistry) startOrReuse(ctx context.Context, req startRequest) (*she
 		if err := r.prepareScratch(&req); err != nil {
 			return nil, false, err
 		}
+		if manager, ok := workspace.FromContext(ctx); ok {
+			alias := filepath.Join("/tmp", ".nekocode-"+filepath.Base(req.profile.ScratchDir))
+			_ = manager.RegisterScratchReadAlias(alias, req.profile.ScratchDir)
+		}
 	}
 	launchKey := req.identity()
 	if strings.TrimSpace(req.name) == "" {
@@ -165,11 +172,16 @@ func (r *taskRegistry) startOrReuse(ctx context.Context, req startRequest) (*she
 	}
 
 	procCtx, cancel := context.WithCancel(r.lifecycle)
+	// Keep the original command for process records and direct test detection.
+	command := req.command
+	if req.errexit {
+		command = "set -e\n" + command
+	}
 	var proc processHandle
 	if req.host {
-		proc, err = sandbox.StartHostIn(procCtx, req.command, req.directory)
+		proc, err = sandbox.StartHostIn(procCtx, command, req.directory)
 	} else {
-		proc, err = sandbox.Start(procCtx, req.command, req.profile)
+		proc, err = sandbox.Start(procCtx, command, req.profile)
 	}
 	if err != nil {
 		cancel()

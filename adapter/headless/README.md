@@ -376,7 +376,7 @@ system prompt / JSON Schema / prompt suggestions（带非空值时 `initialize` 
 `sessions.list`、`session.history`、`session.new/resume/delete`、`extensions.list`、
 `workspace.checkpoints/rewind`、`run.steer` 和 `shutdown`。
 嵌入式后端的能力声明按实际服务区分：`ModelCatalog` 控制模型列表，
-`Sessions` 控制会话列表，`SessionHistory` 控制分页历史，`SessionCreate/SessionResume/SessionDelete` 分别控制写操作。
+`Sessions` 控制会话列表，`SessionHistory` 控制分页历史，`SessionCreate/SessionResume/SessionRename/SessionDelete` 分别控制写操作。
 `CommandMenu` 控制 `server.info.commands`，自定义管理后端提供命令菜单时须在 `Capabilities()` 中声明该标志。
 检查点查询使用 `Checkpoints()`，与 `Rewind()` 分别声明能力，不依赖命令菜单。
 标准 runtime 自动填充这些标志。

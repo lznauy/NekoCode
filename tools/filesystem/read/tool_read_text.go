@@ -66,10 +66,7 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 		return core.ToolOutput{}, fmt.Errorf("endLine %d must be at least startLine %d", endLine, startLine)
 	}
 	fullText := strings.Join(fullLines, "\n")
-	tag := execution.RecordSnapshotInContext(ctx, path, fullText)
-	if tag == "" {
-		tag = toolutil.ComputeFileHash(fullText)
-	}
+	tag := toolutil.ComputeFileHash(fullText)
 	result := formatReadOutput(path, tag, displayLines, startLine, endLine)
 	if cache != nil {
 		cache.Put(path, fullLines, version)

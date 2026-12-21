@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"strings"
 
-	"nekocode/internal/cleanup"
 	"nekocode/internal/command"
 	"nekocode/internal/slash"
 	"nekocode/internal/worktree"
@@ -58,6 +57,22 @@ func (p taskCheckout) open(ctx context.Context, cwd, parentID, id string) (workt
 	return info, lease, nil
 }
 
+func (b *Bot) loadTaskWorktree(ctx context.Context, sessionID, id string, forRemoval bool) (*worktree.Lease, error) {
+	lease, err := worktree.AcquireExisting(sessionID, id)
+	if err != nil {
+		return nil, err
+	}
+	load := lease.LoadForReview
+	if forRemoval {
+		load = lease.LoadForRemoval
+	}
+	if _, err := load(ctx, b.cwd, id); err != nil {
+		return nil, errors.Join(err, lease.Close())
+	}
+	lease.CheckWrites = b.getAgent().Executor().CheckPatchWrites
+	return lease, nil
+}
+
 func worktreeTaskAction(action string) bool {
 	switch action {
 	case "diff", "verify", "apply", "remove":
@@ -67,106 +82,100 @@ func worktreeTaskAction(action string) bool {
 }
 
 func (b *Bot) registerWorktreeCommands(p *command.Parser) {
-	p.RegisterAction("worktree", "Manage isolated task results: list, diff, verify, apply, remove", func(ctx context.Context, argText string) (protocol.CommandResult, error) {
-		const usage = "Usage: /worktree list [--all] | diff <task-id> | verify <task-id> | apply <task-id> | remove <task-id> [--discard]"
+	p.RegisterAction("worktree", "Manage isolated task results: list, diff, verify, apply, remove, prune", func(ctx context.Context, argText string) (protocol.CommandResult, error) {
+		const usage = "Usage: /worktree list [--all] | diff <task-id> | verify <task-id> | apply <task-id> | remove <task-id> [--discard] | prune [--apply | --discard <session>/<task>]"
 		action, target := slash.CutWord(argText)
-		sessionID := b.sessions.store.CurrentID()
-		if action == "" || action == "list" {
+		q := protocol.WorktreeRequest{Action: action, SessionID: b.sessions.store.CurrentID()}
+		switch action {
+		case "prune":
+			option, key := slash.CutWord(target)
+			if target != "" && target != "--apply" && (option != "--discard" || key == "") {
+				return command.Handled(usage)
+			}
+			q.Execute, q.DiscardTarget = target == "--apply", key
+		case "", "list":
 			if target != "" && target != "--all" {
 				return command.Handled(usage)
 			}
-			return listWorktrees(ctx, sessionID, target == "--all")
+			q.Action, q.All = "list", target == "--all"
+		default:
+			id, option := slash.CutWord(target)
+			q.TaskID, q.Discard = id, action == "remove" && option == "--discard"
+			if !worktreeTaskAction(action) || id == "" || option != "" && !q.Discard {
+				return command.Handled(usage)
+			}
 		}
-		id, option := slash.CutWord(target)
-		discard := action == "remove" && option == "--discard"
-		if !worktreeTaskAction(action) || id == "" || option != "" && !discard {
-			return command.Handled(usage)
-		}
-		lease, err := worktree.AcquireExisting(sessionID, id)
+		r, err := b.runWorktree(ctx, q, false)
 		if err != nil {
+			if action == "apply" && (r.Applied == nil || !*r.Applied) {
+				return command.Handled("Worktree apply failed; result retained: " + err.Error())
+			}
 			return command.Handled(err.Error())
 		}
-		defer cleanup.Close(lease)
-		load := lease.Load
-		if action == "remove" {
-			load = lease.LoadForRemoval
-		}
-		if _, err := load(ctx, b.cwd, id); err != nil {
-			return command.Handled(err.Error())
-		}
-		switch action {
-		case "diff":
-			patch, err := lease.Diff(ctx)
-			if err != nil {
-				return command.Handled(err.Error())
-			}
-			if len(patch) == 0 {
-				return command.Handled("No changes relative to the task base.")
-			}
-			return command.Handled(string(patch))
-		case "verify":
-			return verifyWorktree(ctx, lease)
-		case "apply":
-			return b.applyWorktree(ctx, lease, sessionID)
-		case "remove":
-			if err := lease.Remove(ctx, discard); err != nil {
-				return command.Handled(err.Error())
-			}
-			return command.Handled("Worktree removed. Task history retained; this task can no longer resume.")
-		}
-		return command.Handled(usage)
+		return command.Handled(formatWorktreeCommand(q, r, b.sessions.checkpoints != nil))
 	})
 }
 
-func listWorktrees(ctx context.Context, sessionID string, all bool) (protocol.CommandResult, error) {
-	if all {
-		rows, err := worktree.Inventory(ctx)
-		if err != nil {
-			return command.Handled(err.Error())
-		}
-		if len(rows) == 0 {
-			return command.Handled("No retained worktrees.")
-		}
-		var out strings.Builder
-		for _, r := range rows {
-			fmt.Fprintf(&out, "%s/%s  session=%s  git=%s  changes=%s\n", r.Parent, r.Task, r.Session, r.Registration, r.Changes)
-		}
-		return command.Handled(out.String())
-	}
-	items, err := worktree.List(sessionID)
-	if err != nil {
-		return command.Handled(err.Error())
-	}
-	if len(items) == 0 {
-		return command.Handled("No retained worktrees in this session.")
-	}
+func formatWorktreeCommand(q protocol.WorktreeRequest, r worktreeResult, checkpoint bool) string {
 	var out strings.Builder
-	for _, i := range items {
-		fmt.Fprintf(&out, "%s  %s  base=%s\n", i.TaskID, i.Path, i.Base)
-		if i.Removing {
-			fmt.Fprintf(&out, "  Cleanup pending: retry /worktree remove %s\n", i.TaskID)
+	switch q.Action {
+	case "prune":
+		if len(r.Items) == 0 {
+			return "No orphan worktrees in this repository."
+		}
+		for _, row := range r.Items {
+			fmt.Fprintf(&out, "%s  %s/%s  %s  %s\n", row.Status, row.SessionID, row.TaskID, row.Path, row.Reason)
+		}
+		if !q.Execute && q.DiscardTarget == "" {
+			out.WriteString("Preview only. Use /worktree prune --apply for eligible copies. To permanently discard one retained copy after review, use /worktree prune --discard <session>/<task>.")
+		}
+	case "list":
+		if len(r.Items) == 0 {
+			if q.All {
+				return "No retained worktrees."
+			}
+			return "No retained worktrees in this session."
+		}
+		for _, item := range r.Items {
+			if q.All {
+				fmt.Fprintf(&out, "%s/%s  session=%s  git=%s  changes=%s  repo=%q\n", item.SessionID, item.TaskID, item.Session, item.Registration, item.Changes, item.Repository)
+				continue
+			}
+			fmt.Fprintf(&out, "%s  %s  base=%s\n", item.TaskID, item.Path, item.Base)
+			if item.Removing {
+				fmt.Fprintf(&out, "  Cleanup pending: retry /worktree remove %s\n", item.TaskID)
+			}
+		}
+	case "diff":
+		return cmp.Or(string(r.patch), "No changes relative to the task base.")
+	case "verify":
+		return formatWorktreeStatus(q.TaskID, *r.Verification)
+	case "remove":
+		return "Worktree removed. Task history retained; this task can no longer resume."
+	case "apply":
+		if !*r.Applied {
+			return "No changes to apply."
+		}
+		out.WriteString("Applied worktree changes to the main working copy. Test the combined result there. Worktree retained for resume.")
+		if checkpoint {
+			out.WriteString(" Use /rewind to restore the pre-apply files.")
 		}
 	}
-	return command.Handled(out.String())
-
+	return out.String()
 }
 
-func verifyWorktree(ctx context.Context, lease *worktree.Lease) (protocol.CommandResult, error) {
-	id := lease.Info.TaskID
-	status, err := lease.Verify(ctx)
+func formatWorktreeStatus(id string, status protocol.WorktreeVerification) string {
 	switch {
-	case err != nil:
-		return command.Handled("Worktree verification failed: " + err.Error())
 	case status.Empty:
-		return command.Handled("No changes relative to the task base.")
+		return "No changes relative to the task base."
 	case status.Forward && status.Reverse:
-		return command.Handled("Ambiguous patch. Both directions apply. Review /worktree diff " + id)
+		return "Ambiguous patch. Both directions apply. Review /worktree diff " + id
 	case status.Reverse:
-		return command.Handled("Reverse patch check passed in the main working copy. Review and run relevant tests there.")
+		return "Reverse patch check passed in the main working copy. Review and run relevant tests there."
 	case status.Forward:
-		return command.Handled("Patch can be applied to the main working copy. Review /worktree diff " + id + " before /worktree apply " + id)
+		return "Patch can be applied to the main working copy. Review /worktree diff " + id + " before /worktree apply " + id
 	default:
-		return command.Handled("Neither direction applies cleanly. Check for conflicting or partially integrated changes with /worktree diff " + id)
+		return "Neither direction applies cleanly. Check for conflicting or partially integrated changes with /worktree diff " + id
 	}
 }
 
@@ -183,37 +192,24 @@ func (c *worktreeApplyCheckpoint) Begin() error {
 	return err
 }
 
-func (b *Bot) applyWorktree(ctx context.Context, lease *worktree.Lease, sessionID string) (protocol.CommandResult, error) {
+// Both slash commands and structured management own a standalone checkpoint.
+func (b *Bot) applyWithCheckpoint(ctx context.Context, lease *worktree.Lease, sessionID, reviewed string) (changed bool, err error) {
 	id := lease.Info.TaskID
 	cp := worktreeApplyCheckpoint{Manager: b.sessions.checkpoints, session: sessionID, message: "/worktree apply " + id}
 	var hook worktree.ApplyCheckpoint
 	if cp.Manager != nil {
 		hook = &cp
 	}
-	changed, err := lease.Apply(ctx, hook)
+	if reviewed == "" {
+		changed, err = lease.Apply(ctx, hook)
+	} else {
+		changed, err = lease.ApplyReviewed(ctx, hook, reviewed)
+	}
 	if cp.begun {
 		err = errors.Join(err, cp.Finish(sessionID))
 		// Only an opened checkpoint changes the session index. Even a
 		// partial apply must retain its recovery point.
-		if saveErr := b.saveSession(); saveErr != nil {
-			if changed {
-				saveErr = fmt.Errorf("worktree changes applied but saving the checkpoint to the session failed: %w", saveErr)
-			}
-			return protocol.CommandResult{}, errors.Join(err, saveErr)
-		}
+		err = errors.Join(err, b.saveSession())
 	}
-	if err != nil {
-		if changed {
-			return command.Handled("Worktree changes were applied, but checkpoint finalization failed: " + err.Error())
-		}
-		return command.Handled("Worktree apply failed; result retained: " + err.Error())
-	}
-	if !changed {
-		return command.Handled("No changes to apply.")
-	}
-	message := "Applied worktree changes to the main working copy. Check with /worktree verify " + id + " and run relevant tests there. Worktree retained until explicitly removed."
-	if cp.begun {
-		message += " Use /rewind to restore the pre-apply files."
-	}
-	return command.Handled(message)
+	return changed, err
 }

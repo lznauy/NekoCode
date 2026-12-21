@@ -53,6 +53,69 @@ func TestTaskToolPassesComposedSpec(t *testing.T) {
 	}
 }
 
+func TestBatchToolAcceptsTitleAndChecksLength(t *testing.T) {
+	tool := &BatchTool{}
+	var gotShared map[string]any
+	ctx := core.Invocation{Batch: func(_ context.Context, shared map[string]any, _ []taskbridge.BatchItem) (core.ToolOutput, error) {
+		gotShared = shared
+		return core.ToolOutput{Text: "ok"}, nil
+	}}.WithContext(context.Background())
+	items := []any{map[string]any{"id": "one", "input": "a.go"}}
+	if _, err := tool.Execute(ctx, map[string]any{"title": "Audit", "profile": "explore", "prompt": "review", "items": items}); err != nil {
+		t.Fatalf("task_batch rejected title: %v", err)
+	}
+	if gotShared["title"] != "Audit" {
+		t.Fatalf("shared title = %v, want Audit", gotShared["title"])
+	}
+	if _, err := tool.Execute(ctx, map[string]any{"title": strings.Repeat("x", 81), "profile": "explore", "prompt": "review", "items": items}); err == nil {
+		t.Fatal("expected overlong title error")
+	}
+}
+
+func TestBatchToolAllowsOmittedPromptWhenAllItemsHaveInstructions(t *testing.T) {
+	tool := &BatchTool{}
+	var gotShared map[string]any
+	ctx := core.Invocation{Batch: func(_ context.Context, shared map[string]any, _ []taskbridge.BatchItem) (core.ToolOutput, error) {
+		gotShared = shared
+		return core.ToolOutput{Text: "ok"}, nil
+	}}.WithContext(context.Background())
+
+	if _, err := tool.Execute(ctx, map[string]any{
+		"profile": "explore",
+		"items":   []any{map[string]any{"id": "one", "input": "a.go", "instructions": "audit a"}},
+	}); err != nil {
+		t.Fatalf("expected omitted prompt with per-item instructions to succeed: %v", err)
+	}
+	if gotShared["prompt"] != "" {
+		t.Fatalf("shared prompt = %#v, want empty string", gotShared["prompt"])
+	}
+	if _, err := tool.Execute(ctx, map[string]any{
+		"profile": "explore",
+		"items":   []any{map[string]any{"id": "one", "input": "a.go"}},
+	}); err == nil || !strings.Contains(err.Error(), "unless every item provides instructions") {
+		t.Fatalf("expected descriptive missing prompt error, got: %v", err)
+	}
+}
+
+func TestTaskValidationFailureSkipsSubAgentEnd(t *testing.T) {
+	tool := NewTaskTool()
+	tool.Wire(func(context.Context, taskbridge.TaskSpec) (*taskbridge.TaskResult, error) {
+		t.Fatal("runner must not be called on invalid args")
+		return nil, nil
+	})
+	calledBegin, calledEvent := false, false
+	ctx := core.Invocation{Task: &core.TaskCallback{
+		Begin:    func(context.Context) error { calledBegin = true; return nil },
+		Callback: func(protocol.StepEvent) { calledEvent = true },
+	}}.WithContext(context.Background())
+	if _, err := tool.Execute(ctx, map[string]any{}); err == nil {
+		t.Fatal("expected missing prompt error")
+	}
+	if calledBegin || calledEvent {
+		t.Fatalf("unexpected callbacks on validation failure: begin=%t event=%t", calledBegin, calledEvent)
+	}
+}
+
 func TestAttemptLimitIsDeclaredOncePerTool(t *testing.T) {
 	for _, tool := range []interface{ Parameters() []core.Parameter }{NewTaskTool(), NewSubmitTool()} {
 		count := 0
@@ -193,12 +256,22 @@ func TestCommittedSubagentCompletionSurvivesLateParentCancellation(t *testing.T)
 
 func TestSharedTaskSpecValidation(t *testing.T) {
 	for _, extra := range []map[string]any{
-		{"max_steps": taskbridge.MaxRequestedSteps + 1}, {"skills": []string{""}}, {"skills": []any{""}}, {"isolation": "snapshot"},
+		{"max_steps": taskbridge.MaxRequestedSteps + 1}, {"skills": []string{""}}, {"skills": []any{""}}, {"isolation": "invalid"},
 	} {
 		extra["prompt"] = "review"
 		extra["profile"] = "worker"
 		if _, err := parseTaskSpec(extra, singleTask); err == nil {
 			t.Fatal(extra)
+		}
+	}
+	for _, kind := range []taskKind{singleTask, batchTask, backgroundTask} {
+		sample := map[string]any{"prompt": "review", "isolation": "snapshot"}
+		if kind != backgroundTask {
+			sample["profile"] = "worker"
+		}
+		spec, err := parseTaskSpec(sample, kind)
+		if err != nil || spec.Isolation != "snapshot" {
+			t.Fatalf("kind=%d snapshot rejected: spec=%+v err=%v", kind, spec, err)
 		}
 	}
 	args := map[string]any{"prompt": "review", "inputs": []string{"a", "b", "c", "d", "e", "f", "g", "h"}, "after": []string{"task"}}

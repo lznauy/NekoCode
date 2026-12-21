@@ -210,7 +210,22 @@ func TestInterleavedReviewGroupsClaimOnlySelectedTasks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		waitBackgroundStatus(t, rt, id, "completed")
+		// A completed receipt can still be reserved while the worker publishes
+		// its end event. Both groups must be eligible before foreground release.
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			rt.background.mu.Lock()
+			entry := rt.background.entries[id]
+			ready := entry.Status == "completed" && entry.review().Ready("session")
+			rt.background.mu.Unlock()
+			if ready {
+				break
+			}
+			if time.Now().After(deadline) {
+				t.Fatalf("task %s did not become ready for review", id)
+			}
+			time.Sleep(time.Millisecond)
+		}
 	}
 	close(release)
 	if err := rt.WaitRun(t.Context(), run); err != nil {

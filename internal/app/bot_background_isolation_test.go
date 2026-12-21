@@ -18,6 +18,7 @@ import (
 	"nekocode/agent/contextmgr"
 	"nekocode/agent/mode"
 	"nekocode/agent/subagent"
+	"nekocode/extension/roles"
 	"nekocode/internal/app/delegation"
 	"nekocode/internal/config"
 	"nekocode/internal/testutil"
@@ -61,6 +62,51 @@ type approvalRecordingWorker struct {
 func (w *approvalRecordingWorker) Confirm(req protocol.ConfirmRequest) protocol.ConfirmReply {
 	w.asked = append(w.asked, req.CallID)
 	return protocol.ConfirmReply{}
+}
+
+func TestWorkerSeesOwnAssignmentWithSharedRequest(t *testing.T) {
+	t.Chdir(t.TempDir())
+	b := newPersistTestBot(t)
+	b.EnsureSessionIdentity()
+	host := &isolationCaptureHost{}
+	definition, _ := mode.Resolve(mode.SuperAgent)
+	ctx := protocol.WithBackgroundSubmitter(mode.WithSnapshot(t.Context(), definition.Snapshot), host)
+	const prompt = "Create one output per site."
+	var requests atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Messages []struct{ Role, Content string }
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		want := fmt.Sprintf("Own site %d", requests.Add(1))
+		found := false
+		for _, m := range body.Messages {
+			if m.Role == "user" && strings.Contains(m.Content, want) && strings.Contains(m.Content, prompt) {
+				found = true
+			}
+		}
+		if !found {
+			t.Errorf("missing worker assignment %q alongside shared request", want)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"finish\",\"type\":\"function\",\"function\":{\"name\":\"nekocode_submit_result\",\"arguments\":\"{\\\"outcome\\\":\\\"complete\\\",\\\"summary\\\":\\\"done\\\"}\"}}]}}]}\n\ndata: [DONE]\n\n")
+	}))
+	defer server.Close()
+	model := config.ModelConfig{Model: "fixture", Protocol: "openai", BaseURL: server.URL, APIKey: "fixture"}
+	for _, title := range []string{"Own site 1", "Own site 2"} {
+		spec := taskbridge.TaskSpec{Title: title, Prompt: prompt, Isolation: "shared"}
+		if _, err := b.submitBackgroundTask(ctx, spec, b.testTaskParent(model)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := host.work.Run(protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: host.work.ID}), isolationTestWorker{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if requests.Load() != 2 {
+		t.Fatalf("worker requests: %d", requests.Load())
+	}
 }
 
 func TestRunningBackgroundWorkerFollowsSessionApprovalChanges(t *testing.T) {
@@ -704,19 +750,23 @@ type budgetTestWorker struct {
 	peer bool
 }
 
-func (w *budgetTestWorker) HasBudgetPeer() bool { return w.peer }
+func (w *budgetTestWorker) BudgetPeers() int {
+	if w.peer {
+		return 1
+	}
+	return 0
+}
 
 func TestBackgroundStepYieldTracksPeersWithoutSpendingReserves(t *testing.T) {
 	b, _ := modelbudget.New(36)
 	ctx := modelbudget.WithBudget(t.Context(), b)
 	host := &budgetTestWorker{peer: true}
-	const checkpoint = taskbridge.DefaultBackgroundSteps
-	if backgroundStepYield(ctx, host, 0) != nil || backgroundStepYield(t.Context(), host, checkpoint) != nil {
-		t.Fatal("explicit or unbudgeted limit changed")
+	if backgroundStepYield(t.Context(), host) != nil {
+		t.Fatal("unbudgeted worker acquired a shared limit")
 	}
 	before := b.Snapshot()
-	share := before.WorkRemaining / 2
-	yield := backgroundStepYield(ctx, host, checkpoint)
+	share := before.WorkRemaining/3 - 1
+	yield := backgroundStepYield(ctx, host)
 	for i := 0; i < share; i++ {
 		if yield(i) {
 			t.Fatalf("share shrank at step %d", i)
@@ -725,12 +775,12 @@ func TestBackgroundStepYieldTracksPeersWithoutSpendingReserves(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if !yield(share) || !backgroundStepYield(ctx, isolationTestWorker{}, checkpoint)(share) {
+	if !yield(share) || !backgroundStepYield(ctx, isolationTestWorker{})(share) {
 		t.Fatal("peer or unknown host lost its share")
 	}
 	host.peer = false
-	if yield(share) {
-		t.Fatal("finished sibling still blocked progress")
+	if !yield(share) {
+		t.Fatal("finished sibling increased the attempt limit")
 	}
 	if err := modelbudget.Admit(ctx); err != nil {
 		t.Fatal(err)
@@ -745,13 +795,17 @@ func TestBackgroundStepYieldTracksPeersWithoutSpendingReserves(t *testing.T) {
 	}
 }
 
-func TestBackgroundWorkerOnlyYieldsShareToPendingPeer(t *testing.T) {
+func TestBackgroundWorkerRespectsBothStepAndSharedLimits(t *testing.T) {
 	for _, tc := range []struct {
-		name      string
-		peer      bool
-		wantReads int
+		name                string
+		peer                bool
+		maxSteps, wantReads int
 	}{
-		{"alone", false, 14}, {"sharing", true, 13},
+		{"alone", false, 0, 14},
+		{"sharing", true, 0, 7},
+		{"explicit above share", true, 25, 7},
+		{"explicit below share", true, 4, 4},
+		{"explicit solo", false, 25, 14},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -795,7 +849,7 @@ func TestBackgroundWorkerOnlyYieldsShareToPendingPeer(t *testing.T) {
 			}))
 			defer server.Close()
 			model := config.ModelConfig{Model: "fixture", Protocol: "openai", BaseURL: server.URL, APIKey: "fixture"}
-			if _, err := b.submitBackgroundTask(ctx, taskbridge.TaskSpec{Prompt: "read files", ReadOnly: true, Isolation: "shared", RequiredTools: []string{"read"}}, b.testTaskParent(model)); err != nil {
+			if _, err := b.submitBackgroundTask(ctx, taskbridge.TaskSpec{Prompt: "read files", MaxSteps: tc.maxSteps, ReadOnly: true, Isolation: "shared", RequiredTools: []string{"read"}}, b.testTaskParent(model)); err != nil {
 				t.Fatal(err)
 			}
 			runCtx := protocol.WithExecutionIdentity(ctx, protocol.ExecutionIdentity{AttemptID: "budget-test"})
@@ -829,5 +883,29 @@ func TestBackgroundCheckoutPreservesResumeAndCancellation(t *testing.T) {
 	}
 	if note, snapshot := automaticWorkspace(t.Context(), root, nil); note != "repository_unavailable" || snapshot {
 		t.Fatalf("automatic non-Git selection=%s snapshot=%t", note, snapshot)
+	}
+}
+
+func TestRoleMCPAutoSelectsSharedWorkspace(t *testing.T) {
+	plain := roles.Profile{Name: "coder"}
+	if roleRequiresSharedWorkspace(plain) {
+		t.Fatal("plain profile should allow isolated workspaces")
+	}
+	mcpRole := roles.Profile{
+		Name:    "debugger",
+		Package: &roles.Package{MCP: []roles.MCPRef{{Use: "user/docs"}}},
+	}
+	if !roleRequiresSharedWorkspace(mcpRole) {
+		t.Fatal("MCP profile must require shared workspace")
+	}
+	root := t.TempDir()
+	spec := taskbridge.TaskSpec{}
+	roleIsolation := mcpRole.Isolation
+	if roleIsolation == "" && roleRequiresSharedWorkspace(mcpRole) {
+		roleIsolation = "shared"
+	}
+	plan, err := planBackgroundCheckout(t.Context(), root, "", roleIsolation, &spec)
+	if err != nil || plan.snapshot || spec.Isolation != "shared" {
+		t.Fatalf("MCP role with omitted isolation should stay shared: plan=%+v spec=%+v err=%v", plan, spec, err)
 	}
 }

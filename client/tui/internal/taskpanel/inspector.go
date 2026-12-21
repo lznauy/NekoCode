@@ -14,7 +14,34 @@ import (
 )
 
 func (d *taskDetail) indexToolRecords(records []controlruntime.SubagentRecord) transcript.Tools {
-	return transcript.IndexTools(records, d.page.Before, d.committedResults)
+	return transcript.IndexToolsFrom(records, d.page.Before, d.committedResults, d.visibleToolsBefore(records))
+}
+
+func (d *taskDetail) visibleToolsBefore(records []controlruntime.SubagentRecord) *int {
+	base := d.page.ToolsBefore
+	if base == nil {
+		if d.historyHasMore() || d.page.Before > 1 {
+			return nil
+		}
+		zero := 0
+		base = &zero
+	}
+	offset := *base
+	if len(records) > 0 && len(d.page.Records) > 0 {
+		firstSeq := records[0].Sequence
+		for i := range d.page.Records {
+			r := &d.page.Records[i]
+			if r.ContextOnly == records[0].ContextOnly && r.Sequence == firstSeq {
+				break
+			}
+			for j := range r.ToolCalls {
+				if r.ToolCalls[j].ID != "" && r.ToolCalls[j].Name != protocol.SubmitResultTool {
+					offset++
+				}
+			}
+		}
+	}
+	return &offset
 }
 
 // The overview starts with an empty entry. The activity list can also
@@ -23,6 +50,9 @@ func (c *taskProcessCall) merge(call controlruntime.SubagentToolCall, saved tran
 	c.call = call
 	if saved.Sequence > 0 && (c.sequence == 0 || saved.Sequence < c.sequence) {
 		c.sequence = saved.Sequence
+	}
+	if saved.Number > 0 {
+		c.number = saved.Number
 	}
 	if live.duration != "" {
 		c.duration = live.duration

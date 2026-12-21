@@ -453,8 +453,7 @@ func (m *Model) trackCommand(id controlruntime.RunID, input string) {
 	if id == "" || p == nil {
 		return
 	}
-	switch p.Title {
-	case "/plan", "/goal", "/new", "/sessions", "/fork", "/mode", "/model", "/permission", "/effort", "/export":
+	if isNoticeCommand(p.Title) {
 		return
 	}
 	if strings.HasPrefix(p.Title, "$") {
@@ -493,6 +492,12 @@ func (m *Model) commandReply(text string) {
 			m.picker.CheckedAgent = p
 			return
 		}
+	}
+	if m.showInlineCommandNotice(p.Title, p.Content) {
+		if m.panel == p {
+			m.panel = nil
+		}
+		return
 	}
 	if !p.Dismissed && (m.panel == nil || m.panel == p) {
 		m.panel = p

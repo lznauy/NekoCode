@@ -77,7 +77,7 @@ func (m *Model) requestTaskDelete() tea.Cmd {
 			continue
 		}
 		parent, id := item.SessionID, item.ID
-		m.Confirm(m.language.Text("删除任务", "Delete task"), fmt.Sprintf(m.language.Text("删除 %s 的任务记录和专属输出？工作区修改及 worktree 会保留。", "Delete the records and saved output for %s? Workspace changes and the worktree will be kept."), id), m.language.Text("删除", "Delete"), func(confirmed bool) {
+		m.Confirm(m.language.Text("删除任务", "Delete task"), fmt.Sprintf(m.language.Text("删除 %s 的任务记录和专属输出？保留工作区修改，仅回收未改动且未应用过补丁的工作树。", "Delete the records and saved output for %s? Keep workspace edits and reclaim only unchanged worktrees with no prior application."), id), m.language.Text("删除", "Delete"), func(confirmed bool) {
 			if !confirmed || m.overlay != s || !s.open || s.generation != generation {
 				return
 			}

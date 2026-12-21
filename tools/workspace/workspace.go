@@ -33,6 +33,7 @@ type Root struct {
 type Manager struct {
 	mu               sync.RWMutex
 	private          PrivateFiles
+	scratchAliases   map[string]string
 	beforeGrant      func(string) error
 	pendingBindings  map[RootApproval]bool
 	primary          string
@@ -179,6 +180,9 @@ func (m *Manager) CheckReadLexical(path string) (string, Root, bool, error) {
 		return "", Root{}, false, fmt.Errorf("path resolution failed: %w", err)
 	}
 	clean := filepath.Clean(abs)
+	if mapped, hostRoot, ok := m.resolveScratchAlias(clean); ok {
+		return mapped, Root{Path: hostRoot, Access: AccessReadOnly, Canonical: true}, true, nil
+	}
 	if err := m.private.Check(clean, AccessReadOnly); err != nil {
 		return clean, Root{}, false, err
 	}
@@ -200,6 +204,20 @@ func (m *Manager) CheckWriteDirectory(path string) (string, Root, bool, error) {
 }
 
 func (m *Manager) check(path string, need Access, directory bool) (string, Root, bool, error) {
+	if need == AccessReadOnly {
+		if abs, err := filepath.Abs(m.anchor(path)); err == nil {
+			if mapped, hostRoot, ok := m.resolveScratchAlias(filepath.Clean(abs)); ok {
+				resolved, err := m.Resolve(mapped)
+				if err != nil {
+					return "", Root{}, false, err
+				}
+				if !insideRoot(resolved, hostRoot) {
+					return resolved, Root{}, false, nil
+				}
+				return resolved, Root{Path: hostRoot, Access: AccessReadOnly, Canonical: true}, true, nil
+			}
+		}
+	}
 	resolved, err := m.Resolve(path)
 	if err != nil {
 		return "", Root{}, false, err
@@ -227,6 +245,49 @@ func (m *Manager) check(path string, need Access, directory bool) (string, Root,
 		}
 	}
 	return resolved, Root{}, false, nil
+}
+
+// RegisterScratchReadAlias maps this actor's sandbox NEKOCODE_SCRATCH alias
+// (e.g. /tmp/.nekocode-actor-...) to its real host directory for read-only
+// file tools without adding it to project or delegated grants.
+func (m *Manager) RegisterScratchReadAlias(alias, hostPath string) error {
+	if m == nil || alias == "" || hostPath == "" {
+		return nil
+	}
+	canonicalHost, err := fs.CanonicalPath(hostPath)
+	if err != nil {
+		return err
+	}
+	cleanAlias := filepath.Clean(alias)
+	if !filepath.IsAbs(cleanAlias) {
+		return fmt.Errorf("scratch alias must be absolute: %q", alias)
+	}
+	m.mu.Lock()
+	if m.scratchAliases == nil {
+		m.scratchAliases = make(map[string]string)
+	}
+	m.scratchAliases[cleanAlias] = canonicalHost
+	m.mu.Unlock()
+	return nil
+}
+
+func (m *Manager) resolveScratchAlias(path string) (mapped, hostRoot string, matched bool) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	for alias, host := range m.scratchAliases {
+		if !insideRoot(path, alias) {
+			continue
+		}
+		if path == alias {
+			return host, host, true
+		}
+		rel, err := filepath.Rel(alias, path)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		return filepath.Join(host, rel), host, true
+	}
+	return "", "", false
 }
 
 // Resolve canonicalizes a tool target relative to this workspace, without granting access.

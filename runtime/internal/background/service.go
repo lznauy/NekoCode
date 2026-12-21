@@ -471,17 +471,22 @@ func (b *Service) PendingPlan(sessionID, groupID string) int {
 	return count
 }
 
-// PendingReview checks a single unclaimed receipt without consuming it.
-func (b *Service) PendingReview(sessionID, groupID, taskID string) (pending, complete bool) {
+// WaitState observes work and its unclaimed receipt under the same lock.
+// Tasks awaiting a question or approval need attention and cannot yield here.
+func (b *Service) WaitState(sessionID, groupID, taskID string) protocol.BackgroundWait {
 	if !b.host.SuperAgent() {
-		return false, false
+		return protocol.BackgroundWait{}
 	}
 	role := b.host.Role()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	e := b.entries[taskID]
-	if b.closed || !e.visibleInPlan(sessionID, groupID, role) || !e.review().Ready(sessionID) {
-		return false, false
+	if b.closed || !e.visibleInPlan(sessionID, groupID, role) {
+		return protocol.BackgroundWait{}
 	}
-	return true, e.Status == "completed" && e.ReviewComplete && scheduler.BatchableHandoff(&e.Task)
+	review := e.review()
+	if review.Ready(sessionID) {
+		return protocol.BackgroundWait{ReviewPending: true, ReviewComplete: e.Status == "completed" && e.ReviewComplete && scheduler.BatchableHandoff(&e.Task)}
+	}
+	return protocol.BackgroundWait{Running: review.BudgetAvailable() && (e.Status == "running" || protocol.TaskQueued(e.Status))}
 }

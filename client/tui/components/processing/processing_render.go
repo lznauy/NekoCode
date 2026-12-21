@@ -290,6 +290,7 @@ func (p *ProcessingItem) liveToolRows(w int, calls []*block.ContentBlock) []stri
 	nameWidth = min(nameWidth, max(4, w/3))
 	for _, call := range calls {
 		state, style := tr("执行中", "Running"), p.sty.Teal
+		marker := styles.PulseDot(p.animFrame, p.sty.Teal, p.sty.Subtle)
 		detail := call.ActivityBrief
 		if detail == "" {
 			detail = call.ToolArgs
@@ -298,29 +299,87 @@ func (p *ProcessingItem) liveToolRows(w int, calls []*block.ContentBlock) []stri
 			detail = interaction.ToolActivityBrief(call.ToolName, "", p.language)
 		}
 		if call.IsError {
-			state, style = tr("失败", "Failed"), p.sty.Red
-			switch call.ShellFailure {
-			case block.ShellDenied:
+			state, style, marker = tr("失败", "Failed"), p.sty.Red, p.sty.Red.Render("×")
+			switch {
+			case call.ShellFailure == block.ShellDenied:
 				state = tr("拒绝", "Denied")
-			case block.ShellNonzero:
-				state = tr("非零", "Nonzero")
-			}
-			if reason, _, _ := strings.Cut(strings.TrimSpace(call.Content), "\n"); reason != "" {
-				detail = reason
+			case call.ShellFailure == block.ShellNonzero:
+				state, style, marker = tr("非零", "Nonzero"), p.sty.Yellow, p.sty.Yellow.Render("!")
+				detail = shellNonzeroDetail(call.Content, detail)
+			case block.IsIncompleteSubtask(call.ToolName):
+				state, style, marker = tr("部分", "Partial"), p.sty.Yellow, p.sty.Yellow.Render("!")
+				if reason, _, _ := strings.Cut(strings.TrimSpace(call.Content), "\n"); reason != "" {
+					if call.ToolArgs != "" {
+						detail = call.ToolArgs + " · " + reason
+					} else {
+						detail = reason
+					}
+				}
+			default:
+				if reason, _, _ := strings.Cut(strings.TrimSpace(call.Content), "\n"); reason != "" {
+					detail = reason
+				}
 			}
 		} else if call.Done {
-			state, style = tr("已完成", "Done"), p.sty.Green
+			state, style, marker = tr("已完成", "Done"), p.sty.Green, p.sty.Green.Render("✓")
 		}
 		name := ansi.Truncate(strings.Join(strings.Fields(ansi.Strip(call.ToolName)), " "), nameWidth, "…")
 		stateCol := lipgloss.PlaceHorizontal(ansi.StringWidth(tr("执行中", "Running")), lipgloss.Left, state)
 		nameCol := name + strings.Repeat(" ", max(0, nameWidth-ansi.StringWidth(name)))
 		line := style.Render(stateCol) + "  " + p.sty.Base.Render(nameCol)
+		if w >= 36 {
+			line = marker + " " + line
+		}
 		if detail = strings.Join(strings.Fields(ansi.Strip(detail)), " "); detail != "" {
 			line += "  " + p.sty.Muted.Render(detail)
 		}
 		rows = append(rows, ansi.Truncate(line, w, "…"))
 	}
 	return rows
+}
+
+func shellNonzeroDetail(content, fallback string) string {
+	var code, snippet string
+	for line := range strings.SplitSeq(content, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if raw, ok := strings.CutPrefix(trimmed, "exit_code: "); ok {
+			code = strings.TrimSpace(raw)
+			continue
+		}
+		if strings.HasPrefix(trimmed, "task: ") ||
+			strings.HasPrefix(trimmed, "status: ") ||
+			strings.HasPrefix(trimmed, "reason: ") ||
+			strings.HasPrefix(trimmed, "new_output_bytes: ") ||
+			strings.HasPrefix(trimmed, "unchanged_waits: ") ||
+			strings.HasPrefix(trimmed, "recovery_hint: ") ||
+			strings.HasPrefix(trimmed, "verification_hint: ") ||
+			strings.HasPrefix(trimmed, "diagnostic_hint: ") ||
+			strings.HasPrefix(trimmed, "wait_hint: ") ||
+			strings.HasPrefix(trimmed, "timeout_hint: ") ||
+			strings.HasPrefix(trimmed, "[Tool output truncated.") ||
+			strings.HasPrefix(trimmed, "[Saved record: ") ||
+			strings.HasPrefix(trimmed, "[Full diff: ") ||
+			trimmed == "output:" ||
+			trimmed == "---" {
+			continue
+		}
+		snippet = trimmed
+		break
+	}
+	if snippet == "" {
+		snippet = fallback
+	}
+	switch {
+	case code != "" && snippet != "":
+		return "exit " + code + " · " + snippet
+	case code != "":
+		return "exit " + code
+	default:
+		return snippet
+	}
 }
 
 // Only tool changes, language changes or a resize invalidate this work. A
@@ -478,7 +537,7 @@ func (p *ProcessingItem) renderHeader(width int) string {
 	if !p.historyAvailable && p.compactCount > 0 {
 		appendMeta("  ", p.sty.Muted.Render(fmt.Sprintf("🧹%d", p.compactCount)))
 	}
-	label := p.sty.Base.Bold(p.historyAvailable).Render(ansi.Truncate(phase, max(1, phaseWidth), "…"))
+	label := styles.ShimmerText(ansi.Truncate(phase, max(1, phaseWidth), "…"), p.animFrame, p.historyAvailable)
 	return ansi.Truncate(spinner+label+tail, max(1, width), "…")
 }
 
@@ -536,13 +595,9 @@ func (p *ProcessingItem) renderSummary() string {
 		parts = append(parts, fmt.Sprintf(p.language.Text("%d 项变更", "%d changes"), chgN))
 	}
 
-	// Cat face with eye color + colored sub-agent bullets
+	// Cat face with subtle blink + colored sub-agent bullets
 	var headerBuilder strings.Builder
-	headerBuilder.WriteString(p.sty.CatBody.Render(styles.CatLeft))
-	headerBuilder.WriteString(p.sty.CatEye.Render(styles.CatLEye))
-	headerBuilder.WriteString(p.sty.Muted.Render(styles.CatNose))
-	headerBuilder.WriteString(p.sty.CatEye.Render(styles.CatREye))
-	headerBuilder.WriteString(p.sty.CatBody.Render(styles.CatRight))
+	headerBuilder.WriteString(styles.CatFace(p.animFrame, p.sty))
 	for _, s := range p.subSlots {
 		c := lipgloss.Color(styles.SubColors[s.ColorIdx])
 		headerBuilder.WriteByte(' ')

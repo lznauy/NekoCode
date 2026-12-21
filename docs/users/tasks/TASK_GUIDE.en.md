@@ -45,7 +45,7 @@ The current session lists background tasks together by request. Each row shows t
 
 ### More actions
 
-Press `?` in the list for shortcuts, `/` to search individual tasks or `a` to browse all sessions. Press `d` on an individual task to confirm deletion. Active tasks and records under review or needed downstream cannot be deleted. Deletion preserves file changes, worktrees and recorded usage.
+Press `?` in the list for shortcuts, `/` to search individual tasks or `a` to browse all sessions. Press `d` on an individual task to confirm deletion. Active tasks and records under review or needed downstream cannot be deleted. Deletion preserves current workspace edits and recorded usage.
 
 In the overview, press `[` or `]` to switch attempts. In activity, press `/` to search output or `e` to export it to a new file.
 
@@ -75,4 +75,14 @@ Super Agent task groups share the background concurrency limit. A single task gr
 
 ## Worktrees
 
-Find the owning session with `/worktree list --all`. In that session, inspect `/worktree diff <id>` before applying changes with `/worktree apply <id>`. A conflict preserves the worktree. After applying changes or resuming the session, use `/worktree verify <id>` for a read-only check. A reverse-only match means Git can undo the patch in the current main working copy. Review the diff if both directions pass or both fail. Run relevant tests in the main working copy separately. In a shared workspace, reread a file after a version conflict before editing it.
+The parent agent reviews isolated edits, resolves conflicts, integrates the selected changes and tests the result in the current workspace. Task completion leaves edits in the task checkout. The agent’s worktree tools try a three-way merge for divergent text. They can apply independent files while leaving conflicting paths for the parent agent to resolve. No commit is created.
+
+When a worker deletes a file that the snapshot inherited with local edits or additions, the agent’s automatic merge keeps the original and reports a conflict. The merge also skips files recreated at paths you had already deleted or moved. Git identifies renames. To restore a file intentionally, review the patch and apply it manually. Files whose local content would change during Git line ending conversion stay pending for review.
+
+Open `/worktree` in the terminal to see tasks, snapshot origins and last recorded change counts. Use the left and right arrow keys to select an action and Enter to run it. Diff is the default for completed tasks. Previously applied means the patch was written at some point. A resumed task rechecks that patch at handoff. The panel does not track later edits or undo in real time. Use `/worktree verify <id>` for a read-only check. A reverse-only match means Git can undo the patch. Run tests separately.
+
+For manual intervention, find the repository and session with `/worktree list --all`. In that session, inspect `/worktree diff <id>` before applying changes with `/worktree apply <id>`. If manual preflight detects a conflict, the entire patch stays in the checkout and the current workspace remains unchanged. Every target must be inside a writable root and permitted by both write and edit rules.
+
+Completed tasks retain their checkouts for resume. Deleting a task record or session only reclaims checkouts in this repository that still match their initial state and have no previous application record. Inherited snapshot edits are excluded from task counts. Cleanup compares file contents against the bytes originally checked out, so even a line ending change preserves the checkout. A changed index or HEAD, extra files (including ignored files), an active checkout or missing initial file or index records on older copies also prevent cleanup. The normal `/worktree remove <id>` command also checks the initial file digest.
+
+Run `/worktree prune` in the original repository to preview orphaned copies, paths and retention reasons. `/worktree prune --apply` checks again and removes only eligible copies. To permanently discard one orphan after inspecting its files, run `/worktree prune --discard <session>/<task>` using the exact pair shown in the preview. This also discards unapplied edits and ignored files.

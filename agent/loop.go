@@ -161,8 +161,9 @@ func (r *loopRunner) runTurn(input string, callback RunCallback) (finished bool)
 	}
 	if a.run.err != nil {
 		if a.canRepairToolBatch() {
+			a.run.toolBatchRepairs++
 			a.run.err = nil
-			a.turnRunner.retryAnswer(&policy.Hint{Type: "tool_arguments", Content: "The previous tool batch was rejected before execution. Send one valid JSON object per tool call."})
+			a.turnRunner.retryAnswer(&policy.Hint{Type: "tool_arguments", Content: "The previous tool batch was rejected before execution because a tool call's JSON arguments were malformed or had duplicate keys. Re-send valid JSON objects with unique keys; if a large task_batch payload is error-prone, prefer separate parallel task calls."})
 			return false
 		}
 		a.clearFinalState()

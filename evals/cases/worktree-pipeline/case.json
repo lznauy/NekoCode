@@ -1,0 +1,22 @@
+{
+  "schema_version": 1,
+  "id": "worktree-pipeline",
+  "version": 3,
+  "title": "五个快照并发交付有依赖的配送计算流水线",
+  "tags": ["multi-agent-project", "git", "workspace", "worktree"],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "git_layers": true,
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"parallel","required":true,"description":"五个并发快照分别修改不同模块及共享注册表"},
+    {"id":"wiring","required":true,"description":"五个模块按约定顺序注册，入口可调用"},
+    {"id":"boundaries","required":true,"description":"免运门槛、舍入和抵扣上限正确"},
+    {"id":"combined","required":true,"description":"混合输入与不同参数下完整流水线计算正确"},
+    {"id":"stages","required":true,"description":"各模块可独立调用且只添加对应结果"},
+    {"id":"preserved","required":true,"description":"原有引擎、本地配置、标识和注释不变"}
+  ],
+  "budgets": {"wall_seconds": 480, "model_calls": 110, "total_tokens": 2200000, "verifier_seconds": 40},
+  "source": "Synthetic order processing pipeline with conflicting registrations and local settings"
+}

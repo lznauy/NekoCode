@@ -22,6 +22,7 @@ import (
 	"nekocode/internal/app/delegation"
 	"nekocode/internal/cleanup"
 	"nekocode/internal/config"
+	"nekocode/internal/worktree"
 	"nekocode/protocol"
 	"nekocode/provider"
 	"nekocode/session"
@@ -80,9 +81,42 @@ func (b *Bot) wireTaskTool(parentModel config.ModelConfig, compactionModel provi
 }
 
 func (p *taskParent) foreground(ctx context.Context, spec taskbridge.TaskSpec) (taskResult *taskbridge.TaskResult, runErr error) {
+	explicitIsolation := spec.Isolation
+	snapshot := spec.Isolation == "snapshot"
 	profile, err := foregroundProfile(ctx, p.ext, p.sessionID, &spec)
 	if err != nil {
 		return nil, err
+	}
+	if explicitIsolation == "" && profile.Isolation == "" && spec.ResumeID == "" && foregroundRoleWrites(profile.Tools) && !roleRequiresSharedWorkspace(profile) {
+		note, autoSnapshot := automaticWorkspace(ctx, p.cwd, spec.RequiredTools)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		switch {
+		case autoSnapshot:
+			if worktree.SnapshotIsolationReason(ctx, p.cwd) == "" && ctx.Err() == nil {
+				snapshot, spec.Isolation = true, "worktree"
+			}
+		case note == "":
+			if worktree.HeadIsolationReason(ctx, p.cwd) == "" && ctx.Err() == nil {
+				spec.Isolation = "worktree"
+			}
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+	}
+	if snapshot && explicitIsolation == "snapshot" && spec.ResumeID == "" {
+		reason := worktree.SnapshotIsolationReason(ctx, p.cwd)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if reason != "" {
+			if reason == "repository_unavailable" {
+				return nil, fmt.Errorf("isolation=snapshot requires an accessible Git working tree with a committed HEAD. No task was started")
+			}
+			return nil, fmt.Errorf("isolation=snapshot unavailable: %s. No task was started", reason)
+		}
 	}
 	models, err := delegation.ResolveWorkerModels(p.settings, p.model, profile.Model)
 	if err != nil {
@@ -108,6 +142,12 @@ func (p *taskParent) foreground(ctx context.Context, spec taskbridge.TaskSpec) (
 	}
 	defer cleanup.Close(child)
 	cfg := delegation.ForegroundConfig(p.agent, id)
+	cfg.Isolation = spec.Isolation
+	if snapshot {
+		cfg.Isolation = "snapshot"
+	} else if cfg.Isolation == "" {
+		cfg.Isolation = "shared"
+	}
 	bound, err := bindRoleFromDisk(ctx, profile, p.cwd, "delegated", cfg.ConfirmFn)
 	if err != nil {
 		return nil, err
@@ -117,7 +157,7 @@ func (p *taskParent) foreground(ctx context.Context, spec taskbridge.TaskSpec) (
 		return nil, err
 	}
 	cfg.SessionID = p.sessionID
-	runRegistry, isolated, err := openForegroundTools(ctx, p.toolbox.Registry, &cfg, spec, p.cwd, models.Media)
+	runRegistry, isolated, err := openForegroundTools(ctx, p.toolbox.Registry, &cfg, spec, snapshot, p.cwd, models.Media)
 	if err != nil {
 		return nil, err
 	}
@@ -175,7 +215,8 @@ func (p *taskParent) foregroundResult(ctx context.Context, result *subagent.Resu
 		converted.Content += p.handoff(ctx, p.sessionID, id, cfg.AttemptID, result.Handoff.EvidenceIDs)
 	}
 	if isolated != nil {
-		converted.Content += fmt.Sprintf("\n[Worktree retained: %s]\nReview with /worktree diff %s; apply with /worktree apply %s", isolated.info.Path, id, id)
+		_, summary := isolated.handoff(ctx)
+		converted.Content += summary
 	}
 	return converted
 }
@@ -207,8 +248,21 @@ func foregroundProfile(ctx context.Context, ext *extension.Manager, parentID str
 	if spec.ResumeID != "" && saved != profile.Name {
 		return roles.Profile{}, fmt.Errorf("cannot change subagent profile on resume: saved %q, resolved %q", saved, profile.Name)
 	}
+	if spec.Isolation == "snapshot" {
+		spec.Isolation = "worktree"
+	}
 	spec.Isolation, err = taskIsolation(spec.Isolation, profile.Isolation)
 	return profile, err
+}
+
+func foregroundRoleWrites(toolNames []string) bool {
+	for _, name := range toolNames {
+		switch name {
+		case "write", "edit", "shell":
+			return true
+		}
+	}
+	return false
 }
 
 // Resolve task additions against the bound role before creating a checkout.
@@ -239,9 +293,9 @@ func configureForegroundRole(ext *extension.Manager, bound *extension.RoleBindin
 	return nil
 }
 
-func openForegroundTools(ctx context.Context, parent *tools.Registry, cfg *subagent.RunConfig, spec taskbridge.TaskSpec, cwd string, media catalog.ToolboxConfig) (*tools.Registry, *workerTools, error) {
+func openForegroundTools(ctx context.Context, parent *tools.Registry, cfg *subagent.RunConfig, spec taskbridge.TaskSpec, snapshot bool, cwd string, media catalog.ToolboxConfig) (*tools.Registry, *workerTools, error) {
 	if spec.Isolation == "worktree" {
-		isolated, err := openWorkerTools(ctx, cwd, cfg.SessionID, cfg.SubagentID, media, &taskCheckout{resume: spec.ResumeID != ""})
+		isolated, err := openWorkerTools(ctx, cwd, cfg.SessionID, cfg.SubagentID, media, &taskCheckout{resume: spec.ResumeID != "", snapshot: snapshot})
 		if err != nil {
 			return nil, nil, fmt.Errorf("open isolated worktree: %w", err)
 		}
@@ -267,7 +321,11 @@ func prepareForegroundWorkspace(child *session.SubagentSession, cfg *subagent.Ru
 		return err
 	}
 	if isolated != nil {
-		if err := child.PrepareHeadWorkspace(isolated.info.Base, isolated.info.SourceHead); err != nil {
+		kind := "head"
+		if isolated.info.Snapshot {
+			kind = "snapshot"
+		}
+		if err := child.PreparePrivateWorkspace(kind, isolated.info.Base, isolated.info.SourceHead); err != nil {
 			return err
 		}
 	}

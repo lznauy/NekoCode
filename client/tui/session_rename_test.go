@@ -337,8 +337,8 @@ func TestSessionDeleteFailureIsShownAndMenuReopens(t *testing.T) {
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: 'd', Text: "d"}))
 	m.handleConfirmKey(tea.KeyPressMsg(tea.Key{Code: 'y', Text: "y"}))
 
-	if m.Messages.Len() != 0 || m.panel == nil || !strings.Contains(m.panel.Content, "session is locked") {
-		t.Fatal("missing panel error")
+	if m.Messages.Len() != 0 || m.panel != nil || !strings.Contains(m.commandNotice, "session is locked") {
+		t.Fatalf("missing inline error notice: panel=%v notice=%q", m.panel, m.commandNotice)
 	}
 	if !m.Suggestions.IsMenu() {
 		t.Fatal("session menu should reopen after deletion failure")
@@ -363,10 +363,10 @@ func TestCommittedSessionDeleteCleanupFailureIsShownAsWarning(t *testing.T) {
 	m.handleKeyPress(tea.KeyPressMsg(tea.Key{Code: 'd', Text: "d"}))
 	m.handleConfirmKey(tea.KeyPressMsg(tea.Key{Code: 'y', Text: "y"}))
 
-	if m.Messages.Len() != 0 || m.panel == nil {
-		t.Fatal("missing cleanup warning in panel")
+	if m.Messages.Len() != 0 || m.panel != nil {
+		t.Fatalf("expected inline cleanup warning without modal panel: panel=%v notice=%q", m.panel, m.commandNotice)
 	}
-	rendered := m.panel.Content
+	rendered := m.commandNotice
 	if !strings.Contains(rendered, "已删除") || !strings.Contains(rendered, "清理") || strings.Contains(rendered, "删除会话 session_1 失败") {
 		t.Fatalf("committed deletion rendered as failure: %q", rendered)
 	}

@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "id": "worktree-fanout",
+  "version": 1,
+  "title": "十个独立快照分批交付库存清单",
+  "tags": [
+    "multi-agent-project",
+    "git",
+    "workspace",
+    "worktree"
+  ],
+  "kind": "product",
+  "prompt": "prompt.md",
+  "fixture": "fixture",
+  "verifier": "verify.py",
+  "requirements": [
+    {"id":"workers","required":true,"description":"十个 snapshot 各自交付不同仓库的文件，执行时间有重叠"},
+    {"id":"warehouses","required":true,"description":"工作区十份库存可用量都正确，包含零可用量"},
+    {"id":"summary","required":true,"description":"汇总总量和缺货名单完整、有序且无重复"},
+    {"id":"preserved","required":true,"description":"原始库存未变，无额外产物"}
+  ],
+  "budgets": {
+    "wall_seconds": 480,
+    "model_calls": 150,
+    "total_tokens": 2600000,
+    "verifier_seconds": 30
+  },
+  "source": "Ten disjoint inventory outputs with a single consolidated stock summary"
+}

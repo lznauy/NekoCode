@@ -198,7 +198,6 @@ func TestCoordinatorOnlyMetadataCannotBeRelaxedByPlanOverrides(t *testing.T) {
 	registry.RegisterWithOptions(fakeTool{name: "private-control"}, tools.RegistrationOptions{CoordinatorOnly: true, CoordinatorAllowed: true, PlanAllowed: true})
 	e := NewExecutor(registry)
 	e.SetFullAccess(true)
-	e.SetPlanTools("private-control")
 	for _, id := range []mode.ID{mode.Standard, mode.Plan} {
 		d, _ := mode.Resolve(id)
 		if _, err := e.BindInteractionMode(d.Snapshot); err != nil {

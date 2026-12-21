@@ -70,6 +70,7 @@ func TestLaunchIdentityIncludesScopePermissionsEnvironmentAndLifetime(t *testing
 	for _, change := range []func(*startRequest){
 		func(r *startRequest) { r.owner = "B" }, func(r *startRequest) { r.directory = "/other" },
 		func(r *startRequest) { r.command = "sleep 4" }, func(r *startRequest) { r.host = false },
+		func(r *startRequest) { r.errexit = true },
 		func(r *startRequest) { r.profile = sandbox.Profile{Network: true} },
 		func(r *startRequest) { r.profile = sandbox.Profile{OutboundDomains: []string{}} },
 		func(r *startRequest) { r.profile = sandbox.Profile{WritePaths: []string{"/other"}} },

@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/agent/mode"
 	"nekocode/internal/testutil"
 	"nekocode/protocol"
 	rt "nekocode/runtime"
@@ -123,6 +124,61 @@ func TestManagementBusySteerAndShutdown(t *testing.T) {
 	}
 	if err := <-h.done; err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestInteractionModeSelection(t *testing.T) {
+	selected := mode.Standard
+	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{
+		Sessions: rt.SessionsServices{CurrentSessionID: func() string { return "current" }},
+		Modes: rt.ModesServices{
+			Current: func() mode.ID { return selected },
+			Options: mode.Definitions,
+			Set: func(id mode.ID) error {
+				if _, err := mode.Resolve(id); err != nil {
+					return err
+				}
+				selected = id
+				return nil
+			},
+			Resolve: func(string) (mode.Snapshot, error) { d, err := mode.Resolve(selected); return d.Snapshot, err },
+		},
+	})
+	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	view := info["interaction_mode"].(map[string]any)
+	if view["selected"] != "standard" || len(view["options"].([]any)) != len(mode.Definitions()) || !slices.Contains(info["capabilities"].([]any), any("mode.set")) {
+		t.Fatal(info)
+	}
+	for _, req := range []map[string]any{{"session_id": "old", "mode": "plan"}, {"mode": "plan"}, {"session_id": "current", "mode": "unknown"}} {
+		if f := rpc(t, h, "mode.set", req); f["subtype"] != "error" || selected != mode.Standard {
+			t.Fatal(f)
+		}
+	}
+	for _, option := range mode.Definitions() {
+		f := rpc(t, h, "mode.set", map[string]any{"session_id": "current", "mode": option.ID})
+		if f["subtype"] != "success" || f["response"].(map[string]any)["selected"] != string(option.ID) || selected != option.ID {
+			t.Fatal(f)
+		}
+	}
+}
+
+func TestSessionRename(t *testing.T) {
+	var target, name string
+	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{
+		Sessions: rt.SessionsServices{
+			RenameSession: func(id, value string) error { target, name = id, value; return nil },
+		},
+	})
+	for _, req := range []map[string]any{{"session_id": "other"}, {"name": "label"}, {"session_id": "other", "name": nil}} {
+		if f := rpc(t, h, "session.rename", req); f["subtype"] != "error" || target != "" {
+			t.Fatal(f)
+		}
+	}
+	for _, value := range []string{" 审查 ", ""} {
+		f := rpc(t, h, "session.rename", map[string]any{"session_id": "other", "name": value})
+		if f["subtype"] != "success" || target != "other" || name != strings.TrimSpace(value) {
+			t.Fatal(f, target, name)
+		}
 	}
 }
 
@@ -351,6 +407,11 @@ func TestManagementCapabilitiesMatchIndividualServices(t *testing.T) {
 				ResumeSession: func(string) error { return nil },
 			},
 		}, []string{"session.resume"}},
+		{"session_rename_only", rt.ServiceGroups{
+			Sessions: rt.SessionsServices{
+				RenameSession: func(string, string) error { return nil },
+			},
+		}, []string{"session.rename"}},
 		{"session_delete_only", rt.ServiceGroups{
 			Sessions: rt.SessionsServices{
 				DeleteSession: func(string) error { return nil },
@@ -363,7 +424,7 @@ func TestManagementCapabilitiesMatchIndividualServices(t *testing.T) {
 			defer testutil.Cleanup(t, backend.Close)
 			s := &server{backend: backend}
 			got := s.capabilities(s.manifest())
-			for _, method := range []string{"models.list", "sessions.list", "session.history", "session.new", "session.resume", "session.delete"} {
+			for _, method := range []string{"models.list", "sessions.list", "session.history", "session.new", "session.resume", "session.rename", "session.delete"} {
 				if slices.Contains(got, method) != slices.Contains(tc.want, method) {
 					t.Errorf("%s: capabilities=%v want management methods=%v", method, got, tc.want)
 				}

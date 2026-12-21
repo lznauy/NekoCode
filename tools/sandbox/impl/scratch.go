@@ -24,8 +24,25 @@ func commandEnvironment(env []string, profile Profile) []string {
 	env = setEnv(env, "NEKOCODE_BROWSER_CHECK", browserCheckSource)
 	// Headless Chrome creates its temporary profile beneath the config root.
 	env = setEnv(env, "CHROME_CONFIG_HOME", filepath.Join(directory, "chrome-config"))
-	env = setEnv(env, "XDG_CACHE_HOME", filepath.Join(directory, "cache"))
-	return setEnv(env, "GOCACHE", filepath.Join(directory, "cache", "go-build"))
+	offline := !profile.Network && profile.OutboundDomains == nil
+	return applyWritableToolEnv(env, directory, offline)
+}
+
+func hasEnv(env []string, k string) bool {
+	prefix := k + "="
+	for _, e := range env {
+		if strings.HasPrefix(e, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func setEnvDefault(env []string, k, v string) []string {
+	if hasEnv(env, k) {
+		return env
+	}
+	return append(env, k+"="+v)
 }
 
 // Host-side setup can address the pinned directory directly. Each backend supplies

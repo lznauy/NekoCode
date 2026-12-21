@@ -306,6 +306,71 @@ func TestRoleHandoffKeepsInterleavedToolReceipts(t *testing.T) {
 	}
 }
 
+func TestRoleHistoryPreservesStructuredExecutionFactsWithoutLeakingText(t *testing.T) {
+	m := New(Config{})
+	actor := types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "project/a", Revision: "one"}, RunID: "run-a"}
+	m.SetRole(actor, nil)
+	m.AddAssistant(types.Message{ToolCalls: []types.ToolCall{
+		{ID: "bg", Function: types.FunctionCall{Name: "shell", Arguments: `{"command":"private secret"}`}},
+		{ID: "proc", Function: types.FunctionCall{Name: "process"}},
+		{ID: "sub", Function: types.FunctionCall{Name: "task"}},
+	}})
+	exec := protocol.ExecutionIdentity{RunID: actor.RunID}
+	m.AddToolResultsBatch([]ToolResultMsg{
+		{Message: types.Message{
+			ToolCallID: "bg", Content: "private stdout",
+			ToolEvidence: protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{
+				{ID: "r1", CallID: "bg", Execution: exec, Tool: "shell", Status: "unknown", Process: protocol.ProcessObservation{State: "running", Task: "process_4"}},
+			}},
+		}},
+		{Message: types.Message{
+			ToolCallID: "proc", Content: "private stderr", IsError: true,
+			ToolEvidence: protocol.ToolEvidence{Schema: 1, Executions: []protocol.ExecutionReceipt{
+				{ID: "r2", CallID: "proc", Execution: exec, Tool: "process", Status: "error", ErrorKind: "nonzero_exit", Process: protocol.ProcessObservation{State: "exited", Task: "process_4", ExitCode: 1, ExitCodeKnown: true}},
+			}},
+		}},
+		{Message: types.Message{
+			ToolCallID: "sub", Content: "private handoff", IsError: true,
+			ToolEvidence: protocol.ToolEvidence{
+				Schema: 1,
+				Task:   protocol.TaskObservation{ID: "child-1", AttemptSeq: 2, Status: "partial", Isolation: "snapshot"},
+				Executions: []protocol.ExecutionReceipt{
+					{ID: "r3", CallID: "sub", Execution: exec, Tool: "task", Status: "success"},
+				},
+			},
+		}},
+	})
+	h := NewRoleHistory(6000)
+	for _, msg := range m.Snapshot().Transcript {
+		if err := h.AddForRole(msg, types.RoleIdentity{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m.SetRole(types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "project/b"}}, h)
+	var facts []historyFact
+	for _, msg := range m.Snapshot().Messages {
+		var entry struct {
+			Fact historyFact `json:"context_data"`
+		}
+		if err := json.Unmarshal([]byte(msg.Content), &entry); err != nil || strings.Contains(msg.Content, "private") {
+			t.Fatalf("unexpected handoff message: %s (%v)", msg.Content, err)
+		}
+		facts = append(facts, entry.Fact)
+	}
+	if len(facts) != 3 {
+		t.Fatalf("got %d facts: %+v", len(facts), facts)
+	}
+	if f := facts[0]; f.Status != "running" || f.ProcessState != "running" || f.TaskHandle != "process_4" || f.ExitCode != nil {
+		t.Errorf("running shell launch: %+v", f)
+	}
+	if f := facts[1]; f.Status != "error" || f.ErrorKind != "nonzero_exit" || f.ProcessState != "exited" || f.TaskHandle != "process_4" || f.ExitCode == nil || *f.ExitCode != 1 {
+		t.Errorf("exited process: %+v", f)
+	}
+	if f := facts[2]; f.SubtaskID != "child-1" || f.SubtaskAttempt != 2 || f.SubtaskStatus != "partial" || f.SubtaskIsolation != "snapshot" {
+		t.Errorf("subtask observation: %+v", f)
+	}
+}
+
 func TestSameRoleToolHistoryRepairKeepsTodos(t *testing.T) {
 	m := New(Config{})
 	actor := types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "planner", Revision: "one"}}

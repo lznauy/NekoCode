@@ -26,11 +26,9 @@ func (r *callRecord) invoke(e *Executor, callCtx context.Context, run func() (co
 		receipt.RequestHash = r.requestHash
 	}
 	r.evidence.Executions = append(r.evidence.Executions, receipt)
-	if output.ChangedPath != "" {
-		r.evidence.FileChanged = true
-		if e.state.OnFileChanged != nil {
-			e.state.OnFileChanged(callCtx, receipt.Tool, output.ChangedPath)
-		}
+	r.evidence.FileChanged = r.evidence.FileChanged || output.WorkspaceChanged || output.ChangedPath != ""
+	if output.ChangedPath != "" && e.state.OnFileChanged != nil {
+		e.state.OnFileChanged(callCtx, receipt.Tool, output.ChangedPath)
 	}
 	r.cause = errors.Join(r.cause, err)
 	return output, err

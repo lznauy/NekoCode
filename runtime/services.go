@@ -38,6 +38,8 @@ type SandboxConfig = protocol.SandboxConfig
 type WorkspaceConfig = protocol.WorkspaceConfig
 
 type Runner = api.Runner
+type WorktreeRequest = protocol.WorktreeRequest
+type WorktreeResult = protocol.WorktreeResult
 type RunnerFunc = api.RunnerFunc
 type RunHost = protocol.RunHost
 type RunImageSource = api.RunImageSource

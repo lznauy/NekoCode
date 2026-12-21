@@ -93,10 +93,41 @@ func WithRole(ctx context.Context, role Role, actor string) context.Context {
 	return context.WithValue(ctx, contextKey{}, s)
 }
 
+// Split ordinary requests between workers and one integration share.
+// Each worker needs one request for its final handoff. Admit enforces the
+// physical ceiling, including retries and concurrent calls.
+func (s Snapshot) workerShare(workers int) (steps, integration int) {
+	share := max(1, s.WorkRemaining/(workers+1))
+	return max(1, share-1), share
+}
+
+// BackgroundYield uses peak concurrency for this attempt. Newly dispatched
+// peers can tighten the limit, but finishing early leaves ordinary calls for
+// integration and follow-up work instead of extending the slowest worker.
+// Only live workers still need room for a handoff.
+func (b *Budget) BackgroundYield(peers func() int) func(int) bool {
+	if b == nil {
+		return nil
+	}
+	initial := b.Snapshot()
+	peak := 1
+	return func(step int) bool {
+		// A predecessor may still be publishing its report at startup.
+		// Sample contention at completed step boundaries only.
+		if step == 0 {
+			return false
+		}
+		workers := 1 + peers()
+		peak = max(peak, workers)
+		if peak == 1 {
+			return false
+		}
+		limit, integration := initial.workerShare(peak)
+		return step >= limit || b.Snapshot().WorkRemaining <= workers+integration
+	}
+}
+
 // WithParallelWorkers snapshots an attempt ceiling once before dispatch.
-// Split ordinary calls across the batch plus one share for integration, and
-// leave room in each worker share for the structured handoff. Physical
-// requests (including retries) remain governed by Admit.
 func WithParallelWorkers(ctx context.Context, workers int) context.Context {
 	s, _ := ctx.Value(contextKey{}).(scope)
 	if workers < 2 || s.budget == nil {
@@ -106,7 +137,7 @@ func WithParallelWorkers(ctx context.Context, workers int) context.Context {
 	if !snapshot.ParallelStepSharing {
 		return ctx
 	}
-	s.parallelSteps = max(1, snapshot.WorkRemaining/(workers+1)-1)
+	s.parallelSteps, _ = snapshot.workerShare(workers)
 	return context.WithValue(ctx, contextKey{}, s)
 }
 

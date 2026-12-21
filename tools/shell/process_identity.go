@@ -18,11 +18,11 @@ func (req startRequest) identity() string {
 	sort.Strings(env)
 	payload := struct {
 		Owner, Command, Directory, TestName string
-		Host                                bool
+		Host, Errexit                       bool
 		Profile                             sandbox.Profile
 		Timeout                             time.Duration
 		Env                                 []string
-	}{req.owner, req.command, req.directory, req.testName, req.host, req.profile, req.timeout, env}
+	}{req.owner, req.command, req.directory, req.testName, req.host, req.errexit, req.profile, req.timeout, env}
 	// Go-syntax formatting preserves raw string bytes and nil versus empty
 	// slices, including the security-significant OutboundDomains distinction.
 	digest := sha256.New()

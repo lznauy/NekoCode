@@ -3,6 +3,7 @@ package subagent
 import (
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/google/uuid"
 
@@ -12,6 +13,7 @@ import (
 	"nekocode/protocol"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
+	"nekocode/tools/execution"
 	runner "nekocode/tools/executor"
 )
 
@@ -35,9 +37,6 @@ func (e *Engine) newExecutor(cfg RunConfig) (*runner.Executor, func()) {
 		}
 		if !cfg.IsolatedWorkspace {
 			toolState.FileCache.Seed(cfg.ToolState.FileCache)
-			if cfg.ToolState.SnapshotStore != nil {
-				toolState.SnapshotStore = cfg.ToolState.SnapshotStore
-			}
 			toolState.Checkpoints = cfg.ToolState.Checkpoints
 		}
 	}
@@ -81,6 +80,7 @@ func (r *engineRun) executeToolBatch(calls []core.ToolCallItem) error {
 	}
 	for i, result := range results {
 		name, args := calls[i].Effective()
+		r.recordModifiedFile(args, result)
 		outcome := toolpolicy.Outcome(name, args, result)
 		r.cfg.guard.RecordTool(outcome)
 		if audit := r.cfg.Policy; audit != r.cfg.guard {
@@ -109,7 +109,8 @@ func (r *engineRun) checkToolBatch(calls []core.ToolCallItem, results []core.Too
 			results[i] = core.NotExecuted(r.ctx, call, "profile", fmt.Sprintf("tool %q is disabled by sub-agent profile %q", names[i], profile.Name))
 			continue
 		}
-		decision := r.state.writeDrafts.Check(r.ctx, r.cfg.guard, registry.Workspace(), &calls[i])
+		checkCtx := execution.WithExecutionState(r.ctx, r.executor.ExecutionState())
+		decision := r.state.writeDrafts.Check(checkCtx, r.cfg.guard, registry.Workspace(), &calls[i])
 		hints = append(hints, decision.Hints...)
 		switch decision.Action {
 		case policy.Terminate:
@@ -221,4 +222,57 @@ func (r *engineRun) rejectToolBatch(calls []core.ToolCallItem, reason string) {
 		}
 	}
 	r.ctxMgr.AddToolResultsBatch(messages)
+}
+
+func (r *engineRun) recordModifiedFile(args map[string]any, result core.ToolCallResult) {
+	if r.cfg.IsolatedWorkspace || result.Error != "" || !result.Evidence.FileChanged {
+		return
+	}
+	raw, _ := args["path"].(string)
+	if raw == "" {
+		raw, _ = args["file_path"].(string)
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return
+	}
+	display := filepath.Clean(raw)
+	if ws := r.engine.toolRegistry.Workspace(); ws != nil && filepath.IsAbs(display) {
+		if rel, err := filepath.Rel(ws.Primary(), display); err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+			display = filepath.ToSlash(rel)
+		}
+	} else {
+		display = filepath.ToSlash(display)
+	}
+	if r.state.modifiedSeen == nil {
+		r.state.modifiedSeen = make(map[string]bool)
+	}
+	if r.state.modifiedSeen[display] {
+		return
+	}
+	r.state.modifiedSeen[display] = true
+	r.state.modifiedFiles = append(r.state.modifiedFiles, display)
+}
+
+func (r *engineRun) appendSharedModifiedFiles(res *Result) {
+	if r.cfg.IsolatedWorkspace || res == nil || len(r.state.modifiedFiles) == 0 {
+		return
+	}
+	const maxShown = 16
+	shown := r.state.modifiedFiles
+	extra := 0
+	if len(shown) > maxShown {
+		extra = len(shown) - maxShown
+		shown = shown[:maxShown]
+	}
+	note := "[Workspace files modified: " + strings.Join(shown, ", ")
+	if extra > 0 {
+		note += fmt.Sprintf(" (+%d more)", extra)
+	}
+	note += "]"
+	if strings.TrimSpace(res.Content) == "" {
+		res.Content = note
+	} else {
+		res.Content = strings.TrimRight(res.Content, "\n") + "\n" + note
+	}
 }

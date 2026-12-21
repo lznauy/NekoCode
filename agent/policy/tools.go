@@ -19,7 +19,7 @@ func (p *Policy) BeforeTool(request ToolRequest, contexts ...context.Context) []
 		Args:          request.Args,
 		TargetPath:    target,
 		TargetExists:  request.TargetExists,
-		TargetWasRead: target != "" && p.ledger.WasRead(target),
+		TargetWasRead: request.TargetWasRead || (target != "" && p.ledger.WasRead(target)),
 	}
 	return p.evaluate(PreToolUse, tool, contexts...)
 }

@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -187,6 +188,78 @@ func TestExecutorCacheFollowsPublishedFileChanges(t *testing.T) {
 	}
 }
 
+func TestExecutorChainsSequentialEditsWithinSingleBatch(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "sample.txt")
+	before := []byte("alpha\nbeta\ngamma\n")
+	if err := os.WriteFile(path, before, 0600); err != nil {
+		t.Fatal(err)
+	}
+	registry := tools.New(&writebuiltin.WriteTool{}, &editbuiltin.EditTool{})
+	registry.Workspace().Configure(root, nil)
+	e := runner.NewExecutor(registry)
+	state := e.ExecutionState()
+	id := state.Reads.Record(path, before, "alpha\nbeta\ngamma\n")
+	state.Reads.Observe(map[string]string{id: "alpha\nbeta\ngamma\n"})
+
+	results := e.ExecuteBatch(t.Context(), []core.ToolCallItem{
+		{ID: "e1", Name: "edit", Args: map[string]any{"path": path, "oldString": "alpha", "newString": "ALPHA"}},
+		{ID: "e2", Name: "edit", Args: map[string]any{"path": path, "oldString": "beta", "newString": "BETA"}},
+		{ID: "wnew", Name: "write", Args: map[string]any{"path": filepath.Join(root, "new.txt"), "content": "one\ntwo\n"}},
+		{ID: "enew", Name: "edit", Args: map[string]any{"path": filepath.Join(root, "new.txt"), "oldString": "two", "newString": "TWO"}},
+	})
+	for i, res := range results {
+		if res.Error != "" {
+			t.Fatalf("call %d (%s) failed: %+v", i, res.ID, res)
+		}
+	}
+	if got, err := os.ReadFile(path); err != nil || string(got) != "ALPHA\nBETA\ngamma\n" {
+		t.Fatalf("sample.txt = %q, %v", got, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(root, "new.txt")); err != nil || string(got) != "one\nTWO\n" {
+		t.Fatalf("new.txt = %q, %v", got, err)
+	}
+
+	// Next batch without Observe must still reject using the undelivered receipts.
+	next := e.ExecuteBatch(t.Context(), []core.ToolCallItem{
+		{ID: "e3", Name: "edit", Args: map[string]any{"path": path, "oldString": "gamma", "newString": "GAMMA"}},
+	})[0]
+	if next.Error == "" {
+		t.Fatalf("expected cross-batch edit without Observe to be rejected: %+v", next)
+	}
+
+	// External modification mid-batch must invalidate the chained version.
+	cur, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id = state.Reads.Record(path, cur, string(cur))
+	state.Reads.Observe(map[string]string{id: string(cur)})
+	var tamperTool core.Tool = tamperFunc(func() {
+		_ = os.WriteFile(path, []byte("ALPHA\nTAMPERED\ngamma\n"), 0600)
+	})
+	registry.Register(tamperTool)
+	tampered := e.ExecuteBatch(t.Context(), []core.ToolCallItem{
+		{ID: "e4", Name: "edit", Args: map[string]any{"path": path, "oldString": "ALPHA", "newString": "alpha2"}},
+		{ID: "tamper", Name: "tamper"},
+		{ID: "e5", Name: "edit", Args: map[string]any{"path": path, "oldString": "gamma", "newString": "GAMMA"}},
+	})
+	if tampered[0].Error != "" || tampered[2].Error == "" || !strings.Contains(tampered[2].Error, "changed since its previous edit in this batch") {
+		t.Fatalf("unexpected tamper results: %+v", tampered)
+	}
+}
+
+type tamperFunc func()
+
+func (f tamperFunc) Name() string                                    { return "tamper" }
+func (f tamperFunc) Description() string                             { return "tamper" }
+func (f tamperFunc) Parameters() []core.Parameter                    { return nil }
+func (f tamperFunc) ExecutionMode(map[string]any) core.ExecutionMode { return core.ModeSequential }
+func (f tamperFunc) Execute(context.Context, map[string]any) (core.ToolOutput, error) {
+	f()
+	return core.ToolOutput{Text: "tampered"}, nil
+}
+
 func TestExecutorCheckpointsWriteBeforeMutation(t *testing.T) {
 	work := t.TempDir()
 	path := filepath.Join(work, "main.go")
@@ -340,6 +413,7 @@ func TestExecutorConfirm(t *testing.T) {
 func TestExecutorShellRunAndProcessWait(t *testing.T) {
 	r := tools.New()
 	shellTool := &shell.ShellTool{}
+	shellTool.SetInitialWait(300 * time.Millisecond)
 	r.Register(shellTool)
 	r.Register(shell.NewProcessTool(shellTool))
 	e := runner.NewExecutor(r)
@@ -353,7 +427,7 @@ func TestExecutorShellRunAndProcessWait(t *testing.T) {
 		if req.ToolName != "shell" {
 			t.Fatalf("shell command approval should display shell, got %+v", req)
 		}
-		if req.Args["command"] != "sleep 2.2 && echo executor-shell" {
+		if req.Args["command"] != "sleep 0.5 && echo executor-shell" {
 			t.Fatalf("shell command approval should show actual command, got %+v", req.Args)
 		}
 		if prompts > 1 {
@@ -369,7 +443,7 @@ func TestExecutorShellRunAndProcessWait(t *testing.T) {
 		ID:   "1",
 		Name: "shell",
 		Args: map[string]any{
-			"command":    "sleep 2.2 && echo executor-shell",
+			"command":    "sleep 0.5 && echo executor-shell",
 			"name":       "executor-test",
 			"timeout_ms": 5000,
 		},

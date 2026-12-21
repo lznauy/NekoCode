@@ -304,7 +304,7 @@ func (e *Engine) assessShellWithRules(tool string, info map[string]any) CallAsse
 }
 
 // UnsupportedIndirectReason explains the hard boundary without echoing user input.
-const UnsupportedIndirectReason = "unsupported indirect shell syntax: cannot verify find predicates or xargs targets. Use literal find roots (e.g. find ./src -type f) or direct commands with explicit arguments. Do not retry the same structure."
+const UnsupportedIndirectReason = "unsupported indirect shell syntax: cannot verify find predicates or xargs targets. Quote pattern operands (e.g. find ./src -name '*.go'), use literal find roots (avoid ~ or $var), or use glob/list tools instead. Do not retry the same structure."
 
 func assessShellUnits(command string, rules []Rule) CallAssessment {
 	var assessment CallAssessment

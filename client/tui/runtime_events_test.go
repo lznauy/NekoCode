@@ -292,11 +292,15 @@ func TestReadFailureStaysVisibleAfterRunDone(t *testing.T) {
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventToolCompleted, Payload: read})
 	m.handleRuntimeEvent(controlruntime.Event{Type: controlruntime.EventRunDone, Payload: controlruntime.RunResult{Output: "Finished"}})
 	for _, item := range m.Messages.Items() {
-		if strings.Contains(ansi.Strip(item.Render(100)), read.Output) {
+		rendered := ansi.Strip(item.Render(100))
+		if strings.Contains(rendered, "1 失败") || strings.Contains(rendered, "1 failed") {
+			if strings.Contains(rendered, read.Output) {
+				t.Fatalf("routine read failure should fold into tool summary, got:\n%s", rendered)
+			}
 			return
 		}
 	}
-	t.Fatal("the read failure disappeared when the run finished")
+	t.Fatal("the read failure summary disappeared when the run finished")
 }
 
 func TestChildToolDoesNotSplitParentStream(t *testing.T) {
@@ -590,7 +594,7 @@ func TestCompactProcessingTickUpdatesView(t *testing.T) {
 	}
 
 	before := fmt.Sprint(m.View())
-	if !strings.Contains(before, "Compacting context...") {
+	if !strings.Contains(ansi.Strip(before), "Compacting context...") {
 		t.Fatalf("compact view missing status: %q", before)
 	}
 

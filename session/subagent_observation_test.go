@@ -521,3 +521,59 @@ func TestSubagentHistoryTrimKeepsToolOwnerWithLaggingIndex(t *testing.T) {
 		}
 	}
 }
+
+func TestSubagentHistoryToolsBeforeAcrossParallelAndSplitPages(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	messages := []types.Message{
+		{Role: "user", Content: "start"},
+		{Role: "assistant", ToolCalls: []types.ToolCall{
+			{ID: "c1", Function: types.FunctionCall{Name: "read"}},
+			{ID: "c2", Function: types.FunctionCall{Name: "grep"}},
+		}},
+		{Role: "tool", ToolCallID: "c1", Content: "r1"},
+		{Role: "tool", ToolCallID: "c2", Content: "r2"},
+		{Role: "assistant", ToolCalls: []types.ToolCall{
+			{ID: "c3", Function: types.FunctionCall{Name: "shell"}},
+			{ID: "submit", Function: types.FunctionCall{Name: protocol.SubmitResultTool}},
+		}},
+		{Role: "tool", ToolCallID: "c3", Content: "r3"},
+		{Role: "tool", ToolCallID: "submit", Content: "ok"},
+	}
+	child := seedObservedSubagent(t, messages)
+	store := newHistoryStore(filepath.Join(child.root, "child"))
+	_, err := store.Count(len(messages), false)
+	testutil.Check(t, err)
+
+	for _, mode := range []string{"indexed", "missing", "damaged"} {
+		switch mode {
+		case "missing":
+			testutil.Check(t, os.Remove(filepath.Join(store.dir, "transcript.idx")))
+		case "damaged":
+			_, err = store.Count(len(messages), false)
+			testutil.Check(t, err)
+			data, err := os.ReadFile(filepath.Join(store.dir, "transcript.idx"))
+			testutil.Check(t, err)
+			data[historyHeaderSize+historyEntrySize-1] ^= 1
+			testutil.Check(t, os.WriteFile(filepath.Join(store.dir, "transcript.idx"), data, 0600))
+		}
+		// Starts at seq 6 (tool c3), prepending owner seq 5 (c3 + excluded submit).
+		// Preceding calls before owner seq 5 are c1 and c2 => ToolsBefore must be 2.
+		split, err := SubagentHistory("parent", "child", 0, 2)
+		testutil.Check(t, err)
+		if split.Before != 6 || split.ToolsBefore == nil || *split.ToolsBefore != 2 {
+			t.Fatalf("mode=%s split=%+v want Before=6 ToolsBefore=2", mode, split)
+		}
+		// Starts at seq 5 (assistant c3 + excluded submit), preceded by c1 and c2 => ToolsBefore=2.
+		exact, err := SubagentHistory("parent", "child", 6, 1)
+		testutil.Check(t, err)
+		if exact.Before != 5 || exact.ToolsBefore == nil || *exact.ToolsBefore != 2 {
+			t.Fatalf("mode=%s exact=%+v want Before=5 ToolsBefore=2", mode, exact)
+		}
+		// Starts at seq 3 (tool c1), prepending owner seq 2 (c1, c2) => ToolsBefore=0.
+		ownerHead, err := SubagentHistory("parent", "child", 5, 2)
+		testutil.Check(t, err)
+		if ownerHead.Before != 3 || ownerHead.ToolsBefore == nil || *ownerHead.ToolsBefore != 0 {
+			t.Fatalf("mode=%s ownerHead=%+v want Before=3 ToolsBefore=0", mode, ownerHead)
+		}
+	}
+}

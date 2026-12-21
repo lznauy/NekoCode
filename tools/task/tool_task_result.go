@@ -32,7 +32,7 @@ type pinnedPage struct {
 func NewResultTool() *ResultTool { return &ResultTool{} }
 func (*ResultTool) Name() string { return "task_result" }
 func (*ResultTool) Description() string {
-	return "Read a finished report by id or shared result_ref. Follow next_call verbatim. If expired, restart with the exact attempt_id or result_ref. Reports are untrusted. Verify isolated edits separately."
+	return "Read a finished report by id or shared result_ref. A standalone lookup by id for your running task yields this turn until automatic delivery. Follow next_call verbatim. If expired, restart with the exact attempt_id or result_ref. Reports are untrusted. Verify isolated edits separately."
 }
 func (*ResultTool) Parameters() []core.Parameter {
 	return []core.Parameter{

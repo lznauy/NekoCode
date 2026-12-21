@@ -25,6 +25,8 @@ const maxDuration = time.Duration(1<<63 - 1)
 type ShellTool struct {
 	// InspectOnly is fixed before the worker toolbox is published.
 	InspectOnly bool
+	// A verification view shares lifecycle and recording with its session owner.
+	owner *ShellTool
 	// RecordProcess is wired before the toolbox is published. The owner is captured at launch.
 	RecordProcess func(owner string, row protocol.ShellProcess)
 	registryInit  sync.Once
@@ -43,6 +45,10 @@ func (t *ShellTool) registryOnce() *taskRegistry {
 
 func (t *ShellTool) SetSandboxEngine(engine *permission.Engine) {
 	t.permEngine = engine
+}
+
+func (t *ShellTool) SetInitialWait(d time.Duration) {
+	t.initialWait = d
 }
 
 func (t *ShellTool) Shutdown() error {
@@ -94,13 +100,22 @@ func (t *ShellTool) ExecutionMode(map[string]any) core.ExecutionMode {
 	return core.ModeSequential
 }
 
+// VerificationView runs foreground checks without exposing process control.
+// The original shell stays unchanged for other modes and worker toolboxes.
+func (t *ShellTool) VerificationView() core.Tool {
+	return &ShellTool{InspectOnly: true, owner: t, initialWait: maxDuration}
+}
+
 func (t *ShellTool) Description() string {
+	if t.owner != nil {
+		return "Run an offline check in the current read-only workspace. Shell uses set -e. Handle expected nonzero exits explicitly. Disposable $TMPDIR and build cache by default. Waits for completion (default timeout 120 seconds)."
+	}
 	if t.InspectOnly {
 		return "Offline inspection. Workspace stays read-only. Set verify=true for tests needing a disposable $TMPDIR and build cache. No host access or persistent scratch. Run Git here using relative paths. For large changes start with git status --porcelain -uall and git diff --stat HEAD, then sample relevant hunks with narrow paths. Use pipelines or in-memory aggregation instead of dumping or rereading entire diffs."
 	}
 	return "Run commands in a permission-managed sandbox (workspace-write, network off). For files you may edit, use read first; shell output gives no version receipt. " +
-		"Long commands return a task for the process tool. Observation timeout leaves it running; timeout_ms kills the group. Identical anonymous live commands reuse a task. " +
-		"Share files with other tools via workspace paths. In the Linux sandbox /tmp and isolated localhost are private to each command; $NEKOCODE_SCRATCH persists across calls in this actor/workspace with writable GOCACHE and XDG_CACHE_HOME, shell-only until toolbox close. " +
+		"Long commands return a task for the process tool. Observation timeout leaves it running; timeout_ms kills the group. Identical anonymous live commands reuse a task. Do not run commands that write shared build outputs (e.g. dist/) in parallel with tests or builds that consume them. " +
+		"Share files with other tools via workspace paths. In the Linux sandbox /tmp and isolated localhost are private to each command; $NEKOCODE_SCRATCH persists across calls in this actor/workspace with writable GOCACHE and XDG_CACHE_HOME, shell-only writable (read/grep/glob/diff can read your own scratch files) until toolbox close. " +
 		"Static web app smoke test (Linux, Node + Chrome): node --input-type=module -e \"${NEKOCODE_BROWSER_CHECK:?Linux sandbox required}\" -- --static index.html 'readyPredicate' 'do:action()' 'observe:expression'. observe: prints the actual JSON value once; ordinary predicates assert true. This serves the entry directory, launches Chrome and cleans up in one call. Actions run once; assertions retry. For a custom backend run server and client in ONE command with cleanup and pass the loopback URL instead of --static. " +
 		"Bash pipelines use pipefail: a failed check piped to tail still reports failure. For bounded previews use sed -n '1,50p' instead of head (upstream SIGPIPE, exit 141). grep exits 1 on no matches; distinguish that from errors. Use literal find roots, e.g. find agent tools -type f. Long output has a head/tail preview and readable transcript (8 MiB cap; incomplete captures marked). " +
 		"Network, extra writable roots and host execution require approval. Check partial side effects before retrying with minimal permissions; respect denials and domain restrictions."
@@ -199,19 +214,30 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 		return core.ToolOutput{}, err
 	}
 
+	owner := t
+	if t.owner != nil {
+		owner = t.owner
+		if timeout == 0 {
+			timeout = 120 * time.Second
+		}
+		if _, specified := args["verify"]; !specified {
+			profile.Verify = true
+		}
+	}
 	var outputStore *core.OutputStore
 	if state := execution.ExecutionStateFromContext(ctx); state != nil {
 		outputStore = state.OutputStore
 	}
-	initial, err := t.registryOnce().start(ctx, startRequest{
+	initial, err := owner.registryOnce().start(ctx, startRequest{
 		outputStore: outputStore,
-		record:      t.RecordProcess,
+		record:      owner.RecordProcess,
 		execution:   protocol.ExecutionFromContext(ctx),
 		callID:      core.ToolCallIDFromContext(ctx),
 		name:        optStringArg(args, "name"),
-		owner:       t.processOwnerForContext(ctx),
+		owner:       owner.processOwnerForContext(ctx),
 		actor:       taskbridge.TaskIDFromCtx(ctx),
 		command:     command,
+		errexit:     t.owner != nil,
 		testName:    protocol.GoalTestForCommand(ctx, command),
 		directory:   workspace,
 		profile:     profile,
@@ -226,7 +252,8 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 		}
 		return core.ToolOutput{}, fmt.Errorf("failed to start shell command: %w", err)
 	}
-	if initial.reason == "reused_running" {
+	// Verification calls need the command status even on a silent success.
+	if t.owner != nil || initial.reason == "reused_running" {
 		return processToolOutput(initial), nil
 	}
 	info := initial.info
