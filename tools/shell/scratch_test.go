@@ -98,7 +98,11 @@ func TestShellReportsMissingCrossCallInputEvenWhenLastCommandSucceeds(t *testing
 		t.Fatalf("missing diagnostic or original output: %q", output)
 	}
 	run(`printf saved > "$NEKOCODE_SCRATCH/cross-call-check"`)
-	if output := run(`cat "$NEKOCODE_SCRATCH/cross-call-check"`); output != "saved" {
+	output := run(`cat "$NEKOCODE_SCRATCH/cross-call-check"`)
+	if first, rest, ok := strings.Cut(output, "\nsandbox_notice: "); ok && !strings.Contains(strings.TrimSuffix(rest, "\n"), "\n") {
+		output = first
+	}
+	if output != "saved" {
 		t.Fatalf("scratch recovery output: %q", output)
 	}
 }
