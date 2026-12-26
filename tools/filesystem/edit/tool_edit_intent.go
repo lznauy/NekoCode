@@ -323,8 +323,12 @@ func trimLineMatches(text, oldString string) []textMatch {
 
 func applyMatches(raw, text, replacement string, matches []textMatch) (string, string, []editHunk) {
 	var out, rawOut strings.Builder
+	out.Grow(len(text))
 	rawCursor := 0
 	preserveEndings := raw != text
+	if preserveEndings {
+		rawOut.Grow(len(raw))
+	}
 	hunks := make([]editHunk, 0, len(matches))
 	cursor := 0
 	oldLine, newLine := 1, 1

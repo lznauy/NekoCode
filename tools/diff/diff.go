@@ -70,35 +70,48 @@ func ToolHeader(tool, path string) string {
 // RenderTextChange renders a complete before/after preview. It is the shared
 // entry point for tools that modify text and want the standard diff format.
 func RenderTextChange(oldText, newText string, opts TextChangeOptions) string {
-	hunks := PreviewHunks(oldText, newText, opts.Context)
+	rendered, _ := RenderTextChangeWithRedactedNew(oldText, newText, opts)
+	return rendered
+}
+
+// RenderTextChangeWithRedactedNew renders the diff preview and returns the
+// line-preserving redacted newText so callers do not scan newText twice.
+func RenderTextChangeWithRedactedNew(oldText, newText string, opts TextChangeOptions) (string, string) {
+	hunks, safeNew := previewHunksWithRedactedNew(oldText, newText, opts.Context)
 	if len(hunks) == 0 {
-		return opts.NoChangeText
+		return opts.NoChangeText, safeNew
 	}
 
 	body := strings.TrimRight(RenderHunks(hunks), "\n")
 	if opts.Header == "" {
-		return body
+		return body, safeNew
 	}
-	return strings.TrimRight(secrets.Redact(opts.Header), "\n") + "\n" + body
+	return strings.TrimRight(secrets.Redact(opts.Header), "\n") + "\n" + body, safeNew
 }
 
 // PreviewHunks retains the actual changed lines, including token rotations,
 // while removing credentials before line numbers or JSON encoding split them.
 func PreviewHunks(oldText, newText string, context int) []Hunk {
+	hunks, _ := previewHunksWithRedactedNew(oldText, newText, context)
+	return hunks
+}
+
+func previewHunksWithRedactedNew(oldText, newText string, context int) ([]Hunk, string) {
 	hunks := ComputeDiff(oldText, newText, context)
 	if len(hunks) == 0 {
-		return hunks
+		return hunks, ""
 	}
-	changedLines := func(source string) []string {
-		safe := secrets.RedactPreservingLines(source)
-		if safe == source {
-			return nil
-		}
-		return strings.Split(safe, "\n")
+	safeOld := secrets.RedactPreservingLines(oldText)
+	safeNew := secrets.RedactPreservingLines(newText)
+	var oldLines, newLines []string
+	if safeOld != oldText {
+		oldLines = strings.Split(safeOld, "\n")
 	}
-	oldLines, newLines := changedLines(oldText), changedLines(newText)
+	if safeNew != newText {
+		newLines = strings.Split(safeNew, "\n")
+	}
 	if oldLines == nil && newLines == nil {
-		return hunks
+		return hunks, safeNew
 	}
 	for _, hunk := range hunks {
 		for i := range hunk.Lines {
@@ -121,13 +134,16 @@ func PreviewHunks(oldText, newText string, context int) []Hunk {
 			}
 		}
 	}
-	return hunks
+	return hunks, safeNew
 }
 
 // ComputeDiff produces a line diff between old and new text.
 func ComputeDiff(oldText, newText string, context int) []Hunk {
 	if context < 0 {
 		context = 0
+	}
+	if oldText == newText {
+		return nil
 	}
 	oldLines := splitDiffLines(oldText)
 	newLines := splitDiffLines(newText)
@@ -137,45 +153,146 @@ func ComputeDiff(oldText, newText string, context int) []Hunk {
 	if len(oldLines) == 0 && len(newLines) == 0 {
 		return nil
 	}
-	if len(oldLines) != 0 && len(newLines) > maxExactDiffCells/len(oldLines) {
-		return computeGreedyDiff(oldLines, newLines, context)
+
+	// Trim identical prefix and suffix lines first so localized edits in large
+	// files run exact LCS on only the changed window instead of allocating an
+	// O(M*N) table or degrading prematurely to greedy diff.
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
 	}
-	return buildHunks(lcsOps(oldLines, newLines), context)
+	if prefix == len(oldLines) && prefix == len(newLines) {
+		return nil
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+
+	midOld := oldLines[prefix : len(oldLines)-suffix]
+	midNew := newLines[prefix : len(newLines)-suffix]
+
+	if len(midOld) != 0 && len(midNew) > maxExactDiffCells/len(midOld) {
+		return computeGreedyDiffWindow(oldLines, newLines, prefix, suffix, context)
+	}
+	return buildHunks(lcsOpsWindow(oldLines, newLines, prefix, suffix, context), context)
 }
 
-func lcsOps(oldLines, newLines []string) []DiffLine {
-	m, n := len(oldLines), len(newLines)
-	dp := make([]int, (m+1)*(n+1))
-	at := func(i, j int) int { return i*(n+1) + j }
+func lcsOpsWindow(oldLines, newLines []string, prefix, suffix, context int) []DiffLine {
+	midOld := oldLines[prefix : len(oldLines)-suffix]
+	midNew := newLines[prefix : len(newLines)-suffix]
+	m, n := len(midOld), len(midNew)
 
-	for i := m - 1; i >= 0; i-- {
-		for j := n - 1; j >= 0; j-- {
-			if oldLines[i] == newLines[j] {
-				dp[at(i, j)] = dp[at(i+1, j+1)] + 1
-			} else if dp[at(i+1, j)] >= dp[at(i, j+1)] {
-				dp[at(i, j)] = dp[at(i+1, j)]
+	ctxBefore := min(prefix, context)
+	ctxAfter := min(suffix, context)
+	ops := make([]DiffLine, 0, ctxBefore+m+n+ctxAfter)
+	for k := prefix - ctxBefore; k < prefix; k++ {
+		ops = append(ops, makeDiffLine(LineCtx, k+1, k+1, oldLines[k]))
+	}
+	if m == 0 || n == 0 {
+		for i := 0; i < m; i++ {
+			ops = append(ops, makeDiffLine(LineDel, prefix+i+1, 0, midOld[i]))
+		}
+		for j := 0; j < n; j++ {
+			ops = append(ops, makeDiffLine(LineAdd, 0, prefix+j+1, midNew[j]))
+		}
+	} else {
+		dp := make([]int, (m+1)*(n+1))
+		stride := n + 1
+		for i := m - 1; i >= 0; i-- {
+			row := i * stride
+			nextRow := (i + 1) * stride
+			oi := midOld[i]
+			for j := n - 1; j >= 0; j-- {
+				if oi == midNew[j] {
+					dp[row+j] = dp[nextRow+j+1] + 1
+				} else if dp[nextRow+j] >= dp[row+j+1] {
+					dp[row+j] = dp[nextRow+j]
+				} else {
+					dp[row+j] = dp[row+j+1]
+				}
+			}
+		}
+		i, j := 0, 0
+		for i < m || j < n {
+			if i < m && j < n && midOld[i] == midNew[j] {
+				ops = append(ops, makeDiffLine(LineCtx, prefix+i+1, prefix+j+1, midOld[i]))
+				i++
+				j++
+			} else if i < m && (j >= n || dp[(i+1)*stride+j] >= dp[i*stride+j+1]) {
+				ops = append(ops, makeDiffLine(LineDel, prefix+i+1, 0, midOld[i]))
+				i++
 			} else {
-				dp[at(i, j)] = dp[at(i, j+1)]
+				ops = append(ops, makeDiffLine(LineAdd, 0, prefix+j+1, midNew[j]))
+				j++
 			}
 		}
 	}
-
-	ops := make([]DiffLine, 0, m+n)
-	i, j := 0, 0
-	for i < m || j < n {
-		if i < m && j < n && oldLines[i] == newLines[j] {
-			ops = append(ops, makeDiffLine(LineCtx, i+1, j+1, oldLines[i]))
-			i++
-			j++
-		} else if i < m && (j >= n || dp[at(i+1, j)] >= dp[at(i, j+1)]) {
-			ops = append(ops, makeDiffLine(LineDel, i+1, 0, oldLines[i]))
-			i++
-		} else {
-			ops = append(ops, makeDiffLine(LineAdd, 0, j+1, newLines[j]))
-			j++
-		}
+	oldTailStart := len(oldLines) - suffix
+	newTailStart := len(newLines) - suffix
+	for k := 0; k < ctxAfter; k++ {
+		ops = append(ops, makeDiffLine(LineCtx, oldTailStart+k+1, newTailStart+k+1, oldLines[oldTailStart+k]))
 	}
 	return ops
+}
+
+func computeGreedyDiffWindow(oldLines, newLines []string, prefix, suffix, context int) []Hunk {
+	oldEnd := len(oldLines) - suffix
+	newEnd := len(newLines) - suffix
+	var hunks []Hunk
+	var cur Hunk
+	appendContext := func(oldStart, newStart, count int) {
+		for j := range count {
+			cur.Lines = append(cur.Lines, makeDiffLine(LineCtx, oldStart+j+1, newStart+j+1, oldLines[oldStart+j]))
+		}
+	}
+	finish := func() {
+		finalizeHunk(&cur)
+		hunks = append(hunks, cur)
+		cur = Hunk{}
+	}
+
+	// Seed leading context from the trimmed common prefix.
+	if ctxBefore := min(prefix, context); ctxBefore > 0 {
+		appendContext(prefix-ctxBefore, prefix-ctxBefore, ctxBefore)
+	}
+
+	oi, ni := prefix, prefix
+	for oi < oldEnd || ni < newEnd {
+		oldStart, newStart := oi, ni
+		for oi < oldEnd && ni < newEnd && oldLines[oi] == newLines[ni] {
+			oi++
+			ni++
+		}
+		common := oi - oldStart
+		atEnd := oi == oldEnd && ni == newEnd
+		if len(cur.Lines) > 0 && (atEnd || common-context > context) {
+			appendContext(oldStart, newStart, min(common, context))
+			finish()
+		}
+		if atEnd {
+			break
+		}
+		if len(cur.Lines) == 0 {
+			common = min(common, context)
+		}
+		appendContext(oi-common, ni-common, common)
+		if oi < oldEnd && (ni >= newEnd || !containsAt(newLines[:newEnd], ni, oldLines[:oldEnd], oi)) {
+			cur.Lines = append(cur.Lines, makeDiffLine(LineDel, oi+1, 0, oldLines[oi]))
+			oi++
+		} else {
+			cur.Lines = append(cur.Lines, makeDiffLine(LineAdd, 0, ni+1, newLines[ni]))
+			ni++
+		}
+	}
+	if len(cur.Lines) > 0 {
+		if ctxAfter := min(suffix, context); ctxAfter > 0 {
+			appendContext(oldEnd, newEnd, ctxAfter)
+		}
+		finish()
+	}
+	return hunks
 }
 
 func buildHunks(ops []DiffLine, context int) []Hunk {
@@ -209,54 +326,6 @@ func buildHunks(ops []DiffLine, context int) []Hunk {
 		finalizeHunk(&hunk)
 		hunks = append(hunks, hunk)
 		i = end
-	}
-	return hunks
-}
-
-func computeGreedyDiff(oldLines, newLines []string, context int) []Hunk {
-	var hunks []Hunk
-	var cur Hunk
-	appendContext := func(oldStart, newStart, count int) {
-		for j := range count {
-			cur.Lines = append(cur.Lines, makeDiffLine(LineCtx, oldStart+j+1, newStart+j+1, oldLines[oldStart+j]))
-		}
-	}
-	finish := func() {
-		finalizeHunk(&cur)
-		hunks = append(hunks, cur)
-		cur = Hunk{}
-	}
-
-	oi, ni := 0, 0
-	for oi < len(oldLines) || ni < len(newLines) {
-		oldStart, newStart := oi, ni
-		for oi < len(oldLines) && ni < len(newLines) && oldLines[oi] == newLines[ni] {
-			oi++
-			ni++
-		}
-		common := oi - oldStart
-		atEnd := oi == len(oldLines) && ni == len(newLines)
-		if len(cur.Lines) > 0 && (atEnd || common-context > context) {
-			appendContext(oldStart, newStart, min(common, context))
-			finish()
-		}
-		if atEnd {
-			break
-		}
-		if len(cur.Lines) == 0 {
-			common = min(common, context)
-		}
-		appendContext(oi-common, ni-common, common)
-		if oi < len(oldLines) && (ni >= len(newLines) || !containsAt(newLines, ni, oldLines, oi)) {
-			cur.Lines = append(cur.Lines, makeDiffLine(LineDel, oi+1, 0, oldLines[oi]))
-			oi++
-		} else {
-			cur.Lines = append(cur.Lines, makeDiffLine(LineAdd, 0, ni+1, newLines[ni]))
-			ni++
-		}
-	}
-	if len(cur.Lines) > 0 {
-		finish()
 	}
 	return hunks
 }

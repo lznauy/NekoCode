@@ -421,3 +421,51 @@ func Mock() {}
 		}
 	}
 }
+
+func TestLoadOrBuildDetectsRacySameSizeEditAfterUnrelatedUpdate(t *testing.T) {
+	dir := t.TempDir()
+	aPath := filepath.Join(dir, "a.go")
+	bPath := filepath.Join(dir, "b.go")
+	origA := "package main\nfunc Alpha1() {}\n"
+	editA := "package main\nfunc Alpha2() {}\n"
+	testutil.Check(t, os.WriteFile(aPath, []byte(origA), 0644))
+	testutil.Check(t, os.WriteFile(bPath, []byte("package main\nfunc Beta1() {}\n"), 0644))
+
+	dbPath := filepath.Join(dir, ".nekocode", "index.db")
+	testutil.Check(t, os.MkdirAll(filepath.Dir(dbPath), 0755))
+	idx, err := NewIndexer(dbPath)
+	if err != nil {
+		t.Skipf("NewIndexer failed (FTS5 may be unavailable): %v", err)
+	}
+	defer testutil.Cleanup(t, idx.Close)
+
+	g, err := idx.IndexAll(dir)
+	if err != nil {
+		t.Fatalf("IndexAll: %v", err)
+	}
+
+	// Simulate same-tick same-size edit to a.go (restoring exact mtime), then an
+	// unrelated ApplyChanges on b.go that records a newer sync timestamp.
+	info, err := os.Stat(aPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	testutil.Check(t, os.WriteFile(aPath, []byte(editA), 0644))
+	testutil.Check(t, os.Chtimes(aPath, info.ModTime(), info.ModTime()))
+	newB := []byte("package main\nfunc Beta2() {}\n")
+	testutil.Check(t, os.WriteFile(bPath, newB, 0644))
+	if err := idx.UpsertFile(g, dir, bPath, newB); err != nil {
+		t.Fatalf("UpsertFile b.go: %v", err)
+	}
+
+	reloaded, err := idx.LoadOrBuild(dir)
+	if err != nil {
+		t.Fatalf("LoadOrBuild: %v", err)
+	}
+	if got := reloaded.FindNodesByName("Alpha2"); len(got) != 1 {
+		t.Fatalf("racy same-size edit to a.go was missed: Alpha2 count = %d", len(got))
+	}
+	if got := reloaded.FindNodesByName("Alpha1"); len(got) != 0 {
+		t.Fatalf("stale Alpha1 remained after reload: count = %d", len(got))
+	}
+}

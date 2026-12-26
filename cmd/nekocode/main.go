@@ -12,7 +12,7 @@ import (
 
 	"nekocode/adapter/acp"
 	"nekocode/adapter/headless"
-	"nekocode/client/tui"
+	"nekocode/tui"
 	"nekocode/cmd/internal/offline"
 )
 

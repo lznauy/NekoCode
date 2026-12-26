@@ -12,6 +12,7 @@ const maxCacheEntries = 100
 type fileState struct {
 	Version [32]byte
 	Lines   []string
+	Tag     string
 	Mtime   int64
 }
 
@@ -28,18 +29,29 @@ func NewFileStateCache() *FileStateCache {
 
 // Lines returns parsed text only for the caller's current raw-byte version.
 func (c *FileStateCache) Lines(path string, version [32]byte) ([]string, bool) {
+	lines, _, ok := c.Lookup(path, version)
+	return lines, ok
+}
+
+// Lookup returns parsed lines and cached content tag for the caller's exact raw-byte version.
+func (c *FileStateCache) Lookup(path string, version [32]byte) ([]string, string, bool) {
 	key := normalizePath(path)
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	entry, ok := c.entries[key]
 	if !ok || entry.Lines == nil || entry.Version != version {
-		return nil, false
+		return nil, "", false
 	}
-	return entry.Lines, true
+	return entry.Lines, entry.Tag, true
 }
 
 // Put stores parsed text for the exact version read by the caller.
 func (c *FileStateCache) Put(path string, lines []string, version [32]byte) {
+	c.PutWithTag(path, lines, "", version)
+}
+
+// PutWithTag stores parsed text and its precomputed hash tag for the exact version.
+func (c *FileStateCache) PutWithTag(path string, lines []string, tag string, version [32]byte) {
 	info, err := os.Stat(path)
 	if err != nil {
 		return
@@ -53,7 +65,7 @@ func (c *FileStateCache) Put(path string, lines []string, version [32]byte) {
 		c.entries[key] = entry
 		c.order = append(c.order, key)
 	}
-	entry.Version, entry.Lines, entry.Mtime = version, lines, info.ModTime().UnixNano()
+	entry.Version, entry.Lines, entry.Tag, entry.Mtime = version, lines, tag, info.ModTime().UnixNano()
 	c.evictIfNeeded()
 }
 

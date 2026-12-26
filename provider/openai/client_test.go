@@ -2,6 +2,8 @@ package openai
 
 import (
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -252,5 +254,53 @@ func TestCompletionOptionsForNativeAndCompatibleEndpoints(t *testing.T) {
 				t.Errorf("%s, stream=%t: stream_options = %v", tc.endpoint, stream, body["stream_options"])
 			}
 		}
+	}
+}
+
+func TestOpenAIReasoningAliasFieldInStreamAndChat(t *testing.T) {
+	// Stream delta with "reasoning" instead of "reasoning_content" (OpenRouter / LiteLLM style).
+	var state streamState
+	ch := make(chan types.StreamToken, 2)
+	if err := state.consume(t.Context(), `{"choices":[{"index":0,"delta":{"reasoning":"step-by-step","content":"done"}}]}`, ch); err != nil {
+		t.Fatal(err)
+	}
+	tok := <-ch
+	if tok.ReasoningContent != "step-by-step" || tok.Content != "done" {
+		t.Fatalf("stream reasoning fallback failed: %+v", tok)
+	}
+
+	// Non-streaming Chat response with "reasoning" field.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"role":"assistant","reasoning":"chain of thought","content":"answer"},"finish_reason":"stop"}]}`))
+	}))
+	defer srv.Close()
+	resp, err := New("", srv.URL, "test").Chat(t.Context(), []types.Message{{Role: "user", Content: "hi"}}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Choices) != 1 || resp.Choices[0].Message.ReasoningContent != "chain of thought" || resp.Choices[0].Message.Content != "answer" {
+		t.Fatalf("chat reasoning fallback failed: %+v", resp.Choices)
+	}
+}
+
+func TestBuildBodyUsesEnableThinkingForQwen(t *testing.T) {
+	c := New("", "", "qwen3-coder")
+	c.SetReasoningSettings(types.ReasoningSettings{Requested: "none", Effort: "none", Disabled: true, ThinkingMode: "enable_thinking"})
+	body := c.buildBody(nil, nil, false)
+	if body["enable_thinking"] != false {
+		t.Fatalf("disabled qwen did not emit enable_thinking=false: %+v", body)
+	}
+	if _, exists := body["thinking"]; exists {
+		t.Fatalf("qwen emitted thinking block instead of enable_thinking: %+v", body)
+	}
+	if _, exists := body["reasoning_effort"]; exists {
+		t.Fatalf("qwen disabled emitted reasoning_effort: %+v", body)
+	}
+
+	c.SetReasoningSettings(types.ReasoningSettings{Requested: "high", Effort: "high", ThinkingMode: "enable_thinking"})
+	body = c.buildBody(nil, nil, false)
+	if body["enable_thinking"] != true || body["reasoning_effort"] != "high" {
+		t.Fatalf("enabled qwen body = %+v", body)
 	}
 }

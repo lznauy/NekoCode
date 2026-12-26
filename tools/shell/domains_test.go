@@ -21,7 +21,15 @@ func TestShellDomainPermissionAndValidation(t *testing.T) {
 	if !ok || len(domains) != 1 || domains[0] != "example.com" {
 		t.Fatalf("request: %+v", required.Request)
 	}
-	for _, raw := range []any{nil, "example.com", []any{1}, []string{"*.example.com"}} {
+	args["outbound_domains"] = []any{"*.EXAMPLE.COM."}
+	_, err = tool.Execute(ctx, args)
+	if !errors.As(err, &required) {
+		t.Fatalf("wildcard domain should request permission: %v", err)
+	}
+	if wild, ok := required.Request.Details["outbound_domains"].([]string); !ok || len(wild) != 1 || wild[0] != "*.example.com" {
+		t.Fatalf("wildcard request: %+v", required.Request)
+	}
+	for _, raw := range []any{nil, "example.com", []any{1}, []string{"*.com"}, []string{"*"}, []string{"*.*.example.com"}} {
 		args["outbound_domains"] = raw
 		_, err := tool.Execute(ctx, args)
 		if err == nil || errors.As(err, &required) {

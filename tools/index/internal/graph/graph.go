@@ -55,6 +55,8 @@ type FileInfo struct {
 	Path        string `json:"path"`
 	ContentHash string `json:"content_hash"`
 	Language    string `json:"language"`
+	MtimeNS     int64  `json:"mtime_ns,omitempty"`
+	Size        int64  `json:"size,omitempty"`
 }
 
 // Graph is the in-memory code knowledge graph.
@@ -64,11 +66,15 @@ type Graph struct {
 	Edges      map[int64]*Edge
 
 	// Indexes for fast lookup
-	nodesByName map[string][]*Node   // name → nodes
-	nodesByFile map[string][]*Node   // file → nodes
-	edgesByFrom map[int64][]*Edge    // fromID → edges
-	edgesByTo   map[int64][]*Edge    // toID → edges
-	files       map[string]*FileInfo // path → file info
+	nodesByName      map[string][]*Node   // name → nodes
+	nodesByLowerName map[string][]*Node   // strings.ToLower(name) → nodes
+	nodesByPkg       map[string][]*Node   // pkgPath → nodes
+	nodesByFile      map[string][]*Node   // file → nodes
+	fileLowerPath    map[string]string    // file → strings.ToLower(filepath.ToSlash(file))
+	edgesByFrom     map[int64][]*Edge    // fromID → edges
+	edgesByTo       map[int64][]*Edge    // toID (>0) → edges
+	unresolvedEdges map[int64]*Edge      // edgeID → edges with ToID == 0 (O(1) insert/delete)
+	files           map[string]*FileInfo // path → file info
 
 	nextNodeID int64
 	nextEdgeID int64
@@ -76,13 +82,22 @@ type Graph struct {
 
 // NewGraph creates an empty graph.
 func NewGraph() *Graph {
+	return NewGraphWithCapacity(0, 0, 0)
+}
+
+// NewGraphWithCapacity creates a graph with pre-sized maps to avoid repeated rehashing during bulk loads.
+func NewGraphWithCapacity(nodes, edges, files int) *Graph {
 	return &Graph{
-		Nodes:       make(map[int64]*Node),
-		Edges:       make(map[int64]*Edge),
-		nodesByName: make(map[string][]*Node),
-		nodesByFile: make(map[string][]*Node),
-		edgesByFrom: make(map[int64][]*Edge),
-		edgesByTo:   make(map[int64][]*Edge),
-		files:       make(map[string]*FileInfo),
+		Nodes:            make(map[int64]*Node, nodes),
+		Edges:            make(map[int64]*Edge, edges),
+		nodesByName:      make(map[string][]*Node, nodes/2),
+		nodesByLowerName: make(map[string][]*Node, nodes/2),
+		nodesByPkg:       make(map[string][]*Node, files/4),
+		nodesByFile:      make(map[string][]*Node, files),
+		fileLowerPath:    make(map[string]string, files),
+		edgesByFrom:      make(map[int64][]*Edge, nodes/2),
+		edgesByTo:        make(map[int64][]*Edge, nodes/4),
+		unresolvedEdges:  make(map[int64]*Edge, edges/2),
+		files:            make(map[string]*FileInfo, files),
 	}
 }

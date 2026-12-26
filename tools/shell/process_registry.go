@@ -137,12 +137,15 @@ func (r *taskRegistry) startOrReuse(ctx context.Context, req startRequest) (*she
 	if err := r.lifecycle.Err(); err != nil {
 		return nil, false, fmt.Errorf("process registry is closed: %w", err)
 	}
-	if !req.host && !req.profile.Inspect && runtime.GOOS == "linux" {
+	if !req.host && !req.profile.Inspect && (runtime.GOOS == "linux" || runtime.GOOS == "darwin") {
 		if err := r.prepareScratch(&req); err != nil {
 			return nil, false, err
 		}
 		if manager, ok := workspace.FromContext(ctx); ok {
-			alias := filepath.Join("/tmp", ".nekocode-"+filepath.Base(req.profile.ScratchDir))
+			alias := req.profile.ScratchDir
+			if runtime.GOOS == "linux" {
+				alias = filepath.Join("/tmp", ".nekocode-"+filepath.Base(req.profile.ScratchDir))
+			}
 			_ = manager.RegisterScratchReadAlias(alias, req.profile.ScratchDir)
 		}
 	}

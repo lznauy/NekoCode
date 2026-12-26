@@ -3,11 +3,11 @@ package toolutil
 import (
 	"context"
 	"fmt"
-	"hash/fnv"
 	"math"
 	nethttp "net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/charmbracelet/x/ansi"
 
@@ -17,7 +17,32 @@ import (
 )
 
 func StripAnsi(s string) string {
+	// Fast path: skip ansi.Strip when s contains no ESC (0x1b), no invalid UTF-8
+	// bytes (which could include raw C1 bytes 0x80..0x9f or overlong sequences),
+	// and no UTF-8 encoded C1 controls (U+0080..U+009F).
+	if !mayContainAnsi(s) {
+		return s
+	}
 	return ansi.Strip(s)
+}
+
+func mayContainAnsi(s string) bool {
+	for i := 0; i < len(s); {
+		b := s[i]
+		if b < 0x80 {
+			if b == '\x1b' {
+				return true
+			}
+			i++
+			continue
+		}
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if (r == utf8.RuneError && size == 1) || (r >= 0x80 && r <= 0x9f) {
+			return true
+		}
+		i += size
+	}
+	return false
 }
 
 func ValidatePath(path string) (string, error) {
@@ -110,6 +135,9 @@ func NewToolHTTPClient(timeout time.Duration) *nethttp.Client {
 
 // NormalizeToLF converts all line endings to LF.
 func NormalizeToLF(text string) string {
+	if strings.IndexByte(text, '\r') < 0 {
+		return text
+	}
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 	return text
@@ -119,24 +147,45 @@ func NormalizeToLF(text string) string {
 // The hash is stable across CRLF/LF differences and trailing whitespace.
 // Uses full 32-bit FNV-1a (4 billion possible values) to minimize collision risk.
 func ComputeFileHash(text string) string {
-	norm := normalizeForHash(text)
-	h := fnv.New32a()
-	h.Write([]byte(norm))
-	return fmt.Sprintf("%08X", h.Sum32())
-}
-
-// normalizeForHash canonicalizes text for hashing: CRLF→LF, strip trailing
-// whitespace per line, strip final trailing newline.
-func normalizeForHash(text string) string {
-	text = NormalizeToLF(text)
-	lines := strings.Split(text, "\n")
-	var b strings.Builder
-	for i, line := range lines {
-		if i > 0 {
-			b.WriteByte('\n')
+	const (
+		offset32 uint32 = 2166136261
+		prime32  uint32 = 16777619
+	)
+	h := offset32
+	pendingNewlines := 0
+	writeLine := func(line string) {
+		end := len(line)
+		for end > 0 && (line[end-1] == ' ' || line[end-1] == '\t') {
+			end--
 		}
-		b.WriteString(strings.TrimRight(line, " \t"))
+		if end == 0 {
+			return
+		}
+		for range pendingNewlines {
+			h ^= '\n'
+			h *= prime32
+		}
+		pendingNewlines = 0
+		for i := 0; i < end; i++ {
+			h ^= uint32(line[i])
+			h *= prime32
+		}
 	}
-	// Strip trailing newline.
-	return strings.TrimRight(b.String(), "\n")
+
+	lineStart := 0
+	for i := 0; i < len(text); i++ {
+		c := text[i]
+		if c == '\n' || c == '\r' {
+			writeLine(text[lineStart:i])
+			pendingNewlines++
+			if c == '\r' && i+1 < len(text) && text[i+1] == '\n' {
+				i++
+			}
+			lineStart = i + 1
+		}
+	}
+	if lineStart < len(text) {
+		writeLine(text[lineStart:])
+	}
+	return fmt.Sprintf("%08X", h)
 }

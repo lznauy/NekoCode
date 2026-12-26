@@ -126,10 +126,11 @@ func registerEffort(p *Parser, deps Deps) {
 }
 
 func displayReasoningEffort(effort string) string {
-	if strings.TrimSpace(effort) == "" {
+	trimmed := strings.ToLower(strings.TrimSpace(effort))
+	if trimmed == "" || trimmed == "auto" {
 		return "Auto"
 	}
-	return strings.ToLower(strings.TrimSpace(effort))
+	return trimmed
 }
 
 func reasoningEffortDescription(effort string, language i18n.Language) string {

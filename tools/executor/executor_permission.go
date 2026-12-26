@@ -228,9 +228,11 @@ func (e *Executor) rememberPermissionFor(policy permissionSnapshot, toolName str
 
 func approvalContextFromPermission(req core.PermissionRequest) *protocol.ApprovalContext {
 	domains, _ := netpolicy.FromDetails(req.Details)
+	denied, _ := netpolicy.DeniedFromDetails(req.Details)
 	context := &protocol.ApprovalContext{
 		Source:          "capability",
 		OutboundDomains: domains,
+		DeniedDomains:   denied,
 		Reason:          req.Reason,
 		Capabilities:    append([]string(nil), req.Capabilities...),
 		Scope:           protocol.ApprovalScope(req.Scope),

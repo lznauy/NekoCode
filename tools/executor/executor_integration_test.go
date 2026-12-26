@@ -13,9 +13,9 @@ import (
 
 	"nekocode/agent/contextmgr"
 	"nekocode/agent/mode"
-	"nekocode/client/tui/components/block"
-	"nekocode/client/tui/components/processing"
-	"nekocode/client/tui/styles"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/testutil"
 	"nekocode/protocol"

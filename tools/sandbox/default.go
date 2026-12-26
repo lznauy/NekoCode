@@ -15,3 +15,7 @@ func StartHostIn(ctx context.Context, command, directory string) (*Process, erro
 }
 
 func IsAvailable() bool { return impl.IsAvailable() }
+
+func SupportsReadHiding() bool { return impl.SupportsReadHiding() }
+
+func DefaultSensitiveReadPaths() []string { return impl.DefaultSensitiveReadPaths() }

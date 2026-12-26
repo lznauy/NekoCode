@@ -11,6 +11,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -69,12 +71,13 @@ var isNativeAvailable = func() bool {
 // it is a no-op when the staging root is the shared fallback or was supplied
 // by the caller.
 type nativeLaunch struct {
-	self    string
-	args    []string
-	workdir string
-	sysproc *syscall.SysProcAttr
-	cleanup func()
-	files   []*os.File
+	self          string
+	args          []string
+	workdir       string
+	sysproc       *syscall.SysProcAttr
+	cleanup       func()
+	files         []*os.File
+	egressDenials func() []EgressDenial
 }
 
 // prepareNativeLaunch performs the preparation shared by runNativeBash and
@@ -92,10 +95,22 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 	if err != nil {
 		return nil, err
 	}
+	if len(profile.DeniedDomains) > 0 {
+		profile.DeniedDomains, err = netpolicy.Normalize(profile.DeniedDomains)
+		if err != nil {
+			return nil, err
+		}
+	}
+	profile.UpstreamProxy, err = netpolicy.NormalizeUpstreamProxy(profile.UpstreamProxy)
+	if err != nil {
+		return nil, err
+	}
 	profile.EgressSocket = ""
 
 	profile.WritePaths = cleanPaths(profile.WritePaths)
 	profile.ReadPaths = cleanPaths(profile.ReadPaths)
+	profile.DenyRead = cleanPathsRelativeTo(profile.Workspace, profile.DenyRead)
+	profile.AllowRead = cleanPathsRelativeTo(profile.Workspace, profile.AllowRead)
 	// Create the host mountpoints even before the first attachment is saved.
 	// A running command must not acquire visibility when the host later creates it.
 	for _, dir := range profile.PrivateFiles.Directories {
@@ -130,8 +145,9 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 		cleanup = func() { cleanupStagingRoot(staging) }
 	}
 
-	if len(profile.OutboundDomains) > 0 {
-		proxy, err := createEgressProxy(profile.OutboundDomains)
+	var egressDenials func() []EgressDenial
+	if profile.needsEgressProxy() {
+		proxy, err := createEgressProxy(profile.OutboundDomains, profile.DeniedDomains, profile.UpstreamProxy)
 		if err != nil {
 			cleanup()
 			return nil, err
@@ -139,6 +155,7 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 		previousCleanup := cleanup
 		cleanup = func() { proxy.Close(); previousCleanup() }
 		profile.EgressSocket = proxy.socket()
+		egressDenials = proxy.Denials
 	}
 	var files []*os.File
 	profile.ScratchFD = 0
@@ -174,7 +191,7 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 		syscall.CLONE_NEWUTS |
 		syscall.CLONE_NEWPID |
 		syscall.CLONE_NEWNET
-	if profile.Network && profile.OutboundDomains == nil {
+	if profile.Network && !profile.hasEgressIsolation() {
 		// Network was granted: share the host network namespace instead of
 		// creating an isolated (loopback-only) one.
 		cloneFlags &^= syscall.CLONE_NEWNET
@@ -192,12 +209,13 @@ func prepareNativeLaunch(command string, profile Profile) (*nativeLaunch, error)
 	}
 
 	return &nativeLaunch{
-		self:    self,
-		args:    []string{childFlag, string(profileJSON), command},
-		workdir: profile.Workspace,
-		sysproc: sysproc,
-		cleanup: cleanup,
-		files:   files,
+		self:          self,
+		args:          []string{childFlag, string(profileJSON), command},
+		workdir:       profile.Workspace,
+		sysproc:       sysproc,
+		cleanup:       cleanup,
+		files:         files,
+		egressDenials: egressDenials,
 	}, nil
 }
 
@@ -228,10 +246,20 @@ func runNativeBash(ctx context.Context, command string, profile Profile, timeout
 			strings.Contains(runErr.Error(), "operation not permitted")
 	}
 
-	if profile.OutboundDomains != nil {
-		return runChild(ctx, launch.self, launch.args, nil, launch.workdir, timeout, launch.sysproc, nil, "", launch.files)
+	var out string
+	if profile.hasEgressIsolation() {
+		out, err = runChild(ctx, launch.self, launch.args, nil, launch.workdir, timeout, launch.sysproc, nil, "", launch.files)
+	} else {
+		out, err = runChild(ctx, launch.self, launch.args, nil, launch.workdir, timeout, launch.sysproc, unavail, "namespace creation failed", launch.files)
 	}
-	return runChild(ctx, launch.self, launch.args, nil, launch.workdir, timeout, launch.sysproc, unavail, "namespace creation failed", launch.files)
+	if err != nil && launch.egressDenials != nil {
+		if _, isUnavail := err.(UnavailableError); !isUnavail {
+			if summary := formatEgressDenials(launch.egressDenials()); summary != "" {
+				return out, fmt.Errorf("%w\nsandbox_egress_denied: %s", err, summary)
+			}
+		}
+	}
+	return out, err
 }
 
 func startNativeBash(ctx context.Context, command string, profile Profile) (*Process, error) {
@@ -245,6 +273,8 @@ func startNativeBash(ctx context.Context, command string, profile Profile) (*Pro
 	if err != nil {
 		return nil, UnavailableError{Reason: fmt.Sprintf("namespace creation failed: %v", err)}
 	}
+	p.backend = BackendNative
+	p.egressDenials = launch.egressDenials
 	return p, nil
 }
 
@@ -339,7 +369,7 @@ func handleSandboxChild() {
 
 	if err := sandboxChildSetupAndExec(profile, command); err != nil {
 		var exit *exec.ExitError
-		if profile.OutboundDomains != nil && errors.As(err, &exit) {
+		if profile.hasEgressIsolation() && errors.As(err, &exit) {
 			code := exit.ExitCode()
 			if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 				code = 128 + int(status.Signal())
@@ -365,7 +395,7 @@ func init() {
 // (absolute paths in commands still work) while /tmp, /home and the system
 // directories are isolated or read-only.
 func sandboxChildSetupAndExec(profile Profile, command string) error {
-	if !profile.Network || profile.OutboundDomains != nil {
+	if !profile.Network || profile.hasEgressIsolation() {
 		if err := enableLoopback(); err != nil {
 			return err
 		}
@@ -489,26 +519,48 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 		verifyDir = "/" + filepath.Base(dir)
 	}
 
-	// Workspace: bind at its host-absolute path so absolute paths in commands
-	// resolve to the real project directory. read-only mode keeps the
-	// workspace visible but prevents writes unless the caller separately
-	// authorized a specific WritePath.
+	// Workspace, ReadPaths, and WritePaths: bind from shallowest to deepest so
+	// a read-only parent root never shadows a nested writable workspace or
+	// WritePath (and a deeper read-only root still overrides a writable parent).
+	// At equal depth, read-only mounts precede writable ones.
 	bindProject := bindHostPath
 	bindWorkspace := bindHostPathStrict
 	if len(profile.PrivateFiles.Directories) != 0 {
 		bindProject = bindCanonicalDirectory
 		bindWorkspace = bindCanonicalDirectory
 	}
-	if err := bindWorkspace(root, profile.Workspace, profile.Mode == ModeReadOnly); err != nil {
-		return err
+	type projectMount struct {
+		path     string
+		readOnly bool
+		strict   bool
+		order    int
 	}
-
-	// WritePaths: bind at their host-absolute paths. They are extra
-	// writable directories (package caches, authorized external dirs)
-	// beyond the workspace. The caller is responsible for authorization;
-	// the sandbox only handles mount mechanics.
+	var mounts []projectMount
+	for _, rp := range profile.ReadPaths {
+		if rp == profile.PrivateFiles.Output {
+			continue // Reopened after masking private storage.
+		}
+		mounts = append(mounts, projectMount{path: rp, readOnly: true, order: 0})
+	}
+	mounts = append(mounts, projectMount{path: profile.Workspace, readOnly: profile.Mode == ModeReadOnly, strict: true, order: 1})
 	for _, wp := range profile.WritePaths {
-		if err := bindProject(root, wp, false); err != nil {
+		mounts = append(mounts, projectMount{path: wp, readOnly: false, order: 2})
+	}
+	sort.SliceStable(mounts, func(i, j int) bool {
+		di, dj := pathDepth(mounts[i].path), pathDepth(mounts[j].path)
+		if di != dj {
+			return di < dj
+		}
+		return mounts[i].order < mounts[j].order
+	})
+	for _, m := range mounts {
+		var err error
+		if m.strict {
+			err = bindWorkspace(root, m.path, m.readOnly)
+		} else {
+			err = bindProject(root, m.path, m.readOnly)
+		}
+		if err != nil {
 			return err
 		}
 	}
@@ -519,16 +571,12 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 		profile.ScratchFD = 0
 	}
 
-	// ReadPaths: bind read-only at their host-absolute paths. These are
-	// extra authorized workspace roots that must be visible (but not
-	// writable) inside the sandbox.
-	for _, rp := range profile.ReadPaths {
-		if rp == profile.PrivateFiles.Output {
-			continue
-		} // Reopened after masking private storage.
-		if err := bindProject(root, rp, true); err != nil {
-			return err
-		}
+	if err := protectWorkspaceSensitivePaths(root, profile); err != nil {
+		return err
+	}
+
+	if err := maskDenyReadPaths(root, profile); err != nil {
+		return err
 	}
 
 	if len(profile.PrivateFiles.Directories) != 0 {
@@ -551,7 +599,7 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 		}
 		profile.EgressSocket = "/tmp/.nekocode-egress.sock"
 	}
-	if profile.OutboundDomains != nil {
+	if profile.hasEgressIsolation() {
 		self, err := os.Executable()
 		if err != nil {
 			return err
@@ -602,14 +650,15 @@ func sandboxChildSetupAndExec(profile Profile, command string) error {
 			env = applyOfflineDefaults(env)
 		}
 	}
-	if profile.OutboundDomains != nil {
+	if profile.hasEgressIsolation() {
 		return superviseRestrictedCommand(profile, command, env)
 	}
 
-	if len(profile.PrivateFiles.Directories) != 0 {
-		if err := dropNamespacePrivileges(); err != nil {
-			return err
-		}
+	// Pin to the current OS thread so PR_SET_NO_NEW_PRIVS, capability drop,
+	// and seccomp filter installation apply to the exact thread calling Exec.
+	runtime.LockOSThread()
+	if err := hardenDefaultCommand(); err != nil {
+		return err
 	}
 
 	shells := []string{"/bin/bash", "/bin/sh", "/usr/bin/bash", "/usr/bin/sh"}

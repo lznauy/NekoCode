@@ -129,11 +129,14 @@ func (f globDirectoryFS) Stat(name string) (fs.FileInfo, error) {
 }
 
 func (f globDirectoryFS) ReadDir(name string) ([]fs.DirEntry, error) {
-	path, err := filepath.Localize(name)
+	if name == "." {
+		return fs.ReadDir(f.FS, ".")
+	}
+	localPath, err := filepath.Localize(name)
 	if err != nil {
 		return nil, err
 	}
-	dir, err := f.root.OpenRoot(path + string(filepath.Separator) + ".")
+	dir, err := f.root.OpenRoot(localPath + string(filepath.Separator) + ".")
 	if err != nil {
 		return nil, err
 	}
@@ -198,6 +201,7 @@ func globRecursive(ctx context.Context, filesystem fs.FS, pattern []string) ([]s
 			return nil, err
 		}
 	}
+	matcher := newGlobMatcher(pattern)
 	var matches []string
 	for _, root := range roots {
 		err := fs.WalkDir(filesystem, root, func(name string, entry fs.DirEntry, err error) error {
@@ -213,7 +217,7 @@ func globRecursive(ctx context.Context, filesystem fs.FS, pattern []string) ([]s
 			if name == root && !entry.IsDir() {
 				return nil // A file in the prefix cannot be traversed by /**.
 			}
-			if name != "." && matchGlobParts(name, pattern, entry.IsDir()) {
+			if name != "." && matcher.match(name, entry.IsDir()) {
 				matches = append(matches, name)
 			}
 			return nil
@@ -225,32 +229,113 @@ func globRecursive(ctx context.Context, filesystem fs.FS, pattern []string) ([]s
 	return matches, nil
 }
 
-// matchGlobParts matches whole path components; ** consumes zero or more levels.
-func matchGlobParts(name string, pattern []string, isDir bool) bool {
-	names := strings.Split(name, "/")
-	// Dynamic programming avoids exponential backtracking with repeated **.
-	matched := make([]bool, len(names)+1)
+// globMatcher avoids per-entry slices and splits during recursive directory walks.
+type globMatcher struct {
+	pattern []string
+	// Fast path for "**/<leaf>" or "<literal-prefix>/**/<leaf>" where <leaf> != "**".
+	fastLeaf     string
+	fastPrefix   string // empty for "**/<leaf>", or "<literal-prefix>/"
+	fastLiteral  bool   // true when fastLeaf has no glob metacharacters
+	fastSuffix   string // non-empty when fastLeaf is "*.<ext>" with literal suffix
+	dpCur, dpNxt []bool
+	segs         []string
+}
+
+func newGlobMatcher(pattern []string) *globMatcher {
+	m := &globMatcher{pattern: pattern}
+	if len(pattern) >= 2 && pattern[len(pattern)-2] == "**" && pattern[len(pattern)-1] != "**" {
+		// Ensure there is no earlier "**" and every prefix segment is literal (no wildcards).
+		prefixOK := true
+		for _, seg := range pattern[:len(pattern)-2] {
+			if seg == "**" || strings.ContainsAny(seg, "*?[\\") {
+				prefixOK = false
+				break
+			}
+		}
+		if prefixOK {
+			leaf := pattern[len(pattern)-1]
+			m.fastLeaf = leaf
+			if len(pattern) > 2 {
+				m.fastPrefix = strings.Join(pattern[:len(pattern)-2], "/") + "/"
+			}
+			if !strings.ContainsAny(leaf, "*?[\\") {
+				m.fastLiteral = true
+			} else if strings.HasPrefix(leaf, "*") && !strings.ContainsAny(leaf[1:], "*?[\\") {
+				m.fastSuffix = leaf[1:]
+			}
+		}
+	}
+	return m
+}
+
+func (m *globMatcher) match(name string, isDir bool) bool {
+	if m.fastLeaf != "" {
+		if m.fastPrefix != "" && !strings.HasPrefix(name, m.fastPrefix) {
+			return false
+		}
+		base := name
+		if slash := strings.LastIndexByte(name, '/'); slash >= 0 {
+			base = name[slash+1:]
+		}
+		if m.fastLiteral {
+			return base == m.fastLeaf
+		}
+		if m.fastSuffix != "" {
+			return strings.HasSuffix(base, m.fastSuffix)
+		}
+		ok, _ := path.Match(m.fastLeaf, base)
+		return ok
+	}
+	return m.matchDP(name, isDir)
+}
+
+func (m *globMatcher) matchDP(name string, isDir bool) bool {
+	m.segs = m.segs[:0]
+	start := 0
+	for i := 0; i < len(name); i++ {
+		if name[i] == '/' {
+			m.segs = append(m.segs, name[start:i])
+			start = i + 1
+		}
+	}
+	m.segs = append(m.segs, name[start:])
+	n := len(m.segs)
+	if cap(m.dpCur) < n+1 {
+		m.dpCur = make([]bool, n+1)
+		m.dpNxt = make([]bool, n+1)
+	}
+	matched := m.dpCur[:n+1]
+	next := m.dpNxt[:n+1]
+	clear(matched)
 	matched[0] = true
-	for i, segment := range pattern {
-		next := make([]bool, len(names)+1)
+	for i, segment := range m.pattern {
+		clear(next)
 		if segment == "**" {
 			next[0] = matched[0]
-			for j := 1; j <= len(names); j++ {
+			for j := 1; j <= n; j++ {
 				next[j] = matched[j] || next[j-1]
 			}
 			// A trailing /** may match its prefix itself only if it is a directory.
-			if i == len(pattern)-1 && !isDir {
-				next[len(names)] = next[len(names)-1]
+			if i == len(m.pattern)-1 && !isDir {
+				next[n] = next[n-1]
 			}
 		} else {
-			for j := 1; j <= len(names); j++ {
-				ok, _ := path.Match(segment, names[j-1])
-				next[j] = matched[j-1] && ok
+			for j := 1; j <= n; j++ {
+				if matched[j-1] {
+					ok, _ := path.Match(segment, m.segs[j-1])
+					next[j] = ok
+				}
 			}
 		}
-		matched = next
+		matched, next = next, matched
 	}
-	return matched[len(names)]
+	m.dpCur, m.dpNxt = matched, next
+	return matched[n]
+}
+
+// matchGlobParts matches whole path components; ** consumes zero or more levels.
+func matchGlobParts(name string, pattern []string, isDir bool) bool {
+	return newGlobMatcher(pattern).match(name, isDir)
 }
 
 func (*GlobTool) ComposePositional() []string { return []string{"pattern", "path"} }

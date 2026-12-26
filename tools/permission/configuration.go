@@ -33,15 +33,31 @@ func (e *Engine) RulesHash(workspace, home string) string {
 		rules = append(rules, declareRule(rule))
 	}
 	type sandboxDeclaration struct {
-		Rule          ruleDeclaration `json:"rule"`
-		Mode          string          `json:"sandbox_mode"`
-		Network       bool            `json:"network"`
-		Domains       []string        `json:"outbound_domains"`
-		WritableRoots []string        `json:"writable_roots"`
+		Rule           ruleDeclaration `json:"rule"`
+		Mode           string          `json:"sandbox_mode"`
+		Network        bool            `json:"network"`
+		Domains        []string        `json:"outbound_domains"`
+		DeniedDomains  []string        `json:"denied_domains,omitempty"`
+		UpstreamProxy  string          `json:"upstream_proxy,omitempty"`
+		WritableRoots  []string        `json:"writable_roots"`
+		DenyRead       []string        `json:"deny_read,omitempty"`
+		AllowRead      []string        `json:"allow_read,omitempty"`
+		AllowGitConfig bool            `json:"allow_git_config,omitempty"`
 	}
 	sandbox := []sandboxDeclaration{}
 	for _, rule := range e.sandboxRules {
-		sandbox = append(sandbox, sandboxDeclaration{declareRule(rule.Rule), rule.Profile.SandboxMode, rule.Profile.Network, canonicalSet(rule.Profile.OutboundDomains), canonicalSet(rule.Profile.WritableRoots)})
+		sandbox = append(sandbox, sandboxDeclaration{
+			Rule:           declareRule(rule.Rule),
+			Mode:           rule.Profile.SandboxMode,
+			Network:        rule.Profile.Network,
+			Domains:        canonicalSet(rule.Profile.OutboundDomains),
+			DeniedDomains:  canonicalSet(rule.Profile.DeniedDomains),
+			UpstreamProxy:  rule.Profile.UpstreamProxy,
+			WritableRoots:  canonicalSet(rule.Profile.WritableRoots),
+			DenyRead:       canonicalSet(rule.Profile.DenyRead),
+			AllowRead:      canonicalSet(rule.Profile.AllowRead),
+			AllowGitConfig: rule.Profile.AllowGitConfig,
+		})
 	}
 	return declarationHash(struct {
 		Schema    int                  `json:"schema"`
@@ -71,18 +87,19 @@ func (s *Store) GrantsHash() (string, error) {
 }
 
 type grantDeclaration struct {
-	Effect       string   `json:"effect"`
-	Tool         string   `json:"tool"`
-	Capabilities []string `json:"capabilities"`
-	WritePaths   []string `json:"write_paths"`
-	Domains      []string `json:"outbound_domains"`
-	Workspace    string   `json:"workspace"`
+	Effect        string   `json:"effect"`
+	Tool          string   `json:"tool"`
+	Capabilities  []string `json:"capabilities"`
+	WritePaths    []string `json:"write_paths"`
+	Domains       []string `json:"outbound_domains"`
+	DeniedDomains []string `json:"denied_domains,omitempty"`
+	Workspace     string   `json:"workspace"`
 }
 
 func grantDeclarations(records []Grant) []grantDeclaration {
 	grants := []grantDeclaration{}
 	for _, grant := range records {
-		grants = append(grants, grantDeclaration{grant.Effect, grant.Tool, canonicalSet(grant.Capabilities), canonicalSet(grant.WritePaths), canonicalSet(grant.OutboundDomains), grant.Workspace})
+		grants = append(grants, grantDeclaration{grant.Effect, grant.Tool, canonicalSet(grant.Capabilities), canonicalSet(grant.WritePaths), canonicalSet(grant.OutboundDomains), canonicalSet(grant.DeniedDomains), grant.Workspace})
 	}
 	return grants
 }

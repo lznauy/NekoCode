@@ -52,6 +52,7 @@ func (e *Executor) promptConfirm(tc core.ToolCallItem, confirmFn protocol.Confir
 			approval.Sandbox = predicted.Sandbox
 			approval.WritePaths = predicted.WritePaths
 			approval.OutboundDomains = predicted.OutboundDomains
+			approval.DeniedDomains = predicted.DeniedDomains
 		}
 		approval.Combined = true
 	}

@@ -172,6 +172,37 @@ func TestBuildRequestDisableOverridesConfiguredEffort(t *testing.T) {
 	if strings.Contains(string(data), `"output_config"`) {
 		t.Fatalf("disabled reasoning retained output_config: %s", data)
 	}
+	if strings.Contains(string(data), `"thinking"`) {
+		t.Fatalf("model without thinking mode emitted thinking when disabled: %s", data)
+	}
+}
+
+func TestBuildRequestDisableEmitsDisabledThinkingWhenSupported(t *testing.T) {
+	c := New("", "", "deepseek-v4-flash")
+	c.SetReasoningSettings(types.ReasoningSettings{Requested: "none", Effort: "none", Disabled: true, ThinkingMode: "enabled"})
+	data, err := json.Marshal(c.buildRequest(nil, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), `"output_config"`) {
+		t.Fatalf("disabled reasoning retained output_config: %s", data)
+	}
+	if !strings.Contains(string(data), `"thinking":{"type":"disabled"}`) {
+		t.Fatalf("disabled reasoning did not emit thinking disabled: %s", data)
+	}
+}
+
+func TestBuildRequestEmitsClampedBudgetTokensWhenEnabled(t *testing.T) {
+	c := New("", "", "claude-3-7-sonnet")
+	c.SetMaxTokens(8192)
+	c.SetReasoningSettings(types.ReasoningSettings{Effort: "high", ThinkingMode: "enabled", BudgetTokens: 16384})
+	data, err := json.Marshal(c.buildRequest(nil, nil, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(data), `"thinking":{"type":"enabled","budget_tokens":8191}`) {
+		t.Fatalf("expected clamped budget_tokens=8191, got: %s", data)
+	}
 }
 
 func TestEndpointJoinsBaseURL(t *testing.T) {

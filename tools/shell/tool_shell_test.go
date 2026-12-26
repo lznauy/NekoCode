@@ -2,12 +2,17 @@ package shell
 
 import (
 	"context"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"nekocode/tools/core"
+	"nekocode/tools/sandbox"
+	"nekocode/tools/workspace"
 )
 
 func permReq() core.PermissionRequest {
@@ -345,5 +350,81 @@ func TestShellSeparateLaunchesPreserveSampleIdentity(t *testing.T) {
 	}
 	if first.Process.SampleHash == "" || first.Process.SampleHash != second.Process.SampleHash {
 		t.Fatal("identical output from two shell launches must produce the same sample hash")
+	}
+}
+
+func TestShellEndToEndGitWorkflowAndSandboxHardening(t *testing.T) {
+	if !sandbox.SupportsReadHiding() {
+		t.Skip("requires read-hiding native sandbox")
+	}
+	repo := t.TempDir()
+	if out, err := exec.Command("git", "init", repo).CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".mcp.json"), []byte("{}\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tool := &ShellTool{}
+	cleanupShellTool(t, tool)
+	ctx := workspace.WithManager(t.Context(), workspace.New(repo, nil))
+
+	// 1. Normal coding + git commit workflow succeeds even with .git/hooks and .git/config locked.
+	out, err := tool.Execute(ctx, map[string]any{
+		"command": "echo 'package main' > main.go && git add main.go && git -c user.name=dev -c user.email=dev@example.com commit -m init && git log --oneline -1",
+	})
+	if err != nil {
+		t.Fatalf("normal git workflow failed: %v", err)
+	}
+	if !out.Process.ExitCodeKnown || out.Process.ExitCode != 0 || !strings.Contains(out.Render(), "init") {
+		t.Fatalf("unexpected git commit result: %+v\n%s", out.Process, out.Render())
+	}
+
+	// 2. Attempting to tamper with .git/config fails and surfaces the protected-path recovery hint.
+	tamper, err := tool.Execute(ctx, map[string]any{
+		"command": "echo '[core]' >> .git/config",
+	})
+	if err != nil {
+		t.Fatalf("tamper command returned tool error instead of failed process: %v", err)
+	}
+	if !tamper.Process.ExitCodeKnown || tamper.Process.ExitCode == 0 {
+		t.Fatalf("tampering with .git/config unexpectedly succeeded: %s", tamper.Render())
+	}
+	if !strings.Contains(tamper.Render(), "High-risk persistence files") {
+		t.Fatalf("missing protected-path recovery_hint:\n%s", tamper.Render())
+	}
+
+	// 3. Default sensitive host credential directory (~/.ssh) is hidden when present on host.
+	if home, err := os.UserHomeDir(); err == nil {
+		if info, statErr := os.Stat(filepath.Join(home, ".ssh")); statErr == nil && info.IsDir() {
+			sshOut, err := tool.Execute(ctx, map[string]any{
+				"command": `ls -A "$HOME/.ssh" | wc -l`,
+			})
+			if err != nil {
+				t.Fatalf("check ~/.ssh: %v", err)
+			}
+			if strings.TrimSpace(sshOut.Render()) != "0" {
+				t.Fatalf("expected ~/.ssh to be masked empty inside default shell, got %q", sshOut.Render())
+			}
+		}
+	}
+}
+
+func TestShellEndToEndLandlockFallbackShowsNotice(t *testing.T) {
+	t.Setenv("NEKOCODE_DISABLE_NATIVE_SANDBOX", "1")
+	if !sandbox.IsAvailable() {
+		t.Skip("Landlock fallback not available on this kernel")
+	}
+	repo := t.TempDir()
+	tool := &ShellTool{}
+	cleanupShellTool(t, tool)
+	ctx := workspace.WithManager(t.Context(), workspace.New(repo, nil))
+
+	out, err := tool.Execute(ctx, map[string]any{"command": "echo landlock-real-ok"})
+	if err != nil {
+		t.Fatalf("landlock fallback execution failed: %v", err)
+	}
+	rendered := out.Render()
+	if !strings.Contains(rendered, "landlock-real-ok") || !strings.Contains(rendered, "sandbox_notice:") || !strings.Contains(rendered, "Landlock write-only fallback") {
+		t.Fatalf("expected command output and Landlock degraded notice, got:\n%s", rendered)
 	}
 }

@@ -18,7 +18,7 @@
 | Model Budget | [agent/budget/](../../agent/budget/) | 上下文窗口、调用次数与 Token 余额独立约束；普通调用不得挤占协调者与交接预留额度。 |
 | Tool Runtime | [tools/executor/](../../tools/executor/) | 锁、权限、沙箱与检查点均基于已授权目标路径；`BindInteractionMode` 退出时必须恢复原策略。 |
 | Compose | [tools/compose/](../../tools/compose/) | 脚本接收原始输入，保留脚本内纠错和保存前校验，记录来源与截断预览可独立于 JS 引擎测试。 |
-| TUI 视图与面板 | [client/tui/internal/taskpanel/](../../client/tui/internal/taskpanel/)、[commandpanel/](../../client/tui/internal/commandpanel/) | Runtime 决定当前执行与历史报告；迟到预览或旧面板回调不得覆盖已完成结果或已切换会话。 |
+| TUI 视图与面板 | [tui/internal/taskpanel/](../../tui/internal/taskpanel/)、[commandpanel/](../../tui/internal/commandpanel/) | Runtime 决定当前执行与历史报告；迟到预览或旧面板回调不得覆盖已完成结果或已切换会话。 |
 | Policy / Decision | [agent/policy/](../../agent/policy/) | Hook 执行前查注册、写回时查会话与注册，卸载后失效回调必须跳过。 |
 | Session / Checkpoint | [session/](../../session/)、[session/checkpoint/](../../session/checkpoint/) | 轮次与检查点编号同锁递增，回退与重启后编号不得复用。 |
 | Runtime / Bot / Agent | [runtime/internal/runhost/](../../runtime/internal/runhost/) | 命令与模型调用共用 RunHost 生命周期；运行结束后旧宿主不得再发事件或取消新会话任务。 |
@@ -38,5 +38,5 @@
 go test -count=1 -exec="sh $PWD/scripts/test-home.sh" ./internal/architecture
 go vet ./...
 go test -exec="sh $PWD/scripts/test-home.sh" ./...
-go test -race -exec="sh $PWD/scripts/test-home.sh" ./agent/... ./runtime/... ./internal/app/... ./client/tui/... ./tools/executor ./session/...
+go test -race -exec="sh $PWD/scripts/test-home.sh" ./agent/... ./runtime/... ./internal/app/... ./tui/... ./tools/executor ./session/...
 ```

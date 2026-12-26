@@ -320,6 +320,7 @@ type ApprovalContext struct {
 	WorkspaceTarget   string                 `json:"workspace_target,omitempty"` // "file" or "directory" for workspace grants
 	Sandbox           string                 `json:"sandbox,omitempty"`
 	OutboundDomains   []string               `json:"outbound_domains"`
+	DeniedDomains     []string               `json:"denied_domains,omitempty"`
 	WritePaths        []string               `json:"write_paths,omitempty"`
 	Combined          bool                   `json:"combined,omitempty"`
 }
@@ -416,6 +417,9 @@ func (c *ApprovalContext) Clone() *ApprovalContext {
 	clone.WritePaths = append([]string(nil), c.WritePaths...)
 	if c.OutboundDomains != nil {
 		clone.OutboundDomains = append([]string{}, c.OutboundDomains...)
+	}
+	if c.DeniedDomains != nil {
+		clone.DeniedDomains = append([]string{}, c.DeniedDomains...)
 	}
 	return &clone
 }

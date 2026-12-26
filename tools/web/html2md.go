@@ -45,8 +45,9 @@ func skipElement(n *html.Node, inContent bool) bool {
 
 type markdownWriter struct {
 	strings.Builder
-	ctx   context.Context
-	lists []listState
+	ctx          context.Context
+	lists        []listState
+	escapedBytes int
 }
 
 type listState struct {
@@ -66,12 +67,56 @@ func html2md(ctx context.Context, root *html.Node) (string, error) {
 	return content, nil
 }
 
+func (w *markdownWriter) accountEscapedText(s string) error {
+	// Match html.Render's escaped output bound without serializing the DOM twice.
+	extra := len(s)
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '&':
+			extra += 4 // &amp;
+		case '<', '>':
+			extra += 3 // &lt; / &gt;
+		case '"', '\'':
+			extra += 4 // &#34; / &#39;
+		}
+	}
+	w.escapedBytes += extra
+	if w.escapedBytes > maxHTMLMarkdownBytes {
+		return fmt.Errorf("HTML rendering exceeds %d byte limit", maxHTMLMarkdownBytes)
+	}
+	return nil
+}
+
+func (w *markdownWriter) accountElement(n *html.Node) error {
+	if n.Type != html.ElementNode {
+		return nil
+	}
+	// Account for "<tag ...></tag>" overhead and escaped attribute payloads.
+	w.escapedBytes += len(n.Data)*2 + 5
+	for i := range n.Attr {
+		w.escapedBytes += len(n.Attr[i].Key) + 4
+		if err := w.accountEscapedText(n.Attr[i].Val); err != nil {
+			return err
+		}
+	}
+	if w.escapedBytes > maxHTMLMarkdownBytes {
+		return fmt.Errorf("HTML rendering exceeds %d byte limit", maxHTMLMarkdownBytes)
+	}
+	return nil
+}
+
 func (w *markdownWriter) node(n *html.Node, inContent bool) error {
 	if err := w.ctx.Err(); err != nil {
 		return err
 	}
+	if err := w.accountElement(n); err != nil {
+		return err
+	}
 	switch {
 	case n.Type == html.TextNode:
+		if err := w.accountEscapedText(n.Data); err != nil {
+			return err
+		}
 		if err := w.checkLimit(len(n.Data)); err != nil {
 			return err
 		}
@@ -188,18 +233,30 @@ func (w *markdownWriter) listItem(n *html.Node) {
 	list.next++
 }
 
-func codeText(ctx context.Context, b *strings.Builder, n *html.Node, inContent bool) error {
+func (w *markdownWriter) codeText(b *strings.Builder, n *html.Node, inContent bool) error {
 	for child := range n.ChildNodes() {
-		if err := ctx.Err(); err != nil {
+		if err := w.ctx.Err(); err != nil {
+			return err
+		}
+		if err := w.accountElement(child); err != nil {
 			return err
 		}
 		switch {
 		case child.Type == html.TextNode:
+			if err := w.accountEscapedText(child.Data); err != nil {
+				return err
+			}
+			if err := w.checkLimit(b.Len() + len(child.Data)); err != nil {
+				return err
+			}
 			b.WriteString(child.Data)
 		case child.DataAtom == atom.Br:
+			if err := w.checkLimit(b.Len() + 1); err != nil {
+				return err
+			}
 			b.WriteByte('\n')
 		case !skipElement(child, inContent):
-			if err := codeText(ctx, b, child, inContent); err != nil {
+			if err := w.codeText(b, child, inContent); err != nil {
 				return err
 			}
 		}
@@ -211,7 +268,7 @@ var inlineNewlines = strings.NewReplacer("\r\n", " ", "\r", " ", "\n", " ")
 
 func (w *markdownWriter) code(n *html.Node, inContent bool) error {
 	var text strings.Builder
-	if err := codeText(w.ctx, &text, n, inContent); err != nil {
+	if err := w.codeText(&text, n, inContent); err != nil {
 		return err
 	}
 	content := text.String()

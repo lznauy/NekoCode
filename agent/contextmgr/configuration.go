@@ -46,7 +46,13 @@ type ModelContext struct {
 	Window             int
 	AutoCompactPercent int
 	CompactionModel    llm.Client
-	Reasoning          types.ReasoningSettings
+	// PrefixCacheModel optionally supplies the active conversation model when
+	// compaction targets the same endpoint. Compaction can then fork the warm
+	// main-conversation prefix (and tool definitions) to hit the provider's
+	// prompt cache, falling back to isolated CompactionModel on any refusal,
+	// tool request, or window overflow.
+	PrefixCacheModel llm.Client
+	Reasoning        types.ReasoningSettings
 	// Vision reports whether the active model receives native image input.
 	// Token estimation only charges image tokens when the request will
 	// actually carry them, so switching models re-prices history correctly.
@@ -70,6 +76,8 @@ func (m *Manager) ConfigureModel(cfg ModelContext) {
 	m.state.tracker.ResetModel()
 	m.state.reasoning = cfg.Reasoning
 	m.state.vision = cfg.Vision
+	m.state.prefixCacheModel = cfg.PrefixCacheModel
+	m.state.lastTools = nil
 	m.state.prefix.Reset()
 	if m.state.compressor != nil {
 		m.state.compressor = compaction.New(nil, cfg.AutoCompactPercent)

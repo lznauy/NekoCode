@@ -6,6 +6,8 @@ import (
 	"path/filepath"
 	"testing"
 
+	"github.com/charmbracelet/x/ansi"
+
 	"nekocode/internal/testutil"
 	"nekocode/tools/workspace"
 )
@@ -16,10 +18,19 @@ func TestStripAnsi(t *testing.T) {
 		{"\x1b[31mred\x1b[0m", "red"},
 		{"\x1b[?25lhidden cursor\x1b[?25h", "hidden cursor"},
 		{"no ansi here", "no ansi here"},
+		{"中文测试 hello 世界 🚀", "中文测试 hello 世界 🚀"},
+		{"a\x9b31mred\x9b0mb", "aredb"},
+		{"a\x9d0;title\x07b", "ab"},
 	}
 	for _, tt := range tests {
 		if got := StripAnsi(tt.in); got != tt.want {
 			t.Errorf("StripAnsi(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+	// Overlong / invalid UTF-8 sequences must never mask raw 8-bit C1 controls.
+	for _, in := range []string{"\xc0\x9b31mred\x9b0m", "\xe0\x9b\x80[31mred", "\xf0\x80\x9b31m"} {
+		if got, want := StripAnsi(in), ansi.Strip(in); got != want {
+			t.Errorf("StripAnsi(%q) = %q, want %q", in, got, want)
 		}
 	}
 }

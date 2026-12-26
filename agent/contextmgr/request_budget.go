@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 
 	modelbudget "nekocode/agent/budget"
 	"nekocode/agent/contextmgr/internal/prefix"
@@ -91,21 +92,33 @@ func (m *Manager) prepareRequest(ctx context.Context, request ModelRequest, outp
 			// Remaining reports any overflow as -1. Total saturates at MaxInt.
 			return max(pressure, budget.Total()-budget.Window, 1)
 		}
-		if deficit := historyDeficit(); deficit > 0 && m.checkpointWorkingSet(deficit) {
-			messages, shape, budget, pressure, err = m.budgetedProjection(request, outputLimit)
-			if err != nil {
-				return nil, err
-			}
-		}
-
 		// Preserve the coordinator reserve for synthesis when the current request
 		// already fits. Compaction may consume only ordinary work capacity.
 		shared := modelbudget.FromContext(ctx)
 		canCompact := shared == nil || shared.Snapshot().WorkRemaining > 0 || (!request.HandoffOnly && budget.Remaining() < 0)
+		// When a cache-preserving summarizer is available and the request still
+		// fits within the window, only shrink old working-set previews if doing
+		// so covers the full deficit and avoids calling the summarizer; otherwise
+		// leave the warm KV prefix untouched for cache-preserving summary.
+		if deficit := historyDeficit(); deficit > 0 {
+			var shrunk bool
+			if canCompact && budget.Remaining() >= 0 && m.hasPrefixCacheSummarizer() {
+				shrunk = m.checkpointWorkingSetIfSufficient(deficit)
+			} else {
+				shrunk = m.checkpointWorkingSet(deficit)
+			}
+			if shrunk {
+				messages, shape, budget, pressure, err = m.budgetedProjection(request, outputLimit)
+				if err != nil {
+					return nil, err
+				}
+			}
+		}
+
 		// Automatic threshold and final request admission share one attempt.
 		// The accepted request is always rebuilt after a history replacement.
 		if canCompact && historyDeficit() > 0 {
-			applied, err := m.compact(ctx, pressure <= 0, budget.Output)
+			applied, err := m.compact(ctx, pressure <= 0, budget.Output, request.Tools)
 			if err != nil {
 				if errors.Is(err, modelbudget.ErrTokenLimit) {
 					return nil, modelbudget.ErrTokenLimit
@@ -131,6 +144,9 @@ func (m *Manager) prepareRequest(ctx context.Context, request ModelRequest, outp
 		}
 		m.state.mu.Lock()
 		m.state.prefix.Observe(shape)
+		if !request.HandoffCorrection {
+			m.state.lastTools = slices.Clone(request.Tools)
+		}
 		m.state.mu.Unlock()
 		return messages, nil
 	}

@@ -17,9 +17,13 @@ var editTextChangeOptions = diff.TextChangeOptions{
 func formatEditResult(path string, oldText, newText string, hunks []editHunk, newTag string) string {
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "%s\n", diff.TagHeader(path, newTag))
-	sb.WriteString(diff.RenderTextChange(oldText, newText, editTextChangeOptions))
+	rendered, redactedNew := diff.RenderTextChangeWithRedactedNew(oldText, newText, editTextChangeOptions)
+	sb.WriteString(rendered)
+	if redactedNew == "" && newText != "" {
+		redactedNew = secrets.RedactPreservingLines(newText)
+	}
 
-	newLines := diff.SplitLines(secrets.RedactPreservingLines(newText))
+	newLines := diff.SplitLines(redactedNew)
 	if len(newLines) == 0 {
 		return sb.String()
 	}

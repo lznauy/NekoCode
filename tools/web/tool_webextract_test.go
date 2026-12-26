@@ -267,3 +267,55 @@ func TestDefuddleTarget(t *testing.T) {
 		}
 	}
 }
+
+func TestWebExtractOriginErrorDoesNotCooldownReader(t *testing.T) {
+	tool, _ := newStubExtractTool(t, func() (*http.Response, error) {
+		return stubResponse(http.StatusOK, testExtractorBody), nil
+	}, stubOK())
+	readerCalls := 0
+	tool.reader = &http.Client{Transport: webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		readerCalls++
+		if readerCalls == 1 {
+			// Reader service returned HTTP 200, reporting origin HTTP 503.
+			body, _ := json.Marshal(map[string]any{"data": map[string]any{"html": "", "finalUrl": testTargetURL, "httpStatus": 503}})
+			r := stubResponse(http.StatusOK, string(body))
+			r.Header.Set("Content-Type", "application/json")
+			return r, nil
+		}
+		return stubReaderHTML(`<html><body><main><p>second page ok</p></main></body></html>`, testTargetURL), nil
+	})}
+
+	// First request falls back because the origin reported 503.
+	got, err := tool.Execute(context.Background(), map[string]any{"url": testTargetURL})
+	if err != nil || !strings.Contains(got.Text, "main content only") {
+		t.Fatalf("first call did not fall back: %q %v", got.Text, err)
+	}
+	// Reader service itself was healthy, so the second call must still use reader.
+	got, err = tool.Execute(context.Background(), map[string]any{"url": testTargetURL})
+	if err != nil || !strings.Contains(got.Text, "second page ok") || readerCalls != 2 {
+		t.Fatalf("origin 503 wrongly triggered reader cooldown: calls=%d got=%q err=%v", readerCalls, got.Text, err)
+	}
+}
+
+func TestWebExtractServiceErrorTriggersCooldown(t *testing.T) {
+	tool, _ := newStubExtractTool(t, func() (*http.Response, error) {
+		return stubResponse(http.StatusOK, testExtractorBody), nil
+	}, stubOK())
+	readerCalls := 0
+	tool.reader = &http.Client{Transport: webRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+		readerCalls++
+		r := stubResponse(http.StatusServiceUnavailable, "overloaded")
+		r.Header.Set("Retry-After", "60") // skip retry delay in doWebAttempts
+		return r, nil
+	})}
+
+	if _, err := tool.Execute(context.Background(), map[string]any{"url": testTargetURL}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tool.Execute(context.Background(), map[string]any{"url": testTargetURL}); err != nil {
+		t.Fatal(err)
+	}
+	if readerCalls != 1 {
+		t.Fatalf("reader service HTTP 503 should trigger cooldown: readerCalls=%d, want 1", readerCalls)
+	}
+}

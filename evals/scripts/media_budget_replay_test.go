@@ -24,7 +24,7 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/client/tui/components"
+	"nekocode/tui/components"
 	"nekocode/internal/config"
 	utilhttp "nekocode/internal/httpx"
 	"nekocode/provider"

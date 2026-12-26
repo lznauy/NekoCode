@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"nekocode/tools/sandbox"
 )
 
 func TestSandboxFailureRecoveryForShellAndManagedProcesses(t *testing.T) {
@@ -62,6 +64,62 @@ func TestManagedWorktreeReadOnlyHint(t *testing.T) {
 	}
 	if strings.Contains(text, "retry shell with the minimal required") {
 		t.Errorf("unexpected escalation hint: %s", text)
+	}
+	for _, protectedOut := range []string{
+		"bash: .git/hooks/pre-commit: Read-only file system",
+		"error: could not lock config file .git/config: Read-only file system",
+		"bash: .mcp.json: Read-only file system",
+		"bash: .vscode: Operation not permitted",
+	} {
+		protectedRes := processResult{
+			info:   processInfo{status: "failed", exitCode: 1, command: "echo x > .git/config"},
+			output: protectedOut,
+		}
+		protectedText := processToolOutput(protectedRes).Text
+		for _, want := range []string{"High-risk persistence files", "locked read-only", "Do not request writable_roots"} {
+			if !strings.Contains(protectedText, want) {
+				t.Errorf("output=%q missing %q in %s", protectedOut, want, protectedText)
+			}
+		}
+	}
+	macProtectedRes := processResult{
+		info: processInfo{
+			status:   "failed",
+			exitCode: 1,
+			sandboxViolations: []string{
+				"deny(1) file-write-create /repo/.git/hooks/evil",
+			},
+		},
+		output: "command failed silently",
+	}
+	macProtectedText := processToolOutput(macProtectedRes).Text
+	if !strings.Contains(macProtectedText, "High-risk persistence files") || !strings.Contains(macProtectedText, "sandbox_violations: deny(1) file-write-create /repo/.git/hooks/evil") {
+		t.Errorf("macOS protected-path violation missing dedicated hint: %s", macProtectedText)
+	}
+	egressRes := processResult{
+		info: processInfo{
+			status:         "failed",
+			exitCode:       22,
+			degradedReason: "Linux native namespaces unavailable; running in Landlock write-only fallback (network, /tmp, and PID are not isolated)",
+			egressDenials: []sandbox.EgressDenial{
+				{Target: "api.github.com:443", Reason: "egress denied for api.github.com:443: domain not authorized"},
+			},
+			sandboxViolations: []string{
+				"deny(1) network-outbound 93.184.216.34:443",
+			},
+		},
+		output: "command failed silently",
+	}
+	egressText := processToolOutput(egressRes).Text
+	for _, want := range []string{
+		"sandbox_notice: Linux native namespaces unavailable",
+		"sandbox_egress_denied: egress denied for api.github.com:443: domain not authorized",
+		"sandbox_violations: deny(1) network-outbound 93.184.216.34:443",
+		"recovery_hint: This failure may be caused by sandbox restrictions.",
+	} {
+		if !strings.Contains(egressText, want) {
+			t.Errorf("missing %q in %s", want, egressText)
+		}
 	}
 	for _, status := range []string{"failed", "timeout"} {
 		pnpmErr := processResult{

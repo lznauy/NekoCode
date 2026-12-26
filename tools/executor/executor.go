@@ -396,8 +396,16 @@ func (a escalationApproval) requestCoveredBy(req core.PermissionRequest) bool {
 		if err != nil {
 			return false
 		}
+		haveDenied, err := netpolicy.DeniedFromDetails(a.predicted.Details)
+		if err != nil {
+			return false
+		}
 		need, err := netpolicy.FromDetails(req.Details)
-		if err != nil || !netpolicy.Covers(have, need) {
+		if err != nil {
+			return false
+		}
+		needDenied, err := netpolicy.DeniedFromDetails(req.Details)
+		if err != nil || !netpolicy.CoversPolicy(have, haveDenied, need, needDenied) {
 			return false
 		}
 	}

@@ -29,6 +29,7 @@ type ModelConfig struct {
 	Provider        string `json:"provider"`
 	APIKey          string `json:"api_key"`
 	Model           string `json:"model"`
+	BaseModel       string `json:"base_model,omitempty"`
 	BaseURL         string `json:"base_url,omitempty"`
 	Protocol        string `json:"protocol,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`

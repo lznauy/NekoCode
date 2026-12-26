@@ -193,5 +193,9 @@ func startLandlockBash(ctx context.Context, command string, profile Profile) (*P
 		p, err = startCommand(ctx, launch.self, launch.args, launch.env, launch.ws, hostProcessAttributes(), nil, launch.files)
 		return err
 	})
-	return p, spawnErr
+	if spawnErr != nil {
+		return nil, spawnErr
+	}
+	p.backend = BackendLandlock
+	return p, nil
 }

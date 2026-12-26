@@ -12,6 +12,13 @@ import (
 	"time"
 )
 
+const (
+	BackendNative   = "native"
+	BackendSeatbelt = "seatbelt"
+	BackendLandlock = "landlock"
+	BackendHost     = "host"
+)
+
 // Process is a started sandbox or host command.
 type Process struct {
 	cmd      *exec.Cmd
@@ -24,9 +31,42 @@ type Process struct {
 	stderrW io.Closer
 	done    chan struct{}
 
+	backend        string
+	degradedReason string
+	egressDenials  func() []EgressDenial
+	violations     func() []string
+
 	doneOnce    sync.Once
 	cleanupOnce sync.Once
 	cleanup     func()
+}
+
+func (p *Process) SandboxBackend() string {
+	if p == nil {
+		return ""
+	}
+	return p.backend
+}
+
+func (p *Process) DegradedReason() string {
+	if p == nil {
+		return ""
+	}
+	return p.degradedReason
+}
+
+func (p *Process) EgressDenials() []EgressDenial {
+	if p == nil || p.egressDenials == nil {
+		return nil
+	}
+	return p.egressDenials()
+}
+
+func (p *Process) SandboxViolations() []string {
+	if p == nil || p.violations == nil {
+		return nil
+	}
+	return p.violations()
 }
 
 func (p *Process) Stdout() io.ReadCloser {
@@ -146,5 +186,10 @@ func startCommand(ctx context.Context, name string, args []string, env []string,
 // StartHostIn executes in an explicitly owned workspace without process chdir.
 func StartHostIn(ctx context.Context, command, dir string) (*Process, error) {
 	sysproc := hostProcessAttributes()
-	return startCommand(ctx, "bash", []string{"-o", "pipefail", "-c", command}, nil, dir, sysproc, nil)
+	p, err := startCommand(ctx, "bash", []string{"-o", "pipefail", "-c", command}, nil, dir, sysproc, nil)
+	if err != nil {
+		return nil, err
+	}
+	p.backend = BackendHost
+	return p, nil
 }

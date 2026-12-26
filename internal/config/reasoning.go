@@ -19,6 +19,7 @@ type ReasoningCapability struct {
 	Efforts       []string
 	DisableEffort string
 	ThinkingMode  string
+	Budget        bool
 	Replay        reasoning.ReplayPolicy
 }
 
@@ -44,7 +45,10 @@ func (c ReasoningCapability) Values() []string {
 // model. Exact public endpoint/model metadata wins when available; local
 // fallback matching is case-insensitive and permits provider-prefixed IDs.
 func ReasoningCapabilityFor(model ModelConfig) ReasoningCapability {
-	profile, _ := findModelProfile(model.Model)
+	profile, found := findModelProfile(model.Model)
+	if !found && model.BaseModel != "" {
+		profile, _ = findModelProfile(model.BaseModel)
+	}
 	known := profile.reasoning
 	thinkingMode := known.openAIThinking
 	if strings.EqualFold(strings.TrimSpace(model.Protocol), "anthropic") {
@@ -63,16 +67,24 @@ func ReasoningCapabilityFor(model ModelConfig) ReasoningCapability {
 		metadata = origin.Reasoning
 		capability.Source = "origin"
 		capability.Reference = origin.Provider + "/" + origin.ModelID
+	} else if model.BaseModel != "" {
+		if origin, ok := model.catalog.OriginReasoning(model.BaseModel); ok {
+			metadata = origin.Reasoning
+			capability.Source = "origin"
+			capability.Reference = origin.Provider + "/" + origin.ModelID
+		}
 	}
 	if metadata != nil {
 		capability.Efforts = nil
 		if !metadata.Supported {
 			capability.DisableEffort = ""
 			capability.ThinkingMode = ""
+			capability.Replay = reasoning.ReplayNone
 			return capability
 		}
 		// Keep local wire switches and replay policy; the catalog supplies only
 		// exact endpoint/model capabilities, never protocol body fragments.
+		capability.Budget = metadata.Budget
 		capability.Efforts = append([]string(nil), metadata.Efforts...)
 		if slices.Contains(capability.Efforts, "none") {
 			capability.DisableEffort = "none"
@@ -86,6 +98,25 @@ func ReasoningCapabilityFor(model ModelConfig) ReasoningCapability {
 	return capability
 }
 
+func budgetTokensForEffort(effort string) int {
+	switch effort {
+	case "minimal":
+		return 1024
+	case "low":
+		return 2048
+	case "medium":
+		return 8192
+	case "high":
+		return 16384
+	case "xhigh":
+		return 24576
+	case "max":
+		return 32768
+	default:
+		return 0
+	}
+}
+
 // ResolveReasoning validates and translates one model's portable setting into
 // the provider-facing reasoning contract.
 func ResolveReasoning(model ModelConfig) (reasoning.Settings, bool) {
@@ -94,9 +125,14 @@ func ResolveReasoning(model ModelConfig) (reasoning.Settings, bool) {
 	if !ok || !capability.Supports(requested) {
 		return reasoning.Settings{}, false
 	}
+	isAnthropic := strings.EqualFold(strings.TrimSpace(model.Protocol), "anthropic")
 	replay := capability.Replay
-	if replay == reasoning.ReplaySigned && !strings.EqualFold(strings.TrimSpace(model.Protocol), "anthropic") {
+	if replay == reasoning.ReplaySigned && !isAnthropic {
 		replay = reasoning.ReplaySignedText
+	}
+	var budgetTokens int
+	if isAnthropic && capability.Budget && capability.ThinkingMode == "enabled" && requested != "" && requested != "none" {
+		budgetTokens = budgetTokensForEffort(requested)
 	}
 	return reasoning.Settings{
 		Requested:     requested,
@@ -104,6 +140,7 @@ func ResolveReasoning(model ModelConfig) (reasoning.Settings, bool) {
 		Disabled:      requested == "none",
 		DisableEffort: capability.DisableEffort,
 		ThinkingMode:  capability.ThinkingMode,
+		BudgetTokens:  budgetTokens,
 		Replay:        replay,
 	}, true
 }

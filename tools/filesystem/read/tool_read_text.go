@@ -28,7 +28,7 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
-	unlock, err := execution.LockFile(ctx, path)
+	unlock, err := execution.RLockFile(ctx, path)
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
@@ -48,11 +48,19 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 	version := sha256.Sum256(data)
 	cache := execution.FileCacheFromContext(ctx)
 	var fullLines []string
+	var tag string
+	var cacheHit bool
+	var cachedTag bool
 	if cache != nil {
-		fullLines, _ = cache.Lines(path, version)
+		fullLines, tag, cacheHit = cache.Lookup(path, version)
+		cachedTag = cacheHit && tag != ""
 	}
-	if fullLines == nil {
-		fullLines = strings.Split(toolutil.NormalizeText(string(data)), "\n")
+	if !cacheHit {
+		normalized := toolutil.NormalizeText(string(data))
+		fullLines = strings.Split(normalized, "\n")
+		tag = toolutil.ComputeFileHash(normalized)
+	} else if tag == "" {
+		tag = toolutil.ComputeFileHash(strings.Join(fullLines, "\n"))
 	}
 	displayLines := fullLines
 	if n := len(fullLines); n > 1 && fullLines[n-1] == "" {
@@ -65,11 +73,9 @@ func (t *ReadTool) readTextCached(ctx context.Context, path string, args map[str
 	if endLine < startLine {
 		return core.ToolOutput{}, fmt.Errorf("endLine %d must be at least startLine %d", endLine, startLine)
 	}
-	fullText := strings.Join(fullLines, "\n")
-	tag := toolutil.ComputeFileHash(fullText)
 	result := formatReadOutput(path, tag, displayLines, startLine, endLine)
-	if cache != nil {
-		cache.Put(path, fullLines, version)
+	if cache != nil && !cachedTag {
+		cache.PutWithTag(path, fullLines, tag, version)
 	}
 	return core.ToolOutput{Text: result, ReadID: execution.FileReadsFromContext(ctx).Record(path, data, result)}, nil
 }

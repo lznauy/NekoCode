@@ -50,10 +50,26 @@ var (
 	standardReasoning = reasoningProfile{efforts: []string{"low", "medium", "high"}}
 	geminiReasoning   = reasoningProfile{efforts: []string{"minimal", "low", "medium", "high"}}
 	// glmThinking: GLM-4.6+ expose a thinking switch rather than effort
-	// levels. Declaring the mode lets SetDisableThinking actually emit
-	// thinking:{"type":"disabled"} — without it, compaction summaries on
-	// GLM burn their 2000-token budget on reasoning and come back empty.
-	glmThinking = reasoningProfile{openAIThinking: "enabled"}
+	// levels (newer GLM-5.2/5.3 efforts come from catalog/origin metadata).
+	// Declaring both modes lets SetDisableThinking and `/effort none` emit
+	// thinking:{"type":"disabled"} on OpenAI and Anthropic endpoints — without
+	// it, compaction summaries burn their 2000-token budget on reasoning.
+	glmThinking = reasoningProfile{
+		efforts: []string{"none"}, openAIThinking: "enabled", anthropicThinking: "enabled",
+	}
+	kimiThinking = reasoningProfile{
+		efforts: []string{"none"}, openAIThinking: "enabled", anthropicThinking: "enabled",
+		replay: reasoning.ReplayToolCalls,
+	}
+	qwenThinking = reasoningProfile{
+		efforts: []string{"none"}, openAIThinking: "enable_thinking",
+	}
+	hy4Reasoning = reasoningProfile{
+		efforts: []string{"none", "high"}, disableEffort: "none",
+	}
+	deepSeekAlwaysReasoning = reasoningProfile{
+		replay: reasoning.ReplayToolCalls,
+	}
 )
 
 var knownModelProfiles = []modelProfile{
@@ -63,6 +79,8 @@ var knownModelProfiles = []modelProfile{
 	{match: "deepseek-v4-flash", contextWindow: 1048576, reasoning: deepSeekReasoning},
 	{match: "deepseek-v4-pro", contextWindow: 1048576, reasoning: deepSeekReasoning},
 	{match: "deepseek-v4", contextWindow: 1048576, reasoning: deepSeekReasoning},
+	{match: "deepseek-v3.2", contextWindow: 131072, reasoning: kimiThinking},
+	{match: "deepseek-r1", contextWindow: 131072, reasoning: deepSeekAlwaysReasoning},
 	{match: "deepseek-chat", contextWindow: 1048576, reasoning: deepSeekReasoning},
 	{match: "deepseek-reasoner", contextWindow: 1048576, reasoning: deepSeekReasoning},
 	// Anthropic: Opus 4.6+ / Sonnet 4.6+ / Sonnet 5 / Fable are 1M;
@@ -107,19 +125,24 @@ var knownModelProfiles = []modelProfile{
 	{match: "glm-4.6", contextWindow: 200000, reasoning: glmThinking},
 	{match: "glm-4", contextWindow: 131072},
 	// Moonshot / Kimi: K3 is 1M; K2.x is 256K; legacy moonshot-v1 varies.
-	{match: "kimi-k3", contextWindow: 1048576},
+	{match: "kimi-k3", contextWindow: 1048576, reasoning: kimiThinking},
+	{match: "kimi-k2.6", contextWindow: 262144, reasoning: kimiThinking},
+	{match: "kimi-k2.5", contextWindow: 262144, reasoning: kimiThinking},
+	{match: "kimi-k2-thinking", contextWindow: 262144, reasoning: kimiThinking},
 	{match: "moonshot-v1-8k", contextWindow: 8192},
 	{match: "moonshot-v1-32k", contextWindow: 32768},
 	{match: "moonshot-v1-128k", contextWindow: 131072},
 	{match: "kimi", contextWindow: 262144},
 	// Alibaba Qwen. The VL series accepts native image input and must be
 	// matched before the plain text families.
-	{match: "qwen3-vl", contextWindow: 131072, vision: true},
+	{match: "qwen3-vl", contextWindow: 131072, reasoning: qwenThinking, vision: true},
 	{match: "qwen2.5-vl", contextWindow: 131072, vision: true},
 	{match: "qwen-vl", contextWindow: 131072, vision: true},
-	{match: "qwen3", contextWindow: 131072},
+	{match: "qwen3", contextWindow: 131072, reasoning: qwenThinking},
 	{match: "qwen2.5", contextWindow: 131072},
-	{match: "qwq", contextWindow: 131072},
+	{match: "qwq", contextWindow: 131072, reasoning: qwenThinking},
+	// Tencent Hunyuan 4.x.
+	{match: "hy4", contextWindow: 1048576, reasoning: hy4Reasoning},
 	// Google. All Gemini models accept native image input.
 	{match: "gemini-3", contextWindow: 1048576, reasoning: geminiReasoning, vision: true},
 	{match: "gemini-2.5-pro", contextWindow: 1048576, reasoning: geminiReasoning, vision: true},
@@ -145,6 +168,25 @@ func findModelProfile(model string) (modelProfile, bool) {
 	id := strings.ToLower(strings.TrimSpace(model))
 	if slash := strings.LastIndexByte(id, '/'); slash >= 0 {
 		id = id[slash+1:]
+	}
+	for _, region := range []string{"us.", "eu.", "apac.", "global."} {
+		if strings.HasPrefix(id, region) {
+			id = id[len(region):]
+			break
+		}
+	}
+	for _, vendor := range []string{"anthropic.", "deepseek.", "meta.", "mistral."} {
+		if strings.HasPrefix(id, vendor) {
+			id = id[len(vendor):]
+			break
+		}
+	}
+	if strings.HasPrefix(id, "claude-") {
+		id = strings.ReplaceAll(id, ".", "-")
+	} else if strings.HasPrefix(id, "glm5") {
+		id = "glm-5" + id[len("glm5"):]
+	} else if strings.HasPrefix(id, "glm4") {
+		id = "glm-4" + id[len("glm4"):]
 	}
 	for _, profile := range knownModelProfiles {
 		if strings.HasPrefix(id, profile.match) {
@@ -179,6 +221,11 @@ func (m ModelConfig) ResolveContextWindow() (int, string) {
 	if window, ok := KnownContextWindow(m.Model); ok {
 		return window, "model"
 	}
+	if m.BaseModel != "" {
+		if window, ok := KnownContextWindow(m.BaseModel); ok {
+			return window, "model"
+		}
+	}
 	return DefaultContextWindow, "default"
 }
 
@@ -203,7 +250,13 @@ func (m ModelConfig) EffectiveVision() bool {
 	if m.Vision != nil {
 		return *m.Vision
 	}
-	return KnownVision(m.Model)
+	if profile, found := findModelProfile(m.Model); found {
+		return profile.vision
+	}
+	if m.BaseModel != "" {
+		return KnownVision(m.BaseModel)
+	}
+	return false
 }
 
 // MaxOutputTokens caps the existing generation budget without increasing it.
@@ -223,5 +276,12 @@ func (m ModelConfig) effectiveBaseURL() string {
 }
 
 func (m ModelConfig) catalogLimits() (modelcatalog.Limits, bool) {
-	return m.catalog.Lookup(m.effectiveBaseURL(), m.Model)
+	endpoint := m.effectiveBaseURL()
+	if limits, ok := m.catalog.Lookup(endpoint, m.Model); ok {
+		return limits, true
+	}
+	if m.BaseModel != "" {
+		return m.catalog.Lookup(endpoint, m.BaseModel)
+	}
+	return modelcatalog.Limits{}, false
 }

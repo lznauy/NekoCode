@@ -19,6 +19,9 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 	if err := protectAuthority(profile); err != nil {
 		return "", err
 	}
+	if profile.Workspace == "" {
+		return "", fmt.Errorf("sandbox workspace is required")
+	}
 	if len(profile.PrivateFiles.Directories) != 0 {
 		if !isNativeAvailable() {
 			return "", errPrivateFilesUnavailable
@@ -32,7 +35,7 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 	// Validate the workspace up front so callers always get a clear
 	// "workspace is required" error rather than a confusing backend-specific
 	// failure (or an UnavailableError from a doomed landlock attempt).
-	if profile.OutboundDomains != nil {
+	if profile.hasEgressIsolation() {
 		if !isNativeAvailable() {
 			return "", NetworkIsolationError{Reason: "Linux native namespaces required"}
 		}
@@ -42,8 +45,15 @@ func Run(ctx context.Context, command string, profile Profile, timeout time.Dura
 		}
 		return out, err
 	}
-	if profile.Workspace == "" {
-		return "", fmt.Errorf("sandbox workspace is required")
+	if len(profile.DenyRead) != 0 {
+		if !isNativeAvailable() {
+			return "", errDenyReadUnavailable
+		}
+		out, err := runNativeBash(ctx, command, profile, timeout)
+		if _, ok := err.(UnavailableError); ok {
+			return "", fmt.Errorf("%w: %v", errDenyReadUnavailable, err)
+		}
+		return out, err
 	}
 
 	// Fast path: skip the native attempt entirely when it is known to be
@@ -81,6 +91,9 @@ func Start(ctx context.Context, command string, profile Profile) (*Process, erro
 	if err := protectAuthority(profile); err != nil {
 		return nil, err
 	}
+	if profile.Workspace == "" {
+		return nil, fmt.Errorf("sandbox workspace is required")
+	}
 	if len(profile.PrivateFiles.Directories) != 0 {
 		if !isNativeAvailable() {
 			return nil, errPrivateFilesUnavailable
@@ -91,7 +104,7 @@ func Start(ctx context.Context, command string, profile Profile) (*Process, erro
 		}
 		return result, err
 	}
-	if profile.OutboundDomains != nil {
+	if profile.hasEgressIsolation() {
 		if !isNativeAvailable() {
 			return nil, NetworkIsolationError{Reason: "Linux native namespaces required"}
 		}
@@ -101,12 +114,20 @@ func Start(ctx context.Context, command string, profile Profile) (*Process, erro
 		}
 		return p, err
 	}
-	if profile.Workspace == "" {
-		return nil, fmt.Errorf("sandbox workspace is required")
+	if len(profile.DenyRead) != 0 {
+		if !isNativeAvailable() {
+			return nil, errDenyReadUnavailable
+		}
+		p, err := startNativeBash(ctx, command, profile)
+		if _, ok := err.(UnavailableError); ok {
+			return nil, fmt.Errorf("%w: %v", errDenyReadUnavailable, err)
+		}
+		return p, err
 	}
 	if !isNativeAvailable() {
 		if landlockAvailable() {
 			if p, err := startLandlockBash(ctx, command, profile); err == nil {
+				p.degradedReason = landlockDegradedReason(profile)
 				return p, nil
 			}
 		}
@@ -118,14 +139,28 @@ func Start(ctx context.Context, command string, profile Profile) (*Process, erro
 	}
 	if _, ok := err.(UnavailableError); ok && landlockAvailable() {
 		if lbp, lbErr := startLandlockBash(ctx, command, profile); lbErr == nil {
+			lbp.degradedReason = landlockDegradedReason(profile)
 			return lbp, nil
 		}
 	}
 	return nil, err
 }
 
+func landlockDegradedReason(profile Profile) string {
+	if profile.Network {
+		return "Linux native namespaces unavailable; running in Landlock write-only fallback (/tmp and PID are not isolated)"
+	}
+	return "Linux native namespaces unavailable; running in Landlock write-only fallback (network, /tmp, and PID are not isolated)"
+}
+
 // IsAvailable reports whether the current system has at least one usable
 // sandbox backend.
 func IsAvailable() bool {
 	return isNativeAvailable() || landlockAvailable()
+}
+
+// SupportsReadHiding reports whether the current platform can enforce
+// read-hiding masks (DenyRead) via Linux native mount namespaces.
+func SupportsReadHiding() bool {
+	return isNativeAvailable()
 }

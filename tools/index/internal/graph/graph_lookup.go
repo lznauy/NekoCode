@@ -3,7 +3,6 @@ package graph
 import (
 	"iter"
 	"maps"
-	"path/filepath"
 	"strings"
 )
 
@@ -22,6 +21,9 @@ func (g *Graph) EdgeFromCount(nodeID int64) int {
 
 // EdgeToCount returns the number of indexed incoming edges for a node.
 func (g *Graph) EdgeToCount(nodeID int64) int {
+	if nodeID == 0 {
+		return len(g.unresolvedEdges)
+	}
 	return len(g.edgesByTo[nodeID])
 }
 
@@ -31,23 +33,24 @@ func (g *Graph) HasFileInfo(path string) bool {
 	return ok
 }
 
+// FileInfo returns indexed file metadata for path, if present.
+func (g *Graph) FileInfo(path string) *FileInfo {
+	return g.files[path]
+}
+
 // HasFileNodes distinguishes a parsed file (even an empty one has a file
 // node) from a metadata-only entry waiting for parsing.
 func (g *Graph) HasFileNodes(path string) bool {
 	return len(g.nodesByFile[path]) != 0
 }
 
-// FindNodesByName finds nodes matching a name.
+// FindNodesByName finds nodes matching a name (case-insensitive substring).
 func (g *Graph) FindNodesByName(name string) []*Node {
 	var result []*Node
 	lower := strings.ToLower(name)
-	seen := make(map[int64]bool)
-	for _, nodes := range g.nodesByName {
-		for _, n := range nodes {
-			if !seen[n.ID] && strings.Contains(strings.ToLower(n.Name), lower) {
-				seen[n.ID] = true
-				result = append(result, n)
-			}
+	for key, nodes := range g.nodesByLowerName {
+		if strings.Contains(key, lower) {
+			result = append(result, nodes...)
 		}
 	}
 	return result
@@ -116,11 +119,12 @@ func (g *Graph) GetParent(nodeID int64) *Node { return g.firstFromEdge(nodeID, E
 
 // QueryDeps returns dependencies for a package.
 func (g *Graph) QueryDeps(pkgPath string) []string {
+	pkgNodes := g.nodesByPkg[pkgPath]
+	if len(pkgNodes) == 0 {
+		return nil
+	}
 	deps := make(map[string]bool)
-	for _, n := range g.Nodes {
-		if n.PkgPath != pkgPath {
-			continue
-		}
+	for _, n := range pkgNodes {
 		for _, e := range g.edgesByFrom[n.ID] {
 			if e.Kind == EdgeImports {
 				if to, ok := g.Nodes[e.ToID]; ok && to.PkgPath != pkgPath {
@@ -143,8 +147,8 @@ func (g *Graph) QueryDeps(pkgPath string) []string {
 func (g *Graph) QueryFile(name string) []FileInfo {
 	var result []FileInfo
 	lower := strings.ToLower(name)
-	for path, nodes := range g.nodesByFile {
-		if len(nodes) != 0 && strings.Contains(strings.ToLower(filepath.ToSlash(path)), lower) {
+	for path, lowerPath := range g.fileLowerPath {
+		if strings.Contains(lowerPath, lower) {
 			result = append(result, FileInfo{Path: path})
 		}
 	}

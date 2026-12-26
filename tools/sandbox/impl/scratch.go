@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -24,8 +25,7 @@ func commandEnvironment(env []string, profile Profile) []string {
 	env = setEnv(env, "NEKOCODE_BROWSER_CHECK", browserCheckSource)
 	// Headless Chrome creates its temporary profile beneath the config root.
 	env = setEnv(env, "CHROME_CONFIG_HOME", filepath.Join(directory, "chrome-config"))
-	offline := !profile.Network && profile.OutboundDomains == nil
-	return applyWritableToolEnv(env, directory, offline)
+	return applyWritableToolEnv(env, directory, profile.isOffline())
 }
 
 func hasEnv(env []string, k string) bool {
@@ -45,10 +45,10 @@ func setEnvDefault(env []string, k, v string) []string {
 	return append(env, k+"="+v)
 }
 
-// Host-side setup can address the pinned directory directly. Each backend supplies
-// its own child-visible path before constructing the command environment.
+// Host-side setup can address the pinned directory directly on Linux via /proc.
+// Non-Linux platforms (such as macOS) have no /proc filesystem and use ScratchDir.
 func scratchAccessPath(profile Profile) string {
-	if profile.ScratchFile != nil {
+	if runtime.GOOS == "linux" && profile.ScratchFile != nil {
 		return fmt.Sprintf("/proc/%d/fd/%d", os.Getpid(), profile.ScratchFile.Fd())
 	}
 	return profile.ScratchDir

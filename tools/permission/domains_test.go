@@ -180,3 +180,106 @@ func TestSandboxExactCompoundRuleKeepsDomainCeiling(t *testing.T) {
 		t.Fatalf("exact compound rule lost domain ceiling: %+v matched=%v", profile, matched)
 	}
 }
+
+func TestDeniedDomainsPersistedAndEnforcedInGrants(t *testing.T) {
+	root := t.TempDir()
+	store := NewStore(root)
+
+	req := domainRequest([]string{"*.example.com"})
+	req.Details["denied_domains"] = []string{"SECRET.Example.com."}
+	if err := store.Allow("shell", req); err != nil {
+		t.Fatal(err)
+	}
+	// Reload from disk to confirm JSON round-trip and validation.
+	reloaded := NewStore(root)
+	if !reloaded.Decide("shell", req).Allow {
+		t.Fatal("reloaded grant did not match original request with denied_domains")
+	}
+	// Same allowlist without denied_domains must NOT be allowed (would widen scope).
+	if reloaded.Decide("shell", domainRequest([]string{"*.example.com"})).Allow {
+		t.Fatal("grant with denied_domains widened to request without denied_domains")
+	}
+	// Disjoint subdomain is still allowed.
+	if !reloaded.Decide("shell", domainRequest([]string{"api.example.com"})).Allow {
+		t.Fatal("grant rejected disjoint allowed subdomain")
+	}
+	// Requesting the denied domain itself must not be allowed.
+	if reloaded.Decide("shell", domainRequest([]string{"secret.example.com"})).Allow {
+		t.Fatal("grant allowed denied domain")
+	}
+	// Stricter denied_domains is allowed.
+	stricter := domainRequest([]string{"*.example.com"})
+	stricter.Details["denied_domains"] = []string{"secret.example.com", "admin.example.com"}
+	if !reloaded.Decide("shell", stricter).Allow {
+		t.Fatal("grant rejected stricter denied_domains")
+	}
+
+	// Verify GrantsHash changes when a second distinct denied_domains grant is added.
+	hash1, err := reloaded.GrantsHash()
+	if err != nil || hash1 == "" {
+		t.Fatalf("GrantsHash 1 = %q, %v", hash1, err)
+	}
+	req2 := domainRequest([]string{"*.example.com"})
+	req2.Details["denied_domains"] = []string{"other.example.com"}
+	if err := reloaded.Allow("shell", req2); err != nil {
+		t.Fatal(err)
+	}
+	hash2, err := reloaded.GrantsHash()
+	if err != nil || hash2 == hash1 {
+		t.Fatalf("GrantsHash did not change after adding distinct denied_domains grant: %q == %q (%v)", hash1, hash2, err)
+	}
+}
+
+func TestUpstreamProxyValidationAndInheritance(t *testing.T) {
+	if _, err := LoadSandboxRules(PermissionsDecl{Sandbox: map[string]SandboxProfile{
+		"shell": {UpstreamProxy: "ftp://bad.example:21"},
+	}}); err == nil {
+		t.Fatal("expected invalid upstream_proxy to fail validation")
+	}
+
+	ws := t.TempDir()
+	engine, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
+		"shell":         {UpstreamProxy: "HTTP://proxy.corp.example:8080/"},
+		"shell(npm *)":  {UpstreamProxy: "socks5h://127.0.0.1:1080"},
+	}}, nil, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Builtin shell(git pull *) has higher specificity than global shell, but no
+	// upstream_proxy, so global upstream_proxy must survive.
+	pullProfile, ok := engine.SandboxFor("shell", BuildCallInfo("shell", map[string]any{"command": "git pull origin main"}, ws, ""))
+	if !ok || pullProfile.UpstreamProxy != "http://proxy.corp.example:8080" {
+		t.Fatalf("git pull lost global upstream_proxy: %+v (ok=%v)", pullProfile, ok)
+	}
+	// More specific user rule overrides global upstream_proxy.
+	npmProfile, ok := engine.SandboxFor("shell", BuildCallInfo("shell", map[string]any{"command": "npm install"}, ws, ""))
+	if !ok || npmProfile.UpstreamProxy != "socks5h://127.0.0.1:1080" {
+		t.Fatalf("npm rule did not override upstream_proxy: %+v (ok=%v)", npmProfile, ok)
+	}
+
+	// Verify RulesHash notices denied_domains and upstream_proxy changes.
+	engineA, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
+		"shell": {OutboundDomains: []string{"*.example.com"}, DeniedDomains: []string{"a.example.com"}, UpstreamProxy: "env"},
+	}}, nil, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineB, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
+		"shell": {OutboundDomains: []string{"*.example.com"}, DeniedDomains: []string{"b.example.com"}, UpstreamProxy: "env"},
+	}}, nil, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	engineC, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
+		"shell": {OutboundDomains: []string{"*.example.com"}, DeniedDomains: []string{"a.example.com"}, UpstreamProxy: "http://proxy.corp.example:8080"},
+	}}, nil, ws)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if engineA.RulesHash(ws, "") == engineB.RulesHash(ws, "") {
+		t.Fatal("RulesHash ignored denied_domains change")
+	}
+	if engineA.RulesHash(ws, "") == engineC.RulesHash(ws, "") {
+		t.Fatal("RulesHash ignored upstream_proxy change")
+	}
+}

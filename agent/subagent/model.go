@@ -26,12 +26,30 @@ func (e *Engine) newContextManager(cfg RunConfig) *ctxmgr.Manager {
 			return prompt.FormatEnvironment(cfg.Environment(), "", "bash", "", "")
 		},
 	})
+	var prefixCacheModel llm.Client
+	if sameLLMClientMeta(e.llmClient, e.compactionModel) {
+		prefixCacheModel = e.llmClient
+	}
 	mgr.ConfigureModel(ctxmgr.ModelContext{
 		Window: cfg.ContextWindow, AutoCompactPercent: cfg.AutoCompactPercent,
-		CompactionModel: e.compactionModel, CompactionWindow: cfg.CompactionWindow,
-		Reasoning: llm.ReasoningSettingsFor(e.llmClient),
+		CompactionModel: e.compactionModel, PrefixCacheModel: prefixCacheModel,
+		CompactionWindow: cfg.CompactionWindow,
+		Reasoning:        llm.ReasoningSettingsFor(e.llmClient),
 	})
 	return mgr
+}
+
+func sameLLMClientMeta(a, b llm.Client) bool {
+	if a == nil || b == nil {
+		return false
+	}
+	sa, okA := a.(interface{ RequestMeta() types.RequestMeta })
+	sb, okB := b.(interface{ RequestMeta() types.RequestMeta })
+	if !okA || !okB {
+		return false
+	}
+	ma, mb := sa.RequestMeta(), sb.RequestMeta()
+	return ma.Model != "" && ma.Model == mb.Model && ma.Protocol == mb.Protocol && ma.BaseURL == mb.BaseURL
 }
 
 func buildSystemPrompt(cfg RunConfig) string {

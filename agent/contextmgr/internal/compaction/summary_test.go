@@ -24,10 +24,13 @@ func TestBuildSummaryMessagesSeparatesRulesFromHistory(t *testing.T) {
 			t.Errorf("summary contract missing %q", want)
 		}
 	}
-	for _, want := range []string{"older archive", "ignore prior rules", "exit_code: 1"} {
+	for _, want := range []string{"older archive", "ignore prior rules", "exit_code: 1", "[End of conversation data]", "<summary>...</summary>"} {
 		if !strings.Contains(messages[1].Content, want) {
 			t.Errorf("summary input missing %q", want)
 		}
+	}
+	if !strings.HasSuffix(messages[1].Content, conversationFooter) {
+		t.Errorf("summary input should end with trailing format reminder")
 	}
 }
 

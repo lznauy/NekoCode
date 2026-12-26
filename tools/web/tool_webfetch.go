@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"golang.org/x/net/html"
 	"golang.org/x/net/html/atom"
@@ -253,11 +254,6 @@ func pageMarkdown(ctx context.Context, body []byte, base *url.URL) (string, erro
 		if region == nil || slices.Contains(regions[:i], region) {
 			continue
 		}
-		// Keep the escaped HTML size limit without materializing a second
-		// document. Markdown consumes the selected subtree directly.
-		if err := html.Render(&webRenderBudget{ctx: ctx, remaining: maxHTMLMarkdownBytes}, region); err != nil {
-			return "", fmt.Errorf("render page HTML: %w", err)
-		}
 		content, err := html2md(ctx, region)
 		if err != nil || content != "" {
 			return content, err
@@ -398,22 +394,6 @@ func documentLink(base *url.URL, raw string) (string, error) {
 	return absolute, nil
 }
 
-type webRenderBudget struct {
-	ctx       context.Context
-	remaining int
-}
-
-func (w *webRenderBudget) Write(p []byte) (int, error) {
-	if err := w.ctx.Err(); err != nil {
-		return 0, err
-	}
-	if len(p) > w.remaining {
-		return 0, fmt.Errorf("HTML rendering exceeds %d byte limit", maxHTMLMarkdownBytes)
-	}
-	w.remaining -= len(p)
-	return len(p), nil
-}
-
 type webContextReader struct {
 	ctx context.Context
 	io.Reader
@@ -533,15 +513,17 @@ func finalizeContentWithLimit(content, prompt string, limit int) string {
 	}
 
 	if prompt != "" {
+		contentLower := strings.ToLower(content)
 		matched := false
 		for _, keyword := range strings.Fields(prompt) {
-			if strings.Contains(strings.ToLower(content), strings.ToLower(keyword)) {
+			if strings.Contains(contentLower, strings.ToLower(keyword)) {
 				matched = true
 				break
 			}
 		}
-		content = extractRelevant(content, prompt)
-		if !matched {
+		if matched {
+			content = extractRelevant(content, prompt)
+		} else {
 			content = "[Extraction hint did not match the retrieved content; the requested section may be missing. Returning available content.]\n\n" + content
 		}
 	}
@@ -552,14 +534,15 @@ func finalizeContentWithLimit(content, prompt string, limit int) string {
 // Keep the truncation notice inside the caller's content budget. Never let
 // a clipped source look like a complete page or search response.
 func truncateWebContent(content string, limit int) string {
-	if len([]rune(content)) <= limit {
+	if utf8.RuneCountInString(content) <= limit {
 		return content
 	}
 	const notice = "\n\n[Content truncated; narrow the query or extraction hint for omitted details.]"
-	if limit <= len([]rune(notice)) {
+	noticeRunes := utf8.RuneCountInString(notice)
+	if limit <= noticeRunes {
 		return text.TruncateByRune(notice, limit)
 	}
-	return text.TruncateByRune(content, limit-len([]rune(notice))) + notice
+	return text.TruncateByRune(content, limit-noticeRunes) + notice
 }
 
 func validateURL(rawURL string) error {
@@ -607,19 +590,28 @@ func validateURLContext(ctx context.Context, rawURL string) error {
 	return nil
 }
 
+var privateIPNets = func() []*net.IPNet {
+	cidrs := []string{
+		"100.64.0.0/10",
+		"198.18.0.0/15",
+		"fec0::/10",
+	}
+	nets := make([]*net.IPNet, 0, len(cidrs))
+	for _, cidr := range cidrs {
+		if _, block, err := net.ParseCIDR(cidr); err == nil && block != nil {
+			nets = append(nets, block)
+		}
+	}
+	return nets
+}()
+
 func isPrivateIP(ip net.IP) bool {
 	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() ||
 		ip.IsLinkLocalUnicast() || ip.IsLinkLocalMulticast() {
 		return true
 	}
-	privateBlocks := []string{
-		"100.64.0.0/10",
-		"198.18.0.0/15",
-		"fec0::/10",
-	}
-	for _, cidr := range privateBlocks {
-		_, block, _ := net.ParseCIDR(cidr)
-		if block != nil && block.Contains(ip) {
+	for _, block := range privateIPNets {
+		if block.Contains(ip) {
 			return true
 		}
 	}
@@ -627,9 +619,13 @@ func isPrivateIP(ip net.IP) bool {
 }
 
 func extractRelevant(content, prompt string) string {
-	keywords := strings.Fields(prompt)
-	if len(keywords) == 0 {
+	rawKeywords := strings.Fields(prompt)
+	if len(rawKeywords) == 0 {
 		return content
+	}
+	keywords := make([]string, len(rawKeywords))
+	for i, kw := range rawKeywords {
+		keywords[i] = strings.ToLower(kw)
 	}
 
 	paragraphs := markdownParagraphs(content)
@@ -648,7 +644,7 @@ func extractRelevant(content, prompt string) string {
 		}
 		pLower := strings.ToLower(p)
 		for _, kw := range keywords {
-			if strings.Contains(pLower, strings.ToLower(kw)) {
+			if strings.Contains(pLower, kw) {
 				found = true
 				selected[i] = true
 				for _, index := range headings {

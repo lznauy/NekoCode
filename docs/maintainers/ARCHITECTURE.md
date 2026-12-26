@@ -23,7 +23,7 @@ TUI / IM / Headless / ACP / HTTP / A2A
 | 目录 | 维护范围 |
 | --- | --- |
 | [cmd](../../cmd) | nekocode、daemon 和 headless 的启动入口 |
-| [client/tui](../../client/tui) | 终端交互，任务面板和转录视图在各自的 internal 包 |
+| [tui](../../tui) | 终端交互，任务面板和转录视图在各自的 internal 包 |
 | [adapter](../../adapter) | ACP、Headless、IM、HTTP、A2A 的传输适配 |
 | [agent](../../agent) | 循环、子任务、上下文、策略、提示词、模式与预算 |
 | [tools](../../tools) | 注册表、执行、授权、沙箱与具体工具 |

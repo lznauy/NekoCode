@@ -445,13 +445,31 @@ func TestOutboundDomainsValidateAndClone(t *testing.T) {
 	if cfg.Permissions.Sandbox["shell"].OutboundDomains[0] != "example.com" || cloned.Permissions.Sandbox["shell(false)"].OutboundDomains == nil {
 		t.Fatal("domain policy clone lost isolation")
 	}
-	cfg.Permissions.Sandbox["shell"] = SandboxConfig{OutboundDomains: []string{"*.example.com"}}
-	if err := Validate(&cfg); err == nil {
-		t.Fatal("wildcard allowed")
+	cfg.Permissions.Sandbox["shell"] = SandboxConfig{
+		OutboundDomains: []string{"*.EXAMPLE.COM."},
+		DeniedDomains:   []string{"SECRET.Example.COM."},
+		DenyRead:        []string{".env"},
+		AllowRead:       []string{"~/.ssh/known_hosts"},
+		UpstreamProxy:   "HTTP://proxy.corp.example:8080/",
 	}
-	cfg.Permissions.Sandbox["shell"] = SandboxConfig{SandboxMode: "host", OutboundDomains: []string{}}
-	if err := Validate(&cfg); err == nil {
-		t.Fatal("host restriction allowed")
+	if err := Validate(&cfg); err != nil {
+		t.Fatalf("valid wildcard/denied/proxy config rejected: %v", err)
+	}
+	got := cfg.Permissions.Sandbox["shell"]
+	if got.OutboundDomains[0] != "*.example.com" || got.DeniedDomains[0] != "secret.example.com" || got.UpstreamProxy != "http://proxy.corp.example:8080" {
+		t.Fatalf("unexpected normalized sandbox config: %+v", got)
+	}
+	for _, invalid := range []SandboxConfig{
+		{OutboundDomains: []string{"*.com"}},
+		{OutboundDomains: []string{"*"}},
+		{DeniedDomains: []string{"*.com"}},
+		{UpstreamProxy: "ftp://bad.example:21"},
+		{SandboxMode: "host", OutboundDomains: []string{}},
+	} {
+		cfg.Permissions.Sandbox["shell"] = invalid
+		if err := Validate(&cfg); err == nil {
+			t.Fatalf("invalid sandbox config accepted: %+v", invalid)
+		}
 	}
 }
 

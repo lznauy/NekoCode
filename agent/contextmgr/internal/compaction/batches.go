@@ -65,6 +65,7 @@ func (s *Compactor) planSummaryBatches(messages []types.Message, archive string)
 	// message before rounding, including its heading, just as PrepareRequest does.
 	var heading token.TextEstimate
 	heading.Add(conversationHeading)
+	heading.Add(conversationFooter)
 	budget, err := summaryBudget(summaryRequest(""), s.summaryWindow(), s.Model)
 	if err != nil {
 		return nil, err

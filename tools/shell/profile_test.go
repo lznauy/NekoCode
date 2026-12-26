@@ -8,7 +8,9 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/protocol"
 	"nekocode/tools/core"
+	"nekocode/tools/permission"
 	"nekocode/tools/sandbox"
 	"nekocode/tools/workspace"
 )
@@ -115,5 +117,129 @@ func TestDelegatedShellUsesOwnRootAndRejectsHostExecution(t *testing.T) {
 	_, err = sh.ExecuteWithPermission(ctx, map[string]any{"command": "true", "sandbox_mode": "host"}, core.PermissionRequest{Capabilities: []string{core.CapProcessHost}})
 	if err == nil || !strings.Contains(err.Error(), "private session-file isolation") {
 		t.Fatalf("delegated host authorization: %v", err)
+	}
+}
+
+func TestSandboxConfigPropagatesWildcardDeniedDomainsAndReadMasks(t *testing.T) {
+	decl := permission.PermissionsDecl{
+		Sandbox: map[string]protocol.SandboxConfig{
+			"shell(curl *)": {
+				OutboundDomains: []string{"*.example.com"},
+				DeniedDomains:   []string{"secret.example.com"},
+				DenyRead:        []string{"~/.secrets"},
+				AllowRead:       []string{"~/.ssh/known_hosts"},
+				AllowGitConfig:  true,
+			},
+			"shell(echo *)": {
+				DeniedDomains: []string{"blocked.org"},
+				DenyRead:      []string{"~/.extra-secret"},
+			},
+		},
+	}
+	engine, err := permission.NewEngineForWorkspace(decl, nil, "")
+	if err != nil {
+		t.Fatalf("build engine: %v", err)
+	}
+	tool := &ShellTool{}
+	tool.SetSandboxEngine(engine)
+
+	req := tool.effectiveSandboxRequest(map[string]any{
+		"command":          "curl https://api.example.com && echo done",
+		"outbound_domains": []any{"api.example.com"},
+	})
+	if req.validationErr != nil {
+		t.Fatalf("unexpected validation err: %v", req.validationErr)
+	}
+	if !slices.Equal(req.OutboundDomains, []string{"api.example.com"}) {
+		t.Fatalf("OutboundDomains = %v, want [api.example.com]", req.OutboundDomains)
+	}
+	if !slices.Equal(req.DeniedDomains, []string{"blocked.org", "secret.example.com"}) {
+		t.Fatalf("DeniedDomains = %v", req.DeniedDomains)
+	}
+	for _, want := range []string{"~/.secrets", "~/.extra-secret"} {
+		if !slices.Contains(req.DenyRead, want) {
+			t.Fatalf("DenyRead = %v, missing %q", req.DenyRead, want)
+		}
+	}
+
+	hostReq := tool.effectiveSandboxRequest(map[string]any{
+		"command":      "echo hi",
+		"sandbox_mode": "host",
+	})
+	if hostReq.validationErr == nil || !strings.Contains(hostReq.validationErr.Error(), "denied_domains") {
+		t.Fatalf("expected denied_domains + host rejection, got %v", hostReq.validationErr)
+	}
+
+	// Global shell allow_read / allow_git_config must survive more specific
+	// builtin sandbox rules (e.g. builtin shell(git pull *)), and InspectOnly
+	// must still honor configured deny_read restrictions.
+	globalDecl := permission.PermissionsDecl{
+		Sandbox: map[string]protocol.SandboxConfig{
+			"shell": {
+				DenyRead:       []string{".env"},
+				AllowRead:      []string{"~/.ssh"},
+				AllowGitConfig: true,
+			},
+		},
+	}
+	globalEngine, err := permission.NewEngineForWorkspace(globalDecl, nil, "")
+	if err != nil {
+		t.Fatalf("build global engine: %v", err)
+	}
+	globalTool := &ShellTool{}
+	globalTool.SetSandboxEngine(globalEngine)
+	pullReq := globalTool.effectiveSandboxRequest(map[string]any{"command": "git pull origin main"})
+	if pullReq.validationErr != nil {
+		t.Fatalf("git pull req err: %v", pullReq.validationErr)
+	}
+	if !slices.Contains(pullReq.AllowRead, "~/.ssh") || !pullReq.AllowGitConfig || !slices.Contains(pullReq.DenyRead, ".env") {
+		t.Fatalf("builtin git pull rule dropped global shell settings: %+v", pullReq)
+	}
+
+	inspectTool := &ShellTool{InspectOnly: true}
+	inspectTool.SetSandboxEngine(globalEngine)
+	inspectReq := inspectTool.effectiveSandboxRequest(map[string]any{"command": "cat .env"})
+	if inspectReq.validationErr != nil {
+		t.Fatalf("inspect req err: %v", inspectReq.validationErr)
+	}
+	if !slices.Contains(inspectReq.DenyRead, ".env") {
+		t.Fatalf("InspectOnly dropped configured deny_read: %+v", inspectReq)
+	}
+
+	// Verify PermissionPlan surfaces denied_domains and buildProfileFromRequest
+	// propagates upstream_proxy.
+	proxyDecl := permission.PermissionsDecl{
+		Sandbox: map[string]protocol.SandboxConfig{
+			"shell": {
+				OutboundDomains: []string{"*.example.com"},
+				DeniedDomains:   []string{"secret.example.com"},
+				UpstreamProxy:   "http://proxy.corp.example:8080",
+			},
+		},
+	}
+	proxyEngine, err := permission.NewEngineForWorkspace(proxyDecl, nil, "")
+	if err != nil {
+		t.Fatalf("build proxy engine: %v", err)
+	}
+	ws := t.TempDir()
+	proxyTool := &ShellTool{}
+	proxyTool.SetSandboxEngine(proxyEngine)
+	plan := proxyTool.PermissionPlan(map[string]any{"command": "curl https://api.example.com"}, ws)
+	if plan == nil {
+		t.Fatal("expected PermissionPlan for outbound_domains")
+	}
+	if gotDenied, ok := plan.Details["denied_domains"].([]string); !ok || !slices.Equal(gotDenied, []string{"secret.example.com"}) {
+		t.Fatalf("PermissionPlan denied_domains = %#v, want [secret.example.com]", plan.Details["denied_domains"])
+	}
+	proxyReq := proxyTool.effectiveSandboxRequest(map[string]any{"command": "curl https://api.example.com"})
+	if proxyReq.UpstreamProxy != "http://proxy.corp.example:8080" {
+		t.Fatalf("UpstreamProxy = %q, want http://proxy.corp.example:8080", proxyReq.UpstreamProxy)
+	}
+	proxyProfile, err := buildProfileFromRequest(ws, proxyReq, []string{core.CapNetOutbound})
+	if err != nil {
+		t.Fatalf("buildProfileFromRequest: %v", err)
+	}
+	if proxyProfile.UpstreamProxy != "http://proxy.corp.example:8080" {
+		t.Fatalf("sandbox.Profile.UpstreamProxy = %q", proxyProfile.UpstreamProxy)
 	}
 }

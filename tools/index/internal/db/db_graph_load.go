@@ -34,7 +34,14 @@ func (d *DB) LoadGraph() (*graphpkg.Graph, error) {
 	}
 	defer d.pool.Put(conn)
 
-	g := graphpkg.NewGraph()
+	var nodeCount, edgeCount, fileCount int
+	_ = sqlitex.ExecuteTransient(conn, "SELECT (SELECT COUNT(*) FROM nodes), (SELECT COUNT(*) FROM edges), (SELECT COUNT(*) FROM files)", &sqlitex.ExecOptions{
+		ResultFunc: func(stmt *sqlite.Stmt) error {
+			nodeCount, edgeCount, fileCount = stmt.ColumnInt(0), stmt.ColumnInt(1), stmt.ColumnInt(2)
+			return nil
+		},
+	})
+	g := graphpkg.NewGraphWithCapacity(nodeCount, edgeCount, fileCount)
 
 	stmt, _, err := conn.PrepareTransient("SELECT id, name, kind, file, line, end_line, pkg_path, signature, doc, visibility FROM nodes")
 	if err != nil {
@@ -83,9 +90,9 @@ func (d *DB) LoadGraph() (*graphpkg.Graph, error) {
 		return nil, fmt.Errorf("finalize edges: %w", err)
 	}
 
-	err = sqlitex.ExecuteTransient(conn, "SELECT path, content_hash, language FROM files", &sqlitex.ExecOptions{
+	err = sqlitex.ExecuteTransient(conn, "SELECT path, content_hash, language, mtime_ns, size FROM files", &sqlitex.ExecOptions{
 		ResultFunc: func(stmt *sqlite.Stmt) error {
-			g.SetFileInfo(stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2))
+			g.SetFileInfoWithStat(stmt.ColumnText(0), stmt.ColumnText(1), stmt.ColumnText(2), stmt.ColumnInt64(3), stmt.ColumnInt64(4))
 			return nil
 		},
 	})

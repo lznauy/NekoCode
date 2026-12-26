@@ -221,6 +221,8 @@ func TestStoreRejectsInvalidContractsWithoutRewriting(t *testing.T) {
 		{"missing domains", `"capability_grants":[` + grant + `}]`},
 		{"duplicate domains", `"capability_grants":[` + grant + `,"outbound_domains":[],"OUTBOUND_DOMAINS":null}]`},
 		{"invalid domain", `"capability_grants":[` + grant + `,"outbound_domains":["*"]}]`},
+		{"denied_domains on deny grant", fmt.Sprintf(`"capability_grants":[{"workspace":%q,"tool":"shell","effect":"deny","capabilities":["net.outbound"],"outbound_domains":null,"denied_domains":["a.example.com"]}]`, root)},
+		{"denied_domains without net.outbound", fmt.Sprintf(`"capability_grants":[{"workspace":%q,"tool":"shell","effect":"allow","capabilities":["process.host"],"outbound_domains":null,"denied_domains":["a.example.com"]}]`, root)},
 		{"obsolete grant field", `"grants":[]`},
 		{"missing workspace", `"capability_grants":[{"tool":"shell","effect":"allow","capabilities":["net.outbound"],"outbound_domains":null}]`},
 		{"invalid rule among valid ones", fmt.Sprintf(`"rules":[{"tool":"shell","specifier":"npm *","effect":"allow","source":"remembered","workspace":%q},{"tool":"shell","specifier":"echo *","effect":"allow","source":"remembered","workspace":%q,"lifetime":"session"}]`, root, root)},

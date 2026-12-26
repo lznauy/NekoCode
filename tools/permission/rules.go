@@ -17,6 +17,7 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"time"
 
@@ -138,9 +139,10 @@ type CallAssessor interface {
 
 // Engine evaluates permission rules for tool calls.
 type Engine struct {
-	matchers     map[string]SpecifierMatcher
-	rules        []Rule // ordered; evaluation is deny→ask→allow within the matched tool
-	sandboxRules []SandboxRule
+	matchers           map[string]SpecifierMatcher
+	rules              []Rule // ordered; evaluation is deny→ask→allow within the matched tool
+	sandboxRules       []SandboxRule
+	denyReadAllowSpecs []string
 	// autoJudge can allow shell commands after deny and explicit user ask
 	// checks. A failed or dangerous verdict retains normal rule evaluation.
 	autoJudge        func(ctx context.Context, command string) (allow bool, decided bool)
@@ -186,29 +188,69 @@ func (e *Engine) SetSandboxRules(rules []SandboxRule) {
 	e.sandboxRules = rules
 }
 
+// SetDenyReadAllowSpecs registers allow_read path exceptions for rules derived
+// from global sandbox deny_read entries (sourceSandboxDenyRead). Explicit user
+// permissions.deny rules are never bypassed by these exceptions.
+func (e *Engine) SetDenyReadAllowSpecs(specs []string) {
+	e.denyReadAllowSpecs = slices.Clone(specs)
+}
+
 // SandboxFor returns the most specific sandbox profile matching a tool call,
-// intersected with the domain ceilings of every matching subcommand.
+// intersected with the domain ceilings and unioned with the deny restrictions
+// (denied_domains, deny_read) of every matching subcommand. AllowRead and
+// AllowGitConfig are preserved across all whole-call matching rules so a more
+// specific builtin rule (e.g. shell(git pull *)) never silently drops a user's
+// broader shell allow_read or allow_git_config setting.
 func (e *Engine) SandboxFor(toolName string, callInfo map[string]any) (SandboxProfile, bool) {
 	var best SandboxRule
 	bestScore := -1
 	var domains []string
+	var deniedDomains []string
+	var denyRead []string
+	var allowRead []string
+	var allowGitConfig bool
+	var upstreamProxy string
+	upstreamProxyScore := -1
 	for _, sr := range e.sandboxRules {
 		matches := e.ruleApplies(sr.Rule, toolName, callInfo)
-		if sr.Profile.OutboundDomains != nil {
-			// A ceiling must survive unrelated commands in a chain. Reuse
-			// deny's any-subcommand semantics only for this restriction;
-			// other profile fields retain their original matching semantics.
-			domainRule := sr.Rule
-			domainRule.Effect = EffectDeny
+		hasRestriction := sr.Profile.OutboundDomains != nil || len(sr.Profile.DeniedDomains) > 0 || len(sr.Profile.DenyRead) > 0
+		if hasRestriction {
+			// A restriction must survive unrelated commands in a chain. Reuse
+			// deny's any-subcommand semantics only for restrictions; other
+			// profile fields retain their original matching semantics.
+			restrictionRule := sr.Rule
+			restrictionRule.Effect = EffectDeny
 			// Keep whole-call matches too, including exact compound rules.
-			if matches || e.ruleApplies(domainRule, toolName, callInfo) {
-				domains = netpolicy.Intersect(domains, sr.Profile.OutboundDomains)
+			if matches || e.ruleApplies(restrictionRule, toolName, callInfo) {
+				if sr.Profile.OutboundDomains != nil {
+					domains = netpolicy.Intersect(domains, sr.Profile.OutboundDomains)
+				}
+				if len(sr.Profile.DeniedDomains) > 0 {
+					deniedDomains = netpolicy.Union(deniedDomains, sr.Profile.DeniedDomains)
+				}
+				for _, p := range sr.Profile.DenyRead {
+					if !slices.Contains(denyRead, p) {
+						denyRead = append(denyRead, p)
+					}
+				}
 			}
 		}
 		if !matches {
 			continue
 		}
+		for _, p := range sr.Profile.AllowRead {
+			if !slices.Contains(allowRead, p) {
+				allowRead = append(allowRead, p)
+			}
+		}
+		if sr.Profile.AllowGitConfig {
+			allowGitConfig = true
+		}
 		score := sandboxRuleSpecificity(sr.Rule)
+		if sr.Profile.UpstreamProxy != "" && score > upstreamProxyScore {
+			upstreamProxy = sr.Profile.UpstreamProxy
+			upstreamProxyScore = score
+		}
 		if score > bestScore {
 			best = sr
 			bestScore = score
@@ -216,10 +258,19 @@ func (e *Engine) SandboxFor(toolName string, callInfo map[string]any) (SandboxPr
 	}
 	if bestScore >= 0 {
 		best.Profile.OutboundDomains = domains
+		best.Profile.DeniedDomains = deniedDomains
+		best.Profile.DenyRead = denyRead
+		best.Profile.AllowRead = allowRead
+		best.Profile.AllowGitConfig = allowGitConfig
+		best.Profile.UpstreamProxy = upstreamProxy
 		return best.Profile, true
 	}
-	if domains != nil {
-		return SandboxProfile{OutboundDomains: domains}, true
+	if domains != nil || len(deniedDomains) > 0 || len(denyRead) > 0 {
+		return SandboxProfile{
+			OutboundDomains: domains,
+			DeniedDomains:   deniedDomains,
+			DenyRead:        denyRead,
+		}, true
 	}
 	return SandboxProfile{}, false
 }
@@ -251,10 +302,26 @@ func (e *Engine) DenyRule(toolName string, callInfo map[string]any) (Rule, bool)
 	}
 	for _, rule := range e.rules {
 		if rule.Effect == EffectDeny && e.ruleApplies(rule, toolName, callInfo) {
+			if rule.Source == sourceSandboxDenyRead && e.callAllowedBySandboxReadException(toolName, callInfo) {
+				continue
+			}
 			return rule, true
 		}
 	}
 	return Rule{}, false
+}
+
+func (e *Engine) callAllowedBySandboxReadException(toolName string, callInfo map[string]any) bool {
+	if len(e.denyReadAllowSpecs) == 0 {
+		return false
+	}
+	for _, spec := range e.denyReadAllowSpecs {
+		exceptionRule := Rule{Tool: toolName, Specifier: spec, Effect: EffectAllow, Source: sourceSandboxDenyRead}
+		if e.ruleMatchesTarget(exceptionRule, toolName, callInfo) {
+			return true
+		}
+	}
+	return false
 }
 
 // EvaluateContext decides what to do with a tool call. Precedence (highest first):

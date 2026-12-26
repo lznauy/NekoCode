@@ -34,6 +34,8 @@ CREATE TABLE files (
     path TEXT PRIMARY KEY,
     content_hash TEXT NOT NULL,
     language TEXT,
+    mtime_ns INTEGER NOT NULL DEFAULT 0,
+    size INTEGER NOT NULL DEFAULT 0,
     indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
 

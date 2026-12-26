@@ -2,7 +2,11 @@ package db
 
 import (
 	"path/filepath"
+	"sync"
 	"testing"
+
+	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 
 	"nekocode/internal/testutil"
 	graphpkg "nekocode/tools/index/internal/graph"
@@ -237,5 +241,77 @@ func TestFTSTriggers(t *testing.T) {
 	nodes, _ = db.SearchFTS("beta", 10)
 	if len(nodes) != 0 {
 		t.Error("FTS should be empty after Clear")
+	}
+}
+
+func TestOpenDBConcurrentFileStatMigration(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "legacy.db")
+	first, err := OpenDB(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an older v1 database without mtime_ns/size columns.
+	if err := first.writeTransaction(func(conn *sqlite.Conn) error {
+		return sqlitex.ExecScript(conn, `
+			DROP TABLE files;
+			CREATE TABLE files (
+				path TEXT PRIMARY KEY,
+				content_hash TEXT NOT NULL,
+				language TEXT,
+				indexed_at DATETIME DEFAULT CURRENT_TIMESTAMP
+			);
+		`)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	testutil.Check(t, first.Close())
+
+	const openers = 6
+	errs := make(chan error, openers)
+	var wg sync.WaitGroup
+	for range openers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			opened, err := OpenDB(dbPath)
+			if err != nil {
+				errs <- err
+				return
+			}
+			errs <- opened.Close()
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatalf("concurrent OpenDB migration failed: %v", err)
+		}
+	}
+}
+
+func TestDBOperationsReturnErrorInsteadOfPanicOnBrokenSchema(t *testing.T) {
+	d := openTestDB(t)
+	// Drop tables to simulate a corrupted schema after opening.
+	if err := d.writeTransaction(func(conn *sqlite.Conn) error {
+		return sqlitex.ExecScript(conn, `
+			DROP TABLE edges;
+			DROP TABLE nodes;
+			DROP TABLE files;
+		`)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SaveNode(&graphpkg.Node{ID: 1, Name: "a", Kind: graphpkg.KindFunc, File: "a.go", Line: 1}); err == nil {
+		t.Fatal("expected SaveNode error on dropped table")
+	}
+	if err := d.SaveEdge(&graphpkg.Edge{ID: 1, FromID: 1, ToID: 1, Kind: graphpkg.EdgeCalls}); err == nil {
+		t.Fatal("expected SaveEdge error on dropped table")
+	}
+	if err := d.SaveFile("a.go", "h", "go"); err == nil {
+		t.Fatal("expected SaveFile error on dropped table")
+	}
+	if err := d.ReplaceFile("a.go", "h", "go", nil, nil); err == nil {
+		t.Fatal("expected ReplaceFile error on dropped table")
 	}
 }

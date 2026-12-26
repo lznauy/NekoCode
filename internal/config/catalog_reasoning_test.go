@@ -71,8 +71,9 @@ func TestMissingReasoningFallsBackButExplicitFalseDoesNot(t *testing.T) {
 		t.Fatal("missing data discarded local fallback")
 	}
 	cfg = reasoningConfig(t, "deepseek-v4-flash", false, nil)
-	if got := ReasoningCapabilityFor(cfg.ActiveModelConfig()).Values(); !reflect.DeepEqual(got, []string{"auto"}) {
-		t.Fatalf("explicit false ignored: %v", got)
+	capFalse := ReasoningCapabilityFor(cfg.ActiveModelConfig())
+	if got := capFalse.Values(); !reflect.DeepEqual(got, []string{"auto"}) || capFalse.Replay != reasoning.ReplayNone {
+		t.Fatalf("explicit false ignored: %+v", capFalse)
 	}
 	cfg = reasoningConfig(t, "brand-new", true, effortOptions("high"))
 	model := cfg.ActiveModelConfig()

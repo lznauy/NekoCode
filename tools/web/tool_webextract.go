@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"nekocode/internal/cleanup"
@@ -45,6 +46,32 @@ type WebExtractTool struct {
 	// reader returns rendered source HTML so local conversion retains sections
 	// that aggressive readability services can discard (e.g. image-only headings).
 	reader *http.Client
+
+	coolMu    sync.Mutex
+	coolUntil map[string]time.Time
+}
+
+const extractCooldown = 15 * time.Second
+
+func (t *WebExtractTool) inCooldown(provider string) bool {
+	t.coolMu.Lock()
+	defer t.coolMu.Unlock()
+	if t.coolUntil == nil {
+		return false
+	}
+	return time.Now().Before(t.coolUntil[provider])
+}
+
+func (t *WebExtractTool) markCooldown(provider string, d time.Duration) {
+	if d <= 0 {
+		return
+	}
+	t.coolMu.Lock()
+	if t.coolUntil == nil {
+		t.coolUntil = make(map[string]time.Time)
+	}
+	t.coolUntil[provider] = time.Now().Add(d)
+	t.coolMu.Unlock()
 }
 
 func NewWebExtractTool() *WebExtractTool {
@@ -111,7 +138,7 @@ func (t *WebExtractTool) Execute(ctx context.Context, args map[string]any) (core
 		return core.ToolOutput{}, err
 	}
 
-	if t.reader != nil {
+	if t.reader != nil && !t.inCooldown("reader") {
 		content, readerErr := t.readSource(ctx, rawURL)
 		if readerErr == nil {
 			return webResult(ctx, rawURL, "jina-html", content, keywords, limit, false)
@@ -119,13 +146,24 @@ func (t *WebExtractTool) Execute(ctx context.Context, args map[string]any) (core
 		if ctx.Err() != nil {
 			return core.ToolOutput{}, ctx.Err()
 		}
+		if isTransientExtractError(readerErr) {
+			t.markCooldown("reader", extractCooldown)
+		}
 	}
 
 	method := "defuddle"
-	content, err := t.extract(ctx, rawURL)
+	var content string
+	if !t.inCooldown("extractor") {
+		content, err = t.extract(ctx, rawURL)
+	} else {
+		err = fmt.Errorf("extractor temporarily cooling down")
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return core.ToolOutput{}, ctx.Err()
+		}
+		if isTransientExtractError(err) {
+			t.markCooldown("extractor", extractCooldown)
 		}
 		// The error text of a transport failure wraps the third-party request
 		// URL, which carries the user's query: log only the underlying cause.
@@ -163,7 +201,7 @@ func (t *WebExtractTool) readSource(ctx context.Context, rawURL string) (string,
 	}
 	defer cleanup.Close(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("reader HTTP %d", resp.StatusCode)
+		return "", &extractServiceStatusError{provider: "reader", status: resp.StatusCode}
 	}
 	body, err := readWebBody(resp.Body, 5<<20)
 	if err != nil {
@@ -237,7 +275,7 @@ func (t *WebExtractTool) extract(ctx context.Context, rawURL string) (string, er
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("extractor HTTP %d", resp.StatusCode)
+		return "", &extractServiceStatusError{provider: "extractor", status: resp.StatusCode}
 	}
 	body, err := readWebBody(resp.Body, extractMaxBody)
 	if err != nil {
@@ -314,6 +352,36 @@ func redactQuery(rawQuery string) string {
 // which is how a failed extraction tends to come back. Converted Markdown can
 // still contain HTML fragments, so only a payload that starts with markup is
 // treated as a page.
+type extractServiceStatusError struct {
+	provider string
+	status   int
+}
+
+func (e *extractServiceStatusError) Error() string {
+	return fmt.Sprintf("%s HTTP %d", e.provider, e.status)
+}
+
+func isTransientExtractError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) && netErr.Timeout() {
+		return true
+	}
+	var svcErr *extractServiceStatusError
+	if errors.As(err, &svcErr) {
+		switch svcErr.status {
+		case http.StatusTooManyRequests, http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			return true
+		}
+	}
+	return false
+}
+
 func looksLikeHTML(content string) bool {
 	head := content
 	if len(head) > 512 {

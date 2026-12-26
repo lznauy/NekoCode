@@ -59,7 +59,7 @@ func TestDialEgressRejectsSiteLocalDNSFailClosed(t *testing.T) {
 			netip.MustParseAddr("fec0::1"),
 		}, nil
 	}
-	if conn, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, lookup, dial); err == nil {
+	if conn, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, nil, lookup, dial); err == nil {
 		testutil.Cleanup(t, conn.Close)
 		t.Fatal("site-local DNS result accepted")
 	}
@@ -87,7 +87,7 @@ func TestEgressPinsDNSAndRejectsPrivateTargets(t *testing.T) {
 		testutil.Cleanup(t, b.Close)
 		return a, nil
 	}
-	conn, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, lookup, dial)
+	conn, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, nil, lookup, dial)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -96,7 +96,7 @@ func TestEgressPinsDNSAndRejectsPrivateTargets(t *testing.T) {
 		t.Fatal(calls)
 	}
 	for _, target := range []string{"evil.com:443", "example.com:22", "127.0.0.1:443"} {
-		if conn, err := dialEgress(t.Context(), target, []string{"example.com"}, lookup, dial); err == nil {
+		if conn, err := dialEgress(t.Context(), target, []string{"example.com"}, nil, lookup, dial); err == nil {
 			testutil.Cleanup(t, conn.Close)
 			t.Errorf("accepted %s", target)
 		}
@@ -104,7 +104,7 @@ func TestEgressPinsDNSAndRejectsPrivateTargets(t *testing.T) {
 	lookup = func(context.Context, string, string) ([]netip.Addr, error) {
 		return []netip.Addr{netip.MustParseAddr("93.184.216.34"), netip.MustParseAddr("10.0.0.1")}, nil
 	}
-	if _, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, lookup, dial); err == nil {
+	if _, err := dialEgress(t.Context(), "example.com:443", []string{"example.com"}, nil, lookup, dial); err == nil {
 		t.Fatal("mixed public/private resolution accepted")
 	}
 	if calls != 1 {
@@ -124,13 +124,13 @@ func TestEgressHTTPPolicyAndCleanup(t *testing.T) {
 		_, _ = io.WriteString(w, "allowed")
 	}))
 	defer upstream.Close()
-	p, err := startEgressProxy([]string{"example.com"})
+	p, err := startEgressProxy([]string{"example.com"}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer p.Close()
 	p.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-		return dialEgress(ctx, address, []string{"example.com"}, func(context.Context, string, string) ([]netip.Addr, error) {
+		return dialEgress(ctx, address, []string{"example.com"}, nil, func(context.Context, string, string) ([]netip.Addr, error) {
 			return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 		}, func(ctx context.Context, network, address string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
@@ -174,6 +174,16 @@ func TestEgressHTTPPolicyAndCleanup(t *testing.T) {
 		testutil.Cleanup(t, c.Close)
 		t.Fatal("proxy still running")
 	}
+	denials := p.Denials()
+	if len(denials) < 3 {
+		t.Fatalf("expected structured denials after Close, got %+v", denials)
+	}
+	summary := formatEgressDenials(denials)
+	for _, want := range []string{"evil.example:80", "Host differs from target", "invalid HTTP target"} {
+		if !strings.Contains(summary, want) {
+			t.Errorf("missing %q in egress denial summary %q", want, summary)
+		}
+	}
 }
 
 func TestEgressHTTPSConnectAndPolicyIsolation(t *testing.T) {
@@ -182,13 +192,13 @@ func TestEgressHTTPSConnectAndPolicyIsolation(t *testing.T) {
 	makeProxy := func(domain string) *egressProxy {
 		t.Helper()
 		domains := []string{domain}
-		p, err := startEgressProxy(domains)
+		p, err := startEgressProxy(domains, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(p.Close)
 		p.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialEgress(ctx, address, domains, func(context.Context, string, string) ([]netip.Addr, error) {
+			return dialEgress(ctx, address, domains, nil, func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 			}, func(ctx context.Context, network, address string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, tlsServer.Listener.Addr().String())
@@ -228,4 +238,46 @@ func TestEgressHTTPSConnectAndPolicyIsolation(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestEgressWildcardAndDeniedDomainsPrecedence(t *testing.T) {
+	lookup := func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+	}
+	dial := func(_ context.Context, network, address string) (net.Conn, error) {
+		a, b := net.Pipe()
+		testutil.Cleanup(t, b.Close)
+		return a, nil
+	}
+	allowed := []string{"*.example.com"}
+	denied := []string{"secret.example.com", "*.internal.example.com"}
+
+	conn, err := dialEgress(t.Context(), "api.example.com:443", allowed, denied, lookup, dial)
+	if err != nil {
+		t.Fatalf("wildcard subdomain denied: %v", err)
+	}
+	testutil.Cleanup(t, conn.Close)
+
+	for _, target := range []string{
+		"example.com:443",
+		"secret.example.com:443",
+		"db.internal.example.com:443",
+		"*.example.com:443",
+	} {
+		if c, err := dialEgress(t.Context(), target, allowed, denied, lookup, dial); err == nil {
+			testutil.Cleanup(t, c.Close)
+			t.Errorf("unexpectedly allowed %s", target)
+		}
+	}
+
+	// nil allow with non-empty deny permits other public domains while blocking denied ones.
+	conn, err = dialEgress(t.Context(), "public.org:443", nil, []string{"evil.org"}, lookup, dial)
+	if err != nil {
+		t.Fatalf("deny-only policy blocked unrelated public domain: %v", err)
+	}
+	testutil.Cleanup(t, conn.Close)
+	if c, err := dialEgress(t.Context(), "evil.org:443", nil, []string{"evil.org"}, lookup, dial); err == nil {
+		testutil.Cleanup(t, c.Close)
+		t.Fatal("deny-only policy allowed denied domain")
+	}
 }

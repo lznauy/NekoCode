@@ -19,7 +19,11 @@ func grantAllowsRequest(g Grant, req core.PermissionRequest) bool {
 		if err != nil {
 			return false
 		}
-		if !netpolicy.Covers(g.OutboundDomains, domains) {
+		denied, err := netpolicy.DeniedFromDetails(req.Details)
+		if err != nil {
+			return false
+		}
+		if !netpolicy.CoversPolicy(g.OutboundDomains, g.DeniedDomains, domains, denied) {
 			return false
 		}
 	}

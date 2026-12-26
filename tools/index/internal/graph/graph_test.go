@@ -374,3 +374,42 @@ func TestSkeletonEscapesPathText(t *testing.T) {
 		t.Fatalf("skeleton lost literal path names: %+v", fields)
 	}
 }
+
+func TestAddNodeAndEdgeDuplicateIDUpdatesIndexes(t *testing.T) {
+	g := NewGraph()
+	g.AddNode(&Node{ID: 1, Name: "OldName", Kind: KindFunc, File: "old.go", PkgPath: "oldpkg"})
+	g.AddNode(&Node{ID: 2, Name: "TargetA", Kind: KindFunc, File: "ta.go", PkgPath: "pkga"})
+	g.AddNode(&Node{ID: 3, Name: "TargetB", Kind: KindFunc, File: "tb.go", PkgPath: "pkgb"})
+	g.AddEdge(&Edge{ID: 10, FromID: 1, ToID: 2, Kind: EdgeImports})
+
+	// Overwrite existing node ID=1 with new name, file, and pkg.
+	g.AddNode(&Node{ID: 1, Name: "NewName", Kind: KindFunc, File: "new.go", PkgPath: "newpkg"})
+	if got := g.FindNodesByName("OldName"); len(got) != 0 {
+		t.Fatalf("stale OldName remained in index: %d", len(got))
+	}
+	if got := g.FindNodesByName("NewName"); len(got) != 1 || got[0].ID != 1 {
+		t.Fatalf("NewName lookup = %v, want 1 node", got)
+	}
+	if got := g.QueryFile("old.go"); len(got) != 0 {
+		t.Fatalf("stale old.go remained in fileLowerPath: %v", got)
+	}
+	if got := g.QueryFile("new.go"); len(got) != 1 {
+		t.Fatalf("new.go lookup = %v, want 1", got)
+	}
+	if got := g.QueryDeps("oldpkg"); len(got) != 0 {
+		t.Fatalf("stale oldpkg deps remained: %v", got)
+	}
+	if got := g.QueryDeps("newpkg"); len(got) != 1 || got[0] != "pkga" {
+		t.Fatalf("newpkg deps = %v, want [pkga]", got)
+	}
+
+	// Overwrite existing edge ID=10 to point to node 3 instead of node 2.
+	g.AddEdge(&Edge{ID: 10, FromID: 1, ToID: 3, Kind: EdgeImports})
+	if g.EdgeFromCount(1) != 1 || g.EdgeToCount(2) != 0 || g.EdgeToCount(3) != 1 {
+		t.Fatalf("edge counts after overwrite: from(1)=%d to(2)=%d to(3)=%d",
+			g.EdgeFromCount(1), g.EdgeToCount(2), g.EdgeToCount(3))
+	}
+	if got := g.QueryDeps("newpkg"); len(got) != 1 || got[0] != "pkgb" {
+		t.Fatalf("newpkg deps after edge overwrite = %v, want [pkgb]", got)
+	}
+}

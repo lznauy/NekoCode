@@ -46,6 +46,17 @@ func TestHTMLConversionOutputLimitAndCancellation(t *testing.T) {
 	if got, err := testMarkdown(context.Background(), "<p>"+strings.Repeat("x", maxHTMLMarkdownBytes+1)+"</p>"); err == nil || got != "" {
 		t.Fatalf("plain text bypassed output limit: %d bytes %v", len(got), err)
 	}
+	// Huge code blocks with many spans must fail during codeText traversal.
+	preRoot := &html.Node{Type: html.ElementNode, DataAtom: atom.Pre, Data: "pre"}
+	chunk := strings.Repeat("a", 64*1024)
+	for range (maxHTMLMarkdownBytes / len(chunk)) + 2 {
+		span := &html.Node{Type: html.ElementNode, DataAtom: atom.Span, Data: "span"}
+		span.AppendChild(&html.Node{Type: html.TextNode, Data: chunk})
+		preRoot.AppendChild(span)
+	}
+	if got, err := html2md(context.Background(), preRoot); err == nil || got != "" {
+		t.Fatalf("large pre block bypassed output limit: %d bytes %v", len(got), err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	if _, err := testMarkdown(ctx, "<p>text</p>"); !errors.Is(err, context.Canceled) {

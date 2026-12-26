@@ -40,7 +40,7 @@ func (s *sessionModels) rebase(before, after *config.Config) {
 	for name, effort := range s.efforts {
 		old, _ := before.LookupModelConfig(name)
 		next, ok := after.LookupModelConfig(name)
-		if !ok || old.Model != next.Model || old.ReasoningEffort != next.ReasoningEffort || !config.ReasoningCapabilityFor(next).Supports(effort) {
+		if !ok || old.Model != next.Model || old.BaseModel != next.BaseModel || canonicalEffort(old.ReasoningEffort) != canonicalEffort(next.ReasoningEffort) || !config.ReasoningCapabilityFor(next).Supports(effort) {
 			delete(s.efforts, name)
 		}
 	}
@@ -67,6 +67,14 @@ func (s sessionModels) resolve(cfg *config.Config, name string, effort *string) 
 	return model, nil
 }
 
+func canonicalEffort(value string) string {
+	effort, ok := config.ParseReasoningEffort(value)
+	if !ok {
+		return value
+	}
+	return effort
+}
+
 // Retain only differences from stored preferences. A pinned role already
 // determines the active model independently of the transport.
 func (s *sessionModels) install(cfg *config.Config, pinned string, selected config.ModelConfig) {
@@ -75,7 +83,7 @@ func (s *sessionModels) install(cfg *config.Config, pinned string, selected conf
 		s.active = selected.Name
 	}
 	saved, _ := cfg.LookupModelConfig(selected.Name)
-	if selected.ReasoningEffort == saved.ReasoningEffort {
+	if canonicalEffort(selected.ReasoningEffort) == canonicalEffort(saved.ReasoningEffort) {
 		delete(s.efforts, selected.Name)
 		return
 	}
@@ -174,7 +182,7 @@ func (b *Bot) changeModel(name string, effort *string, persist bool) (config.Mod
 	defer b.mu.Unlock()
 	b.cfg = next
 	b.sessions.models.install(next, pinned, target)
-	if previous.Name != target.Name || previous.ReasoningEffort != target.ReasoningEffort {
+	if previous.Name != target.Name || canonicalEffort(previous.ReasoningEffort) != canonicalEffort(target.ReasoningEffort) {
 		b.rebuildAgentLocked()
 	}
 	return target, nil

@@ -6,7 +6,6 @@ import (
 	graphpkg "nekocode/tools/index/internal/graph"
 
 	"zombiezen.com/go/sqlite"
-	"zombiezen.com/go/sqlite/sqlitex"
 )
 
 // SaveNode inserts or updates a node.
@@ -20,16 +19,49 @@ func (d *DB) SaveNode(n *graphpkg.Node) error {
 }
 
 func saveNode(conn *sqlite.Conn, n *graphpkg.Node) error {
-	return sqlitex.Execute(conn, `
+	stmt, err := conn.Prepare(`
 		INSERT INTO nodes (id, name, kind, file, line, end_line, pkg_path, signature, doc, visibility)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(id) DO UPDATE SET
 			name=excluded.name, kind=excluded.kind, file=excluded.file,
 			line=excluded.line, end_line=excluded.end_line, pkg_path=excluded.pkg_path,
 			signature=excluded.signature, doc=excluded.doc, visibility=excluded.visibility
-	`, &sqlitex.ExecOptions{
-		Args: []any{n.ID, n.Name, string(n.Kind), n.File, n.Line, n.EndLine, n.PkgPath, n.Signature, n.Doc, n.Visibility},
-	})
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Reset() }()
+	stmt.BindInt64(1, n.ID)
+	stmt.BindText(2, n.Name)
+	stmt.BindText(3, string(n.Kind))
+	stmt.BindText(4, n.File)
+	stmt.BindInt64(5, int64(n.Line))
+	stmt.BindInt64(6, int64(n.EndLine))
+	stmt.BindText(7, n.PkgPath)
+	stmt.BindText(8, n.Signature)
+	stmt.BindText(9, n.Doc)
+	stmt.BindText(10, n.Visibility)
+	_, err = stmt.Step()
+	return err
+}
+
+func insertNodeFresh(stmt *sqlite.Stmt, n *graphpkg.Node) error {
+	stmt.BindInt64(1, n.ID)
+	stmt.BindText(2, n.Name)
+	stmt.BindText(3, string(n.Kind))
+	stmt.BindText(4, n.File)
+	stmt.BindInt64(5, int64(n.Line))
+	stmt.BindInt64(6, int64(n.EndLine))
+	stmt.BindText(7, n.PkgPath)
+	stmt.BindText(8, n.Signature)
+	stmt.BindText(9, n.Doc)
+	stmt.BindText(10, n.Visibility)
+	_, err := stmt.Step()
+	resetErr := stmt.Reset()
+	if err != nil {
+		return err
+	}
+	return resetErr
 }
 
 // SaveEdge inserts an edge.
@@ -43,18 +75,35 @@ func (d *DB) SaveEdge(e *graphpkg.Edge) error {
 }
 
 func saveEdge(conn *sqlite.Conn, e *graphpkg.Edge) error {
-	// Unresolved references use NULL in SQLite and zero in the in-memory graph.
-	// NULL satisfies the foreign key until reference resolution finds a target.
-	var target any
-	if e.ToID != 0 {
-		target = e.ToID
-	}
-	return sqlitex.Execute(conn, `
+	stmt, err := conn.Prepare(`
 		INSERT INTO edges (id, from_id, to_id, kind, file, line, callee_name, import_path)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-	`, &sqlitex.ExecOptions{
-		Args: []any{e.ID, e.FromID, target, string(e.Kind), e.File, e.Line, e.CalleeName, e.ImportPath},
-	})
+	`)
+	if err != nil {
+		return err
+	}
+	return insertEdgeStmt(stmt, e)
+}
+
+func insertEdgeStmt(stmt *sqlite.Stmt, e *graphpkg.Edge) error {
+	stmt.BindInt64(1, e.ID)
+	stmt.BindInt64(2, e.FromID)
+	if e.ToID != 0 {
+		stmt.BindInt64(3, e.ToID)
+	} else {
+		stmt.BindNull(3)
+	}
+	stmt.BindText(4, string(e.Kind))
+	stmt.BindText(5, e.File)
+	stmt.BindInt64(6, int64(e.Line))
+	stmt.BindText(7, e.CalleeName)
+	stmt.BindText(8, e.ImportPath)
+	_, err := stmt.Step()
+	resetErr := stmt.Reset()
+	if err != nil {
+		return err
+	}
+	return resetErr
 }
 
 // NodeCount returns the number of indexed nodes.

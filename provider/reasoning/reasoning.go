@@ -24,6 +24,7 @@ type Settings struct {
 	Disabled      bool
 	DisableEffort string
 	ThinkingMode  string
+	BudgetTokens  int
 	Replay        ReplayPolicy
 }
 

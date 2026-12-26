@@ -440,3 +440,240 @@ cat "$TMPDIR/marker"`
 		}
 	}
 }
+
+func TestNativeDefaultDropsPrivilegesAndInstallsSeccomp(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("native sandbox unavailable")
+	}
+	ws := t.TempDir()
+	cmd := `set -eu
+awk '/^(NoNewPrivs|CapEff|CapBnd|Seccomp):/ { print $1, $2 }' /proc/self/status
+if unshare --user true 2>/dev/null; then
+  echo "unshare-succeeded"
+  exit 1
+fi
+echo "seccomp-blocked-unshare"`
+	out, err := Run(t.Context(), cmd, Profile{Workspace: ws}, 10*time.Second)
+	if err != nil {
+		t.Fatalf("default hardened sandbox failed: %v\n%s", err, out)
+	}
+	for _, want := range []string{
+		"NoNewPrivs: 1",
+		"CapEff: 0000000000000000",
+		"CapBnd: 0000000000000000",
+		"Seccomp: 2",
+		"seccomp-blocked-unshare",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("expected %q in default sandbox status:\n%s", want, out)
+		}
+	}
+}
+
+func TestNativeProtectsWorkspaceSensitivePathsReadOnly(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("native sandbox unavailable")
+	}
+	ws := t.TempDir()
+	for _, dir := range []string{".git/hooks", ".vscode"} {
+		if err := os.MkdirAll(filepath.Join(ws, dir), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	files := map[string]string{
+		".git/hooks/pre-commit": "#!/bin/sh\nexit 0\n",
+		".git/config":           "[core]\n\trepositoryformatversion = 0\n",
+		".vscode/tasks.json":    "{}\n",
+		".mcp.json":             "{}\n",
+		".bashrc":               "# rc\n",
+	}
+	for rel, content := range files {
+		if err := os.WriteFile(filepath.Join(ws, rel), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cmd := `set -eu
+echo "code" > main.go
+echo "idx" > .git/index
+test -r .git/config
+test -r .mcp.json
+for target in .git/hooks/pre-commit .git/hooks/evil .git/config .vscode/tasks.json .vscode/evil.json .mcp.json .bashrc; do
+  if (echo "pwn" > "$target") 2>/dev/null; then
+    echo "unexpected write to $target"
+    exit 1
+  fi
+done
+for target in .git/config .mcp.json .bashrc .git/hooks .vscode; do
+  if rm -rf "$target" 2>/dev/null; then
+    echo "unexpected remove of $target"
+    exit 1
+  fi
+  if mv "$target" "$target.bak" 2>/dev/null; then
+    echo "unexpected rename of $target"
+    exit 1
+  fi
+done
+echo "protected-ok"`
+	out, err := Run(t.Context(), cmd, Profile{Workspace: ws}, 10*time.Second)
+	if err != nil || !strings.Contains(out, "protected-ok") {
+		t.Fatalf("protected workspace paths check failed: %v\n%s", err, out)
+	}
+
+	// Non-existent protected paths must never be materialized as placeholder files on host.
+	for _, absent := range []string{".idea", ".gitmodules", ".zshrc", ".profile"} {
+		if _, err := os.Lstat(filepath.Join(ws, absent)); !os.IsNotExist(err) {
+			t.Fatalf("absent protected path %s was unexpectedly materialized: %v", absent, err)
+		}
+	}
+
+	// Explicit opt-out allows modifying protected paths when authorized.
+	out, err = Run(t.Context(), `echo "# updated" >> .mcp.json && echo optout-ok`, Profile{
+		Workspace:                     ws,
+		AllowProtectedWorkspaceWrites: true,
+	}, 10*time.Second)
+	if err != nil || !strings.Contains(out, "optout-ok") {
+		t.Fatalf("explicit opt-out failed: %v\n%s", err, out)
+	}
+
+	// AllowGitConfig unlocks .git/config while keeping .git/hooks read-only.
+	out, err = Run(t.Context(), `set -eu
+echo "# git-config-ok" >> .git/config
+if (echo "pwn" > .git/hooks/evil) 2>/dev/null; then
+  echo "hooks-unlocked"
+  exit 1
+fi
+echo "git-config-only-ok"`, Profile{
+		Workspace:      ws,
+		AllowGitConfig: true,
+	}, 10*time.Second)
+	if err != nil || !strings.Contains(out, "git-config-only-ok") {
+		t.Fatalf("AllowGitConfig check failed: %v\n%s", err, out)
+	}
+}
+
+func TestNativeDenyReadAndAllowReadExceptions(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("native sandbox unavailable")
+	}
+	base := t.TempDir()
+	ws := filepath.Join(base, "repo")
+	// Mount hostHomeRead via ReadPaths so its files are genuinely visible inside
+	// the sandbox (mirroring host $HOME) before DenyRead masks are applied.
+	hostHomeRead := filepath.Join(base, "home")
+	secretDir := filepath.Join(hostHomeRead, "secrets")
+	allowedSubDir := filepath.Join(secretDir, "public")
+	secretFile := filepath.Join(hostHomeRead, "token.txt")
+	if err := os.MkdirAll(ws, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(allowedSubDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretDir, "id_rsa"), []byte("PRIVATE-KEY"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(secretDir, "known_hosts"), []byte("github.com ssh-ed25519 AAA\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sharedKnownHosts := filepath.Join(hostHomeRead, "shared-known-hosts")
+	if err := os.WriteFile(sharedKnownHosts, []byte("gitlab.com ssh-ed25519 BBB\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	allowedSymlink := filepath.Join(secretDir, "linked_hosts")
+	if err := os.Symlink(sharedKnownHosts, allowedSymlink); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(allowedSubDir, "info.txt"), []byte("public-info\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(secretFile, []byte("SUPER-SECRET-TOKEN"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dotfileTarget := filepath.Join(hostHomeRead, "dotfiles-npmrc")
+	if err := os.WriteFile(dotfileTarget, []byte("//registry/:_authToken=LEAK"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dotfileLink := filepath.Join(hostHomeRead, ".npmrc")
+	if err := os.Symlink(dotfileTarget, dotfileLink); err != nil {
+		t.Fatal(err)
+	}
+	danglingLink := filepath.Join(hostHomeRead, ".broken-rc")
+	if err := os.Symlink("/tmp/definitely-missing-in-sandbox-tmp", danglingLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Baseline: without DenyRead, both secretDir and secretFile are readable.
+	baselineOut, err := Run(t.Context(), `grep -q "PRIVATE-KEY" "`+filepath.Join(secretDir, "id_rsa")+`" && grep -q "SUPER-SECRET-TOKEN" "`+secretFile+`" && echo baseline-ok`, Profile{
+		Workspace: ws,
+		ReadPaths: []string{hostHomeRead},
+	}, 10*time.Second)
+	if err != nil || !strings.Contains(baselineOut, "baseline-ok") {
+		t.Fatalf("baseline read check failed: %v\n%s", err, baselineOut)
+	}
+
+	profile := Profile{
+		Workspace: ws,
+		ReadPaths: []string{hostHomeRead},
+		DenyRead:  []string{secretDir, secretFile, dotfileLink, danglingLink, filepath.Join(hostHomeRead, "nonexistent")},
+		AllowRead: []string{filepath.Join(secretDir, "known_hosts"), allowedSymlink, allowedSubDir},
+	}
+	cmd := `set -eu
+test ! -e /.nekocode-empty-ro
+test ! -e "` + filepath.Join(secretDir, "id_rsa") + `"
+if touch "` + filepath.Join(secretDir, "newfile") + `" 2>/dev/null; then
+  echo "wrote-masked-dir"
+  exit 1
+fi
+grep -q "github.com" "` + filepath.Join(secretDir, "known_hosts") + `"
+grep -q "gitlab.com" "` + allowedSymlink + `"
+grep -q "public-info" "` + filepath.Join(allowedSubDir, "info.txt") + `"
+if (echo "x" >> "` + filepath.Join(secretDir, "known_hosts") + `") 2>/dev/null; then
+  echo "wrote-allowed-read-file"
+  exit 1
+fi
+if [ -s "` + secretFile + `" ]; then
+  echo "leaked-secret-file"
+  exit 1
+fi
+if [ -s "` + dotfileLink + `" ] || [ -s "` + dotfileTarget + `" ]; then
+  echo "leaked-symlink-target"
+  exit 1
+fi
+if (echo "x" > "` + secretFile + `") 2>/dev/null; then
+  echo "wrote-masked-file"
+  exit 1
+fi
+echo "deny-read-ok"`
+	out, err := Run(t.Context(), cmd, profile, 10*time.Second)
+	if err != nil || !strings.Contains(out, "deny-read-ok") {
+		t.Fatalf("deny_read/allow_read check failed: %v\n%s", err, out)
+	}
+	if _, err := os.Lstat(filepath.Join(hostHomeRead, "nonexistent")); !os.IsNotExist(err) {
+		t.Fatalf("nonexistent deny_read target was materialized: %v", err)
+	}
+
+	// Exact AllowRead matching DenyRead opts out of masking that directory.
+	out, err = Run(t.Context(), `grep -q "PRIVATE-KEY" "`+filepath.Join(secretDir, "id_rsa")+`" && echo exact-allow-ok`, Profile{
+		Workspace: ws,
+		ReadPaths: []string{hostHomeRead},
+		DenyRead:  []string{secretDir},
+		AllowRead: []string{secretDir},
+	}, 10*time.Second)
+	if err != nil || !strings.Contains(out, "exact-allow-ok") {
+		t.Fatalf("exact allow_read opt-out failed: %v\n%s", err, out)
+	}
+
+	// Explicit DenyRead must fail closed when native namespaces are unavailable.
+	available := isNativeAvailable
+	isNativeAvailable = func() bool { return false }
+	t.Cleanup(func() { isNativeAvailable = available })
+	for _, err := range []error{
+		func() error { _, e := Run(t.Context(), "true", profile, time.Second); return e }(),
+		func() error { _, e := Start(t.Context(), "true", profile); return e }(),
+	} {
+		if !errors.Is(err, errDenyReadUnavailable) || errors.As(err, new(UnavailableError)) {
+			t.Fatalf("deny_read fell back instead of failing closed: %v", err)
+		}
+	}
+}

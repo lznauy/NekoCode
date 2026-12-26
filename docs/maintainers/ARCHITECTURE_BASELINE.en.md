@@ -18,7 +18,7 @@ This baseline records module maintenance boundaries, long-term invariants, and r
 | Model Budget | [agent/budget/](../../agent/budget/) | Context window, call count, and token budget are enforced independently; regular calls never consume coordinator or handoff reserves. |
 | Tool Runtime | [tools/executor/](../../tools/executor/) | Locks, permissions, sandbox, and checkpoints bind to authorized target paths. `BindInteractionMode` always restores the previous policy on exit. |
 | Compose | [tools/compose/](../../tools/compose/) | Scripts receive raw inputs, keep in-script correction and pre-save validation, and test record formatting independently of the JS engine. |
-| TUI Views & Panels | [client/tui/internal/taskpanel/](../../client/tui/internal/taskpanel/), [commandpanel/](../../client/tui/internal/commandpanel/) | Runtime owns active attempt and report truth. Late previews or dismissed panel callbacks never overwrite completed results or switched sessions. |
+| TUI Views & Panels | [tui/internal/taskpanel/](../../tui/internal/taskpanel/), [commandpanel/](../../tui/internal/commandpanel/) | Runtime owns active attempt and report truth. Late previews or dismissed panel callbacks never overwrite completed results or switched sessions. |
 | Policy / Decision | [agent/policy/](../../agent/policy/) | Hooks check registration before execution and both session and registration on write-back; unregistered callbacks are skipped. |
 | Session / Checkpoint | [session/](../../session/), [session/checkpoint/](../../session/checkpoint/) | Turn and checkpoint numbers advance under one lock and are never reused after rewind or restart. |
 | Runtime / Bot / Agent | [runtime/internal/runhost/](../../runtime/internal/runhost/) | Commands and model turns share RunHost lifecycle; finished hosts cannot emit events or cancel newer session work. |
@@ -38,5 +38,5 @@ Run from the repository root with an isolated `HOME` so personal sessions are un
 go test -count=1 -exec="sh $PWD/scripts/test-home.sh" ./internal/architecture
 go vet ./...
 go test -exec="sh $PWD/scripts/test-home.sh" ./...
-go test -race -exec="sh $PWD/scripts/test-home.sh" ./agent/... ./runtime/... ./internal/app/... ./client/tui/... ./tools/executor ./session/...
+go test -race -exec="sh $PWD/scripts/test-home.sh" ./agent/... ./runtime/... ./internal/app/... ./tui/... ./tools/executor ./session/...
 ```

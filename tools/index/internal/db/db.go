@@ -1,6 +1,7 @@
 package db
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -21,13 +22,78 @@ func OpenDB(path string) (*DB, error) {
 	}
 	pool, err := sqlitex.NewPool(path, sqlitex.PoolOptions{
 		PrepareConn: func(conn *sqlite.Conn) error {
-			return sqlitex.ExecuteTransient(conn, "PRAGMA foreign_keys = ON", nil)
+			for _, pragma := range []string{
+				"PRAGMA foreign_keys = ON",
+				"PRAGMA synchronous = NORMAL",
+				"PRAGMA temp_store = MEMORY",
+				"PRAGMA cache_size = -32000",
+				"PRAGMA busy_timeout = 5000",
+			} {
+				if err := sqlitex.ExecuteTransient(conn, pragma, nil); err != nil {
+					return err
+				}
+			}
+			return nil
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("open db: %w", err)
 	}
-	return &DB{pool: pool}, nil
+	db := &DB{pool: pool}
+	if err := db.ensureFileStatColumns(); err != nil {
+		_ = pool.Close()
+		return nil, fmt.Errorf("migrate file stat columns: %w", err)
+	}
+	return db, nil
+}
+
+// ensureFileStatColumns upgrades existing v1 databases in-place without
+// bumping schemaVersion so previously built index files remain readable.
+func (d *DB) ensureFileStatColumns() (err error) {
+	conn, err := d.pool.Take(context.Background())
+	if err != nil {
+		return err
+	}
+	defer d.pool.Put(conn)
+	checkColumns := func() (hasMtime, hasSize bool, err error) {
+		err = sqlitex.ExecuteTransient(conn, "PRAGMA table_info(files)", &sqlitex.ExecOptions{
+			ResultFunc: func(stmt *sqlite.Stmt) error {
+				switch stmt.ColumnText(1) {
+				case "mtime_ns":
+					hasMtime = true
+				case "size":
+					hasSize = true
+				}
+				return nil
+			},
+		})
+		return hasMtime, hasSize, err
+	}
+	hasMtime, hasSize, err := checkColumns()
+	if err != nil || (hasMtime && hasSize) {
+		return err
+	}
+	end, err := sqlitex.ImmediateTransaction(conn)
+	if err != nil {
+		return err
+	}
+	defer end(&err)
+	// Re-check inside the write transaction in case another opener migrated concurrently.
+	hasMtime, hasSize, err = checkColumns()
+	if err != nil || (hasMtime && hasSize) {
+		return err
+	}
+	if !hasMtime {
+		if err := sqlitex.ExecuteTransient(conn, "ALTER TABLE files ADD COLUMN mtime_ns INTEGER NOT NULL DEFAULT 0", nil); err != nil {
+			return err
+		}
+	}
+	if !hasSize {
+		if err := sqlitex.ExecuteTransient(conn, "ALTER TABLE files ADD COLUMN size INTEGER NOT NULL DEFAULT 0", nil); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Check the on-disk format before opening the pool, which enables WAL and

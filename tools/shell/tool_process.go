@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"nekocode/tools/core"
+	"nekocode/tools/sandbox"
 
 	"nekocode/tools/toolutil"
 )
@@ -180,16 +181,27 @@ func formatProcessResult(result processResult) string {
 	if result.info.status == "timeout" {
 		b.WriteString("timeout_hint: The hard lifetime was reached and this process has exited. Waiting cannot resume it. Inspect the cause and partial side effects before deciding whether a changed retry is justified.\n")
 	}
+	if result.info.degradedReason != "" {
+		fmt.Fprintf(&b, "sandbox_notice: %s\n", result.info.degradedReason)
+	}
+	if len(result.info.egressDenials) > 0 {
+		fmt.Fprintf(&b, "sandbox_egress_denied: %s\n", formatProcessEgressDenials(result.info.egressDenials))
+	}
+	if len(result.info.sandboxViolations) > 0 {
+		fmt.Fprintf(&b, "sandbox_violations: %s\n", strings.Join(result.info.sandboxViolations, "; "))
+	}
 	appendProcessOutput(&b, result.output)
 	if (result.info.status == "failed" || result.info.status == "timeout") && strings.Contains(result.output, "Verifying lockfile against supply-chain policies") {
 		b.WriteString("recovery_hint: pnpm attempted an online lockfile supply-chain check in the sandbox. For scripts when node_modules is already present, run with pnpm_config_verify_deps_before_run=false or invoke node_modules/.bin/<tool> directly. For offline installs without creating .pnpm-store in the workspace, pass --frozen-store --offline --frozen-lockfile (or --store-dir \"$NEKOCODE_SCRATCH/pnpm-store\").\n")
 	} else if result.info.status == "failed" && !needsBuildScratch(result) {
-		restricted := possibleSandboxRestriction(result.output)
+		restricted := possibleSandboxRestriction(result.output) || len(result.info.egressDenials) > 0 || len(result.info.sandboxViolations) > 0
 		switch {
 		case isWorktreeIndexReadOnly(result):
 			b.WriteString("recovery_hint: Shared Git index metadata (.git/worktrees/.../index.lock) is read-only inside the isolated worktree sandbox. Do not request writable_roots/host access to unlock it. Use read-only git commands (status/diff/show) and restore or edit files with edit/write or git show HEAD:<path> > <path>.\n")
 		case isManagedWorktreeReadOnly(result):
 			b.WriteString("recovery_hint: Managed task worktrees under .nekocode/worktrees are read-only inside the shell sandbox. Do not remove them with shell commands or request writable_roots/host access. Use worktree_remove for clean checkouts, or ask the user to run /worktree remove <id> --discard (or /worktree prune --discard <session>/<task>) when changes remain.\n")
+		case isProtectedWorkspacePathReadOnly(result):
+			b.WriteString("recovery_hint: High-risk persistence files inside the workspace (.git/hooks, .git/config, .gitmodules, .vscode, .idea, .mcp.json, shell rc files) are locked read-only inside the sandbox to prevent host-executed backdoors. Do not request writable_roots or host execution to bypass this protection unless the user explicitly asks to modify those files.\n")
 		case isSystemMountOrDaemonRestriction(result.output):
 			b.WriteString("recovery_hint: System store mounts and host daemons (e.g. /nix/store or nix-daemon) cannot be unlocked via writable_roots inside the sandbox. Either retry with sandbox_mode=\"host\" (subject to user approval) or use already-installed binaries/libraries without invoking the package daemon.\n")
 		case result.info.inspect && (restricted || strings.Contains(result.output, "No such file or directory") && strings.Contains(result.output, "/.nekocode-verify-")):
@@ -200,6 +212,59 @@ func formatProcessResult(result processResult) string {
 	}
 	b.WriteString(shellCompletionHints(result))
 	return b.String()
+}
+
+func formatProcessEgressDenials(denials []sandbox.EgressDenial) string {
+	parts := make([]string, 0, len(denials))
+	for _, d := range denials {
+		if d.Target != "" && !strings.Contains(d.Reason, d.Target) {
+			parts = append(parts, fmt.Sprintf("%s (%s)", d.Target, d.Reason))
+		} else {
+			parts = append(parts, d.Reason)
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+var protectedWorkspaceOutputMarkers = []string{
+	".git/hooks",
+	".git/config",
+	".gitmodules",
+	".vscode",
+	".idea",
+	".mcp.json",
+	".bashrc",
+	".bash_profile",
+	".zshrc",
+	".zprofile",
+	".profile",
+}
+
+func isProtectedWorkspacePathReadOnly(result processResult) bool {
+	lowerOut := strings.ToLower(result.output)
+	writeDenied := strings.Contains(lowerOut, "read-only file system") ||
+		strings.Contains(lowerOut, "operation not permitted") ||
+		strings.Contains(lowerOut, "permission denied")
+	for _, v := range result.info.sandboxViolations {
+		lv := strings.ToLower(v)
+		if strings.Contains(lv, "file-write") {
+			writeDenied = true
+			for _, marker := range protectedWorkspaceOutputMarkers {
+				if strings.Contains(v, marker) {
+					return true
+				}
+			}
+		}
+	}
+	if !writeDenied {
+		return false
+	}
+	for _, marker := range protectedWorkspaceOutputMarkers {
+		if strings.Contains(result.output, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func isManagedWorktreeReadOnly(result processResult) bool {

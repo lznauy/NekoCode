@@ -58,21 +58,38 @@ func settledWorkingSetResults(history []types.Message) (names []string, batches 
 // pressure checkpoint. Between checkpoints, history remains append-only for
 // prefix caching. Transcript, call/result pairing, errors and recent batches
 // are never discarded. This is not a semantic summary or a success verdict.
-func (m *Manager) checkpointWorkingSet(deficit int) (changed bool) {
+func (m *Manager) checkpointWorkingSet(deficit int) bool {
+	return m.checkpointWorkingSetPlan(deficit, false)
+}
+
+// checkpointWorkingSetIfSufficient applies working-set shrinking only when the
+// recoverable token savings are enough to cover deficit and avoid a summary
+// model call. Otherwise history stays untouched so a cache-preserving summary
+// keeps its warm KV prefix intact.
+func (m *Manager) checkpointWorkingSetIfSufficient(deficit int) bool {
+	return m.checkpointWorkingSetPlan(deficit, true)
+}
+
+func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
 	if m.state.outputStore == nil {
-		return
+		return false
 	}
 	if deficit <= 0 {
-		return
+		return false
 	}
 	history := m.state.ctx.Messages
 	names, batches := settledWorkingSetResults(history)
 	if len(batches) <= workingSetRecentBatches {
-		return
+		return false
 	}
 	cutoff := batches[len(batches)-workingSetRecentBatches]
+	type plannedEdit struct {
+		index int
+		next  string
+	}
+	var edits []plannedEdit
 	saved := 0
 	for i := range history[:cutoff] {
 		if saved >= deficit {
@@ -101,18 +118,22 @@ func (m *Manager) checkpointWorkingSet(deficit int) (changed bool) {
 			continue
 		}
 		saved += token.EstimateString(msg.Content) - token.EstimateString(next)
-		msg.Content = next
+		edits = append(edits, plannedEdit{index: i, next: next})
+	}
+	if len(edits) == 0 || (requireFull && saved < deficit) {
+		return false
+	}
+	for _, edit := range edits {
+		msg := &history[edit.index]
+		msg.Content = edit.next
 		// A shortened preview cannot authorize edits to the original source file.
 		msg.ReadID = ""
-		changed = true
 	}
-	if changed {
-		m.state.revision++
-		// Only tool content changed. Subtract the same token savings from the
-		// provider estimate and keep the new local estimate as a floor.
-		m.state.tracker.RecordPrompt(max(m.totalTokenEstimate(), m.state.tracker.PromptEstimate()-saved))
-	}
-	return changed
+	m.state.revision++
+	// Only tool content changed. Subtract the same token savings from the
+	// provider estimate and keep the new local estimate as a floor.
+	m.state.tracker.RecordPrompt(max(m.totalTokenEstimate(), m.state.tracker.PromptEstimate()-saved))
+	return true
 }
 
 // UnansweredToolRequest returns the public request immediately preceding a

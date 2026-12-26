@@ -21,7 +21,7 @@ govulncheck ./...
 子任务回归可运行下列命令。可选的真实模型验收读取本机配置并产生调用费用。
 
 ```sh
-go test ./client/tui -run 'Hundred|TaskListRefresh|TaskHistory' -count=1
+go test ./tui -run 'Hundred|TaskListRefresh|TaskHistory' -count=1
 go test ./tools/executor -run TaskQueue -count=1
 NEKOCODE_SUBAGENT_LIVE=1 go test ./internal/app -run '^TestSubagentLiveModelAcceptance$' -count=1 -v
 ```

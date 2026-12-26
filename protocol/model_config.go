@@ -12,6 +12,7 @@ import (
 type ModelDefinition struct {
 	Name            string `json:"name,omitempty"`
 	Model           string `json:"model"`
+	BaseModel       string `json:"base_model,omitempty"`
 	Protocol        string `json:"protocol,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	ContextWindow   int    `json:"context_window,omitempty"`
@@ -59,7 +60,7 @@ func (m *ModelDefinition) UnmarshalJSON(data []byte) error {
 }
 
 func (m ModelDefinition) MarshalJSON() ([]byte, error) {
-	if !m.object && m.Name == "" && m.Protocol == "" && m.ReasoningEffort == "" && m.ContextWindow == 0 && m.Vision == nil {
+	if !m.object && m.Name == "" && m.BaseModel == "" && m.Protocol == "" && m.ReasoningEffort == "" && m.ContextWindow == 0 && m.Vision == nil {
 		return json.Marshal(m.Model)
 	}
 	type plain ModelDefinition

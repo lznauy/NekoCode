@@ -4,6 +4,7 @@ package impl
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -102,5 +103,37 @@ func TestRun_FallbackToLandlock(t *testing.T) {
 	}
 	if !strings.Contains(out, "fallback") {
 		t.Fatalf("expected 'fallback' in output, got: %q", out)
+	}
+}
+
+func TestStart_FallbackToLandlockReportsDegradedReason(t *testing.T) {
+	if !landlockAvailable() {
+		t.Skip("Landlock not available")
+	}
+	t.Setenv("NEKOCODE_DISABLE_NATIVE_SANDBOX", "1")
+	ws := t.TempDir()
+	p, err := Start(t.Context(), "echo degraded-ok", Profile{Workspace: ws})
+	skipOnLandlockUnavailable(t, err)
+	if err != nil {
+		t.Fatalf("expected fallback to landlock, got error: %v", err)
+	}
+	if p.SandboxBackend() != BackendLandlock {
+		t.Fatalf("backend = %q, want %q", p.SandboxBackend(), BackendLandlock)
+	}
+	if !strings.Contains(p.DegradedReason(), "Landlock write-only fallback") || !strings.Contains(p.DegradedReason(), "network") {
+		t.Fatalf("unexpected degraded reason: %q", p.DegradedReason())
+	}
+	stdoutCh := make(chan []byte, 1)
+	go func() {
+		data, _ := io.ReadAll(p.Stdout())
+		stdoutCh <- data
+	}()
+	go func() { _, _ = io.ReadAll(p.Stderr()) }()
+	if err := p.Wait(); err != nil {
+		t.Fatalf("wait failed: %v", err)
+	}
+	out := <-stdoutCh
+	if !strings.Contains(string(out), "degraded-ok") {
+		t.Fatalf("unexpected output: %q", string(out))
 	}
 }

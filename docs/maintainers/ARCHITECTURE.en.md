@@ -23,7 +23,7 @@ TUI / IM / Headless / ACP / HTTP / A2A
 | Directory | Responsibility |
 | --- | --- |
 | [cmd](../../cmd) | Launch nekocode, daemon and headless |
-| [client/tui](../../client/tui) | Terminal interactions, internal task panel and transcript |
+| [tui](../../tui) | Terminal interactions, internal task panel and transcript |
 | [adapter](../../adapter) | ACP, Headless, IM, HTTP and A2A transports |
 | [agent](../../agent) | Loop, subagents, context, policy, prompts, modes and budgets |
 | [tools](../../tools) | Registry, executor, permissions, sandbox and implementations |

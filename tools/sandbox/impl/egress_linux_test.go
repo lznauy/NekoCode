@@ -65,14 +65,14 @@ func TestRestrictedNativeHTTPAndAsyncCleanup(t *testing.T) {
 	old := createEgressProxy
 	defer func() { createEgressProxy = old }()
 	var sockets []string
-	createEgressProxy = func(domains []string) (*egressProxy, error) {
-		p, err := startEgressProxy(domains)
+	createEgressProxy = func(domains, denied []string, upstreamProxy string) (*egressProxy, error) {
+		p, err := startEgressProxyWithUpstream(domains, denied, upstreamProxy)
 		if err != nil {
 			return nil, err
 		}
 		sockets = append(sockets, p.socket())
 		p.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
-			return dialEgress(ctx, address, domains, func(context.Context, string, string) ([]netip.Addr, error) {
+			return dialEgress(ctx, address, domains, denied, func(context.Context, string, string) ([]netip.Addr, error) {
 				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
 			}, func(ctx context.Context, network, address string) (net.Conn, error) {
 				return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
@@ -156,5 +156,84 @@ func TestRestrictedPolicyNeverFallsBack(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(profile.Workspace, "should-not-run")); !os.IsNotExist(err) {
 		t.Fatal("restricted command ran without namespaces")
+	}
+}
+
+func TestRestrictedNativeProcessExposesEgressDenials(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("requires Linux native namespaces")
+	}
+	profile := Profile{Workspace: t.TempDir(), OutboundDomains: []string{"example.com"}}
+	p, err := Start(t.Context(), "curl -fsS --max-time 3 http://blocked.example >/dev/null 2>&1", profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p.SandboxBackend() != BackendNative {
+		t.Fatalf("backend = %q, want %q", p.SandboxBackend(), BackendNative)
+	}
+	go func() { _, _ = io.Copy(io.Discard, p.Stdout()) }()
+	go func() { _, _ = io.Copy(io.Discard, p.Stderr()) }()
+	if err := p.Wait(); err == nil {
+		t.Fatal("expected curl to fail against denied domain")
+	}
+	denials := p.EgressDenials()
+	if len(denials) == 0 {
+		t.Fatal("expected structured egress denials from started process")
+	}
+	if !strings.Contains(formatEgressDenials(denials), "blocked.example:80") {
+		t.Fatalf("unexpected denials: %+v", denials)
+	}
+	_, runErr := Run(t.Context(), "curl -fsS --max-time 3 http://blocked.example >/dev/null 2>&1", profile, 10*time.Second)
+	if runErr == nil || !strings.Contains(runErr.Error(), "sandbox_egress_denied:") || !strings.Contains(runErr.Error(), "blocked.example:80") {
+		t.Fatalf("expected structured egress denial in Run error, got: %v", runErr)
+	}
+}
+
+func TestRestrictedNativeWildcardAndDeniedDomain(t *testing.T) {
+	if !isNativeAvailable() {
+		t.Skip("requires Linux native namespaces")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = fmt.Fprint(w, "wildcard-ok")
+	}))
+	defer upstream.Close()
+	old := createEgressProxy
+	defer func() { createEgressProxy = old }()
+	createEgressProxy = func(domains, denied []string, upstreamProxy string) (*egressProxy, error) {
+		p, err := startEgressProxyWithUpstream(domains, denied, upstreamProxy)
+		if err != nil {
+			return nil, err
+		}
+		p.transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+			return dialEgress(ctx, address, domains, denied, func(context.Context, string, string) ([]netip.Addr, error) {
+				return []netip.Addr{netip.MustParseAddr("93.184.216.34")}, nil
+			}, func(ctx context.Context, network, address string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, upstream.Listener.Addr().String())
+			})
+		}
+		return p, nil
+	}
+
+	profile := Profile{
+		Workspace:       t.TempDir(),
+		OutboundDomains: []string{"*.example.com"},
+		DeniedDomains:   []string{"secret.example.com"},
+	}
+	out, err := Run(t.Context(), "curl -fsS --max-time 3 http://api.example.com/", profile, 10*time.Second)
+	if err != nil || !strings.Contains(out, "wildcard-ok") {
+		t.Fatalf("wildcard subdomain failed: %v\n%s", err, out)
+	}
+	_, err = Run(t.Context(), "curl -fsS --max-time 3 http://secret.example.com/", profile, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "domain denied by secret.example.com") {
+		t.Fatalf("expected denied_domains failure, got: %v", err)
+	}
+	// Verify SOCKS5 works over the exact same sandbox bridge via $SOCKS_PROXY.
+	out, err = Run(t.Context(), `curl -fsS --max-time 3 --proxy "$SOCKS_PROXY" http://api.example.com/`, profile, 10*time.Second)
+	if err != nil || !strings.Contains(out, "wildcard-ok") {
+		t.Fatalf("SOCKS5 over Linux sandbox bridge failed: %v\n%s", err, out)
+	}
+	_, err = Run(t.Context(), `curl -fsS --max-time 3 --proxy "$SOCKS_PROXY" http://secret.example.com/`, profile, 10*time.Second)
+	if err == nil || !strings.Contains(err.Error(), "domain denied by secret.example.com") {
+		t.Fatalf("expected SOCKS5 denied_domains failure, got: %v", err)
 	}
 }

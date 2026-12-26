@@ -11,6 +11,7 @@ import (
 
 	"nekocode/protocol"
 	"nekocode/tools/core"
+	"nekocode/tools/sandbox"
 	"nekocode/tools/toolutil"
 )
 
@@ -90,6 +91,16 @@ type processHandle interface {
 	Stderr() io.ReadCloser
 	Wait() error
 	Terminate(time.Duration) error
+}
+
+type sandboxDiagnostics interface {
+	SandboxBackend() string
+	DegradedReason() string
+	EgressDenials() []sandbox.EgressDenial
+}
+
+type sandboxViolationProvider interface {
+	SandboxViolations() []string
 }
 
 func (t *shellTask) signalChanged() {
@@ -360,7 +371,7 @@ func (t *shellTask) summaryLocked() processInfo {
 	} else if t.status == taskExited {
 		status = "failed"
 	}
-	return processInfo{
+	info := processInfo{
 		directory:  t.directory,
 		name:       t.name,
 		command:    t.cmd,
@@ -371,18 +382,33 @@ func (t *shellTask) summaryLocked() processInfo {
 		inspect:    t.inspect,
 		hasScratch: t.scratchFile != nil,
 	}
+	if diag, ok := t.proc.(sandboxDiagnostics); ok {
+		info.sandboxBackend = diag.SandboxBackend()
+		info.degradedReason = diag.DegradedReason()
+		info.egressDenials = diag.EgressDenials()
+	}
+	if status == "failed" || status == "timeout" {
+		if vp, ok := t.proc.(sandboxViolationProvider); ok {
+			info.sandboxViolations = vp.SandboxViolations()
+		}
+	}
+	return info
 }
 
 type processInfo struct {
-	inspect    bool
-	hasScratch bool
-	directory  string
-	name       string
-	command    string
-	status     string
-	duration   string
-	exitCode   int
-	managed    bool
+	inspect           bool
+	hasScratch        bool
+	directory         string
+	name              string
+	command           string
+	status            string
+	duration          string
+	exitCode          int
+	managed           bool
+	sandboxBackend    string
+	degradedReason    string
+	egressDenials     []sandbox.EgressDenial
+	sandboxViolations []string
 }
 
 type processResult struct {

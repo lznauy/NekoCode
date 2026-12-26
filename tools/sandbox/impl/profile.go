@@ -58,6 +58,13 @@ type Profile struct {
 
 	// Non-nil requires fail-closed domain isolation; empty denies all egress.
 	OutboundDomains []string
+	// DeniedDomains blocks matching domains (including wildcards like
+	// "*.example.com") even when covered by OutboundDomains or Network=true.
+	DeniedDomains []string
+	// UpstreamProxy optionally chains the sandbox egress proxy to a host or
+	// corporate upstream proxy ("http://...", "https://...", "socks5://...",
+	// "socks5h://...", or "env" to read host HTTP_PROXY/HTTPS_PROXY/ALL_PROXY).
+	UpstreamProxy string
 	// Internal socket used only by the native supervisor.
 	EgressSocket string
 
@@ -74,10 +81,53 @@ type Profile struct {
 	// Paths may use ~/ prefixes; they are resolved to absolute paths.
 	ReadPaths []string
 
+	// DenyRead lists host paths (directories or files) hidden inside the
+	// sandbox via read-only tmpfs or empty read-only file overlays. Requires
+	// Linux native namespaces (fail-closed; never falls back to Landlock).
+	DenyRead []string
+
+	// AllowRead carves read-only exceptions inside DenyRead paths (or excludes
+	// an identical/descendant DenyRead entry).
+	AllowRead []string
+
+	// AllowGitConfig leaves .git/config writable while keeping other
+	// high-risk persistence paths (.git/hooks, .vscode, .mcp.json, etc.) locked.
+	AllowGitConfig bool
+
+	// AllowProtectedWorkspaceWrites disables the default read-only lock on
+	// high-risk persistence paths inside writable roots (such as .git/hooks,
+	// .git/config, .vscode, .mcp.json, and shell rc files).
+	AllowProtectedWorkspaceWrites bool
+
 	// StagingRoot is an internal field used by the native backend to pass
 	// the host-side mountpoint to the re-exec'd child process (via JSON).
 	// Callers should not set it — it is assigned automatically.
 	StagingRoot string
 }
 
+// hasEgressIsolation reports whether this profile requires the Linux native
+// network-namespace supervisor + seccomp isolation.
+func (p Profile) hasEgressIsolation() bool {
+	return p.OutboundDomains != nil || (p.Network && len(p.DeniedDomains) > 0)
+}
+
+// needsEgressProxy reports whether the host-side HTTP/HTTPS proxy must be
+// started for this profile.
+func (p Profile) needsEgressProxy() bool {
+	if p.OutboundDomains != nil {
+		return len(p.OutboundDomains) > 0
+	}
+	return p.Network && len(p.DeniedDomains) > 0
+}
+
+// isOffline reports whether the profile permits no outbound networking at all
+// (either default offline mode or an explicit empty OutboundDomains ceiling).
+func (p Profile) isOffline() bool {
+	if p.OutboundDomains != nil {
+		return len(p.OutboundDomains) == 0
+	}
+	return !p.Network
+}
+
 var errPrivateFilesUnavailable = errors.New("delegated shell requires private session-file isolation from Linux native namespaces")
+var errDenyReadUnavailable = errors.New("deny_read path hiding requires Linux native namespaces")

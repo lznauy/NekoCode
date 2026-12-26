@@ -51,9 +51,12 @@ func (handoff TaskReport) HandoffText() string {
 		out.WriteString(handoff.AccompanyingText)
 	}
 	if handoff.Outcome != "" {
-		out.WriteString(handoffOutcome + handoff.Outcome)
+		out.WriteString(handoffOutcome)
+		out.WriteString(handoff.Outcome)
 		if handoff.NextAction != "" {
-			out.WriteString("\n" + handoffNext + handoff.NextAction)
+			out.WriteByte('\n')
+			out.WriteString(handoffNext)
+			out.WriteString(handoff.NextAction)
 		}
 	}
 	handoff.writeVerificationChecks(&out)

@@ -118,7 +118,7 @@ func (p ProviderConfig) Resolve(m ModelDefinition) ModelConfig {
 	return ModelConfig{
 		Name: p.Name + "/" + m.LocalName(), Provider: p.Name,
 		APIKey: p.APIKey, BaseURL: p.BaseURL, Protocol: protocol,
-		Model: m.Model, ReasoningEffort: m.ReasoningEffort,
+		Model: m.Model, BaseModel: m.BaseModel, ReasoningEffort: m.ReasoningEffort,
 		ContextWindow: m.ContextWindow, Vision: vision,
 	}
 }
@@ -286,10 +286,14 @@ func (c *Config) validateProviderModels(p *ProviderConfig) error {
 		m := &p.Models[j]
 		m.Name = strings.TrimSpace(m.Name)
 		m.Model = strings.TrimSpace(m.Model)
+		m.BaseModel = strings.TrimSpace(m.BaseModel)
 		m.Protocol = strings.TrimSpace(m.Protocol)
 		m.ReasoningEffort = strings.ToLower(strings.TrimSpace(m.ReasoningEffort))
 		if !validModelName(m.Model) {
 			return fmt.Errorf("provider %q model #%d requires a model ID without whitespace", p.Name, j+1)
+		}
+		if m.BaseModel != "" && !validModelName(m.BaseModel) {
+			return fmt.Errorf("provider %q model #%d base_model must not contain whitespace", p.Name, j+1)
 		}
 		name := m.LocalName()
 		if !validModelName(name) {

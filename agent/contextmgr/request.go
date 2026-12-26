@@ -101,6 +101,7 @@ func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Me
 	shape := prefix.BuildShape(out, systemEnd, historyEnd, encoded)
 	if observe {
 		m.state.prefix.Observe(shape)
+		m.state.lastTools = slices.Clone(request.Tools)
 	}
 	return out, shape, toolCost, err
 }

@@ -80,5 +80,10 @@ type SandboxConfig struct {
 	SandboxMode     string   `json:"sandbox_mode,omitempty"`
 	Network         bool     `json:"network,omitempty"`
 	OutboundDomains []string `json:"outbound_domains"`
+	DeniedDomains   []string `json:"denied_domains,omitempty"`
+	UpstreamProxy   string   `json:"upstream_proxy,omitempty"`
 	WritableRoots   []string `json:"writable_roots,omitempty"`
+	DenyRead        []string `json:"deny_read,omitempty"`
+	AllowRead       []string `json:"allow_read,omitempty"`
+	AllowGitConfig  bool     `json:"allow_git_config,omitempty"`
 }

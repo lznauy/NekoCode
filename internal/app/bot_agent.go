@@ -10,8 +10,24 @@ import (
 )
 
 func modelEndpoint(m config.ModelConfig, limit int) provider.Config {
-	reasoning, _ := config.ResolveReasoning(m)
+	reasoning, ok := config.ResolveReasoning(m)
+	if !ok {
+		fallback := m
+		fallback.ReasoningEffort = ""
+		reasoning, _ = config.ResolveReasoning(fallback)
+	}
 	return provider.Config{APIKey: m.APIKey, BaseURL: m.BaseURL, Model: m.Model, Protocol: m.Protocol, Reasoning: reasoning, MaxTokens: m.MaxOutputTokens(limit)}
+}
+
+func normalizedProtocol(protocol string) string {
+	if protocol == "" {
+		return "openai"
+	}
+	return protocol
+}
+
+func sameModelEndpoint(a, b config.ModelConfig) bool {
+	return a.Model != "" && a.Model == b.Model && normalizedProtocol(a.Protocol) == normalizedProtocol(b.Protocol) && a.BaseURL == b.BaseURL && a.APIKey == b.APIKey
 }
 
 func workerModel(model config.ModelConfig) provider.LLM {
@@ -36,15 +52,21 @@ func (b *Bot) rebuildAgentLocked() {
 	}
 	model := modelEndpoint(am, 32768)
 	model.Vision = am.EffectiveVision()
+	mainClient := provider.New(model)
 
 	fm := b.cfg.CompactionModelFor(am)
 	// Summary requests are text-only even when the active model supports images.
 	summary := modelEndpoint(fm, 2000)
 	summary.Reasoning.Disabled = true
 	compactionModel := provider.New(summary)
+	var prefixCacheModel provider.LLM
+	if sameModelEndpoint(am, fm) {
+		prefixCacheModel = mainClient
+	}
 	b.sessions.ctxMgr.ConfigureModel(ctxmgr.ModelContext{
 		Window: am.EffectiveContextWindow(), AutoCompactPercent: b.cfg.EffectiveAutoCompactPercent(),
-		CompactionModel: compactionModel, Reasoning: model.Reasoning, Vision: model.Vision,
+		CompactionModel: compactionModel, PrefixCacheModel: prefixCacheModel,
+		Reasoning: model.Reasoning, Vision: model.Vision,
 		CompactionWindow: fm.EffectiveContextWindow(),
 	})
 
@@ -52,7 +74,7 @@ func (b *Bot) rebuildAgentLocked() {
 		MaxSteps: steps, MaxTokens: tokenLimit,
 		MaxConcurrentSubagents: b.cfg.EffectiveMaxConcurrentSubagents(),
 		Context:                b.sessions.ctxMgr,
-		Model:                  provider.New(model),
+		Model:                  mainClient,
 		Tools:                  b.toolbox.Registry,
 		Policy:                 b.policy,
 		Checkpoints:            b.sessions.checkpoints,

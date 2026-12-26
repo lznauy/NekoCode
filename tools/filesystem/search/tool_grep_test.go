@@ -90,3 +90,30 @@ func TestGrepKeepsNoMatchDiagnostic(t *testing.T) {
 		t.Fatalf("lost diagnostic: %q %v", out.Text, err)
 	}
 }
+
+func TestGrepRecoversWhenCachedRGRemoved(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX command fixture")
+	}
+	binDir := t.TempDir()
+	fakeRG := filepath.Join(binDir, "rg")
+	if err := os.WriteFile(fakeRG, []byte("#!/bin/sh\necho 'from-fake-rg'\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	td := testutil.SetupTemp(t)
+	g := &GrepTool{}
+	out, err := g.Execute(testutil.Context(td), map[string]any{"path": td, "pattern": "func"})
+	if err != nil || !strings.Contains(out.Text, "from-fake-rg") {
+		t.Fatalf("expected cached fake rg first: %q %v", out.Text, err)
+	}
+	// Remove the cached rg binary; grep should invalidate the cache and recover.
+	if err := os.Remove(fakeRG); err != nil {
+		t.Fatal(err)
+	}
+	out, err = g.Execute(testutil.Context(td), map[string]any{"path": td, "pattern": "func"})
+	if err != nil || strings.Contains(out.Text, "from-fake-rg") || out.Text == "" {
+		t.Fatalf("expected recovery after cached rg removal: %q %v", out.Text, err)
+	}
+}

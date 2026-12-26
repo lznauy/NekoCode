@@ -19,9 +19,13 @@ import (
 )
 
 // docState describes the exact contents sent to the server for this version.
+// pending stays true while the corresponding didOpen/didChange frame is still
+// being written, preventing concurrent callers on the fast path from sending
+// queries before the server has seen the document.
 type docState struct {
 	version int
 	hash    [sha256.Size]byte
+	pending bool
 }
 
 type client struct {
@@ -31,11 +35,12 @@ type client struct {
 	langID string
 	posEnc string
 
-	syncMu  sync.Mutex // serialize document snapshots and their notifications
+	syncMu  sync.Mutex // serialize document notifications when opening or updating a document
 	mu      sync.Mutex
 	docs    map[string]*docState
 	diags   map[string][]Diagnostic
 	diagVer map[string]int
+	diagCh  chan struct{} // closed and replaced whenever diagnostics are published
 	// Unversioned pushes retain the local document state at receipt for cache
 	// invalidation, but cannot prove which source version the server analyzed.
 	diagUnversioned map[string]bool
@@ -180,6 +185,10 @@ func (c *client) handleNotify(method string, params json.RawMessage) {
 	} else if d := c.docs[p.URI]; d != nil {
 		c.diagVer[p.URI] = d.version
 	}
+	if c.diagCh != nil {
+		close(c.diagCh)
+		c.diagCh = nil
+	}
 }
 
 // handleRequest answers the server→client requests that block initialization on
@@ -227,9 +236,8 @@ func readDocument(path string) ([]byte, error) {
 }
 
 func (c *client) ensureSynced(uri, path string) ([]byte, int, error) {
-	c.syncMu.Lock()
-	defer c.syncMu.Unlock()
-
+	// Read and hash outside syncMu so concurrent unchanged queries run in parallel
+	// while always observing a fresh post-call snapshot from disk.
 	content, err := readDocument(path)
 	if err != nil {
 		return nil, 0, err
@@ -237,16 +245,39 @@ func (c *client) ensureSynced(uri, path string) ([]byte, int, error) {
 	hash := sha256.Sum256(content)
 	c.mu.Lock()
 	prior := c.docs[uri]
-	if prior != nil && prior.hash == hash {
+	if prior != nil && !prior.pending && prior.hash == hash {
+		ver := prior.version
 		c.mu.Unlock()
-		return content, prior.version, nil
+		return content, ver, nil
+	}
+	c.mu.Unlock()
+
+	c.syncMu.Lock()
+	defer c.syncMu.Unlock()
+
+	// Re-read under syncMu so a stale snapshot read before an earlier update cannot
+	// overwrite a newer document version on the language server.
+	content, err = readDocument(path)
+	if err != nil {
+		return nil, 0, err
+	}
+	hash = sha256.Sum256(content)
+	c.mu.Lock()
+	prior = c.docs[uri]
+	if prior != nil && !prior.pending && prior.hash == hash {
+		ver := prior.version
+		c.mu.Unlock()
+		return content, ver, nil
 	}
 	version := 1
 	if prior != nil {
 		version = prior.version + 1
 	}
-	// A server may publish diagnostics immediately after receiving the frame.
-	c.docs[uri] = &docState{version: version, hash: hash}
+	// Publish the pending version before notify so immediate publishDiagnostics
+	// from the server can associate with it, while pending=true keeps fast-path
+	// callers waiting on syncMu until didOpen/didChange finishes writing.
+	next := &docState{version: version, hash: hash, pending: true}
+	c.docs[uri] = next
 	c.mu.Unlock()
 
 	if prior == nil {
@@ -261,8 +292,8 @@ func (c *client) ensureSynced(uri, path string) ([]byte, int, error) {
 			"contentChanges": []any{map[string]any{"text": string(content)}},
 		})
 	}
+	c.mu.Lock()
 	if err != nil {
-		c.mu.Lock()
 		if prior == nil {
 			delete(c.docs, uri)
 		} else {
@@ -271,6 +302,8 @@ func (c *client) ensureSynced(uri, path string) ([]byte, int, error) {
 		c.mu.Unlock()
 		return nil, 0, err
 	}
+	next.pending = false
+	c.mu.Unlock()
 	return content, version, nil
 }
 
@@ -279,13 +312,12 @@ type diagnosticResult struct {
 	versioned bool
 }
 
-// waitDiagnostics waits for a matching publication. An unversioned server's
-// result remains usable, but its freshness must not be presented as verified.
+// waitDiagnostics waits for a matching publication via event-driven notification.
+// An unversioned server's result remains usable, but its freshness must not be
+// presented as verified.
 func (c *client) waitDiagnostics(ctx context.Context, uri string, version int, deadline time.Duration) (diagnosticResult, error) {
 	timer := time.NewTimer(deadline)
 	defer timer.Stop()
-	tick := time.NewTicker(40 * time.Millisecond)
-	defer tick.Stop()
 	for {
 		if err := ctx.Err(); err != nil {
 			return diagnosticResult{}, err
@@ -294,19 +326,25 @@ func (c *client) waitDiagnostics(ctx context.Context, uri string, version int, d
 		ver, published := c.diagVer[uri]
 		// Publications replace the whole slice. The formatter copies before sorting.
 		result := diagnosticResult{items: c.diags[uri], versioned: !c.diagUnversioned[uri]}
-		c.mu.Unlock()
 		if published && ver > version {
+			c.mu.Unlock()
 			return diagnosticResult{}, fmt.Errorf("document changed while waiting for diagnostics; retry with the current version")
 		}
 		if published && ver == version {
+			c.mu.Unlock()
 			return result, nil
 		}
+		if c.diagCh == nil {
+			c.diagCh = make(chan struct{})
+		}
+		waitCh := c.diagCh
+		c.mu.Unlock()
 		select {
 		case <-ctx.Done():
 			return diagnosticResult{}, ctx.Err()
 		case <-timer.C:
 			return diagnosticResult{}, fmt.Errorf("language server did not publish current diagnostics before the observation deadline; file status is unknown, not clean: %w", context.DeadlineExceeded)
-		case <-tick.C:
+		case <-waitCh:
 		}
 	}
 }

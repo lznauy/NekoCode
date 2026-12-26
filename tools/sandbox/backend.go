@@ -41,6 +41,16 @@ const (
 // Process is a started sandbox or host process.
 type Process = impl.Process
 
+// EgressDenial records a single request rejected by the sandbox egress proxy.
+type EgressDenial = impl.EgressDenial
+
+const (
+	BackendNative   = impl.BackendNative
+	BackendSeatbelt = impl.BackendSeatbelt
+	BackendLandlock = impl.BackendLandlock
+	BackendHost     = impl.BackendHost
+)
+
 // UnavailableError is returned when no sandbox backend could be used.
 // Callers should treat it as a signal to request host-execution permission.
 //

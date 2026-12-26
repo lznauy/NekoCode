@@ -8,18 +8,24 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 )
 
 const Replacement = "[REDACTED_CREDENTIAL]"
 
 // Published tables are immutable. A stream takes one snapshot per chunk so
 // registration can proceed without waiting for a large output to be scanned.
-type patterns [256][]string
+type patterns struct {
+	buckets [256][]string
+	active  [256]bool // true if byte may start a registered secret or Replacement
+}
 
 var registry struct {
 	sync.Mutex
-	values       map[string]struct{}
-	plain, lines *patterns
+	values     map[string]struct{}
+	plainPtr   atomic.Pointer[patterns]
+	linesPtr   atomic.Pointer[patterns]
+	hasEntries atomic.Bool
 }
 
 // Register retains known credential values only in memory for output filtering.
@@ -40,38 +46,49 @@ func Register(values ...string) {
 		registry.values[string(b[1:len(b)-1])] = struct{}{}
 	}
 	if len(registry.values) != before {
-		registry.plain, registry.lines = nil, nil
+		registry.plainPtr.Store(nil)
+		registry.linesPtr.Store(nil)
+		registry.hasEntries.Store(len(registry.values) > 0)
 	}
 }
 
 // Build once on demand. Loading a configuration may register many values
 // before the first output, and only file previews need normalized patterns.
 func current(keepLineBreaks bool) *patterns {
+	if !registry.hasEntries.Load() {
+		return nil
+	}
+	slot := &registry.plainPtr
+	if keepLineBreaks {
+		slot = &registry.linesPtr
+	}
+	if cached := slot.Load(); cached != nil {
+		return cached
+	}
 	registry.Lock()
 	defer registry.Unlock()
 	if len(registry.values) == 0 {
 		return nil
 	}
-	slot := &registry.plain
-	if keepLineBreaks {
-		slot = &registry.lines
-	}
-	if *slot != nil {
-		return *slot
+	if cached := slot.Load(); cached != nil {
+		return cached
 	}
 	table := &patterns{}
+	table.active[Replacement[0]] = true
 	for s := range registry.values {
-		table[s[0]] = append(table[s[0]], s)
+		table.buckets[s[0]] = append(table.buckets[s[0]], s)
+		table.active[s[0]] = true
 		if keepLineBreaks && strings.ContainsRune(s, '\r') {
 			// File editing normalizes CRLF and bare CR to LF before diffing.
 			n := strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
-			table[n[0]] = append(table[n[0]], n)
+			table.buckets[n[0]] = append(table.buckets[n[0]], n)
+			table.active[n[0]] = true
 		}
 	}
-	for i := range table {
-		slices.SortFunc(table[i], func(a, b string) int { return len(b) - len(a) })
+	for i := range table.buckets {
+		slices.SortFunc(table.buckets[i], func(a, b string) int { return len(b) - len(a) })
 	}
-	*slot = table
+	slot.Store(table)
 	return table
 }
 
@@ -116,9 +133,20 @@ func redact(text string, keepLineBreaks bool) string {
 // replace returns nil for an unchanged prefix. Bytes after consumed are a
 // possible partial credential or marker, held until the next stream chunk.
 func (table *patterns) replace(data []byte, final, keepLineBreaks bool) (out []byte, consumed int) {
+	if table == nil {
+		return nil, len(data)
+	}
 	start := 0
+	n := len(data)
 scan:
-	for consumed < len(data) {
+	for consumed < n {
+		// Fast inner loop skips bytes that cannot start any registered secret or Replacement.
+		for consumed < n && !table.active[data[consumed]] {
+			consumed++
+		}
+		if consumed >= n {
+			break
+		}
 		i := consumed
 		remaining := data[i:]
 		protected := false
@@ -128,31 +156,29 @@ scan:
 				break
 			}
 		}
-		if table != nil {
-			for _, s := range table[data[i]] {
-				if protected && len(s) <= len(Replacement) {
-					continue
-				}
-				if len(remaining) < len(s) && !final && bytes.HasPrefix([]byte(s), remaining) {
-					break scan
-				}
-				if !bytes.HasPrefix(remaining, []byte(s)) {
-					continue
-				}
-				if out == nil {
-					out = make([]byte, 0, len(data))
-				}
-				out = append(out, data[start:i]...)
-				out = append(out, Replacement...)
-				if keepLineBreaks {
-					for range strings.Count(s, "\n") {
-						out = append(out, '\n')
-					}
-				}
-				consumed += len(s)
-				start = consumed
-				continue scan
+		for _, s := range table.buckets[data[i]] {
+			if protected && len(s) <= len(Replacement) {
+				continue
 			}
+			if len(remaining) < len(s) && !final && bytes.HasPrefix([]byte(s), remaining) {
+				break scan
+			}
+			if !bytes.HasPrefix(remaining, []byte(s)) {
+				continue
+			}
+			if out == nil {
+				out = make([]byte, 0, n)
+			}
+			out = append(out, data[start:i]...)
+			out = append(out, Replacement...)
+			if keepLineBreaks {
+				for range strings.Count(s, "\n") {
+					out = append(out, '\n')
+				}
+			}
+			consumed += len(s)
+			start = consumed
+			continue scan
 		}
 		if protected {
 			consumed += len(Replacement)

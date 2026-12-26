@@ -154,6 +154,7 @@ type Grant struct {
 	Capabilities    []string `json:"capabilities"`
 	WritePaths      []string `json:"writePaths,omitempty"`
 	OutboundDomains []string `json:"outbound_domains"`
+	DeniedDomains   []string `json:"denied_domains,omitempty"`
 	Workspace       string   `json:"workspace"`
 	Reason          string   `json:"reason,omitempty"`
 }
@@ -211,6 +212,21 @@ func (g Grant) validate(root string) error {
 	}
 	if !slices.Equal(domains, g.OutboundDomains) {
 		return errors.New("grant outbound_domains must contain canonical domain names in sorted order")
+	}
+	if len(g.DeniedDomains) > 0 {
+		if g.Effect != "allow" {
+			return errors.New("denied_domains is only valid on allow grants")
+		}
+		if !slices.Contains(g.Capabilities, core.CapNetOutbound) {
+			return errors.New("denied_domains requires net.outbound")
+		}
+		denied, err := netpolicy.Normalize(g.DeniedDomains)
+		if err != nil {
+			return err
+		}
+		if !slices.Equal(denied, g.DeniedDomains) {
+			return errors.New("grant denied_domains must contain canonical domain names in sorted order")
+		}
 	}
 	return nil
 }
@@ -278,6 +294,13 @@ func (s *Store) Allow(tool string, req core.PermissionRequest) error {
 	if err != nil {
 		return err
 	}
+	denied, err := netpolicy.DeniedFromDetails(req.Details)
+	if err != nil {
+		return err
+	}
+	if len(denied) == 0 {
+		denied = nil
+	}
 	return s.mutate(func(f *permissionFile) bool {
 		p := f.Projects[s.root]
 		g := Grant{
@@ -286,6 +309,7 @@ func (s *Store) Allow(tool string, req core.PermissionRequest) error {
 			Capabilities:    append([]string(nil), req.Capabilities...),
 			WritePaths:      NormalizeWritePaths(req.WritePaths),
 			OutboundDomains: domains,
+			DeniedDomains:   denied,
 			Workspace:       s.root,
 			Reason:          req.Reason,
 		}
@@ -294,7 +318,8 @@ func (s *Store) Allow(tool string, req core.PermissionRequest) error {
 				existing.Workspace == g.Workspace &&
 				slices.Equal(existing.Capabilities, g.Capabilities) &&
 				slices.Equal(NormalizeWritePaths(existing.WritePaths), g.WritePaths) &&
-				(existing.OutboundDomains == nil) == (g.OutboundDomains == nil) && slices.Equal(existing.OutboundDomains, g.OutboundDomains) {
+				(existing.OutboundDomains == nil) == (g.OutboundDomains == nil) && slices.Equal(existing.OutboundDomains, g.OutboundDomains) &&
+				slices.Equal(existing.DeniedDomains, g.DeniedDomains) {
 				return false
 			}
 		}

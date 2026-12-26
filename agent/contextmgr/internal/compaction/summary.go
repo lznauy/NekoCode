@@ -56,7 +56,10 @@ func formatSummaryMessages(msgs []types.Message) string {
 	return b.String()
 }
 
-const conversationHeading = "[Conversation to summarize - newer context]\n"
+const (
+	conversationHeading = "[Conversation to summarize - newer context]\n"
+	conversationFooter  = "\n[End of conversation data]\nReturn text only in one <summary>...</summary> block. Do not call tools, include analysis, or add other sections."
+)
 
 func buildSummaryMessages(msgs []types.Message, prevSummary string) []types.Message {
 	var input strings.Builder
@@ -67,6 +70,7 @@ func buildSummaryMessages(msgs []types.Message, prevSummary string) []types.Mess
 	}
 	input.WriteString(conversationHeading)
 	input.WriteString(formatSummaryMessages(msgs))
+	input.WriteString(conversationFooter)
 	return summaryRequest(input.String())
 }
 

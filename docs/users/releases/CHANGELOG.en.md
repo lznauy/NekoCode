@@ -4,6 +4,10 @@
 
 ## Unreleased
 
+## v0.7.4 - 2026-12-26
+
+[Release notes](v0.7.4.md#english)
+
 ## v0.7.3 - 2026-12-21
 
 [Release notes](v0.7.3.md#english)

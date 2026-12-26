@@ -35,6 +35,7 @@ type delta struct {
 	Refusal          string `json:"refusal"`
 	Content          string `json:"content"`
 	ReasoningContent string `json:"reasoning_content"`
+	Reasoning        string `json:"reasoning"`
 	ToolCalls        []struct {
 		Index    *int               `json:"index"`
 		ID       string             `json:"id"`
@@ -107,12 +108,34 @@ func (c *Client) ChatWithOptions(ctx context.Context, messages []types.Message, 
 	if err != nil {
 		return nil, err
 	}
-	var r types.Response
+	var r struct {
+		types.Response
+		Choices []struct {
+			types.Choice
+			Message struct {
+				types.Message
+				Reasoning string `json:"reasoning"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
 	if err := json.Unmarshal(data, &r); err != nil {
 		return nil, err
 	}
-	r.Usage.Normalize()
-	return &r, nil
+	resp := r.Response
+	if len(r.Choices) > 0 {
+		resp.Choices = make([]types.Choice, len(r.Choices))
+		for i, ch := range r.Choices {
+			choice := ch.Choice
+			msg := ch.Message.Message
+			if msg.ReasoningContent == "" {
+				msg.ReasoningContent = ch.Message.Reasoning
+			}
+			choice.Message = msg
+			resp.Choices[i] = choice
+		}
+	}
+	resp.Usage.Normalize()
+	return &resp, nil
 }
 
 func (c *Client) ChatStream(ctx context.Context, messages []types.Message, tools []types.ToolDef) (<-chan types.StreamToken, <-chan error) {
@@ -208,9 +231,13 @@ func (s *streamState) consume(ctx context.Context, data string, tokenCh chan<- t
 	}
 	// Some providers send usage alone in a final chunk with empty choices.
 	d := primary.Delta
+	reasoningText := d.ReasoningContent
+	if reasoningText == "" {
+		reasoningText = d.Reasoning
+	}
 	token := types.StreamToken{
 		Content:          d.Content,
-		ReasoningContent: d.ReasoningContent,
+		ReasoningContent: reasoningText,
 		Refused:          d.Refusal != "",
 		FinishReason:     primary.FinishReason,
 		Usage:            chunk.Usage,
@@ -281,12 +308,20 @@ func (c *Client) buildBody(messages []types.Message, tools []types.ToolDef, stre
 		if settings.DisableEffort != "" {
 			body["reasoning_effort"] = settings.DisableEffort
 		}
-		if settings.ThinkingMode != "" {
+		switch settings.ThinkingMode {
+		case "enable_thinking":
+			body["enable_thinking"] = false
+		case "":
+		default:
 			body["thinking"] = map[string]string{"type": "disabled"}
 		}
 	} else if settings.Effort != "" {
 		body["reasoning_effort"] = settings.Effort
-		if settings.ThinkingMode != "" {
+		switch settings.ThinkingMode {
+		case "enable_thinking":
+			body["enable_thinking"] = true
+		case "":
+		default:
 			body["thinking"] = map[string]string{"type": settings.ThinkingMode}
 		}
 	}

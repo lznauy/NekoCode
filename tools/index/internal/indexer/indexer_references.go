@@ -14,8 +14,17 @@ func resolveReferences(g *graphpkg.Graph, root string) {
 		pkg string
 		symbol
 	}
-	globalTargets := make(map[symbol]int64)
-	localTargets := make(map[packageSymbol]int64)
+	globalTargets := make(map[symbol]int64, len(g.Nodes))
+	localTargets := make(map[packageSymbol]int64, len(g.Nodes))
+	fileLang := make(map[string]string, g.FileCount())
+	langOf := func(file string) string {
+		if lang, ok := fileLang[file]; ok {
+			return lang
+		}
+		lang := callLanguage(file)
+		fileLang[file] = lang
+		return lang
+	}
 	imports := newImportIndex(g, root)
 	g.ModulePath = ""
 	if root != "" {
@@ -27,7 +36,7 @@ func resolveReferences(g *graphpkg.Graph, root string) {
 		if n.Kind == graphpkg.KindFile {
 			continue
 		}
-		name := symbol{callLanguage(n.File), n.Name}
+		name := symbol{langOf(n.File), n.Name}
 		recordCallTarget(globalTargets, name, n.ID)
 		recordCallTarget(localTargets, packageSymbol{n.PkgPath, name}, n.ID)
 	}
@@ -39,7 +48,7 @@ func resolveReferences(g *graphpkg.Graph, root string) {
 				return e.ToID
 			}
 			if caller := g.Nodes[e.FromID]; caller != nil {
-				name := symbol{callLanguage(caller.File), e.CalleeName}
+				name := symbol{langOf(caller.File), e.CalleeName}
 				if local, found := localTargets[packageSymbol{caller.PkgPath, name}]; found {
 					return local
 				}

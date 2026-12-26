@@ -18,13 +18,30 @@ func (d *DB) SaveFile(path, hash, lang string) error {
 }
 
 func saveFile(conn *sqlite.Conn, path, hash, lang string) error {
-	return sqlitex.Execute(conn, `
-		INSERT INTO files (path, content_hash, language)
-		VALUES (?, ?, ?)
-		ON CONFLICT(path) DO UPDATE SET content_hash=excluded.content_hash, language=excluded.language
-	`, &sqlitex.ExecOptions{
-		Args: []any{path, hash, lang},
-	})
+	return saveFileWithStat(conn, path, hash, lang, 0, 0)
+}
+
+func saveFileWithStat(conn *sqlite.Conn, path, hash, lang string, mtimeNS, size int64) error {
+	stmt, err := conn.Prepare(`
+		INSERT INTO files (path, content_hash, language, mtime_ns, size)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(path) DO UPDATE SET
+			content_hash=excluded.content_hash,
+			language=excluded.language,
+			mtime_ns=excluded.mtime_ns,
+			size=excluded.size
+	`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Reset() }()
+	stmt.BindText(1, path)
+	stmt.BindText(2, hash)
+	stmt.BindText(3, lang)
+	stmt.BindInt64(4, mtimeNS)
+	stmt.BindInt64(5, size)
+	_, err = stmt.Step()
+	return err
 }
 
 // GetFileHash returns the stored content hash for a file.
@@ -96,16 +113,20 @@ func (d *DB) DeleteFile(path string) (err error) {
 func deleteFile(conn *sqlite.Conn, path string) error {
 	// Keep named incoming references so unchanged callers can bind to a new
 	// target after this file is replaced. Anonymous edges still cascade away.
+	// Split OR into two indexed deletes so SQLite uses idx_edges_from and idx_edges_to
+	// instead of full-scanning the edges table.
 	if err := sqlitex.Execute(conn, `UPDATE edges SET to_id = NULL
         WHERE to_id IN (SELECT id FROM nodes WHERE file = ?)
         AND (COALESCE(callee_name, '') <> '' OR COALESCE(import_path, '') <> '')`,
 		&sqlitex.ExecOptions{Args: []any{path}}); err != nil {
 		return err
 	}
-	if err := sqlitex.Execute(conn, `
-		DELETE FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE file = ?)
-		OR to_id IN (SELECT id FROM nodes WHERE file = ?)
-	`, &sqlitex.ExecOptions{Args: []any{path, path}}); err != nil {
+	if err := sqlitex.Execute(conn, `DELETE FROM edges WHERE from_id IN (SELECT id FROM nodes WHERE file = ?)`,
+		&sqlitex.ExecOptions{Args: []any{path}}); err != nil {
+		return err
+	}
+	if err := sqlitex.Execute(conn, `DELETE FROM edges WHERE to_id IN (SELECT id FROM nodes WHERE file = ?)`,
+		&sqlitex.ExecOptions{Args: []any{path}}); err != nil {
 		return err
 	}
 	if err := sqlitex.Execute(conn, "DELETE FROM nodes WHERE file = ?",

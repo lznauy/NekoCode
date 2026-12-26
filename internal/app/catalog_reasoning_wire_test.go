@@ -9,6 +9,7 @@ import (
 	"nekocode/internal/config"
 	"nekocode/provider"
 	modelcatalog "nekocode/provider/catalog"
+	"nekocode/provider/reasoning"
 	"nekocode/provider/types"
 )
 
@@ -57,5 +58,36 @@ func TestPublicEffortIsSentThroughExistingProtocolAdapters(t *testing.T) {
 				t.Fatal("remote capability invented thinking wire mode")
 			}
 		})
+	}
+}
+
+func TestModelEndpointPreservesReplayOnUnsupportedEffort(t *testing.T) {
+	cfg := modelEndpoint(config.ModelConfig{
+		Model:           "deepseek-v4-flash",
+		Protocol:        "openai",
+		ReasoningEffort: "medium", // unsupported by deepseek-v4-flash
+	}, 4096)
+	if cfg.Reasoning.Effort != "" || cfg.Reasoning.Disabled {
+		t.Fatalf("unsupported effort should fall back to auto: %+v", cfg.Reasoning)
+	}
+	if cfg.Reasoning.Replay != reasoning.ReplayToolCalls || cfg.Reasoning.ThinkingMode != "enabled" {
+		t.Fatalf("fallback zeroed model replay/thinking contract: %+v", cfg.Reasoning)
+	}
+}
+
+func TestSessionModelsTreatsAutoAndEmptyEffortAsEquivalent(t *testing.T) {
+	cfg := config.Config{
+		Active: "p/m",
+		Providers: []config.ProviderConfig{{
+			Name:   "p",
+			Models: []config.ModelDefinition{{Name: "m", Model: "deepseek-v4-flash", ReasoningEffort: "auto"}},
+		}},
+	}
+	var s sessionModels
+	selected := cfg.ActiveModelConfig()
+	selected.ReasoningEffort = "" // parsed form of "auto"
+	s.install(&cfg, "", selected)
+	if len(s.efforts) != 0 {
+		t.Fatalf("auto vs empty created spurious session override: %+v", s.efforts)
 	}
 }

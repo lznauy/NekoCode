@@ -4,14 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 
+	modelbudget "nekocode/agent/budget"
 	"nekocode/agent/contextmgr/internal/compaction"
 	"nekocode/agent/contextmgr/token"
+	logger "nekocode/internal/logging"
 	"nekocode/protocol"
+	"nekocode/provider/llm"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
 )
@@ -28,6 +32,17 @@ type CompactionHooks struct {
 	AfterReplace func()
 }
 
+type prefixForkPlan struct {
+	client        llm.Client
+	messages      []types.Message
+	tools         []types.ToolDef
+	recent        []types.Message
+	trimmed       int
+	inputTokens   int
+	outputReserve int
+	maxOutput     int
+}
+
 type compactionSnapshot struct {
 	compressor compaction.Compactor
 	history    []types.Message
@@ -35,6 +50,7 @@ type compactionSnapshot struct {
 	budget     int
 	estimate   int
 	revision   uint64
+	prefixFork *prefixForkPlan
 }
 
 const (
@@ -48,13 +64,13 @@ const (
 // AutoCompactIfNeeded compacts only when the context has crossed the automatic
 // threshold. The model call runs without holding the context state lock.
 func (m *Manager) AutoCompactIfNeeded(ctx context.Context) (bool, error) {
-	return m.compact(ctx, false, 0)
+	return m.compact(ctx, false, 0, nil)
 }
 
 // Summarize compacts the current history regardless of its token occupancy.
 // It reports whether any messages were actually replaced.
 func (m *Manager) Summarize(ctx context.Context) (bool, error) {
-	applied, err := m.compact(ctx, true, 0)
+	applied, err := m.compact(ctx, true, 0, nil)
 	if err != nil {
 		return applied, err
 	}
@@ -130,7 +146,7 @@ func (m *Manager) checkCompaction(ctx context.Context, snap *compactionSnapshot)
 	return ctx.Err()
 }
 
-func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (applied bool, resultErr error) {
+func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, tools []types.ToolDef) (applied bool, resultErr error) {
 	m.compactionMu.Lock()
 	defer m.compactionMu.Unlock()
 	if ctx == nil {
@@ -140,18 +156,31 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 		return false, err
 	}
 
-	snap, err := m.compactionInput(force)
+	snap, err := m.compactionInputWithTools(force, tools)
 	if err != nil || snap == nil {
 		return false, err
 	}
 	// Recheck the current revision after narrowing archived previews.
-	if !force && m.checkpointWorkingSet(snap.estimate-snap.compressor.Threshold(snap.budget)+1) {
-		snap, err = m.compactionInput(false)
-		if err != nil {
-			return false, err
+	// When a cache-preserving prefix fork is viable, only shrink previews if
+	// they cover the full deficit and avoid calling the summarizer; otherwise
+	// preserve the warm prefix cache intact. For isolated-only or overflow
+	// compaction, partial shrinking still reduces summarizer input tokens.
+	if !force {
+		deficit := snap.estimate - snap.compressor.Threshold(snap.budget) + 1
+		var shrunk bool
+		if snap.prefixFork != nil {
+			shrunk = m.checkpointWorkingSetIfSufficient(deficit)
+		} else {
+			shrunk = m.checkpointWorkingSet(deficit)
 		}
-		if snap == nil {
-			return true, nil
+		if shrunk {
+			snap, err = m.compactionInputWithTools(false, tools)
+			if err != nil {
+				return false, err
+			}
+			if snap == nil {
+				return true, nil
+			}
 		}
 	}
 	compressor := &snap.compressor
@@ -177,15 +206,18 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 	// The compressor is a per-attempt copy. Never install this wrapper on
 	// the manager's shared strategy or later attempts will replay old events.
 	var streamed strings.Builder
+	remainingCalls := compaction.MaxSummaryCalls
+	var emitDelta func(string)
+	if hooks.Observe != nil {
+		emitDelta = func(delta string) {
+			streamed.WriteString(delta)
+			ev.Status, ev.Delta = protocol.CompactionDelta, delta
+			hooks.Observe(ctx, ev)
+		}
+	}
 	inner := compressor.Summarizer
 	if compressor.Model != nil {
-		inner = m.streamingSummarizer(ctx, snap, func(delta string) {
-			if hooks.Observe != nil {
-				streamed.WriteString(delta)
-				ev.Status, ev.Delta = protocol.CompactionDelta, delta
-				hooks.Observe(ctx, ev)
-			}
-		})
+		inner = m.streamingSummarizerWithBudget(ctx, snap, emitDelta, &remainingCalls)
 	}
 	if inner != nil {
 		compressor.Summarizer = func(messages []types.Message, previous string) (string, error) {
@@ -219,17 +251,39 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int) (ap
 		hooks.Observe(cleanup, ev)
 	}()
 
-	// Optional relevance pruning (e.g. Jev): stale tool results in the
-	// summarized prefix are replaced by placeholders before the summarizer
-	// runs. Fail-open — pruner errors leave history untouched.
-	archive, recent, trimmed, err := compressor.Summarize(snap.history, snap.archive, snap.budget, func(history []types.Message, keepStart int) []types.Message {
-		return m.pruneStaleToolResults(ctx, history, keepStart)
-	})
-	if err != nil {
-		if !force {
-			return false, fmt.Errorf("auto compact failed: %w", err)
+	var archive string
+	var recent []types.Message
+	var trimmed int
+	usedFork := false
+	if snap.prefixFork != nil {
+		var fatalErr error
+		archive, usedFork, fatalErr = m.tryCachePreservingSummary(ctx, snap, &ev, emitDelta, &remainingCalls)
+		if fatalErr != nil {
+			if !force {
+				return false, fmt.Errorf("auto compact failed: %w", fatalErr)
+			}
+			return false, fatalErr
 		}
-		return false, err
+		if usedFork {
+			recent = snap.prefixFork.recent
+			trimmed = snap.prefixFork.trimmed
+		} else {
+			streamed.Reset()
+		}
+	}
+	if !usedFork {
+		// Optional relevance pruning (e.g. Jev): stale tool results in the
+		// summarized prefix are replaced by placeholders before the summarizer
+		// runs. Fail-open — pruner errors leave history untouched.
+		archive, recent, trimmed, err = compressor.Summarize(snap.history, snap.archive, snap.budget, func(history []types.Message, keepStart int) []types.Message {
+			return m.pruneStaleToolResults(ctx, history, keepStart)
+		})
+		if err != nil {
+			if !force {
+				return false, fmt.Errorf("auto compact failed: %w", err)
+			}
+			return false, err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return false, err
@@ -286,9 +340,85 @@ func contextFullError(used, budget int) error {
 		used, budget, budget-used)
 }
 
+// tryCachePreservingSummary executes a single summary call that forks the warm
+// main-conversation wire prefix (Layer 0..2 + Layer 3[:keepStart] + Tools) so
+// providers serve the prefix from prompt cache. Any recoverable failure
+// (tool request, empty/malformed <summary>, oversized summary, upstream error)
+// falls back seamlessly to the isolated JSONL summarizer when configured.
+func (m *Manager) tryCachePreservingSummary(ctx context.Context, snap *compactionSnapshot, ev *protocol.CompactionEvent, emitDelta func(string), remaining *int) (archive string, ok bool, fatalErr error) {
+	plan := snap.prefixFork
+	if err := m.checkCompaction(ctx, snap); err != nil {
+		return "", false, err
+	}
+	if m.compaction.Observe != nil {
+		ev.Status = protocol.CompactionStarted
+		m.compaction.Observe(ctx, *ev)
+	}
+	*remaining--
+	maxOut := plan.maxOutput
+	var opts types.RequestOptions
+	if llm.SupportsRequestOptions(plan.client) {
+		opts.MaxTokens = &maxOut
+	}
+	// Gate live CompactionDelta delivery until <summary> opens so tool-call
+	// preambles or refusals never pollute the UI before falling back.
+	var forkEmitDelta func(string)
+	if emitDelta != nil {
+		var gateBuf strings.Builder
+		gateOpen := false
+		forkEmitDelta = func(chunk string) {
+			if gateOpen {
+				emitDelta(chunk)
+				return
+			}
+			gateBuf.WriteString(chunk)
+			if idx := strings.Index(gateBuf.String(), "<summary>"); idx >= 0 {
+				gateOpen = true
+				emitDelta(gateBuf.String()[idx:])
+				gateBuf.Reset()
+			}
+		}
+	}
+	raw, err := m.summarizeStreamOnceWithOptions(ctx, plan.client, plan.messages, plan.tools, opts, plan.inputTokens, forkEmitDelta)
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	if checkErr := m.checkCompaction(ctx, snap); checkErr != nil {
+		return "", false, checkErr
+	}
+	if errors.Is(err, modelbudget.ErrTokenLimit) || errors.Is(err, modelbudget.ErrExhausted) {
+		return "", false, err
+	}
+	if err == nil {
+		archive = compaction.ExtractSummaryBlock(raw)
+		if archive == "" {
+			err = fmt.Errorf("cache-preserving summary missing complete non-empty <summary> block")
+		} else if token.EstimateString(archive) > plan.outputReserve {
+			err = fmt.Errorf("cache-preserving summary exceeded output reserve")
+		} else {
+			logger.Log("cache_preserving_compact: summarized %d prefix msgs, kept %d recent msgs, archive_tokens=%d",
+				len(plan.messages)-1, len(plan.recent), token.EstimateString(archive))
+			return archive, true, nil
+		}
+	}
+	if snap.compressor.Model == nil {
+		return "", false, err
+	}
+	logger.Log("cache_preserving_compact: falling back to isolated summary (%v)", err)
+	return "", false, nil
+}
+
 // Copy history and the active strategy together only when a summary is needed.
 // Deferred results block automatic calls even below the compaction threshold.
 func (m *Manager) compactionInput(force bool) (*compactionSnapshot, error) {
+	return m.compactionInputWithTools(force, nil)
+}
+
+func (m *Manager) compactionInputWithTools(force bool, tools []types.ToolDef) (*compactionSnapshot, error) {
+	m.usageMu.RLock()
+	hasPruner := m.toolPruner != nil
+	m.usageMu.RUnlock()
+
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	messages := m.state.ctx.Messages
@@ -313,8 +443,68 @@ func (m *Manager) compactionInput(force bool) (*compactionSnapshot, error) {
 			history = append(history, msg)
 		}
 	}
-	return &compactionSnapshot{
+	snap := &compactionSnapshot{
 		history: history, archive: m.state.ctx.Archive, compressor: *c,
 		budget: window, estimate: estimate, revision: m.state.revision,
-	}, nil
+	}
+	if m.state.prefixCacheModel != nil && c.Summarizer == nil && !hasPruner {
+		activeTools := tools
+		if activeTools == nil {
+			activeTools = m.state.lastTools
+		}
+		snap.prefixFork = m.buildPrefixForkPlanLocked(window, c, slices.Clone(activeTools))
+	}
+	return snap, nil
+}
+
+func (m *Manager) buildPrefixForkPlanLocked(window int, c *compaction.Compactor, tools []types.ToolDef) *prefixForkPlan {
+	rawKeepStart, recent, trimmed := compaction.PlanPrefixSplit(m.state.ctx.Messages, isRecordReference, window, c)
+	if rawKeepStart <= 0 {
+		return nil
+	}
+	prefixRaw := m.state.ctx.Messages[:rawKeepStart]
+	visiblePrefix := m.filterValidMessages(prefixRaw)
+	if len(visiblePrefix) == 0 && strings.TrimSpace(m.state.ctx.Archive) == "" {
+		return nil
+	}
+	wirePrefix := make([]types.Message, 0, len(visiblePrefix)+6)
+	wirePrefix = append(wirePrefix, m.state.ctx.BuildLayer0()...)
+	wirePrefix = append(wirePrefix, m.state.ctx.BuildData()...)
+	wirePrefix = append(wirePrefix, visiblePrefix...)
+	wirePrefix = append(wirePrefix, types.Message{
+		Role:    "user",
+		Content: compaction.BuildCachePreservingInstruction(visiblePrefix, m.state.vision),
+	})
+	wirePrefix = types.ProjectReasoning(wirePrefix, m.state.reasoning)
+
+	forkWindow := window
+	if c.ModelWindow > 0 && (forkWindow <= 0 || c.ModelWindow < forkWindow) {
+		forkWindow = c.ModelWindow
+	}
+	effectiveForkWindow := token.EffectiveWindow(forkWindow)
+	outputReserve := token.OutputReserve(effectiveForkWindow, llm.MaxOutputTokensFor(c.Model))
+	maxOut := outputReserve
+	reasoningActive := !m.state.reasoning.Disabled &&
+		(m.state.reasoning.Effort != "" || m.state.reasoning.ThinkingMode != "" ||
+			m.state.reasoning.DisableEffort != "" || m.state.reasoning.Replay != 0)
+	if reasoningActive && maxOut < 4096 && effectiveForkWindow >= 16384 {
+		maxOut = 4096
+	}
+	if clientMax := llm.MaxOutputTokensFor(m.state.prefixCacheModel); clientMax > 0 && maxOut > clientMax {
+		maxOut = clientMax
+	}
+	budget, err := token.EstimateRequestBudget(wirePrefix, tools, forkWindow, maxOut, m.state.reasoning, m.state.vision, 0)
+	if err != nil || (forkWindow > 0 && budget.Remaining() < 0) {
+		return nil
+	}
+	return &prefixForkPlan{
+		client:        m.state.prefixCacheModel,
+		messages:      wirePrefix,
+		tools:         tools,
+		recent:        recent,
+		trimmed:       trimmed,
+		inputTokens:   budget.Messages + budget.Tools,
+		outputReserve: outputReserve,
+		maxOutput:     maxOut,
+	}
 }

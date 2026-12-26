@@ -3,6 +3,7 @@ package contextmgr
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -58,8 +59,10 @@ type managerState struct {
 	revision      uint64
 	compactCount  int
 	trimCount     int
-	compressor    *compaction.Compactor
-	reasoning     types.ReasoningSettings
+	compressor       *compaction.Compactor
+	prefixCacheModel llm.Client
+	lastTools        []types.ToolDef
+	reasoning        types.ReasoningSettings
 	// vision mirrors the active model's native image input capability so
 	// token estimation charges image tokens only when requests carry them.
 	vision bool
@@ -107,6 +110,7 @@ type Config struct {
 	Memory             *memory.File
 	Summarizer         Summarizer
 	CompactionModel    llm.Client
+	PrefixCacheModel   llm.Client
 	Reasoning          types.ReasoningSettings
 	RuntimePrompt      func() string
 	// ToolPruner is an optional fail-open relevance judge consulted before
@@ -128,8 +132,12 @@ func (m *Manager) SetToolPruner(pruner decision.ToolPruner) {
 // One closure belongs to one compaction and shares its physical-call budget
 // across batches and empty-response retries.
 func (m *Manager) streamingSummarizer(ctx context.Context, snap *compactionSnapshot, delta func(string)) Summarizer {
-	client := snap.compressor.Model
 	remaining := compaction.MaxSummaryCalls
+	return m.streamingSummarizerWithBudget(ctx, snap, delta, &remaining)
+}
+
+func (m *Manager) streamingSummarizerWithBudget(ctx context.Context, snap *compactionSnapshot, delta func(string), remaining *int) Summarizer {
+	client := snap.compressor.Model
 	return func(msgs []types.Message, prevSummary string) (string, error) {
 		request, inputTokens, err := compaction.PrepareRequest(msgs, prevSummary, snap.compressor.ModelWindow, client)
 		if err != nil {
@@ -140,17 +148,17 @@ func (m *Manager) streamingSummarizer(ctx context.Context, snap *compactionSnaps
 			if err := m.checkCompaction(ctx, snap); err != nil {
 				return "", err
 			}
-			if remaining <= 0 {
+			if *remaining <= 0 {
 				return "", fmt.Errorf("compaction exceeded %d model calls; history preserved", compaction.MaxSummaryCalls)
 			}
-			remaining--
-			summary, err = m.summarizeStreamOnce(ctx, client, request, inputTokens, delta)
+			*remaining--
+			summary, err = m.summarizeStreamOnceWithOptions(ctx, client, request, nil, types.RequestOptions{}, inputTokens, delta)
 			// Never replay streamed deltas. Retry an empty response or a
 			// transient failure before the first token, within the call budget.
 			if strings.TrimSpace(summary) != "" || ctx.Err() != nil || (err != nil && !modelretry.IsRetryable(err)) {
 				return summary, err
 			}
-			if err != nil && attempt == 0 && remaining > 0 {
+			if err != nil && attempt == 0 && *remaining > 0 {
 				if waitErr := modelretry.Default().Wait(ctx, attempt, err); waitErr != nil {
 					return "", waitErr
 				}
@@ -168,23 +176,27 @@ func (m *Manager) streamingSummarizer(ctx context.Context, snap *compactionSnaps
 	}
 }
 
-func (m *Manager) summarizeStreamOnce(ctx context.Context, client llm.Client, requestMessages []types.Message, inputTokens int, delta func(string)) (string, error) {
+var errCompactionToolCall = errors.New("compaction summary requested a tool")
+
+func (m *Manager) summarizeStreamOnceWithOptions(ctx context.Context, client llm.Client, requestMessages []types.Message, tools []types.ToolDef, options types.RequestOptions, inputTokens int, delta func(string)) (string, error) {
 	start := time.Now()
 	if err := modelbudget.AdmitWithInput(modelbudget.WithRole(ctx, modelbudget.Work, ""), inputTokens); err != nil {
 		return "", err
 	}
 	requestCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	tokens, errs := client.ChatStream(requestCtx, requestMessages, nil)
+	tokens, errs := llm.ChatStream(client, requestCtx, requestMessages, tools, options)
 	var summary strings.Builder
 	var usage types.StreamUsage
 	toolRequested := false
 	err := llm.ReadStream(requestCtx, tokens, errs, func(tok types.StreamToken) error {
-		if tok.ToolCallDelta != nil || tok.FinishReason == "tool_use" || tok.FinishReason == "tool_calls" {
-			toolRequested = true
-		}
 		if tok.Usage != nil {
 			usage.Merge(tok.Usage)
+		}
+		if tok.ToolCallDelta != nil || tok.FinishReason == "tool_use" || tok.FinishReason == "tool_calls" {
+			toolRequested = true
+			cancel()
+			return errCompactionToolCall
 		}
 		if tok.Content != "" && ctx.Err() == nil {
 			summary.WriteString(tok.Content)
@@ -194,14 +206,14 @@ func (m *Manager) summarizeStreamOnce(ctx context.Context, client llm.Client, re
 		}
 		return nil
 	})
-	if err == nil && toolRequested {
-		err = fmt.Errorf("%w: compaction summary requested a tool", protocol.ErrIncompleteResponse)
-	}
 	if ctx.Err() != nil {
 		// Account for usage a producer was already sending when cancelled.
 		// A stalled custom provider must not hold the session open.
 		drainCancelledSummary(tokens, errs, &usage)
 		err = ctx.Err()
+	} else if toolRequested {
+		drainCancelledSummary(tokens, errs, &usage)
+		err = fmt.Errorf("%w: %v", protocol.ErrIncompleteResponse, errCompactionToolCall)
 	}
 	// An empty stream with no error is reported by the caller
 	// (streamingSummarizer), which names the flash/compaction model so the
@@ -280,17 +292,31 @@ func New(cfg Config) *Manager {
 		ctx.Memory = cfg.Memory.Build()
 	}
 	m := &Manager{hostMemory: ctx.Memory, state: &managerState{
-		ctx:           ctx,
-		outputStore:   core.NewOutputStore(""),
-		tracker:       &token.Tracker{},
-		contextWindow: cfg.ContextWindow,
-		reasoning:     cfg.Reasoning,
+		ctx:              ctx,
+		outputStore:      core.NewOutputStore(""),
+		tracker:          &token.Tracker{},
+		contextWindow:    cfg.ContextWindow,
+		reasoning:        cfg.Reasoning,
+		prefixCacheModel: cfg.PrefixCacheModel,
 	}, runtimePrompt: cfg.RuntimePrompt, toolPruner: cfg.ToolPruner, compaction: cfg.Compaction}
 	m.state.compressor = compaction.New(cfg.Summarizer, cfg.AutoCompactPercent)
 	if cfg.Summarizer == nil {
 		m.state.compressor.Model = cfg.CompactionModel
 	}
 	return m
+}
+
+func (m *Manager) hasPrefixCacheSummarizer() bool {
+	m.usageMu.RLock()
+	hasPruner := m.toolPruner != nil
+	m.usageMu.RUnlock()
+	if hasPruner {
+		return false
+	}
+	m.state.mu.RLock()
+	defer m.state.mu.RUnlock()
+	c := m.state.compressor
+	return c != nil && c.Summarizer == nil && m.state.prefixCacheModel != nil
 }
 
 // SetOutputStore binds result artifacts to the active session and actor.

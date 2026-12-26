@@ -33,15 +33,39 @@ func truncateCapturedOutput(output string) string {
 		output[:edgeBytes], len(output), output[len(output)-edgeBytes:])
 }
 
-// cleanPaths expands ~/ and deduplicates both read and write roots.
-// Callers remain responsible for authorization.
-func cleanPaths(paths []string) []string {
+// DefaultSensitiveReadPaths returns common host credential paths that should
+// be hidden by default inside read-hiding sandboxes unless explicitly opened
+// via AllowRead.
+func DefaultSensitiveReadPaths() []string {
+	return []string{
+		"~/.ssh",
+		"~/.aws",
+		"~/.gnupg",
+		"~/.kube",
+		"~/.docker/config.json",
+		"~/.npmrc",
+		"~/.netrc",
+		"~/.pypirc",
+	}
+}
+
+// cleanPathsRelativeTo expands ~/, resolves relative paths against base (when
+// non-empty), cleans, and deduplicates paths.
+func cleanPathsRelativeTo(base string, paths []string) []string {
 	home, _ := os.UserHomeDir()
 	seen := map[string]bool{}
 	var out []string
 	for _, p := range paths {
-		if strings.HasPrefix(p, "~/") && home != "" {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		if p == "~" && home != "" {
+			p = home
+		} else if strings.HasPrefix(p, "~/") && home != "" {
 			p = filepath.Join(home, strings.TrimPrefix(p, "~/"))
+		} else if !filepath.IsAbs(p) && base != "" {
+			p = filepath.Join(base, p)
 		}
 		p = filepath.Clean(p)
 		if p == "." || seen[p] {
@@ -51,6 +75,12 @@ func cleanPaths(paths []string) []string {
 		out = append(out, p)
 	}
 	return out
+}
+
+// cleanPaths expands ~/ and deduplicates both read and write roots.
+// Callers remain responsible for authorization.
+func cleanPaths(paths []string) []string {
+	return cleanPathsRelativeTo("", paths)
 }
 
 func (p Profile) workspacePath() (string, error) {

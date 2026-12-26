@@ -9,11 +9,11 @@ import (
 	"path/filepath"
 	"strings"
 
-	components "nekocode/client/tui/components"
-	"nekocode/client/tui/components/block"
-	"nekocode/client/tui/components/message"
-	"nekocode/client/tui/components/processing"
-	"nekocode/client/tui/styles"
+	components "nekocode/tui/components"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/message"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/styles"
 	"nekocode/internal/cleanup"
 	controlruntime "nekocode/runtime"
 )

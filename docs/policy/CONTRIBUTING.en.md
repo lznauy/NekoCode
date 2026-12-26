@@ -21,7 +21,7 @@ The Make target runs each package in a temporary home. Plain `go test` may still
 Run the following targeted subtask checks. The optional live-model check uses your local configuration and incurs model charges.
 
 ```sh
-go test ./client/tui -run 'Hundred|TaskListRefresh|TaskHistory' -count=1
+go test ./tui -run 'Hundred|TaskListRefresh|TaskHistory' -count=1
 go test ./tools/executor -run TaskQueue -count=1
 NEKOCODE_SUBAGENT_LIVE=1 go test ./internal/app -run '^TestSubagentLiveModelAcceptance$' -count=1 -v
 ```

@@ -17,9 +17,14 @@ import (
 type sandboxRequest struct {
 	Mode            string
 	OutboundDomains []string
+	DeniedDomains   []string
+	UpstreamProxy   string
 	validationErr   error
 	Network         bool
 	WritableRoots   []string
+	DenyRead        []string
+	AllowRead       []string
+	AllowGitConfig  bool
 }
 
 // PermissionPlan describes the capability escalation implied by the shell's
@@ -50,6 +55,9 @@ func (t *ShellTool) PermissionPlan(args map[string]any, workspace string) *core.
 	if request.OutboundDomains != nil {
 		permission.Details["outbound_domains"] = request.OutboundDomains
 	}
+	if len(request.DeniedDomains) > 0 {
+		permission.Details["denied_domains"] = request.DeniedDomains
+	}
 	return permission
 }
 
@@ -73,7 +81,15 @@ func buildProfileFromRequest(workspace string, req sandboxRequest, authorizedCap
 	if mode == "" {
 		mode = "workspace-write"
 	}
-	profile := sandbox.Profile{Workspace: workspace, OutboundDomains: req.OutboundDomains}
+	profile := sandbox.Profile{
+		Workspace:       workspace,
+		OutboundDomains: req.OutboundDomains,
+		DeniedDomains:   req.DeniedDomains,
+		UpstreamProxy:   req.UpstreamProxy,
+		DenyRead:        append([]string(nil), req.DenyRead...),
+		AllowRead:       append([]string(nil), req.AllowRead...),
+		AllowGitConfig:  req.AllowGitConfig,
+	}
 	switch mode {
 	case "workspace-write":
 		// Default mode.
@@ -205,16 +221,44 @@ func (t *ShellTool) effectiveSandboxRequest(args map[string]any) sandboxRequest 
 		if (r.Mode != "" && r.Mode != "read-only") || r.Network || len(r.OutboundDomains) > 0 || len(r.WritableRoots) > 0 {
 			return sandboxRequest{validationErr: fmt.Errorf("inspection requires an offline read-only sandbox")}
 		}
-		return sandboxRequest{Mode: "read-only", OutboundDomains: []string{}}
-	}
-	if profile, ok := t.sandboxProfileFor(args); ok && profile.OutboundDomains != nil {
-		r.OutboundDomains = netpolicy.Intersect(r.OutboundDomains, profile.OutboundDomains)
-	}
-	if r.OutboundDomains != nil {
-		if r.Mode == "host" {
-			r.validationErr = fmt.Errorf(`outbound_domains cannot be used with host execution: host mode cannot enforce domain restrictions; use sandbox_mode="workspace-write" or "read-only". If unrestricted host execution is intended, remove outbound_domains from both the tool arguments and matching permissions.sandbox rules (an empty array still requires isolation)`)
+		inspectReq := sandboxRequest{Mode: "read-only", OutboundDomains: []string{}}
+		if profile, ok := t.sandboxProfileFor(args); ok {
+			if len(profile.DenyRead) > 0 {
+				inspectReq.DenyRead = uniqueStrings(profile.DenyRead)
+			}
+			if len(profile.AllowRead) > 0 {
+				inspectReq.AllowRead = uniqueStrings(profile.AllowRead)
+			}
 		}
-		r.Network = len(r.OutboundDomains) > 0
+		return inspectReq
+	}
+	if profile, ok := t.sandboxProfileFor(args); ok {
+		if profile.OutboundDomains != nil {
+			r.OutboundDomains = netpolicy.Intersect(r.OutboundDomains, profile.OutboundDomains)
+		}
+		if len(profile.DeniedDomains) > 0 {
+			r.DeniedDomains = netpolicy.Union(r.DeniedDomains, profile.DeniedDomains)
+		}
+		if len(profile.DenyRead) > 0 {
+			r.DenyRead = uniqueStrings(append(r.DenyRead, profile.DenyRead...))
+		}
+		if len(profile.AllowRead) > 0 {
+			r.AllowRead = uniqueStrings(append(r.AllowRead, profile.AllowRead...))
+		}
+		if profile.AllowGitConfig {
+			r.AllowGitConfig = true
+		}
+		if profile.UpstreamProxy != "" {
+			r.UpstreamProxy = profile.UpstreamProxy
+		}
+	}
+	if r.OutboundDomains != nil || len(r.DeniedDomains) > 0 {
+		if r.Mode == "host" {
+			r.validationErr = fmt.Errorf(`outbound_domains/denied_domains cannot be used with host execution: host mode cannot enforce domain restrictions; use sandbox_mode="workspace-write" or "read-only". If unrestricted host execution is intended, remove outbound_domains and denied_domains from both the tool arguments and matching permissions.sandbox rules (an empty array still requires isolation)`)
+		}
+		if r.OutboundDomains != nil {
+			r.Network = len(r.OutboundDomains) > 0
+		}
 	}
 	return r
 }

@@ -3,17 +3,43 @@ package search
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	utilfs "nekocode/internal/fs"
 	"nekocode/tools/core"
 	"nekocode/tools/toolutil"
 	"nekocode/tools/workspace"
 )
+
+type rgLookupCache struct {
+	pathEnv string
+	rgPath  string
+	found   bool
+}
+
+var cachedRG atomic.Pointer[rgLookupCache]
+
+func resolveGrepBinary() (bin string, useRG bool) {
+	pathEnv := os.Getenv("PATH")
+	if entry := cachedRG.Load(); entry != nil && entry.pathEnv == pathEnv {
+		if entry.found {
+			return entry.rgPath, true
+		}
+		return "grep", false
+	}
+	if rgPath, err := exec.LookPath("rg"); err == nil {
+		cachedRG.Store(&rgLookupCache{pathEnv: pathEnv, rgPath: rgPath, found: true})
+		return rgPath, true
+	}
+	cachedRG.Store(&rgLookupCache{pathEnv: pathEnv, found: false})
+	return "grep", false
+}
 
 type GrepTool struct {
 	toolutil.SafeReadOnlyTool
@@ -69,32 +95,38 @@ func (t *GrepTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 		return core.ToolOutput{}, fmt.Errorf("grep target %s: %w", safeBasePath, utilfs.ErrNotRegular)
 	}
 
-	bin := "rg"
-	grepArgs := []string{"-n"}
-	if _, err := exec.LookPath("rg"); err != nil {
-		bin = "grep"
-		grepArgs = append(grepArgs, "-E", "-r", "-I")
-	} else {
-		grepArgs = append(grepArgs, "--no-heading")
-	}
-
-	if glob, ok := args["glob"].(string); ok && glob != "" {
-		if bin == "rg" {
-			grepArgs = append(grepArgs, "--glob", glob)
+	buildArgs := func(useRG bool) []string {
+		grepArgs := []string{"-n"}
+		if !useRG {
+			grepArgs = append(grepArgs, "-E", "-r", "-I")
 		} else {
-			grepArgs = append(grepArgs, "--include="+glob)
+			grepArgs = append(grepArgs, "--no-heading", "--color=never")
 		}
+		if glob, ok := args["glob"].(string); ok && glob != "" {
+			if useRG {
+				grepArgs = append(grepArgs, "--glob", glob)
+			} else {
+				grepArgs = append(grepArgs, "--include="+glob)
+			}
+		}
+		grepArgs = append(grepArgs, contextArgs...)
+		grepArgs = append(grepArgs, "--", pattern, safeBasePath)
+		return grepArgs
 	}
-
-	grepArgs = append(grepArgs, contextArgs...)
-
-	grepArgs = append(grepArgs, "--", pattern, safeBasePath)
 
 	dir, err := workspace.WorkingDirectory(ctx)
 	if err != nil {
 		return core.ToolOutput{}, err
 	}
-	output, err := toolutil.CaptureCommand(ctx, bin, grepArgs, dir)
+	bin, useRG := resolveGrepBinary()
+	output, err := toolutil.CaptureCommand(ctx, bin, buildArgs(useRG), dir)
+	if useRG && err != nil && errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Stat(bin); os.IsNotExist(statErr) {
+			cachedRG.Store(nil)
+			bin, useRG = resolveGrepBinary()
+			output, err = toolutil.CaptureCommand(ctx, bin, buildArgs(useRG), dir)
+		}
+	}
 
 	if err != nil {
 		if exitErr, ok := err.(*exec.ExitError); ok && exitErr.ExitCode() == 1 {

@@ -79,7 +79,8 @@ type outputConfig struct {
 }
 
 type thinkingConfig struct {
-	Type string `json:"type"`
+	Type         string `json:"type"`
+	BudgetTokens int    `json:"budget_tokens,omitempty"`
 }
 
 type response struct {
@@ -365,10 +366,24 @@ func (c *Client) buildRequest(messages []types.Message, tools []types.ToolDef, s
 		Tools:       toTools(tools),
 		Stream:      stream,
 	}
-	if !reasoning.Disabled && reasoning.Effort != "" {
+	if reasoning.Disabled {
+		if reasoning.ThinkingMode != "" {
+			req.Thinking = &thinkingConfig{Type: "disabled"}
+		}
+	} else if reasoning.Effort != "" {
 		req.OutputConfig = &outputConfig{Effort: reasoning.Effort}
 		if reasoning.ThinkingMode != "" {
-			req.Thinking = &thinkingConfig{Type: reasoning.ThinkingMode}
+			tc := &thinkingConfig{Type: reasoning.ThinkingMode}
+			if reasoning.ThinkingMode == "enabled" && reasoning.BudgetTokens > 0 {
+				budget := reasoning.BudgetTokens
+				if maxTok := c.GetMaxTokens(); maxTok > 1024 && budget >= maxTok {
+					budget = maxTok - 1
+				}
+				if budget >= 1024 {
+					tc.BudgetTokens = budget
+				}
+			}
+			req.Thinking = tc
 		}
 	}
 	return req

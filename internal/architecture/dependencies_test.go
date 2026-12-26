@@ -167,7 +167,7 @@ func isLoop(pkg string) bool {
 }
 
 func isAdapter(pkg string) bool {
-	return in(pkg, "adapter", "client", "internal/interaction")
+	return in(pkg, "adapter", "tui", "internal/interaction")
 }
 
 func isEngine(pkg string) bool {
@@ -189,7 +189,7 @@ func TestForbiddenEdges(t *testing.T) {
 		{"agent", "tools/filesystem/edit"}, {"agent/subagent", "session"},
 		{"agent/contextmgr", "agent/policy"}, {"agent/subagent/internal/handoff", "tools/executor"},
 		{"runtime/internal/taskview", "runtime/internal/background/state"},
-		{"adapter/http", "runtime/internal/eventbus"}, {"client/tui", "internal/app"},
+		{"adapter/http", "runtime/internal/eventbus"}, {"tui", "internal/app"},
 		{"runtime", "provider"}, {"internal/fs", "agent"}, {"tools/shell", "internal/app"},
 	} {
 		if !forbiddenDependency(edge[0], edge[1]) {

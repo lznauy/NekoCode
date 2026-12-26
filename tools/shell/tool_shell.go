@@ -131,7 +131,7 @@ func (t *ShellTool) Parameters() []core.Parameter {
 		{Name: "timeout_ms", Type: "number", Required: false, Description: "Hard command lifetime in milliseconds. Omit if unknown."},
 		{Name: "sandbox_mode", Type: "string", Required: false, Enum: []string{"read-only", "workspace-write", "host"}, Description: "Defaults to workspace-write; read-only also prevents workspace writes. host requests unsandboxed execution and cannot be combined with outbound_domains, including an empty array or domains inherited from configuration."},
 		{Name: "network", Type: "boolean", Required: false, Description: "Default false. Set true for broad outbound network access or host-network listening. For isolated HTTP/HTTPS to known domains, use outbound_domains instead; a domain list enables its allowed egress without network=true, and network=true cannot widen that list."},
-		{Name: "outbound_domains", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Optional exact DNS names, e.g. [\"example.com\"], for HTTP port 80 / HTTPS port 443 through the Linux native sandbox proxy. No URLs, IPs, ports or wildcards; list subdomains separately. Omit to use the network boolean; [] requires isolated networking with no egress. Use workspace-write or read-only, never host. Requested domains are intersected with matching permissions.sandbox rules; omitting this argument does not remove configured restrictions."},
+		{Name: "outbound_domains", Type: "array", Items: &core.Schema{Type: "string"}, Description: "Optional DNS names or leading wildcards, e.g. [\"example.com\", \"*.npmjs.org\"], for HTTP port 80 / HTTPS port 443 through the Linux native sandbox proxy. No URLs, IPs, ports, or single-label wildcards (*.com); wildcard \"*.example.com\" matches subdomains only, not the bare apex. Omit to use the network boolean; [] requires isolated networking with no egress. Use workspace-write or read-only, never host. Requested domains are intersected with matching permissions.sandbox rules; omitting this argument does not remove configured restrictions."},
 		{Name: "writable_roots", Type: "array", Required: false, Items: &core.Schema{Type: "string"}, Description: "Existing directories outside the workspace. Verify each path exists and request the smallest directory needed; all descendants become writable. Omit workspace paths."},
 	}
 }
@@ -183,12 +183,13 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 	if t.InspectOnly && host {
 		return core.ToolOutput{}, fmt.Errorf("inspection cannot use host permissions")
 	}
-	if reqProfile.OutboundDomains != nil && host {
-		return core.ToolOutput{}, fmt.Errorf(`outbound_domains cannot be used with host execution: host mode cannot enforce domain restrictions; use sandbox_mode="workspace-write" or "read-only". If unrestricted host execution is intended, remove outbound_domains from both the tool arguments and matching permissions.sandbox rules (an empty array still requires isolation)`)
+	if (reqProfile.OutboundDomains != nil || len(reqProfile.DeniedDomains) > 0) && host {
+		return core.ToolOutput{}, fmt.Errorf(`outbound_domains/denied_domains cannot be used with host execution: host mode cannot enforce domain restrictions; use sandbox_mode="workspace-write" or "read-only". If unrestricted host execution is intended, remove outbound_domains and denied_domains from both the tool arguments and matching permissions.sandbox rules (an empty array still requires isolation)`)
 	}
-	if len(reqProfile.OutboundDomains) > 0 {
+	if reqProfile.Network || len(reqProfile.OutboundDomains) > 0 {
 		have, domainErr := netpolicy.FromDetails(grant.Details)
-		if domainErr != nil || !netpolicy.Covers(have, reqProfile.OutboundDomains) {
+		haveDenied, deniedErr := netpolicy.DeniedFromDetails(grant.Details)
+		if domainErr != nil || deniedErr != nil || !netpolicy.CoversPolicy(have, haveDenied, reqProfile.OutboundDomains, reqProfile.DeniedDomains) {
 			return core.ToolOutput{}, fmt.Errorf("network grant does not cover requested outbound domains")
 		}
 	}
@@ -200,8 +201,15 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 		}
 		if ruleProfile, ok := t.sandboxProfileFor(args); ok {
 			if reqProfile.OutboundDomains == nil && ruleProfile.Network && !reqProfile.Network && hasCapability(grant.Capabilities, core.CapNetOutbound) {
-				profile.Network = true
+				have, domainErr := netpolicy.FromDetails(grant.Details)
+				haveDenied, deniedErr := netpolicy.DeniedFromDetails(grant.Details)
+				if domainErr == nil && deniedErr == nil && netpolicy.CoversPolicy(have, haveDenied, nil, reqProfile.DeniedDomains) {
+					profile.Network = true
+				}
 			}
+		}
+		if sandbox.SupportsReadHiding() {
+			profile.DenyRead = uniqueStrings(append(profile.DenyRead, sandbox.DefaultSensitiveReadPaths()...))
 		}
 		profile.Inspect = t.InspectOnly
 		profile.Verify, _ = args["verify"].(bool)
@@ -261,10 +269,27 @@ func (t *ShellTool) run(ctx context.Context, args map[string]any, grant core.Per
 		if info.status != "running" {
 			return processToolOutput(initial), nil
 		}
-		return core.ToolOutput{Text: formatManagedShellRun(info.name, initial.output) + shellCompletionHints(initial), Process: initial.observation, Artifact: initial.captured.Artifact}, nil
+		text := formatManagedShellRun(info.name, initial.output)
+		if info.degradedReason != "" {
+			text += fmt.Sprintf("sandbox_notice: %s\n", info.degradedReason)
+		}
+		return core.ToolOutput{Text: text + shellCompletionHints(initial), Process: initial.observation, Artifact: initial.captured.Artifact}, nil
 	}
 	if info.status == "done" {
-		return core.ToolOutput{Text: initial.output + shellCompletionHints(initial), Process: initial.observation, Artifact: initial.captured.Artifact}, nil
+		text := initial.output
+		if info.degradedReason != "" {
+			if text != "" && !strings.HasSuffix(text, "\n") {
+				text += "\n"
+			}
+			text += fmt.Sprintf("sandbox_notice: %s\n", info.degradedReason)
+		}
+		if len(info.egressDenials) > 0 {
+			if text != "" && !strings.HasSuffix(text, "\n") {
+				text += "\n"
+			}
+			text += fmt.Sprintf("sandbox_egress_denied: %s\n", formatProcessEgressDenials(info.egressDenials))
+		}
+		return core.ToolOutput{Text: text + shellCompletionHints(initial), Process: initial.observation, Artifact: initial.captured.Artifact}, nil
 	}
 	return processToolOutput(initial), nil
 }
