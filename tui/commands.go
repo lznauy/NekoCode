@@ -11,15 +11,15 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/components"
-	"nekocode/tui/components/message"
-	"nekocode/tui/internal/commandpanel"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
 	"nekocode/internal/secrets"
 	"nekocode/internal/slash"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/message"
+	"nekocode/tui/internal/commandpanel"
+	"nekocode/tui/internal/taskpanel"
 )
 
 func (m *Model) finishLocalCommandInput(value string) {

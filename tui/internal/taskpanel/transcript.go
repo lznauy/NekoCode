@@ -8,14 +8,14 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/protocol"
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/message"
 	"nekocode/tui/components/processing"
 	"nekocode/tui/internal/transcript"
 	"nekocode/tui/styles"
-	"nekocode/protocol"
-	controlruntime "nekocode/runtime"
 )
 
 type taskEntry struct {

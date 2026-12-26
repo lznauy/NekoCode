@@ -10,18 +10,18 @@ import (
 	"charm.land/lipgloss/v2"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/components"
-	"nekocode/tui/components/processing"
-	"nekocode/tui/internal/commandpanel"
-	"nekocode/tui/internal/history"
-	"nekocode/tui/internal/taskpanel"
-	"nekocode/tui/styles"
 	"nekocode/internal/attachment"
 	"nekocode/internal/i18n"
 	"nekocode/internal/interaction"
 	"nekocode/internal/version"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/internal/commandpanel"
+	"nekocode/tui/internal/history"
+	"nekocode/tui/internal/taskpanel"
+	"nekocode/tui/styles"
 )
 
 // RuntimeClient binds user actions to the conversation on screen, including

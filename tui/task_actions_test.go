@@ -11,9 +11,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/internal/commandpanel"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/internal/commandpanel"
 )
 
 type taskActionRuntime struct {

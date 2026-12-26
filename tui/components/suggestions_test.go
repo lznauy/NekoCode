@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -293,5 +293,77 @@ func TestPartialSlashHintExplainsLiteralSubmission(t *testing.T) {
 		if !strings.Contains(view, "补全") || !strings.Contains(view, "原文") {
 			t.Fatalf("width %d: %s", width, view)
 		}
+	}
+}
+
+func TestMenuActionsRespectCurrentEffortAndSwitchInOneStep(t *testing.T) {
+	sty := styles.DefaultStyles()
+	s := NewSuggestions(&sty)
+	s.Language = i18n.Chinese
+	items := []protocol.CommandMenuItem{
+		{
+			Value:       "/model claude",
+			Label:       "claude",
+			Description: "anthropic / claude-sonnet-4-6",
+			Submit:      true,
+			Current:     true,
+			Actions: []protocol.CommandMenuAction{
+				{Label: "自动", Value: "/model claude auto"},
+				{Label: "低", Value: "/model claude low"},
+				{Label: "高", Value: "/model claude high", Current: true},
+			},
+		},
+		{
+			Value:       "/model gpt",
+			Label:       "gpt",
+			Description: "openai / gpt-5.4",
+			Submit:      true,
+			Actions: []protocol.CommandMenuAction{
+				{Label: "自动", Value: "/model gpt auto"},
+				{Label: "低", Value: "/model gpt low", Current: true},
+				{Label: "高", Value: "/model gpt high"},
+			},
+		},
+	}
+
+	s.OpenMenu("选择模型", "", items)
+	view := ansi.Strip(s.View(80))
+	if !strings.Contains(view, "✓") || !strings.Contains(view, "[高]") {
+		t.Fatalf("expected active model check mark and preselected effort:\n%s", view)
+	}
+	if _, ok := s.Accept(); ok {
+		t.Fatal("Accept() should refuse active model with active effort")
+	}
+	if !strings.Contains(ansi.Strip(s.View(80)), "已是当前选项") {
+		t.Fatalf("missing already current hint:\n%s", ansi.Strip(s.View(80)))
+	}
+
+	// Narrow terminal keeps unselected rows showing their current effort.
+	narrow := strings.Split(ansi.Strip(s.View(22)), "\n")
+	if !strings.Contains(narrow[1], "[高]") || !strings.Contains(narrow[2], "低") {
+		t.Fatalf("narrow view lost active efforts: %q", narrow)
+	}
+
+	// Switching effort on the active model clears the hint and submits.
+	if !s.CycleAction(-1) {
+		t.Fatal("CycleAction(-1) failed")
+	}
+	if strings.Contains(ansi.Strip(s.View(80)), "已是当前选项") {
+		t.Fatal("CycleAction did not clear status hint")
+	}
+	got, ok := s.Accept()
+	if !ok || !got.Submit || got.Value != "/model claude low" {
+		t.Fatalf("Accept() on active model new effort = %+v, %v", got, ok)
+	}
+
+	// Moving to an inactive model preselects its saved effort and allows switching.
+	s.OpenMenu("选择模型", "", items)
+	s.Cycle(1)
+	if !strings.Contains(ansi.Strip(s.View(80)), "[低]") {
+		t.Fatalf("inactive model did not preselect its current effort:\n%s", ansi.Strip(s.View(80)))
+	}
+	got, ok = s.Accept()
+	if !ok || !got.Submit || got.Value != "/model gpt low" {
+		t.Fatalf("Accept() on inactive model = %+v, %v", got, ok)
 	}
 }

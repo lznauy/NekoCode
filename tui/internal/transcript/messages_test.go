@@ -3,11 +3,11 @@ package transcript
 import (
 	"testing"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/message"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/message"
 )
 
 func TestRestoredRoleUsesDisplayNameOrShortID(t *testing.T) {

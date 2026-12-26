@@ -9,9 +9,9 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/components"
 	"nekocode/internal/fs"
 	"nekocode/internal/testutil"
+	"nekocode/tui/components"
 )
 
 // Submitting text from any TUI test can persist input history.

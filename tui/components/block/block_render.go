@@ -6,9 +6,9 @@ import (
 	"fmt"
 	"strings"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 
 	"github.com/charmbracelet/x/ansi"
 )

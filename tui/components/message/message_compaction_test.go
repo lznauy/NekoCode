@@ -2,8 +2,8 @@ package message
 
 import (
 	"charm.land/lipgloss/v2"
-	"nekocode/tui/styles"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 	"strings"
 	"testing"
 )

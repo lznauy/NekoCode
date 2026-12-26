@@ -7,10 +7,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/components"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/taskpanel"
 )
 
 // Read the full session, including work outside the current task browser page.

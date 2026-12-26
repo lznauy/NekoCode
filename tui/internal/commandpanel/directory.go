@@ -6,12 +6,12 @@ import (
 	"strings"
 	"unicode"
 
-	"nekocode/tui/components"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
 	"nekocode/internal/slash"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/taskpanel"
 )
 
 type SessionDeleter interface {
@@ -207,6 +207,14 @@ func (d *Directory) Load(source MenuSource, owner, input string, refresh bool, s
 		suggestions.SetSelectedDetail(d.CheckedAgent.Selection, d.CheckedAgent.Content)
 	} else {
 		d.CheckedAgent = nil
+	}
+	if strings.EqualFold(lookup, "/model") {
+		for _, item := range menu.Items {
+			if item.Current {
+				suggestions.SelectValue(item.Value)
+				break
+			}
+		}
 	}
 	suggestions.SetBrowser(menu.BrowseRoot, menu.BrowseRoot != "" && !strings.EqualFold(input, menu.BrowseRoot))
 

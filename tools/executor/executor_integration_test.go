@@ -13,9 +13,6 @@ import (
 
 	"nekocode/agent/contextmgr"
 	"nekocode/agent/mode"
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/processing"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/testutil"
 	"nekocode/protocol"
@@ -30,6 +27,9 @@ import (
 	writebuiltin "nekocode/tools/filesystem/write"
 	"nekocode/tools/permission"
 	"nekocode/tools/shell"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/styles"
 )
 
 type testTool struct{ name string }

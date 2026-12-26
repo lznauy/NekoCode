@@ -8,9 +8,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/internal/i18n"
 	"nekocode/tui/internal/commandpanel"
 	"nekocode/tui/styles"
-	"nekocode/internal/i18n"
 )
 
 type sessionNameEditor struct {

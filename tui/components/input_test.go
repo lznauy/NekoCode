@@ -6,8 +6,8 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
+	"nekocode/tui/styles"
 
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"

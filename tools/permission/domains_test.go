@@ -239,8 +239,8 @@ func TestUpstreamProxyValidationAndInheritance(t *testing.T) {
 
 	ws := t.TempDir()
 	engine, err := NewEngineForWorkspace(PermissionsDecl{Sandbox: map[string]SandboxProfile{
-		"shell":         {UpstreamProxy: "HTTP://proxy.corp.example:8080/"},
-		"shell(npm *)":  {UpstreamProxy: "socks5h://127.0.0.1:1080"},
+		"shell":        {UpstreamProxy: "HTTP://proxy.corp.example:8080/"},
+		"shell(npm *)": {UpstreamProxy: "socks5h://127.0.0.1:1080"},
 	}}, nil, ws)
 	if err != nil {
 		t.Fatal(err)

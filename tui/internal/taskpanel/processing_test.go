@@ -10,12 +10,12 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/processing"
 	"nekocode/tui/internal/transcript"
 	"nekocode/tui/styles"
-	controlruntime "nekocode/runtime"
 )
 
 func TestTaskStatusShowsOnlyCurrentOutput(t *testing.T) {

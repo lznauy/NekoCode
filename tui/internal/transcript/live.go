@@ -1,12 +1,12 @@
 package transcript
 
 import (
-	"nekocode/tui/components"
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/processing"
 	"nekocode/internal/i18n"
 	"nekocode/internal/interaction"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/processing"
 )
 
 func toolErrorKind(p controlruntime.ToolPayload) string {

@@ -8,11 +8,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/internal/commandpanel"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/slash"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/internal/commandpanel"
+	"nekocode/tui/internal/taskpanel"
 )
 
 // Keep the original TUI status command local, including on runtimes without

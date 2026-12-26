@@ -7,11 +7,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/styles"
 )
 
 // Only a start can reopen a settled task. Late phase updates may still

@@ -13,13 +13,13 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
 	"nekocode/internal/cleanup"
 	"nekocode/internal/i18n"
 	"nekocode/internal/slash"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
+	"nekocode/tui/components"
 )
 
 type outputSearcher interface {

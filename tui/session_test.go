@@ -9,9 +9,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components/message"
 	"nekocode/tui/internal/history"
-	controlruntime "nekocode/runtime"
 )
 
 func TestRunTerminalPreservesLocalDeletionConfirmation(t *testing.T) {

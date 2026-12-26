@@ -4,10 +4,10 @@ import (
 	"encoding/json"
 	"slices"
 
-	"nekocode/tui/components/processing"
-	"nekocode/tui/internal/transcript"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/internal/transcript"
 )
 
 func taskProcessingText(records []controlruntime.SubagentRecord, live *taskLiveMessage) (output, thinking string) {

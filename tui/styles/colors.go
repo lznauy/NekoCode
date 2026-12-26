@@ -15,10 +15,10 @@ var SubColors = [8]string{
 
 // Exported color hex values for direct use by other packages.
 const (
-	Primary   = "#4ec9b0"
-	Yellow    = "#c9a96e"
-	Red       = "#e06c75"
-	Blue      = "#7a8ba0"
+	Primary     = "#4ec9b0"
+	Yellow      = "#c9a96e"
+	Red         = "#e06c75"
+	Blue        = "#7a8ba0"
 	Green       = "#98c379"
 	DiffGreen   = "#98c379"
 	DiffDelFg   = Red

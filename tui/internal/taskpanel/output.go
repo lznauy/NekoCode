@@ -5,9 +5,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
 )
 
 type taskOutputWindow struct {

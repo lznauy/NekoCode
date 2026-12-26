@@ -11,6 +11,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nekocode/agent/mode"
+	"nekocode/protocol"
+	controlruntime "nekocode/runtime"
+	"nekocode/runtime/api"
 	"nekocode/tui/components"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/message"
@@ -18,9 +21,6 @@ import (
 	"nekocode/tui/internal/commandpanel"
 	"nekocode/tui/internal/taskpanel"
 	"nekocode/tui/internal/transcript"
-	"nekocode/protocol"
-	controlruntime "nekocode/runtime"
-	"nekocode/runtime/api"
 )
 
 const (

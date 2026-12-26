@@ -7,11 +7,11 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"nekocode/internal/i18n"
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components/message"
 	"nekocode/tui/internal/commandpanel"
 	"nekocode/tui/internal/history"
-	"nekocode/internal/i18n"
-	controlruntime "nekocode/runtime"
 )
 
 type sessionLoad struct {

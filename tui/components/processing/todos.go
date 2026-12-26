@@ -9,8 +9,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/styles"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 )
 
 // SetTodos accepts a plan snapshot or the literal receipt of a partial update.

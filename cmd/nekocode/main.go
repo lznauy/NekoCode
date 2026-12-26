@@ -12,8 +12,8 @@ import (
 
 	"nekocode/adapter/acp"
 	"nekocode/adapter/headless"
-	"nekocode/tui"
 	"nekocode/cmd/internal/offline"
+	"nekocode/tui"
 )
 
 func main() {

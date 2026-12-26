@@ -7,10 +7,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/message"
 	"nekocode/tui/styles"
-	controlruntime "nekocode/runtime"
 )
 
 // TestResizeMessagesStableWidthOnKeystroke simulates the per-keystroke flow:

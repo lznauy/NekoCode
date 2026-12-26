@@ -8,9 +8,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/styles"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 )
 
 func TestPermissionConfirmDoesNotRepeatCommand(t *testing.T) {

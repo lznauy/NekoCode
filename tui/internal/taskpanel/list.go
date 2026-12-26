@@ -7,11 +7,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/protocol"
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/processing"
 	"nekocode/tui/styles"
-	"nekocode/protocol"
-	controlruntime "nekocode/runtime"
 )
 
 // The renderer and page keys share the same row budget. The header

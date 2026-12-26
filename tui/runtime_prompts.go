@@ -4,8 +4,8 @@ import (
 	"context"
 	"slices"
 
-	"nekocode/tui/components/message"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/message"
 )
 
 // Runtime approvals and questions share one FIFO so concurrent tasks never

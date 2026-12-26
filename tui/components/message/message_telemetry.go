@@ -4,9 +4,9 @@ import (
 	"fmt"
 	"strings"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/text"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"

@@ -6,11 +6,11 @@ import (
 	"charm.land/bubbles/v2/viewport"
 	tea "charm.land/bubbletea/v2"
 
+	"nekocode/internal/slash"
+	"nekocode/protocol"
 	"nekocode/tui/components"
 	"nekocode/tui/components/message"
 	"nekocode/tui/internal/taskpanel"
-	"nekocode/internal/slash"
-	"nekocode/protocol"
 )
 
 // Only the command verb and safe navigation targets belong in panel chrome.

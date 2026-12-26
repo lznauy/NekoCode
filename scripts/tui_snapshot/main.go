@@ -9,13 +9,13 @@ import (
 	"path/filepath"
 	"strings"
 
+	"nekocode/internal/cleanup"
+	controlruntime "nekocode/runtime"
 	components "nekocode/tui/components"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/message"
 	"nekocode/tui/components/processing"
 	"nekocode/tui/styles"
-	"nekocode/internal/cleanup"
-	controlruntime "nekocode/runtime"
 )
 
 var sty = styles.DefaultStyles()

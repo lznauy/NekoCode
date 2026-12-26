@@ -3,10 +3,10 @@ package commandpanel
 import (
 	"testing"
 
+	rt "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/internal/taskpanel"
 	"nekocode/tui/styles"
-	rt "nekocode/runtime"
 )
 
 type stopSource struct {

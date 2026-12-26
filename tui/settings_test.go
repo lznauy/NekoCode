@@ -13,11 +13,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/internal/commandpanel"
-	"nekocode/tui/internal/transcript"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/internal/commandpanel"
+	"nekocode/tui/internal/transcript"
 )
 
 type settingsFakeRuntime struct {
@@ -576,5 +576,151 @@ func TestLateModeReplyDoesNotOverwriteNewSessionMode(t *testing.T) {
 	}
 	if m.Input.Value() != "session B draft" || m.modeChanging {
 		t.Fatal("late reply lost draft or left input locked")
+	}
+}
+
+type modelMenuFakeRuntime struct {
+	settingsFakeRuntime
+	menu controlruntime.CommandMenu
+}
+
+func (r *modelMenuFakeRuntime) CommandMenuIfCurrent(_ context.Context, _ string, input string) (controlruntime.CommandMenu, bool) {
+	if strings.EqualFold(input, "/model") {
+		return r.menu, true
+	}
+	return controlruntime.CommandMenu{}, false
+}
+
+func TestModelPickerSwitchesModelAndEffortTogether(t *testing.T) {
+	rt := &modelMenuFakeRuntime{
+		settingsFakeRuntime: settingsFakeRuntime{
+			statusFakeBot: statusFakeBot{
+				selection: controlruntime.ModelSelection{Provider: "test", Model: "pro", ReasoningEffort: "high"},
+			},
+		},
+		menu: controlruntime.CommandMenu{
+			Title: "Choose model",
+			Items: []controlruntime.CommandMenuItem{
+				{
+					Value: "/model flash", Label: "flash", Description: "test / flash", Submit: true,
+					Actions: []controlruntime.CommandMenuAction{
+						{Label: "自动", Value: "/model flash auto", Current: true},
+						{Label: "低", Value: "/model flash low"},
+						{Label: "高", Value: "/model flash high"},
+					},
+				},
+				{
+					Value: "/model pro", Label: "pro", Description: "test / pro", Submit: true, Current: true,
+					Actions: []controlruntime.CommandMenuAction{
+						{Label: "自动", Value: "/model pro auto"},
+						{Label: "低", Value: "/model pro low"},
+						{Label: "高", Value: "/model pro high", Current: true},
+					},
+				},
+			},
+		},
+	}
+
+	m, err := newChineseTestModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.openCommandMenu("/model") {
+		t.Fatal("failed to open /model menu")
+	}
+	// Active model (index 1) and its current effort ([高]) are pre-focused.
+	if view := ansi.Strip(m.Suggestions.View(80)); !strings.Contains(view, "▸ pro") || !strings.Contains(view, "[高]") {
+		t.Fatalf("active model or effort not pre-focused:\n%s", view)
+	}
+
+	// Adjust effort on the active model with Left + Enter.
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyLeft})
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if rt.selection.Model != "pro" || rt.selection.ReasoningEffort != "low" || rt.efforts != 1 {
+		t.Fatalf("active model effort update failed: selection=%+v switches=%d efforts=%d", rt.selection, rt.switches, rt.efforts)
+	}
+
+	// Switch to another model AND set its effort in one Enter.
+	if !m.openCommandMenu("/model") {
+		t.Fatal("failed to reopen /model menu")
+	}
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyUp})
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyRight})
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyRight})
+	m.handleKeyPress(tea.KeyPressMsg{Code: tea.KeyEnter})
+	if rt.selection.Model != "flash" || rt.selection.ReasoningEffort != "high" || rt.efforts != 2 {
+		t.Fatalf("combined model+effort switch failed: selection=%+v switches=%d efforts=%d", rt.selection, rt.switches, rt.efforts)
+	}
+
+	// Skipping redundant SetReasoningEffort when target effort already matches, and resetting via auto.
+	effortsBefore := rt.efforts
+	if handled, _ := m.tryLocalCommand("/model next high"); !handled || rt.selection.Model != "next" || rt.efforts != effortsBefore {
+		t.Fatalf("redundant effort call not skipped: selection=%+v efforts=%d", rt.selection, rt.efforts)
+	}
+	if handled, _ := m.tryLocalCommand("/model next auto"); !handled || rt.selection.ReasoningEffort != "" || rt.efforts != effortsBefore+1 {
+		t.Fatalf("auto effort reset failed: selection=%+v efforts=%d", rt.selection, rt.efforts)
+	}
+}
+
+type modelOptionsFakeRuntime struct {
+	settingsFakeRuntime
+	options []controlruntime.ModelOption
+	active  string
+}
+
+func (r *modelOptionsFakeRuntime) ModelOptions() ([]controlruntime.ModelOption, string) {
+	return r.options, r.active
+}
+
+func (r *modelOptionsFakeRuntime) SwitchModel(name string) (controlruntime.ModelSelection, error) {
+	sel, err := r.settingsFakeRuntime.SwitchModel(name)
+	if err == nil {
+		r.active = name
+	}
+	return sel, err
+}
+
+func TestModelSettingPrevalidatesEffortAndDisambiguatesNames(t *testing.T) {
+	rt := &modelOptionsFakeRuntime{
+		settingsFakeRuntime: settingsFakeRuntime{
+			statusFakeBot: statusFakeBot{
+				selection: controlruntime.ModelSelection{Provider: "test", Model: "flash", ReasoningEffort: "low"},
+			},
+		},
+		active: "flash",
+		options: []controlruntime.ModelOption{
+			{Name: "flash", Model: "flash-v1", ReasoningEffort: "low", ReasoningEfforts: []string{"low", "high"}},
+			{Name: "pro", Model: "pro-v1", ReasoningEffort: "low", ReasoningEfforts: []string{"low", "medium", "high"}},
+			{Name: "my", Model: "my-v1", ReasoningEfforts: []string{"low", "high"}},
+			{Name: "my high", Model: "my-high-v1"},
+		},
+	}
+	m, err := newChineseTestModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unsupported effort must fail before mutating the active model.
+	if handled, _ := m.tryLocalCommand("/model pro xhigh"); !handled {
+		t.Fatal("command not handled")
+	}
+	if rt.active != "flash" || rt.switches != 0 || rt.efforts != 0 || !strings.Contains(m.commandNotice, "supports reasoning effort") {
+		t.Fatalf("invalid effort mutated state: active=%q switches=%d efforts=%d notice=%q", rt.active, rt.switches, rt.efforts, m.commandNotice)
+	}
+
+	// Changing effort on the active model skips SwitchModel completely.
+	if handled, _ := m.tryLocalCommand("/model flash high"); !handled {
+		t.Fatal("command not handled")
+	}
+	if rt.switches != 0 || rt.efforts != 1 || rt.selection.ReasoningEffort != "high" {
+		t.Fatalf("active model effort change should not call SwitchModel: switches=%d efforts=%d sel=%+v", rt.switches, rt.efforts, rt.selection)
+	}
+
+	// Exact model name matching takes precedence over splitting trailing effort words.
+	if handled, _ := m.tryLocalCommand("/model my high"); !handled {
+		t.Fatal("command not handled")
+	}
+	if rt.active != "my high" || rt.switches != 1 || rt.efforts != 1 {
+		t.Fatalf("exact model name lost to effort split: active=%q switches=%d efforts=%d", rt.active, rt.switches, rt.efforts)
 	}
 }

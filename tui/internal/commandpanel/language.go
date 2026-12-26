@@ -21,7 +21,7 @@ var commandDescriptions = map[string]menuText{
 	"/compact":        {"立即压缩上下文", "Compact context now"},
 	"/new":            {"开始新会话", "Start a new conversation"},
 	"/rewind":         {"将文件恢复到指定消息的检查点", "Restore files to a user message"},
-	"/model":          {"选择当前模型", "Choose the active model"},
+	"/model":          {"选择模型与推理强度", "Choose model and reasoning effort"},
 	"/effort":         {"选择推理强度", "Choose the reasoning effort"},
 	"/permission":     {"查看或切换权限模式", "Show or switch the permission mode"},
 	"/mode":           {"选择会话工作模式", "Select the session work mode"},

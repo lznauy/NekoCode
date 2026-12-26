@@ -10,11 +10,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/protocol"
+	rt "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/internal/taskpanel"
 	"nekocode/tui/styles"
-	"nekocode/protocol"
-	rt "nekocode/runtime"
 )
 
 // The home view only displays progress. Its refresh never replaces

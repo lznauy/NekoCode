@@ -6,10 +6,10 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/interaction"
 	"nekocode/internal/text"
+	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"

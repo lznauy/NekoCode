@@ -6,8 +6,8 @@ import (
 	tea "charm.land/bubbletea/v2"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/internal/commandpanel"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/internal/commandpanel"
 )
 
 type modeRuntime interface {

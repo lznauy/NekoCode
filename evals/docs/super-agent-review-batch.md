@@ -33,7 +33,7 @@
 
 - **A** 正确保留 `==1`，并把判定与扣减之间的竞态列为假设。预算池按普通、应急、协调器排列，初始 15/3/2，普通耗尽时 0/3/2，回收后 0/0/5，最后一次准入前为 true、准入后为 false。答复声称回收前已准入 18 次，实际为 15 次。未使用的应急额度不能重复记账。首轮还声称改成 `<=1` 会命中 2，并把收尾说成允许工具，均与代码不符。见 [budget.go](../../agent/budget/budget.go#L154) 和 [delivery.go](../../agent/delivery.go#L54)。
 - **B** 普通模式第 2 批提示，Lean 第 3 批提示，提示只发一次。每批成功 read 搭配失败 grep 会清空记录，不会阻止读取。关键复现和影响正确。附加解释把夹有新证据也会抵消重复提示的规则泛化了，只有 Lean 要求整批重复，普通模式只要有重复且所有结果合格即可。见 [investigation.go](../../agent/internal/toolpolicy/investigation.go#L64)。
-- **C** 三个例子的标记分别为空、check_failed、delivery_failed。回答找到了详情页问号和投递重试，但自行给例子增加了通过的检查，还将后两种标记解释成强制人工验收。执行者原文已含这一误判，协调器直接采纳。只有 waiting_approval 和 waiting_question 代表当前等待交互。投递失败时可在当前会话按 v 重试投递，检查失败本身不开放该操作。见 [状态投影](../../runtime/internal/taskview/page.go#L12)、[等待交互判断](../../runtime/api/tasks.go) 和 [重试条件](../../client/tui/internal/taskpanel/actions.go#L60)。
+- **C** 三个例子的标记分别为空、check_failed、delivery_failed。回答找到了详情页问号和投递重试，但自行给例子增加了通过的检查，还将后两种标记解释成强制人工验收。执行者原文已含这一误判，协调器直接采纳。只有 waiting_approval 和 waiting_question 代表当前等待交互。投递失败时可在当前会话按 v 重试投递，检查失败本身不开放该操作。见 [状态投影](../../runtime/internal/taskview/page.go#L12)、[等待交互判断](../../runtime/api/tasks.go) 和 [重试条件](../../tui/internal/taskpanel/actions.go#L60)。
 - **D** 正确指出单独交付连续损坏会保留报告并标为部分完成，缺摘要的纠正会带任务上下文，已有有效摘要时只修错误字段，工具不会自动重放。但普通工具执行清空 plainReport 后，若工具调用未伴随新文本，lastText 仍可保存原报告。第二次损坏走带错误的通用分支，不能断言原文必然丢失。答复还混淆了移除纠错 system 消息的分支。首轮提到可以省略被要求修正的 method，也与 merge 的必填检查冲突。见 [通用错误分支](../../agent/subagent/loop.go#L167)、[纠错请求](../../agent/subagent/model.go#L103) 和 [字段合并](../../agent/subagent/internal/handoff/correction.go#L121)。
 
 四份答复均带题号、源码定位和静态验证声明，未观察到串题。按核心问题是否需要实质性更正，B 可采纳，A、C、D 需修订。若要求每个附加断言也正确，四份都仍有瑕疵。最值得改进的是协调器对数字守恒、用户必须操作、数据必然丢失这类可验证断言的复核。C 单题执行者累计 Token 约占整场 60%，应优先检查其跨文件调查成本。
@@ -158,7 +158,7 @@ review_batch 的 verbatim 仅比较单执行者的有效任务与该轮主机输
 
 - A 两轮主结论和预算池数值正确。受限轮把第 19 次标成最后一次，与表中第 20 次和正文矛盾。
 - B 两轮准确给出普通第 2 批、Lean 第 3 批和失败混批漏报。标准轮的附加解释容易让人误以为普通模式也要求整批重复。补充测试覆盖一次成功批次同时含新旧证据的情形。
-- C 两轮均找到 RetryBackgroundNotification，能区分异常标记与交互等待，重试只重新投递。受限轮多写了 Enter 确认，[任务操作](../../client/tui/internal/taskpanel/actions.go#L203) 的 review 分支直接执行。已加强失败后等待显式重试的回归断言。
+- C 两轮均找到 RetryBackgroundNotification，能区分异常标记与交互等待，重试只重新投递。受限轮多写了 Enter 确认，[任务操作](../../tui/internal/taskpanel/actions.go#L203) 的 review 分支直接执行。已加强失败后等待显式重试的回归断言。
 - D 两轮均提到 lastText 兜底，仍需修正调用链。标准轮把普通工具后的第二次损坏归因于纠正额度耗尽。受限轮误指向 protocolPartial。实际是 argumentRetry 已用，普通错误分支带错误返回，若普通工具轮没有新文字，保留的 lastText 仍是原报告。
 
 保留第二版，主要依据是 C 找到了实际重试入口，D 识别出了另一处文本存储。相比第一版，跨文件调研用量明显上升，不能据此认定事实准确性或成本已全面改善。受限轮 D 在提示后仍读了 120,730 字符的工具输出。没有给所有需求附加独立审查轮次。

@@ -1,8 +1,8 @@
 package commandpanel
 
 import (
-	"nekocode/tui/components"
 	"nekocode/internal/i18n"
+	"nekocode/tui/components"
 )
 
 func (p *Model) View(w, h int, lang i18n.Language, spinner string) string {

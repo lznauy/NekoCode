@@ -5,9 +5,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/processing"
-	controlruntime "nekocode/runtime"
 )
 
 type taskPromptFailure struct {

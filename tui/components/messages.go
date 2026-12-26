@@ -6,12 +6,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	"nekocode/internal/i18n"
+	"nekocode/protocol"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/message"
 	"nekocode/tui/components/processing"
 	"nekocode/tui/styles"
-	"nekocode/internal/i18n"
-	"nekocode/protocol"
 )
 
 type Messages struct {

@@ -7,9 +7,9 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 
 	"charm.land/bubbles/v2/key"
 	"charm.land/bubbles/v2/textarea"

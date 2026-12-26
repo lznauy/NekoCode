@@ -3,10 +3,10 @@ package processing
 import (
 	"strings"
 
-	"nekocode/tui/components/message"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
+	"nekocode/tui/components/message"
+	"nekocode/tui/styles"
 )
 
 // CompactionHistory settles finished compactions into the transcript as flat

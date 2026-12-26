@@ -3,8 +3,8 @@ package commandpanel
 import (
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
+	"nekocode/tui/internal/taskpanel"
 )
 
 // Key reports whether the host should return to the previous view.

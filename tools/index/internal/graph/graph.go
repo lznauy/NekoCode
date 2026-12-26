@@ -71,10 +71,10 @@ type Graph struct {
 	nodesByPkg       map[string][]*Node   // pkgPath → nodes
 	nodesByFile      map[string][]*Node   // file → nodes
 	fileLowerPath    map[string]string    // file → strings.ToLower(filepath.ToSlash(file))
-	edgesByFrom     map[int64][]*Edge    // fromID → edges
-	edgesByTo       map[int64][]*Edge    // toID (>0) → edges
-	unresolvedEdges map[int64]*Edge      // edgeID → edges with ToID == 0 (O(1) insert/delete)
-	files           map[string]*FileInfo // path → file info
+	edgesByFrom      map[int64][]*Edge    // fromID → edges
+	edgesByTo        map[int64][]*Edge    // toID (>0) → edges
+	unresolvedEdges  map[int64]*Edge      // edgeID → edges with ToID == 0 (O(1) insert/delete)
+	files            map[string]*FileInfo // path → file info
 
 	nextNodeID int64
 	nextEdgeID int64

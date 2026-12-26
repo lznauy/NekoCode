@@ -7,10 +7,10 @@ import (
 
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components/processing"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/processing"
 )
 
 func TestTaskDispatchAppearsInActivity(t *testing.T) {

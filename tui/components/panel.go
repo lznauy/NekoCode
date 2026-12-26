@@ -9,8 +9,8 @@ import (
 	uv "github.com/charmbracelet/ultraviolet"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/text"
+	"nekocode/tui/styles"
 )
 
 func OverviewTitle(name, round string, width int) string {

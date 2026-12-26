@@ -8,9 +8,9 @@ import (
 
 	"charm.land/lipgloss/v2"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 )
 
 const maxStreamLines = 8

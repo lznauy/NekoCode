@@ -12,13 +12,13 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/components/message"
-	"nekocode/tui/styles"
 	"nekocode/internal/attachment"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/message"
+	"nekocode/tui/styles"
 )
 
 const queuedSourceID = "message-queue"

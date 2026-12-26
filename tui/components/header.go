@@ -6,10 +6,10 @@ import (
 	"strconv"
 	"strings"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/text"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"

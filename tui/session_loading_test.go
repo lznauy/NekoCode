@@ -13,8 +13,8 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components/block"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/block"
 )
 
 type delayedSessionRuntime struct {

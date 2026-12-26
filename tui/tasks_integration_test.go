@@ -12,11 +12,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/protocol"
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/components/message"
 	"nekocode/tui/styles"
-	"nekocode/protocol"
-	controlruntime "nekocode/runtime"
 )
 
 func TestBackgroundEventsDoNotChangeForegroundProjection(t *testing.T) {

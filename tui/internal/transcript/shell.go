@@ -4,8 +4,8 @@ import (
 	"strconv"
 	"strings"
 
-	"nekocode/tui/components/block"
 	"nekocode/protocol"
+	"nekocode/tui/components/block"
 )
 
 // A shell command can exit unsuccessfully even when the tool itself returned

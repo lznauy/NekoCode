@@ -5,11 +5,11 @@ import (
 	"strconv"
 	"strings"
 
+	"nekocode/internal/i18n"
+	"nekocode/protocol"
 	"nekocode/tui/components/block"
 	"nekocode/tui/components/message"
 	"nekocode/tui/styles"
-	"nekocode/internal/i18n"
-	"nekocode/protocol"
 )
 
 const (

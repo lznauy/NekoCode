@@ -6,9 +6,9 @@ import (
 	"slices"
 	"strings"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 
 	"github.com/charmbracelet/x/ansi"
 )
@@ -87,6 +87,9 @@ func (s *Suggestions) OpenMenu(title, empty string, items []controlruntime.Comma
 	s.items = slices.Clone(items)
 	s.menu = true
 	s.visible = true
+	if len(s.items) > 0 {
+		s.actionIdx = initialActionIndex(s.items[0])
+	}
 }
 
 // RefreshMenu replaces an open menu in place and keeps its current row when
@@ -116,8 +119,12 @@ func (s *Suggestions) RefreshMenu(title, empty string, items []controlruntime.Co
 	if index < 0 {
 		s.selectedIdx = min(s.selectedIdx, max(0, len(items)-1))
 		s.statusHint = ""
+		if len(items) > 0 {
+			s.actionIdx = initialActionIndex(items[s.selectedIdx])
+		}
 	} else {
 		s.selectedIdx = index
+		s.actionIdx = initialActionIndex(items[index])
 		for j, action := range items[index].Actions {
 			if action.Value == actionValue {
 				s.actionIdx = j
@@ -129,6 +136,15 @@ func (s *Suggestions) RefreshMenu(title, empty string, items []controlruntime.Co
 	s.scrollOff = min(s.scrollOff, s.selectedIdx, lastPage)
 	s.scrollOff = max(s.scrollOff, s.selectedIdx-maxVisibleSuggestions+1)
 	s.visible, s.menu = true, true
+}
+
+func initialActionIndex(item controlruntime.CommandMenuItem) int {
+	for i, action := range item.Actions {
+		if action.Current {
+			return i
+		}
+	}
+	return 0
 }
 
 func suggestionPrefix(value string) string {
@@ -178,8 +194,10 @@ func (s *Suggestions) Choice() (controlruntime.CommandMenuItem, bool) {
 		item.Value = strings.TrimSpace(item.Value)
 		item.Submit = false
 	}
-	if !item.Current && len(item.Actions) > 0 {
-		return item.Actions[s.actionIdx].Item(), true
+	if len(item.Actions) > 0 {
+		chosen := item.Actions[s.actionIdx].Item()
+		chosen.Current = item.Current && item.Actions[s.actionIdx].Current
+		return chosen, true
 	}
 	return item, true
 }
@@ -204,7 +222,7 @@ func (s *Suggestions) SelectValue(value string) {
 	for i, item := range s.items {
 		if item.Value == value || value != "" && (item.Key == value || item.Label == value) {
 			if s.selectedIdx != i {
-				s.actionIdx, s.statusHint = 0, ""
+				s.actionIdx, s.statusHint = initialActionIndex(item), ""
 			}
 			s.selectedIdx = i
 			s.scrollOff = max(0, i-maxVisibleSuggestions+1)
@@ -234,6 +252,7 @@ func (s *Suggestions) CycleAction(delta int) bool {
 	if !ok || len(item.Actions) == 0 {
 		return false
 	}
+	s.statusHint = ""
 	s.actionIdx = (s.actionIdx + delta + len(item.Actions)) % len(item.Actions)
 	return true
 }
@@ -243,7 +262,6 @@ func (s *Suggestions) Cycle(delta int) {
 		return
 	}
 	s.statusHint = ""
-	s.actionIdx = 0
 	s.selectedIdx += delta
 	if s.selectedIdx < 0 {
 		s.selectedIdx = len(s.items) - 1
@@ -251,6 +269,7 @@ func (s *Suggestions) Cycle(delta int) {
 	if s.selectedIdx >= len(s.items) {
 		s.selectedIdx = 0
 	}
+	s.actionIdx = initialActionIndex(s.items[s.selectedIdx])
 	if s.selectedIdx < s.scrollOff {
 		s.scrollOff = s.selectedIdx
 	}
@@ -438,9 +457,13 @@ func (s *Suggestions) renderRow(item controlruntime.CommandMenuItem, selected bo
 	}
 	buttons := make([]string, len(item.Actions))
 	for i, action := range item.Actions {
-		buttons[i] = s.sty.Muted.Render(action.Label)
-		if selected && i == s.actionIdx {
+		switch {
+		case selected && i == s.actionIdx:
 			buttons[i] = s.sty.Primary.Bold(true).Render("[" + action.Label + "]")
+		case action.Current:
+			buttons[i] = s.sty.Green.Render(action.Label)
+		default:
+			buttons[i] = s.sty.Muted.Render(action.Label)
 		}
 	}
 	actions := strings.Join(buttons, "  ")
@@ -449,35 +472,40 @@ func (s *Suggestions) renderRow(item controlruntime.CommandMenuItem, selected bo
 	// to miss, especially on wide terminal rows.
 	rail, marker := styles.Vertical, "  "
 	railStyle, labelStyle := s.sty.Border, s.sty.Muted
+	suffix := ""
 	if item.Current {
 		marker, labelStyle = "✓ ", s.sty.Green
 	}
 	if selected {
 		rail, marker = styles.HeavyVert, "▸ "
 		railStyle, labelStyle = s.sty.Primary.Bold(true), s.sty.Primary.Bold(true)
+		if item.Current {
+			suffix = " ✓"
+		}
 	}
 	prefix := railStyle.Render(rail) + " "
 	prefixWidth := ansi.StringWidth(prefix + marker)
+	suffixWidth := ansi.StringWidth(suffix)
 	visibleActions := actions
-	fullWidth := prefixWidth + ansi.StringWidth(item.Label) + 1 + ansi.StringWidth(actions)
+	fullWidth := prefixWidth + ansi.StringWidth(item.Label) + suffixWidth + 1 + ansi.StringWidth(actions)
 	if item.Tag != "" {
 		fullWidth += ansi.StringWidth(item.Tag) + 2
 	}
 	if fullWidth > width {
-		action := 0
+		action := initialActionIndex(item)
 		if selected && s.actionIdx < len(buttons) {
 			action = s.actionIdx
 		}
 		visibleActions = buttons[action]
 	}
-	if prefixWidth+ansi.StringWidth(item.Label)+1+ansi.StringWidth(visibleActions) > width {
+	if prefixWidth+ansi.StringWidth(item.Label)+suffixWidth+1+ansi.StringWidth(visibleActions) > width {
 		// Keep the original hierarchy where there is room; on a very narrow
 		// terminal drop only the decorative rail so the full name and action fit.
 		prefix = ""
 		prefixWidth = ansi.StringWidth(marker)
 	}
-	showTag := item.Tag != "" && prefixWidth+ansi.StringWidth(item.Label)+ansi.StringWidth(item.Tag)+3+ansi.StringWidth(visibleActions) <= width
-	availableLabel := max(1, width-prefixWidth-ansi.StringWidth(visibleActions)-1)
+	showTag := item.Tag != "" && prefixWidth+ansi.StringWidth(item.Label)+suffixWidth+ansi.StringWidth(item.Tag)+3+ansi.StringWidth(visibleActions) <= width
+	availableLabel := max(1, width-prefixWidth-suffixWidth-ansi.StringWidth(visibleActions)-1)
 	if showTag {
 		availableLabel -= ansi.StringWidth(item.Tag) + 3
 	}
@@ -488,6 +516,9 @@ func (s *Suggestions) renderRow(item controlruntime.CommandMenuItem, selected bo
 	identityWidth := min(labelWidth, availableLabel)
 	label += strings.Repeat(" ", max(0, identityWidth-ansi.StringWidth(label)))
 	row := prefix + labelStyle.Render(marker+label)
+	if suffix != "" {
+		row += s.sty.Green.Render(suffix)
+	}
 	if showTag {
 		tagStyle := s.sty.Muted
 		if item.Tag == s.Language.Text("已启用", "Enabled") || item.Tag == s.Language.Text("已就绪", "Ready") {

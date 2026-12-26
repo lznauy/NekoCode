@@ -5,11 +5,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/message"
 	"nekocode/internal/interaction"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/message"
 )
 
 func RoleLabel(dm controlruntime.DisplayMessage) string {

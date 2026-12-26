@@ -1,8 +1,8 @@
 package transcript
 
 import (
-	"nekocode/tui/components/message"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/message"
 )
 
 func WithTurnTelemetry(history []message.ChatMessage, telemetry *controlruntime.MetricsSnapshot) []message.ChatMessage {

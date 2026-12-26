@@ -13,10 +13,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/attachment"
 	"nekocode/internal/testutil"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/internal/taskpanel"
 )
 
 func queueKey(m *Model, code rune, mod tea.KeyMod) {

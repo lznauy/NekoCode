@@ -3,10 +3,10 @@ package history
 import (
 	"fmt"
 
-	"nekocode/tui/components"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/styles"
 )
 
 type Reader interface {

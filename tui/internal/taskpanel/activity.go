@@ -7,10 +7,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
-	"nekocode/tui/internal/transcript"
 	"nekocode/internal/interaction"
 	"nekocode/protocol"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/transcript"
 )
 
 const taskProcessCacheLimit = 2048

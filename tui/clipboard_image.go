@@ -8,10 +8,10 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
-	"nekocode/tui/internal/clipboard"
 	"nekocode/internal/attachment"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/clipboard"
 )
 
 type clipboardImageMsg struct {

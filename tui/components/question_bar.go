@@ -6,9 +6,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"

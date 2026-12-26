@@ -8,9 +8,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/styles"
-	controlruntime "nekocode/runtime"
 )
 
 func TestTaskListCrossPageSelection(t *testing.T) {

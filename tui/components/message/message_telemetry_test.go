@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/styles"
 	"nekocode/protocol"
+	"nekocode/tui/styles"
 
 	"github.com/charmbracelet/x/ansi"
 )

@@ -11,12 +11,12 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/components/message"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	"nekocode/runtime/api"
+	"nekocode/tui/components"
+	"nekocode/tui/components/message"
+	"nekocode/tui/styles"
 )
 
 type activityLevel int

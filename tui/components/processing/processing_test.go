@@ -4,10 +4,10 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
+	"nekocode/tui/components/block"
+	"nekocode/tui/styles"
 
 	"github.com/charmbracelet/x/ansi"
 )

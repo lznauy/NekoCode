@@ -13,9 +13,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/styles"
-	controlruntime "nekocode/runtime"
 )
 
 func TestLiveToolInspectorReceivesPreviewUpdates(t *testing.T) {

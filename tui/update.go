@@ -8,11 +8,11 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
+	"nekocode/internal/paniclog"
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/internal/commandpanel"
 	"nekocode/tui/internal/taskpanel"
-	"nekocode/internal/paniclog"
-	controlruntime "nekocode/runtime"
 )
 
 type menuRefreshTick struct{}

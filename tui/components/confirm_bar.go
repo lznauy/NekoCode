@@ -9,11 +9,11 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/interaction"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/styles"
 )
 
 type ConfirmBar struct {

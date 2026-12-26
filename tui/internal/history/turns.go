@@ -5,9 +5,9 @@ import (
 	"slices"
 	"strings"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components/message"
 	"nekocode/tui/internal/transcript"
-	controlruntime "nekocode/runtime"
 )
 
 type completedTurn struct {

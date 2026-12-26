@@ -6,8 +6,8 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
 )
 
 func (s *overlayState) selectedIndex() int {

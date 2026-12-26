@@ -6,9 +6,9 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
 	"nekocode/internal/text"
 	"nekocode/protocol"
+	"nekocode/tui/components"
 )
 
 func (m *Model) appendTaskQuery(input string) tea.Cmd {

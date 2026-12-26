@@ -24,13 +24,13 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
 	"nekocode/internal/config"
 	utilhttp "nekocode/internal/httpx"
 	"nekocode/provider"
 	"nekocode/provider/types"
 	rt "nekocode/runtime"
 	"nekocode/runtime/standard"
+	"nekocode/tui/components"
 )
 
 // Mirror the byte watermark in MiniMax selectRequestImages for this fixture.

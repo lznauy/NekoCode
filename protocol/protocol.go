@@ -255,11 +255,12 @@ type CommandMenuItem struct {
 type CommandMenuAction struct {
 	Label       string `json:"label"`
 	Value       string `json:"value"`
+	Current     bool   `json:"current,omitempty"`
 	RefreshMenu string `json:"refresh_menu,omitempty"`
 }
 
 func (a CommandMenuAction) Item() CommandMenuItem {
-	return CommandMenuItem{Label: a.Label, Value: a.Value, Submit: true, RefreshMenu: a.RefreshMenu}
+	return CommandMenuItem{Label: a.Label, Value: a.Value, Submit: true, Current: a.Current, RefreshMenu: a.RefreshMenu}
 }
 
 // TodoUpdate selects a saved plan, replaces its list, or patches named steps.

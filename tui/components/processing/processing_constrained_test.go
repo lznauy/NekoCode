@@ -5,10 +5,10 @@ import (
 	"testing"
 
 	"github.com/charmbracelet/x/ansi"
-	"nekocode/tui/components/block"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
+	"nekocode/tui/components/block"
+	"nekocode/tui/styles"
 )
 
 func TestSectionHeadingsFollowLanguageSwitch(t *testing.T) {

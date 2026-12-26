@@ -8,14 +8,14 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/message"
-	"nekocode/tui/components/processing"
-	"nekocode/tui/internal/transcript"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/message"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/internal/transcript"
 )
 
 type activityTestRuntime struct {

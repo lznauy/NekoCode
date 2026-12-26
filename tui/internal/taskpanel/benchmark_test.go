@@ -8,9 +8,9 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 
+	controlruntime "nekocode/runtime"
 	"nekocode/tui/components"
 	"nekocode/tui/styles"
-	controlruntime "nekocode/runtime"
 )
 
 func newTaskBenchmarkModel(b *testing.B) *Model {

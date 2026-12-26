@@ -10,9 +10,9 @@ import (
 	"github.com/charmbracelet/x/ansi"
 	"mvdan.cc/sh/v3/syntax"
 
+	"nekocode/protocol"
 	"nekocode/tui/components"
 	"nekocode/tui/styles"
-	"nekocode/protocol"
 )
 
 type shellProcessReader interface {

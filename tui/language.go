@@ -6,10 +6,10 @@ import (
 	"path/filepath"
 	"strings"
 
-	"nekocode/tui/components/processing"
 	"nekocode/internal/fs"
 	"nekocode/internal/i18n"
 	"nekocode/internal/slash"
+	"nekocode/tui/components/processing"
 )
 
 func languagePath() string { return filepath.Join(fs.NekocodeHome(), "tui-language") }

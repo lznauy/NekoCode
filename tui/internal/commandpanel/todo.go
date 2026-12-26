@@ -7,9 +7,9 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
+	"nekocode/internal/i18n"
 	"nekocode/tui/components"
 	"nekocode/tui/styles"
-	"nekocode/internal/i18n"
 )
 
 // The command and clipboard keep the full report. Only the panel folds result

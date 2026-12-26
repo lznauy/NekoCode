@@ -12,11 +12,11 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components/message"
-	"nekocode/tui/components/processing"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/message"
+	"nekocode/tui/components/processing"
 )
 
 func TestCompactionStaysInsideStatusFrameWithoutDuplicateResponse(t *testing.T) {

@@ -51,14 +51,14 @@ type managerState struct {
 	taskUpdateSequence uint64
 	mu                 sync.RWMutex
 
-	outputStore   *core.OutputStore
-	ctx           contextContent
-	contextWindow int
-	tracker       *token.Tracker
-	prefix        prefix.Tracker
-	revision      uint64
-	compactCount  int
-	trimCount     int
+	outputStore      *core.OutputStore
+	ctx              contextContent
+	contextWindow    int
+	tracker          *token.Tracker
+	prefix           prefix.Tracker
+	revision         uint64
+	compactCount     int
+	trimCount        int
 	compressor       *compaction.Compactor
 	prefixCacheModel llm.Client
 	lastTools        []types.ToolDef

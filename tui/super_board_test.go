@@ -10,11 +10,11 @@ import (
 	"github.com/charmbracelet/x/ansi"
 
 	"nekocode/agent/mode"
-	"nekocode/tui/components/message"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
 	"nekocode/protocol"
 	rt "nekocode/runtime"
+	"nekocode/tui/components/message"
+	"nekocode/tui/internal/taskpanel"
 )
 
 type boardRuntime struct {

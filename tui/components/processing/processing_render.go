@@ -7,11 +7,11 @@ import (
 	"slices"
 	"strings"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
 	"nekocode/internal/interaction"
 	"nekocode/protocol"
+	"nekocode/tui/components/block"
+	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"

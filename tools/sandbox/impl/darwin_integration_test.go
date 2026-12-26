@@ -30,10 +30,10 @@ func TestDarwinSeatbeltWorkspaceAndProtectedPaths(t *testing.T) {
 		}
 	}
 	for rel, content := range map[string]string{
-		".git/config":                  "[core]\n",
-		".mcp.json":                    "{}\n",
-		"packages/web/.vscode/a.json":  "{}\n",
-		"packages/web/.mcp.json":       "{}\n",
+		".git/config":                 "[core]\n",
+		".mcp.json":                   "{}\n",
+		"packages/web/.vscode/a.json": "{}\n",
+		"packages/web/.mcp.json":      "{}\n",
 	} {
 		if err := os.WriteFile(filepath.Join(ws, rel), []byte(content), 0o644); err != nil {
 			t.Fatal(err)

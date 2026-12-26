@@ -8,12 +8,12 @@ import (
 	"charm.land/bubbles/v2/spinner"
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components/block"
-	"nekocode/tui/components/processing"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
 	"nekocode/runtime/api"
+	"nekocode/tui/components/block"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/internal/taskpanel"
 )
 
 func (m *Model) toggleTasks() tea.Cmd {

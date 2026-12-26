@@ -7,10 +7,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/internal/transcript"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/transcript"
 )
 
 func (d *taskDetail) indexToolRecords(records []controlruntime.SubagentRecord) transcript.Tools {

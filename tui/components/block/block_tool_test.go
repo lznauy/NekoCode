@@ -5,8 +5,8 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/styles"
 	"nekocode/internal/i18n"
+	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"

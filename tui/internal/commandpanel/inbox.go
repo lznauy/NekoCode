@@ -8,10 +8,10 @@ import (
 	tea "charm.land/bubbletea/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/internal/taskpanel"
 	"nekocode/internal/i18n"
 	rt "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/internal/taskpanel"
 )
 
 // The parent task overlay stays open while the inbox owns keyboard focus.

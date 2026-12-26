@@ -8,12 +8,12 @@ import (
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/x/ansi"
 
-	"nekocode/tui/components"
-	"nekocode/tui/components/processing"
-	"nekocode/tui/styles"
 	"nekocode/internal/text"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/processing"
+	"nekocode/tui/styles"
 )
 
 func (m *Model) Resize(w, h int) {

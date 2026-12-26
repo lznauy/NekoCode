@@ -5,8 +5,8 @@ import (
 	"errors"
 	"fmt"
 
-	"nekocode/tui/internal/clipboard"
 	"nekocode/runtime/standard"
+	"nekocode/tui/internal/clipboard"
 
 	tea "charm.land/bubbletea/v2"
 )

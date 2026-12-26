@@ -2,8 +2,8 @@
 package message
 
 import (
-	"nekocode/tui/components/block"
 	"nekocode/protocol"
+	"nekocode/tui/components/block"
 )
 
 type ChatMessage struct {

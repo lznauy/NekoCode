@@ -4,8 +4,8 @@ import (
 	"strings"
 	"testing"
 
-	"nekocode/tui/components/message"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components/message"
 )
 
 func TestTransientTurnsEvictOldestAndSkipOversizedOutput(t *testing.T) {

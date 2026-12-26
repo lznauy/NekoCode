@@ -1,8 +1,8 @@
 package components
 
 import (
-	"nekocode/tui/components/processing"
 	"nekocode/protocol"
+	"nekocode/tui/components/processing"
 	"strings"
 )
 

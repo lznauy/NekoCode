@@ -12,7 +12,7 @@ import (
 )
 
 func registerModel(p *Parser, deps Deps) {
-	p.RegisterInfo("model", "Choose the active model", func(ctx context.Context, argText string) string {
+	p.RegisterInfo("model", "Choose model and reasoning effort", func(ctx context.Context, argText string) string {
 		if deps.CurrentModel == nil {
 			return "Model selection is unavailable."
 		}
@@ -30,10 +30,34 @@ func registerModel(p *Parser, deps Deps) {
 					fmt.Fprintf(&sb, "  %s\n", model.Name)
 				}
 			}
-			sb.WriteString("\n/model <name> to switch")
+			sb.WriteString("\n/model <name> [effort] to switch")
 			return sb.String()
 		}
-		name := strings.Join(strings.Fields(argText), " ")
+		var models []config.ModelConfig
+		if deps.SelectableModels != nil {
+			models, _ = deps.SelectableModels()
+		}
+		name, effortArg, targetModel, hasTarget := parseModelCommandArgs(argText, models)
+		var effort string
+		if effortArg != "" {
+			if deps.SetReasoningEffort == nil {
+				return "Reasoning effort switching is unavailable."
+			}
+			parsed, ok := config.ParseReasoningEffort(effortArg)
+			if !ok {
+				if hasTarget {
+					return "Usage: /model " + name + " [" + strings.Join(config.ReasoningCapabilityFor(targetModel).Values(), "|") + "]"
+				}
+				return "Unsupported reasoning effort: " + effortArg
+			}
+			if hasTarget {
+				capability := config.ReasoningCapabilityFor(targetModel)
+				if !capability.Supports(parsed) {
+					return "Usage: /model " + name + " [" + strings.Join(capability.Values(), "|") + "]"
+				}
+			}
+			effort = parsed
+		}
 		// The visible selection can be temporary. Only the settings owner
 		// knows whether an explicit choice still needs to be saved.
 		if deps.SwitchModel == nil {
@@ -42,24 +66,99 @@ func registerModel(p *Parser, deps Deps) {
 		if err := deps.SwitchModel(name); err != nil {
 			return err.Error()
 		}
+		if effortArg != "" {
+			if !hasTarget {
+				capability := config.ReasoningCapabilityFor(deps.CurrentModel())
+				if !capability.Supports(effort) {
+					return "Usage: /model " + name + " [" + strings.Join(capability.Values(), "|") + "]"
+				}
+			}
+			if err := deps.SetReasoningEffort(effort); err != nil {
+				return "Failed to switch reasoning effort: " + err.Error()
+			}
+			return settingFeedback(ctx, "Switched to "+current()+" (Effort: "+displayReasoningEffort(effort)+")")
+		}
 		return settingFeedback(ctx, "Switched to "+current())
 	})
 
-	p.RegisterMenu("model", func(_ context.Context, argText string) (protocol.CommandMenu, bool) {
+	p.RegisterMenu("model", func(ctx context.Context, argText string) (protocol.CommandMenu, bool) {
 		if argText != "" || deps.SelectableModels == nil {
 			return protocol.CommandMenu{}, false
 		}
+		language := i18n.FromContext(ctx, "")
 		models, active := deps.SelectableModels()
 		items := make([]protocol.CommandMenuItem, 0, len(models))
 		for _, model := range models {
-			items = append(items, protocol.CommandMenuItem{
-				Value: "/model " + model.Name, Label: model.Name,
+			item := protocol.CommandMenuItem{
+				Value:       "/model " + model.Name,
+				Label:       model.Name,
 				Description: model.Provider + " / " + model.Model,
-				Submit:      true, Current: model.Name == active,
-			})
+				Submit:      true,
+				Current:     model.Name == active,
+			}
+			levels := config.ReasoningCapabilityFor(model).Values()
+			if len(levels) > 1 {
+				currentLevel := normalizedEffortMenuValue(model.ReasoningEffort)
+				actions := make([]protocol.CommandMenuAction, 0, len(levels))
+				for _, level := range levels {
+					actions = append(actions, protocol.CommandMenuAction{
+						Label:   effortMenuLabel(level, language),
+						Value:   "/model " + model.Name + " " + level,
+						Current: level == currentLevel,
+					})
+				}
+				item.Actions = actions
+			}
+			items = append(items, item)
 		}
 		return protocol.CommandMenu{Title: "Choose model", Empty: "No models configured", Items: items}, true
 	})
+}
+
+func parseModelCommandArgs(argText string, models []config.ModelConfig) (name, effortArg string, target config.ModelConfig, found bool) {
+	full := strings.Join(strings.Fields(argText), " ")
+	for _, model := range models {
+		if model.Name == full {
+			return full, "", model, true
+		}
+	}
+	if i := strings.LastIndexByte(full, ' '); i > 0 {
+		candidateName := full[:i]
+		candidateEffort := full[i+1:]
+		for _, model := range models {
+			if model.Name == candidateName {
+				return candidateName, candidateEffort, model, true
+			}
+		}
+		if len(models) == 0 {
+			if _, ok := config.ParseReasoningEffort(candidateEffort); ok {
+				return candidateName, candidateEffort, config.ModelConfig{}, false
+			}
+		}
+	}
+	return full, "", config.ModelConfig{}, false
+}
+
+func normalizedEffortMenuValue(effort string) string {
+	parsed, ok := config.ParseReasoningEffort(effort)
+	if !ok {
+		return strings.ToLower(strings.TrimSpace(effort))
+	}
+	if parsed == "" {
+		return "auto"
+	}
+	return parsed
+}
+
+func effortMenuLabel(level string, language i18n.Language) string {
+	label := level
+	switch level {
+	case "auto":
+		label = "Auto"
+	case "none":
+		label = "Off"
+	}
+	return language.Option(label)
 }
 
 func registerEffort(p *Parser, deps Deps) {
@@ -99,24 +198,15 @@ func registerEffort(p *Parser, deps Deps) {
 			notice = fmt.Sprintf("(based on %s; unconfirmed by this provider)", capability.Reference)
 		}
 		levels := capability.Values()
-		if currentValue == "" {
-			currentValue = "auto"
-		}
+		currentValue = normalizedEffortMenuValue(currentValue)
 		items := make([]protocol.CommandMenuItem, 0, len(levels))
 		for _, level := range levels {
-			label := level
-			switch level {
-			case "auto":
-				label = "Auto"
-			case "none":
-				label = "Off"
-			}
 			description := reasoningEffortDescription(level, language)
 			if notice != "" {
 				description += " " + notice
 			}
 			items = append(items, protocol.CommandMenuItem{
-				Value: "/effort " + level, Label: language.Option(label),
+				Value: "/effort " + level, Label: effortMenuLabel(level, language),
 				Description: description,
 				Submit:      true, Current: level == currentValue,
 			})

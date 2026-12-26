@@ -2,10 +2,12 @@ package command
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
 	"nekocode/internal/config"
+	"nekocode/internal/i18n"
 	"nekocode/protocol"
 )
 
@@ -194,6 +196,76 @@ func TestModelCommandDelegatesEvenWhenAlreadySelected(t *testing.T) {
 	out = commandText(t, protocol.WithCommandStatusDisplay(context.Background()), p.Parse("/model pro"))
 	if switched != "pro" || out != "" {
 		t.Fatalf("switch model: output=%q switched=%q", out, switched)
+	}
+}
+
+func TestModelMenuIncludesEffortActionsAndSwitchesTogether(t *testing.T) {
+	models := []config.ModelConfig{
+		{Name: "claude", Provider: "anthropic", Model: "claude-sonnet-4-6", ReasoningEffort: "high"},
+		{Name: "plain", Provider: "custom", Model: "plain-chat"},
+		{Name: "my model", Provider: "deepseek", Model: "deepseek-v4-flash", ReasoningEffort: ""},
+	}
+	activeIdx := 0
+	var switched []string
+	var efforts []string
+	p := New(Deps{
+		CurrentModel: func() config.ModelConfig { return models[activeIdx] },
+		SelectableModels: func() ([]config.ModelConfig, string) {
+			return models, models[activeIdx].Name
+		},
+		SwitchModel: func(name string) error {
+			for i, m := range models {
+				if m.Name == name {
+					activeIdx = i
+					switched = append(switched, name)
+					return nil
+				}
+			}
+			return fmt.Errorf("model %q not found", name)
+		},
+		SetReasoningEffort: func(effort string) error {
+			models[activeIdx].ReasoningEffort = effort
+			efforts = append(efforts, effort)
+			return nil
+		},
+	})
+
+	menu, ok := p.Menu(i18n.WithLanguage(t.Context(), i18n.Chinese), "/model")
+	if !ok || len(menu.Items) != 3 {
+		t.Fatalf("model menu = %+v, %v", menu, ok)
+	}
+	if len(menu.Items[0].Actions) < 4 {
+		t.Fatalf("reasoning-capable model missing effort actions: %+v", menu.Items[0].Actions)
+	}
+	foundHigh := false
+	for _, act := range menu.Items[0].Actions {
+		if act.Value == "/model claude high" && act.Label == "高" && act.Current {
+			foundHigh = true
+		}
+	}
+	if !foundHigh {
+		t.Fatalf("active effort action not marked current: %+v", menu.Items[0].Actions)
+	}
+	if len(menu.Items[1].Actions) != 0 {
+		t.Fatalf("auto-only model should not expose effort actions: %+v", menu.Items[1].Actions)
+	}
+	if len(menu.Items[2].Actions) < 2 || !menu.Items[2].Actions[0].Current || menu.Items[2].Actions[0].Label != "自动" {
+		t.Fatalf("default effort should select Auto: %+v", menu.Items[2].Actions)
+	}
+
+	// Invalid effort must fail before mutating the active model.
+	out := commandText(t, t.Context(), p.Parse("/model my model extreme"))
+	if !strings.HasPrefix(out, "Usage: /model my model [") || len(switched) != 0 {
+		t.Fatalf("invalid effort mutated state: out=%q switched=%v", out, switched)
+	}
+
+	// Valid model with spaces + effort switches both together.
+	out = commandText(t, t.Context(), p.Parse("/model my model high"))
+	if !strings.Contains(out, "deepseek/deepseek-v4-flash") || !strings.Contains(out, "Effort: high") {
+		t.Fatalf("combined switch output = %q", out)
+	}
+	if len(switched) != 1 || switched[0] != "my model" || len(efforts) != 1 || efforts[0] != "high" {
+		t.Fatalf("switched=%v efforts=%v", switched, efforts)
 	}
 }
 

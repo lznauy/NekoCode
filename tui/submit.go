@@ -7,12 +7,12 @@ import (
 
 	tea "charm.land/bubbletea/v2"
 
-	"nekocode/tui/components"
-	"nekocode/tui/components/message"
 	"nekocode/internal/i18n"
 	"nekocode/internal/slash"
 	"nekocode/protocol"
 	controlruntime "nekocode/runtime"
+	"nekocode/tui/components"
+	"nekocode/tui/components/message"
 )
 
 // Resolve the highlighted row before choosing between a new turn and steering.
