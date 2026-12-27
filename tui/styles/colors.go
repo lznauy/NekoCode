@@ -4,8 +4,29 @@
 package styles
 
 import (
+	"image/color"
+	"sync/atomic"
+
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 )
+
+var activeColorProfile atomic.Int32
+
+func init() {
+	activeColorProfile.Store(int32(colorprofile.TrueColor))
+}
+
+// SetColorProfile records the active terminal color profile reported by Bubble
+// Tea so color helpers avoid 256-color quantization into the grayscale ramp.
+func SetColorProfile(profile colorprofile.Profile) {
+	activeColorProfile.Store(int32(profile))
+}
+
+// ColorProfile returns the active terminal color profile (defaults to TrueColor).
+func ColorProfile() colorprofile.Profile {
+	return colorprofile.Profile(activeColorProfile.Load())
+}
 
 // SubColors are reused cyclically when concurrency exceeds the palette size.
 var SubColors = [8]string{
@@ -23,10 +44,23 @@ const (
 	DiffGreen   = "#98c379"
 	DiffDelFg   = Red
 	DiffAddFg   = DiffGreen
-	DiffDelBg   = "#2b1b1d"
-	DiffAddBg   = "#18261d"
+	DiffDelBg   = "#3d1e22"
+	DiffAddBg   = "#1b3123"
 	DiffLineNum = "#8a8a8a"
 )
+
+// DiffDelBgColor returns the deletion-line background tuned for the active
+// terminal color profile. In 256-color terminals (e.g. WSL without
+// COLORTERM=truecolor), dark truecolor hexes otherwise quantize to gray.
+func DiffDelBgColor() color.Color {
+	return lipgloss.Complete(ColorProfile())(lipgloss.NoColor{}, lipgloss.Color("52"), lipgloss.Color(DiffDelBg))
+}
+
+// DiffAddBgColor returns the addition-line background tuned for the active
+// terminal color profile.
+func DiffAddBgColor() color.Color {
+	return lipgloss.Complete(ColorProfile())(lipgloss.NoColor{}, lipgloss.Color("22"), lipgloss.Color(DiffAddBg))
+}
 
 // MessageWidth returns the unified outer width for every chat message block
 // (user / assistant / system / error / processing). It tracks the terminal's

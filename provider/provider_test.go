@@ -7,6 +7,7 @@ import (
 
 	"nekocode/provider/anthropic"
 	"nekocode/provider/openai"
+	"nekocode/provider/responses"
 	"nekocode/provider/types"
 )
 
@@ -48,6 +49,10 @@ func TestFactory(t *testing.T) {
 	}
 	if New(Config{APIKey: "k", Model: "mimo-v3", Protocol: "openai"}) == nil {
 		t.Error("mimo + openai should return LLM")
+	}
+	respClient, ok := New(Config{APIKey: "k", Model: "gpt-5.4", Protocol: "openai-responses"}).(*responses.Client)
+	if !ok || respClient.BaseURL != "https://api.openai.com/v1" {
+		t.Fatalf("openai-responses factory = %#v", respClient)
 	}
 }
 

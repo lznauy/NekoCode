@@ -9,6 +9,7 @@ import (
 	"nekocode/tui/styles"
 
 	"charm.land/lipgloss/v2"
+	"github.com/charmbracelet/colorprofile"
 	"github.com/charmbracelet/x/ansi"
 )
 
@@ -61,6 +62,43 @@ func TestRenderEditPreviewUsesAccessibleDiffColors(t *testing.T) {
 	}
 	if !strings.Contains(lines[2], numFg) || !strings.Contains(lines[2], addFg+"new line") || !strings.Contains(lines[2], addBg) {
 		t.Fatalf("added line missing expected diff foreground or subtle background:\n%q", lines[2])
+	}
+}
+
+func TestRenderEditPreviewUsesDistinctANSI256DiffBackgrounds(t *testing.T) {
+	prev := styles.ColorProfile()
+	t.Cleanup(func() { styles.SetColorProfile(prev) })
+
+	styles.SetColorProfile(colorprofile.ANSI256)
+	sty := styles.DefaultStyles()
+	got := renderToolContent(ContentBlock{
+		Type:     BlockTool,
+		ToolName: "edit",
+		Content:  "[main.go#abc]\n-2:old line\n+2:new line",
+		Done:     true,
+	}, 40, &sty)
+	lines := strings.Split(got, "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 diff lines, got %d:\n%s", len(lines), got)
+	}
+	wantDelBg := ansi.NewStyle().BackgroundColor(lipgloss.Color("52")).String()
+	wantAddBg := ansi.NewStyle().BackgroundColor(lipgloss.Color("22")).String()
+	if !strings.Contains(lines[0], wantDelBg) {
+		t.Fatalf("ANSI256 deleted line should use dark red background 52, got:\n%q", lines[0])
+	}
+	if !strings.Contains(lines[1], wantAddBg) {
+		t.Fatalf("ANSI256 added line should use dark green background 22, got:\n%q", lines[1])
+	}
+
+	styles.SetColorProfile(colorprofile.ANSI)
+	got16 := renderToolContent(ContentBlock{
+		Type:     BlockTool,
+		ToolName: "edit",
+		Content:  "[main.go#abc]\n-2:old line\n+2:new line",
+		Done:     true,
+	}, 40, &sty)
+	if strings.Contains(got16, "\x1b[48;") {
+		t.Fatalf("16-color ANSI diff should omit background to avoid red-on-red:\n%q", got16)
 	}
 }
 

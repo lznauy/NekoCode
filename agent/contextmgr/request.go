@@ -43,9 +43,14 @@ type ModelRequest struct {
 func (m *Manager) Build() []types.Message {
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
-	out, _, _ := m.buildLocked(ModelRequest{})
-	for i := range out {
-		out[i].Source = ""
+	raw, _, _ := m.buildLocked(ModelRequest{})
+	out := make([]types.Message, 0, len(raw))
+	for _, msg := range raw {
+		if msg.Source == types.MessageSourceCompaction {
+			continue
+		}
+		msg.Source = ""
+		out = append(out, msg)
 	}
 	return out
 }
@@ -109,7 +114,7 @@ func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Me
 func (m *Manager) buildLocked(request ModelRequest) ([]types.Message, int, int) {
 	out := m.state.ctx.BuildLayer0()
 	systemEnd := len(out)
-	out = append(out, m.state.ctx.BuildData()...)
+	out = append(out, m.state.ctx.buildData(m.state.nativeCompaction)...)
 	history := m.visibleHistory()
 	if request.RecordNotice != "" {
 		insert := len(history)

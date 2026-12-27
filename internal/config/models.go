@@ -227,7 +227,7 @@ func validModelName(name string) bool {
 }
 
 func validProtocol(protocol string) bool {
-	return protocol == "" || protocol == "openai" || protocol == "anthropic"
+	return protocol == "" || protocol == "openai" || protocol == "openai-responses" || protocol == "anthropic"
 }
 
 // validateProviders has already normalized each provider and required at
@@ -268,7 +268,7 @@ func (c *Config) validateProviders() error {
 		}
 		seen[p.Name] = true
 		if !validProtocol(p.Protocol) {
-			return fmt.Errorf("provider %q protocol must be openai or anthropic", p.Name)
+			return fmt.Errorf("provider %q protocol must be openai, openai-responses, or anthropic", p.Name)
 		}
 		if len(p.Models) == 0 {
 			return fmt.Errorf("provider %q must contain at least one model", p.Name)
@@ -304,7 +304,7 @@ func (c *Config) validateProviderModels(p *ProviderConfig) error {
 		}
 		models[name] = true
 		if !validProtocol(m.Protocol) {
-			return fmt.Errorf("model %q protocol must be openai or anthropic", p.Name+"/"+name)
+			return fmt.Errorf("model %q protocol must be openai, openai-responses, or anthropic", p.Name+"/"+name)
 		}
 		if m.ContextWindow < 0 {
 			return fmt.Errorf("model %q context_window must not be negative", p.Name+"/"+name)

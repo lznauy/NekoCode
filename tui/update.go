@@ -13,6 +13,7 @@ import (
 	"nekocode/tui/components"
 	"nekocode/tui/internal/commandpanel"
 	"nekocode/tui/internal/taskpanel"
+	"nekocode/tui/styles"
 )
 
 type menuRefreshTick struct{}
@@ -75,6 +76,11 @@ func (m *Model) dispatchMessage(msg tea.Msg) tea.Cmd {
 		if m.picker.Pending && m.Suggestions.IsMenu() {
 			m.picker.Pending = false
 			m.refreshOpenSuggestions()
+		}
+	case tea.ColorProfileMsg:
+		styles.SetColorProfile(msg.Profile)
+		if m.Messages != nil {
+			m.Messages.Invalidate()
 		}
 	case tea.WindowSizeMsg:
 		m.resizeWindow(msg)

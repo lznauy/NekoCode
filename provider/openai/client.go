@@ -338,6 +338,9 @@ func (c *Client) buildBody(messages []types.Message, tools []types.ToolDef, stre
 func (c *Client) toAPIMessages(messages []types.Message, reasoning types.ReasoningSettings) []apiMessage {
 	out := make([]apiMessage, 0, len(messages))
 	for _, m := range messages {
+		if m.Source == types.MessageSourceCompaction {
+			continue
+		}
 		if m.Role == "system" && m.Content == "" {
 			continue
 		}

@@ -86,8 +86,9 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 	}
 	cutoff := batches[len(batches)-workingSetRecentBatches]
 	type plannedEdit struct {
-		index int
-		next  string
+		index   int
+		next    string
+		archive bool // true when an unarchived shell result should be persisted at commit time
 	}
 	var edits []plannedEdit
 	saved := 0
@@ -96,7 +97,7 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 			break
 		}
 		switch names[i] {
-		case "read", "grep", "glob", "tree", "list":
+		case "read", "grep", "glob", "tree", "list", "shell":
 		default:
 			continue
 		}
@@ -104,7 +105,22 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 		if msg.Role != "tool" || msg.IsError || msg.Source != "" || msg.DeferredContent != "" || len(msg.Images) > 0 || msg.SkillName != "" {
 			continue
 		}
-		if msg.ToolOutput.Path == "" || msg.ToolOutput.Incomplete || len(msg.Content) <= 2*workingSetPreviewBytes {
+		if msg.ToolOutput.Incomplete || len(msg.Content) <= 2*workingSetPreviewBytes {
+			continue
+		}
+		if msg.ToolOutput.Path == "" {
+			if names[i] != "shell" {
+				continue
+			}
+			// Estimate savings in memory; persist to OutputStore only on commit
+			// so an aborted requireFull plan never leaves orphan files on disk.
+			preview := core.LimitOutput(msg.Content, workingSetPreviewBytes)
+			delta := token.EstimateString(msg.Content) - token.EstimateString(preview)
+			if delta <= 0 {
+				continue
+			}
+			saved += delta
+			edits = append(edits, plannedEdit{index: i, archive: true})
 			continue
 		}
 		header := core.ArtifactHeader(msg.ToolOutput)
@@ -123,16 +139,39 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 	if len(edits) == 0 || (requireFull && saved < deficit) {
 		return false
 	}
+	applied := 0
+	actualSaved := 0
 	for _, edit := range edits {
 		msg := &history[edit.index]
+		if edit.archive {
+			output, err := m.state.outputStore.BoundOutput(core.ToolOutput{Text: msg.Content}, workingSetPreviewBytes)
+			if err != nil {
+				continue
+			}
+			next := output.Render()
+			if len(next) >= len(msg.Content) {
+				continue
+			}
+			actualSaved += token.EstimateString(msg.Content) - token.EstimateString(next)
+			msg.ToolOutput = output.Artifact
+			msg.Content = next
+			msg.ReadID = ""
+			applied++
+			continue
+		}
+		actualSaved += token.EstimateString(msg.Content) - token.EstimateString(edit.next)
 		msg.Content = edit.next
 		// A shortened preview cannot authorize edits to the original source file.
 		msg.ReadID = ""
+		applied++
+	}
+	if applied == 0 {
+		return false
 	}
 	m.state.revision++
 	// Only tool content changed. Subtract the same token savings from the
 	// provider estimate and keep the new local estimate as a floor.
-	m.state.tracker.RecordPrompt(max(m.totalTokenEstimate(), m.state.tracker.PromptEstimate()-saved))
+	m.state.tracker.RecordPrompt(max(m.totalTokenEstimate(), m.state.tracker.PromptEstimate()-actualSaved))
 	return true
 }
 

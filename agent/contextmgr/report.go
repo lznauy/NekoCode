@@ -55,6 +55,12 @@ func (m *Manager) Report() ContextReport {
 	r.SkillList = token.EstimateString(m.state.ctx.Skills)
 	r.Memory = token.EstimateTokens([]types.Message{historicalDataMessage("memory", m.state.ctx.Memory)})
 	r.Archive = token.EstimateTokens([]types.Message{historicalDataMessage("archive", m.state.ctx.Archive)})
+	if m.state.nativeCompaction && m.state.ctx.CompactionBlob != "" {
+		r.Archive += token.EstimateString(m.state.ctx.CompactionBlob)
+	}
+	if msg := userHistoryMessage(m.state.ctx.UserRequests); msg.Content != "" {
+		r.Archive += token.EstimateTokens([]types.Message{msg})
+	}
 
 	for _, msg := range m.state.ctx.Messages {
 		if msg.Content == clearedMarker {
@@ -74,7 +80,7 @@ func (m *Manager) Report() ContextReport {
 		}
 	}
 	r.Messages = token.EstimateModelTokens(m.state.ctx.Messages, m.state.reasoning, m.state.vision)
-	r.HasArchive = m.state.ctx.Archive != ""
+	r.HasArchive = m.state.ctx.Archive != "" || (m.state.nativeCompaction && m.state.ctx.CompactionBlob != "") || len(m.state.ctx.UserRequests) > 0
 	r.Archived = m.state.trimCount
 	r.CompactCount = m.state.compactCount
 	r.CompactionThreshold = m.state.compressor.Threshold(m.state.contextWindow)

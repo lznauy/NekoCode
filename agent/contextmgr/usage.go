@@ -93,7 +93,7 @@ func (m *Manager) RecordSubagent(tokens, hit, miss int) {
 
 func (m *Manager) totalTokenEstimate() int {
 	return token.EstimateTokens(m.state.ctx.BuildLayer0()) +
-		token.EstimateTokens(m.state.ctx.BuildData()) +
+		token.EstimateTokens(m.state.ctx.buildData(m.state.nativeCompaction)) +
 		token.EstimateModelTokens(m.state.ctx.Messages, m.state.reasoning, m.state.vision)
 }
 

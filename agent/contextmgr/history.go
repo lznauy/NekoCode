@@ -282,6 +282,8 @@ func (m *Manager) Reset() {
 	defer m.state.mu.Unlock()
 	m.clearLocked()
 	m.state.ctx.Archive = ""
+	m.state.ctx.CompactionBlob = ""
+	m.state.ctx.UserRequests = nil
 	m.state.transcript = nil
 	m.state.transcriptBase = 0
 	m.state.mixedRoles = false

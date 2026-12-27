@@ -42,7 +42,9 @@ type contextContent struct {
 	Memory string
 
 	// Layer 2 — semi-stable archive (only updated during LLM compaction).
-	Archive string
+	Archive        string
+	CompactionBlob string   // opaque server-side compaction item (e.g. OpenAI Responses)
+	UserRequests   []string // verbatim user prompts preserved across compaction
 
 	// Layer 3 — message history.
 	Messages []types.Message
@@ -144,11 +146,25 @@ func (c *contextContent) BuildLayer0() []types.Message {
 
 // BuildData projects stored text without adding messages to the transcript.
 func (c *contextContent) BuildData() []types.Message {
+	return c.buildData(true)
+}
+
+func (c *contextContent) buildData(includeCompaction bool) []types.Message {
 	var out []types.Message
 	for _, msg := range []types.Message{historicalDataMessage("memory", c.Memory), historicalDataMessage("archive", c.Archive)} {
 		if msg.Content != "" {
 			out = append(out, msg)
 		}
+	}
+	if includeCompaction && c.CompactionBlob != "" {
+		out = append(out, types.Message{
+			Role:    "user",
+			Source:  types.MessageSourceCompaction,
+			Content: c.CompactionBlob,
+		})
+	}
+	if msg := userHistoryMessage(c.UserRequests); msg.Content != "" {
+		out = append(out, msg)
 	}
 	return out
 }

@@ -267,7 +267,7 @@ func (cfg *Config) validateImageModels() error {
 			return fmt.Errorf("image understand model %q model id is required", m.Name)
 		}
 		if !validProtocol(resolved.Protocol) {
-			return fmt.Errorf("image understand model %q protocol must be openai or anthropic", m.Name)
+			return fmt.Errorf("image understand model %q protocol must be openai, openai-responses, or anthropic", m.Name)
 		}
 	}
 	return nil

@@ -7,6 +7,7 @@ import (
 	"nekocode/provider/anthropic"
 	"nekocode/provider/llm"
 	"nekocode/provider/openai"
+	"nekocode/provider/responses"
 	"nekocode/provider/types"
 )
 
@@ -31,8 +32,10 @@ func MaxOutputTokensFor(client LLM) int { return llm.MaxOutputTokensFor(client) 
 
 // The built-in clients support the full per-request contract.
 var (
-	_ RequestClient = (*anthropic.Client)(nil)
-	_ RequestClient = (*openai.Client)(nil)
+	_ RequestClient       = (*anthropic.Client)(nil)
+	_ RequestClient       = (*openai.Client)(nil)
+	_ RequestClient       = (*responses.Client)(nil)
+	_ llm.NativeCompactor = (*responses.Client)(nil)
 )
 
 // Config identifies one model endpoint.
@@ -51,11 +54,19 @@ type Config struct {
 	MaxTokens int
 }
 
-// New creates an LLM client. Protocol may be "openai" or "anthropic".
+// New creates an LLM client. Protocol may be "openai", "openai-responses", or "anthropic".
 func New(config Config) LLM {
 	switch config.Protocol {
 	case "anthropic":
 		client := anthropic.New(config.APIKey, config.BaseURL, config.Model)
+		client.SetReasoningSettings(config.Reasoning)
+		client.SetVision(config.Vision)
+		if config.MaxTokens > 0 {
+			client.SetMaxTokens(config.MaxTokens)
+		}
+		return client
+	case "openai-responses":
+		client := responses.New(config.APIKey, config.BaseURL, config.Model)
 		client.SetReasoningSettings(config.Reasoning)
 		client.SetVision(config.Vision)
 		if config.MaxTokens > 0 {

@@ -77,12 +77,12 @@ func TestWorkingSetCheckpointShrinksOldArtifactsPreservingTraceAndRecentPairs(t 
 	t.Logf("active message bytes: %d -> %d; archived results remain readable", oldBytes, newBytes)
 }
 
-func TestWorkingSetDoesNotShrinkErrorsExecutionLogsOrUnrecoverableResults(t *testing.T) {
+func TestWorkingSetDoesNotShrinkErrorsOrUnrecoverableResults(t *testing.T) {
 	store := core.NewOutputStore(t.TempDir())
 	m := New(Config{ContextWindow: 1_000_000})
 	m.SetOutputStore(store)
 	appendWorkingSetBatch(t, m, store, "failure", "grep", true)
-	appendWorkingSetBatch(t, m, store, "shell", "shell", false)
+	appendWorkingSetBatch(t, m, store, "shell-err", "shell", true)
 	foreign := core.NewOutputStore(t.TempDir())
 	appendWorkingSetBatch(t, m, foreign, "foreign", "read", false)
 	appendWorkingSetBatch(t, m, store, "missing", "read", false)
@@ -103,6 +103,76 @@ func TestWorkingSetDoesNotShrinkErrorsExecutionLogsOrUnrecoverableResults(t *tes
 	}
 	if reflect.DeepEqual(before.Messages, after.Messages) {
 		t.Fatal("fixture did not trigger checkpoint")
+	}
+}
+
+func TestWorkingSetShrinksOldArchivedShellLogsPreservingRecentAndErrors(t *testing.T) {
+	store := core.NewOutputStore(t.TempDir())
+	m := New(Config{ContextWindow: 1_000_000})
+	m.SetOutputStore(store)
+	appendWorkingSetBatch(t, m, store, "old-shell-ok", "shell", false)
+	appendWorkingSetBatch(t, m, store, "old-shell-err", "shell", true)
+	for i := 0; i < workingSetRecentBatches; i++ {
+		appendWorkingSetBatch(t, m, store, fmt.Sprintf("recent-shell-%d", i), "shell", false)
+	}
+	before := m.Snapshot()
+	if !m.checkpointWorkingSet(1000) {
+		t.Fatal("expected old archived shell output to shrink")
+	}
+	after := m.Snapshot()
+	if len(after.Messages[1].Content) >= len(before.Messages[1].Content) {
+		t.Fatalf("old non-error shell result did not shrink: %d -> %d", len(before.Messages[1].Content), len(after.Messages[1].Content))
+	}
+	if after.Messages[3].Content != before.Messages[3].Content {
+		t.Fatal("error shell result must not be shrunk")
+	}
+	recent := workingSetRecentBatches * 2
+	if !reflect.DeepEqual(before.Messages[len(before.Messages)-recent:], after.Messages[len(after.Messages)-recent:]) {
+		t.Fatal("recent shell batches must not be shrunk")
+	}
+}
+
+func TestWorkingSetArchivesAndShrinksMediumUnarchivedShellLogsWithoutLeaks(t *testing.T) {
+	storeDir := t.TempDir()
+	store := core.NewOutputStore(storeDir)
+	m := New(Config{ContextWindow: 1_000_000})
+	m.SetOutputStore(store)
+	// Typical 8KB shell output (< MaxOutputBytes 16KB) has no artifact path at delivery time.
+	mediumLog := strings.Repeat("go test pass line\n", 450)
+	m.AddAssistant(types.Message{Role: "assistant", ToolCalls: []types.ToolCall{{ID: "sh-med", Function: types.FunctionCall{Name: "shell", Arguments: `{}`}}}})
+	m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "shell", Message: types.Message{ToolCallID: "sh-med", Content: mediumLog}}})
+	for i := 0; i < workingSetRecentBatches; i++ {
+		appendWorkingSetBatch(t, m, store, fmt.Sprintf("recent-%d", i), "shell", false)
+	}
+
+	// Aborted requireFull check must not leave any new orphan file on disk.
+	entriesBefore, err := os.ReadDir(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m.checkpointWorkingSetIfSufficient(1_000_000) {
+		t.Fatal("expected huge deficit to abort requireFull checkpoint")
+	}
+	entriesAfterAbort, err := os.ReadDir(storeDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entriesAfterAbort) != len(entriesBefore) {
+		t.Fatalf("aborted checkpoint leaked artifact file: %d -> %d", len(entriesBefore), len(entriesAfterAbort))
+	}
+
+	// Actual checkpoint persists the full 8KB log to disk and shrinks active context to 1KB preview.
+	if !m.checkpointWorkingSet(500) {
+		t.Fatal("expected medium unarchived shell log to shrink")
+	}
+	after := m.Snapshot()
+	shrunk := after.Messages[1]
+	if len(shrunk.Content) >= len(mediumLog) || shrunk.ToolOutput.Path == "" {
+		t.Fatalf("expected archived preview, got len=%d path=%q", len(shrunk.Content), shrunk.ToolOutput.Path)
+	}
+	raw, err := os.ReadFile(shrunk.ToolOutput.Path)
+	if err != nil || string(raw) != mediumLog {
+		t.Fatalf("persisted artifact mismatch: err=%v len=%d", err, len(raw))
 	}
 }
 

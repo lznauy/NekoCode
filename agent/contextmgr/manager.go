@@ -66,6 +66,9 @@ type managerState struct {
 	// vision mirrors the active model's native image input capability so
 	// token estimation charges image tokens only when requests carry them.
 	vision bool
+	// nativeCompaction reports whether the active model understands opaque
+	// server-side compaction items (e.g. OpenAI Responses /responses/compact).
+	nativeCompaction bool
 	// Append-only projections remember their latest provider-visible value so
 	// unchanged controller state does not add noise to the cached prefix.
 	runtimeProjection appendProjection
@@ -298,12 +301,18 @@ func New(cfg Config) *Manager {
 		contextWindow:    cfg.ContextWindow,
 		reasoning:        cfg.Reasoning,
 		prefixCacheModel: cfg.PrefixCacheModel,
+		nativeCompaction: isNativeCompactor(cfg.PrefixCacheModel),
 	}, runtimePrompt: cfg.RuntimePrompt, toolPruner: cfg.ToolPruner, compaction: cfg.Compaction}
 	m.state.compressor = compaction.New(cfg.Summarizer, cfg.AutoCompactPercent)
 	if cfg.Summarizer == nil {
 		m.state.compressor.Model = cfg.CompactionModel
 	}
 	return m
+}
+
+func isNativeCompactor(client llm.Client) bool {
+	_, ok := client.(llm.NativeCompactor)
+	return ok
 }
 
 func (m *Manager) hasPrefixCacheSummarizer() bool {

@@ -25,6 +25,12 @@ type RequestClient interface {
 	ChatStreamWithOptions(context.Context, []types.Message, []types.ToolDef, types.RequestOptions) (<-chan types.StreamToken, <-chan error)
 }
 
+// NativeCompactor is optionally implemented by providers that support
+// server-side context compaction (such as OpenAI Responses /responses/compact).
+type NativeCompactor interface {
+	Compact(ctx context.Context, messages []types.Message) (encryptedContent string, usage types.StreamUsage, err error)
+}
+
 func SupportsRequestOptions(client Client) bool {
 	_, ok := client.(RequestClient)
 	return ok

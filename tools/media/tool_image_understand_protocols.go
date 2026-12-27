@@ -254,3 +254,99 @@ func (t *ImageUnderstandTool) executeAnthropicUnderstanding(ctx context.Context,
 	}
 	return text, nil
 }
+
+func (t *ImageUnderstandTool) executeOpenAIResponsesUnderstanding(ctx context.Context, cfg config.ImageUnderstandConfig, endpoint, prompt string, images []understandingImage, maxTokens int, onText func()) (string, error) {
+	content := []any{map[string]any{"type": "input_text", "text": prompt}}
+	for i, img := range images {
+		if len(images) > 1 {
+			content = append(content, map[string]any{"type": "input_text", "text": fmt.Sprintf("Image %d:", i+1)})
+		}
+		content = append(content, map[string]any{
+			"type":      "input_image",
+			"image_url": "data:" + img.mediaType + ";base64," + encodedImage(img.data),
+		})
+	}
+	body := map[string]any{
+		"model": cfg.Model,
+		"input": []any{map[string]any{
+			"type":    "message",
+			"role":    "user",
+			"content": content,
+		}},
+		"max_output_tokens": maxTokens,
+		"store":             false,
+	}
+	capability := config.ReasoningCapabilityFor(config.ModelConfig{Model: cfg.Model, Protocol: "openai-responses"})
+	if capability.DisableEffort != "" {
+		body["reasoning"] = map[string]string{"effort": capability.DisableEffort}
+	}
+	headers := map[string]string{}
+	if cfg.APIKey != "" {
+		headers["Authorization"] = "Bearer " + cfg.APIKey
+	}
+	var response struct {
+		Status            string `json:"status"`
+		IncompleteDetails *struct {
+			Reason string `json:"reason"`
+		} `json:"incomplete_details"`
+		Usage *struct {
+			InputTokens        int `json:"input_tokens"`
+			OutputTokens       int `json:"output_tokens"`
+			InputTokensDetails *struct {
+				CachedTokens int `json:"cached_tokens"`
+			} `json:"input_tokens_details"`
+			OutputTokensDetails *struct {
+				ReasoningTokens int `json:"reasoning_tokens"`
+			} `json:"output_tokens_details"`
+		} `json:"usage"`
+		Output []struct {
+			Type    string `json:"type"`
+			Content []struct {
+				Type string `json:"type"`
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"output"`
+	}
+	if err := t.postJSON(ctx, endpoint, headers, body, &response); err != nil {
+		return "", err
+	}
+	if response.Usage != nil {
+		raw := response.Usage
+		u := &providertypes.StreamUsage{
+			PromptTokens:     raw.InputTokens,
+			CompletionTokens: raw.OutputTokens,
+			UsageReported:    true,
+		}
+		if raw.InputTokensDetails != nil {
+			u.CacheUsageReported = true
+			u.CacheHitTokens = raw.InputTokensDetails.CachedTokens
+		}
+		if raw.OutputTokensDetails != nil {
+			u.ReasoningTokens = raw.OutputTokensDetails.ReasoningTokens
+		}
+		u.Normalize()
+		observeImageUsage(ctx, u)
+	}
+	var output []string
+	for _, item := range response.Output {
+		if item.Type != "message" {
+			continue
+		}
+		for _, part := range item.Content {
+			if (part.Type == "output_text" || part.Type == "text") && strings.TrimSpace(part.Text) != "" {
+				output = append(output, strings.TrimSpace(part.Text))
+			}
+		}
+	}
+	if len(output) == 0 {
+		return "", fmt.Errorf("image model returned an empty response")
+	}
+	if onText != nil {
+		onText()
+	}
+	text := strings.Join(output, "\n")
+	if response.Status == "incomplete" && response.IncompleteDetails != nil && response.IncompleteDetails.Reason == "max_output_tokens" {
+		text += imageUnderstandingTruncated
+	}
+	return text, nil
+}

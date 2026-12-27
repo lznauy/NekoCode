@@ -252,10 +252,28 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 	}()
 
 	var archive string
+	var compactionBlob string
 	var recent []types.Message
 	var trimmed int
+	usedNative := false
 	usedFork := false
 	if snap.prefixFork != nil {
+		if nc, ok := snap.prefixFork.client.(llm.NativeCompactor); ok {
+			var fatalErr error
+			compactionBlob, usedNative, fatalErr = m.tryNativeCompaction(ctx, snap, nc, &ev, &remainingCalls)
+			if fatalErr != nil {
+				if !force {
+					return false, fmt.Errorf("auto compact failed: %w", fatalErr)
+				}
+				return false, fatalErr
+			}
+			if usedNative {
+				recent = snap.prefixFork.recent
+				trimmed = snap.prefixFork.trimmed
+			}
+		}
+	}
+	if !usedNative && snap.prefixFork != nil {
 		var fatalErr error
 		archive, usedFork, fatalErr = m.tryCachePreservingSummary(ctx, snap, &ev, emitDelta, &remainingCalls)
 		if fatalErr != nil {
@@ -271,7 +289,7 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 			streamed.Reset()
 		}
 	}
-	if !usedFork {
+	if !usedNative && !usedFork {
 		// Optional relevance pruning (e.g. Jev): stale tool results in the
 		// summarized prefix are replaced by placeholders before the summarizer
 		// runs. Fail-open — pruner errors leave history untouched.
@@ -303,8 +321,8 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 	// Validate the candidate before the sole commit point. Request-specific
 	// tools/transients are still admitted by PrepareRequest after rebuilding.
 	candidate := m.state.ctx
-	candidate.Archive, candidate.Messages = archive, recent
-	projected := append(candidate.BuildLayer0(), candidate.BuildData()...)
+	candidate.Archive, candidate.CompactionBlob, candidate.UserRequests, candidate.Messages = archive, compactionBlob, nil, recent
+	projected := append(candidate.BuildLayer0(), candidate.buildData(m.state.nativeCompaction)...)
 	projected = append(projected, recent...)
 	finalBudget, err := token.EstimateRequestBudget(projected, nil, snap.budget, outputTokens, m.state.reasoning, m.state.vision, 0)
 	if err != nil {
@@ -313,11 +331,24 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 	if finalBudget.Remaining() < 0 {
 		return false, finalBudget
 	}
+	userRequests := mergePreservedUserRequests(m.state.ctx.UserRequests, snap.history, recent, snap.budget, finalBudget.Remaining())
+	if len(userRequests) > 0 {
+		candidate.UserRequests = userRequests
+		withUsers := append(candidate.BuildLayer0(), candidate.buildData(m.state.nativeCompaction)...)
+		withUsers = append(withUsers, recent...)
+		if userBudget, budgetErr := token.EstimateRequestBudget(withUsers, nil, snap.budget, outputTokens, m.state.reasoning, m.state.vision, 0); budgetErr == nil && userBudget.Remaining() >= 0 {
+			finalBudget = userBudget
+		} else {
+			userRequests = nil
+		}
+	}
 	recent = m.withRecordReferences(recent, finalBudget.Remaining())
 	if err := ctx.Err(); err != nil {
 		return false, err
 	}
 	m.state.ctx.Archive = archive
+	m.state.ctx.CompactionBlob = compactionBlob
+	m.state.ctx.UserRequests = userRequests
 	m.state.ctx.Messages = recent
 	for i := range m.state.ctx.Messages {
 		m.state.ctx.Messages[i].ReadID = ""
@@ -330,7 +361,11 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 	m.state.tracker.RecordPrompt(m.totalTokenEstimate())
 
 	used := m.estimatedTokens()
-	ev.Summary, ev.AfterTokens, ev.AfterMessages = archive, used, len(m.state.ctx.Messages)
+	summaryText := archive
+	if summaryText == "" && compactionBlob != "" {
+		summaryText = "[server-side compaction]"
+	}
+	ev.Summary, ev.AfterTokens, ev.AfterMessages = summaryText, used, len(m.state.ctx.Messages)
 	return true, nil
 }
 
@@ -338,6 +373,53 @@ func contextFullError(used, budget int) error {
 	budget = token.EffectiveWindow(budget)
 	return fmt.Errorf("context full: %d tokens used of %d budget (only %d remaining)",
 		used, budget, budget-used)
+}
+
+// tryNativeCompaction calls a provider's server-side compaction endpoint
+// (e.g. OpenAI Responses /v1/responses/compact) on the prefix being trimmed.
+// Any recoverable error falls back seamlessly to local text summarization.
+func (m *Manager) tryNativeCompaction(ctx context.Context, snap *compactionSnapshot, nc llm.NativeCompactor, ev *protocol.CompactionEvent, remaining *int) (blob string, ok bool, fatalErr error) {
+	plan := snap.prefixFork
+	if plan == nil || len(plan.messages) < 2 {
+		return "", false, nil
+	}
+	if err := m.checkCompaction(ctx, snap); err != nil {
+		return "", false, err
+	}
+	if m.compaction.Observe != nil && ev.Status == "" {
+		ev.Status = protocol.CompactionStarted
+		m.compaction.Observe(ctx, *ev)
+	}
+	*remaining--
+	prefix := plan.messages[:len(plan.messages)-1]
+	inputTokens := token.EstimateTokens(prefix)
+	start := time.Now()
+	if err := modelbudget.AdmitWithInput(modelbudget.WithRole(ctx, modelbudget.Work, ""), inputTokens); err != nil {
+		return "", false, err
+	}
+	blob, usage, err := nc.Compact(ctx, prefix)
+	usage.Normalize()
+	m.recordLLMUsage(usage)
+	modelbudget.ChargeTokens(ctx, usage.PromptTokens+usage.CompletionTokens, usage.UsageReported || usage.HasTokens(), func() int {
+		return inputTokens + token.EstimateString(blob)
+	})
+	m.writeCompactionCall(ctx, plan.client, usage, start, err)
+	if ctx.Err() != nil {
+		return "", false, ctx.Err()
+	}
+	if checkErr := m.checkCompaction(ctx, snap); checkErr != nil {
+		return "", false, checkErr
+	}
+	if errors.Is(err, modelbudget.ErrTokenLimit) || errors.Is(err, modelbudget.ErrExhausted) {
+		return "", false, err
+	}
+	if err == nil && strings.TrimSpace(blob) != "" {
+		logger.Log("native_compact: compacted %d prefix msgs, kept %d recent msgs, blob_bytes=%d",
+			len(prefix), len(plan.recent), len(blob))
+		return blob, true, nil
+	}
+	logger.Log("native_compact: falling back to text summary (%v)", err)
+	return "", false, nil
 }
 
 // tryCachePreservingSummary executes a single summary call that forks the warm
@@ -350,7 +432,7 @@ func (m *Manager) tryCachePreservingSummary(ctx context.Context, snap *compactio
 	if err := m.checkCompaction(ctx, snap); err != nil {
 		return "", false, err
 	}
-	if m.compaction.Observe != nil {
+	if m.compaction.Observe != nil && ev.Status == "" {
 		ev.Status = protocol.CompactionStarted
 		m.compaction.Observe(ctx, *ev)
 	}
@@ -464,12 +546,12 @@ func (m *Manager) buildPrefixForkPlanLocked(window int, c *compaction.Compactor,
 	}
 	prefixRaw := m.state.ctx.Messages[:rawKeepStart]
 	visiblePrefix := m.filterValidMessages(prefixRaw)
-	if len(visiblePrefix) == 0 && strings.TrimSpace(m.state.ctx.Archive) == "" {
+	if len(visiblePrefix) == 0 && strings.TrimSpace(m.state.ctx.Archive) == "" && strings.TrimSpace(m.state.ctx.CompactionBlob) == "" {
 		return nil
 	}
 	wirePrefix := make([]types.Message, 0, len(visiblePrefix)+6)
 	wirePrefix = append(wirePrefix, m.state.ctx.BuildLayer0()...)
-	wirePrefix = append(wirePrefix, m.state.ctx.BuildData()...)
+	wirePrefix = append(wirePrefix, m.state.ctx.buildData(m.state.nativeCompaction)...)
 	wirePrefix = append(wirePrefix, visiblePrefix...)
 	wirePrefix = append(wirePrefix, types.Message{
 		Role:    "user",

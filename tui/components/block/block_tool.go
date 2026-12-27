@@ -371,11 +371,11 @@ func renderEditPreview(content string, width int, sty *styles.Styles) string {
 	reset := ansi.ResetStyle
 
 	delLineBg := lipgloss.NewStyle().
-		Background(lipgloss.Color(styles.DiffDelBg)).
+		Background(styles.DiffDelBgColor()).
 		Width(width).
 		Render
 	addLineBg := lipgloss.NewStyle().
-		Background(lipgloss.Color(styles.DiffAddBg)).
+		Background(styles.DiffAddBgColor()).
 		Width(width).
 		Render
 

@@ -244,6 +244,9 @@ func (t *ImageUnderstandTool) sendImages(ctx context.Context, cfg config.ImageUn
 	case "openai":
 		toolText, toolErr := t.executeOpenAIUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens, onText)
 		return core.ToolOutput{Text: toolText}, toolErr
+	case "openai-responses":
+		toolText, toolErr := t.executeOpenAIResponsesUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens, onText)
+		return core.ToolOutput{Text: toolText}, toolErr
 	case "anthropic":
 		toolText, toolErr := t.executeAnthropicUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens)
 		if toolErr == nil {
@@ -486,10 +489,14 @@ func imageUnderstandEndpoint(baseURL, protocol string) (string, error) {
 			baseURL = "https://api.openai.com/v1"
 		}
 	}
-	if protocol == "anthropic" {
+	switch protocol {
+	case "anthropic":
 		return utilurl.JoinURLPathWithVersion(baseURL, "v1", "messages"), nil
+	case "openai-responses":
+		return utilurl.JoinURLPathWithVersion(baseURL, "v1", "responses"), nil
+	default:
+		return utilurl.JoinURLPathWithVersion(baseURL, "v1", "chat/completions"), nil
 	}
-	return utilurl.JoinURLPathWithVersion(baseURL, "v1", "chat/completions"), nil
 }
 
 func (t *ImageUnderstandTool) modelNames() []string {

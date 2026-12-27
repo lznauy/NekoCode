@@ -108,7 +108,8 @@ func (s *Snapshot) forkConversation() *Snapshot {
 	f.TodoGroup, f.SequentialPlans, f.TodoPlans, f.Todos = s.TodoGroup, s.SequentialPlans, s.TodoPlans, s.Todos
 	f.TaskUpdateSequence = s.TaskUpdateSequence
 	f.SystemPrompt, f.Skills, f.LoadedSkills = s.SystemPrompt, s.Skills, s.LoadedSkills
-	f.Memory, f.Archive = s.Memory, s.Archive
+	f.Memory, f.Archive, f.CompactionBlob = s.Memory, s.Archive, s.CompactionBlob
+	f.UserRequests = append([]string(nil), s.UserRequests...)
 	f.Messages, f.Transcript = s.Messages, s.Transcript
 	f.ContextWindow, f.TrackerPrompt, f.TrackerNewTokens = s.ContextWindow, s.TrackerPrompt, s.TrackerNewTokens
 	f.CompactCount, f.TrimCount = s.CompactCount, s.TrimCount
@@ -206,6 +207,9 @@ func (fork *Snapshot) rewriteReferences(ctx context.Context, copied map[string]s
 		r.lengths[i] = slices.Compact(sizes)
 	}
 	fork.Archive, _ = r.replace(fork.Archive, nil)
+	for i := range fork.UserRequests {
+		fork.UserRequests[i], _ = r.replace(fork.UserRequests[i], nil)
+	}
 	fork.Memory, _ = r.replace(fork.Memory, nil)
 	fork.Skills, _ = r.replace(fork.Skills, nil)
 	for _, messages := range [][]types.Message{fork.Messages, fork.Transcript} {

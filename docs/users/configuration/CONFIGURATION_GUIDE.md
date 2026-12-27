@@ -4,7 +4,7 @@
 
 ## 配置模型
 
-`~/.nekocode/config.json` 的 `active` 写作 `provider/model`，其中 model 可用别名。每个 provider 共用 `base_url`、`api_key` 和默认 `protocol`（`openai` 或 `anthropic`）。模型条目可用 ID 字符串或对象。顶层字段用小写，禁止重名。用 `nekocode-tui model list --json` 检查，`/model` 切换。
+`~/.nekocode/config.json` 的 `active` 写作 `provider/model`，其中 model 可用别名。每个 provider 共用 `base_url`、`api_key` 和默认 `protocol`（`openai`、`openai-responses` 或 `anthropic`）。模型条目可用 ID 字符串或对象。顶层字段用小写，禁止重名。用 `nekocode-tui model list --json` 检查，`/model` 切换。
 
 `context_window` 优先于公共目录、内置兼容表和系统默认值。目录按服务地址和模型 ID 匹配，缓存 24 小时，更新在下次启动生效。设 `NEKOCODE_MODEL_CATALOG_OFFLINE=1` 可离线使用。`reasoning_effort` 留空或用 `auto` 采用模型默认值，`/effort` 列出已识别档位。
 

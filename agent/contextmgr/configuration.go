@@ -57,6 +57,9 @@ type ModelContext struct {
 	// Token estimation only charges image tokens when the request will
 	// actually carry them, so switching models re-prices history correctly.
 	Vision bool
+	// NativeCompaction reports whether the active model accepts opaque
+	// server-side compaction items (e.g. OpenAI Responses API).
+	NativeCompaction bool
 	// CompactionWindow is the summarizer model's context window. It feeds
 	// the pre-flight check that refuses summary requests the summarizer
 	// cannot possibly read (e.g. a large-context session switched to a
@@ -77,6 +80,7 @@ func (m *Manager) ConfigureModel(cfg ModelContext) {
 	m.state.reasoning = cfg.Reasoning
 	m.state.vision = cfg.Vision
 	m.state.prefixCacheModel = cfg.PrefixCacheModel
+	m.state.nativeCompaction = cfg.NativeCompaction || isNativeCompactor(cfg.PrefixCacheModel)
 	m.state.lastTools = nil
 	m.state.prefix.Reset()
 	if m.state.compressor != nil {

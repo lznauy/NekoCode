@@ -7,6 +7,7 @@ import (
 	ctxmgr "nekocode/agent/contextmgr"
 	"nekocode/internal/config"
 	"nekocode/provider"
+	"nekocode/provider/llm"
 )
 
 func modelEndpoint(m config.ModelConfig, limit int) provider.Config {
@@ -63,10 +64,11 @@ func (b *Bot) rebuildAgentLocked() {
 	if sameModelEndpoint(am, fm) {
 		prefixCacheModel = mainClient
 	}
+	_, nativeCompaction := mainClient.(llm.NativeCompactor)
 	b.sessions.ctxMgr.ConfigureModel(ctxmgr.ModelContext{
 		Window: am.EffectiveContextWindow(), AutoCompactPercent: b.cfg.EffectiveAutoCompactPercent(),
 		CompactionModel: compactionModel, PrefixCacheModel: prefixCacheModel,
-		Reasoning: model.Reasoning, Vision: model.Vision,
+		Reasoning: model.Reasoning, Vision: model.Vision, NativeCompaction: nativeCompaction,
 		CompactionWindow: fm.EffectiveContextWindow(),
 	})
 

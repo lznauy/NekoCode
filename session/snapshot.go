@@ -74,6 +74,8 @@ type Snapshot struct {
 	Skills                 string          `json:"skills"`
 	Memory                 string          `json:"memory"`
 	Archive                string          `json:"archive"`
+	CompactionBlob         string          `json:"compaction_blob,omitempty"`
+	UserRequests           []string        `json:"user_requests,omitempty"`
 	Messages               []types.Message `json:"-"`
 	Transcript             []types.Message `json:"-"`
 	TranscriptBase         int             `json:"-"`
@@ -748,6 +750,8 @@ func (s *Snapshot) CaptureContext(snap ctxmgr.ManagerSnapshot, promptTokens, com
 	s.Skills = snap.Skills
 	s.Memory = snap.Memory
 	s.Archive = snap.Archive
+	s.CompactionBlob = snap.CompactionBlob
+	s.UserRequests = append([]string(nil), snap.UserRequests...)
 	s.Messages = snap.Messages
 	s.Transcript = snap.Transcript
 	s.TranscriptBase = snap.TranscriptBase
@@ -787,6 +791,8 @@ func (s *Snapshot) ContextSnapshot() ctxmgr.ManagerSnapshot {
 		SystemPrompt:       s.SystemPrompt,
 		Skills:             s.Skills,
 		Archive:            s.Archive,
+		CompactionBlob:     s.CompactionBlob,
+		UserRequests:       append([]string(nil), s.UserRequests...),
 		Memory:             s.Memory,
 		Messages:           append([]types.Message(nil), s.Messages...),
 		Transcript:         append([]types.Message(nil), s.Transcript...),

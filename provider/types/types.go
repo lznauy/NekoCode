@@ -201,6 +201,13 @@ const (
 	// MessageSourceRuntimeEvent marks an immutable controller event that is
 	// hidden by interaction surfaces but remains part of conversation history.
 	MessageSourceRuntimeEvent = "runtime-event"
+	// MessageSourceUserHistory marks verbatim chronological user requests
+	// preserved across compaction without re-summarization.
+	MessageSourceUserHistory = "user-history"
+	// MessageSourceCompaction marks an opaque server-side compaction item
+	// (e.g. OpenAI Responses /responses/compact encrypted_content). Providers
+	// that do not understand it skip it at the wire boundary.
+	MessageSourceCompaction = "compaction"
 )
 
 // IsPublicUserInput identifies original user text eligible for a role handoff
@@ -256,7 +263,7 @@ func (m Message) IsConversationUser() bool {
 		return false
 	}
 	switch m.Source {
-	case "system", MessageSourceVolatileTail, MessageSourceRuntimeContext, MessageSourceHint, MessageSourceRuntimeEvent, MessageSourceContextData, MessageSourceSkillWorkflow, MessageSourceRoleHistory:
+	case "system", MessageSourceVolatileTail, MessageSourceRuntimeContext, MessageSourceHint, MessageSourceRuntimeEvent, MessageSourceContextData, MessageSourceSkillWorkflow, MessageSourceRoleHistory, MessageSourceUserHistory, MessageSourceCompaction:
 		return false
 	default:
 		return true
@@ -466,10 +473,14 @@ func ModelBaseURL(protocol, configured string) string {
 	if configured != "" {
 		return configured
 	}
-	if protocol == "anthropic" {
+	switch protocol {
+	case "anthropic":
 		return "https://api.anthropic.com/v1"
+	case "openai-responses":
+		return "https://api.openai.com/v1"
+	default:
+		return "https://api.deepseek.com/v1"
 	}
-	return "https://api.deepseek.com/v1"
 }
 
 // BaseClient holds common fields and setters shared by all LLM client implementations.

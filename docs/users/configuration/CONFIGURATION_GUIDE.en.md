@@ -4,7 +4,7 @@
 
 ## Configure models
 
-Set `active` in `~/.nekocode/config.json` to `provider/model`, using the model ID or alias. Models in a provider share `base_url`, `api_key` and the default `protocol` (`openai` or `anthropic`). Each model can be an ID string or an object. Use lowercase top-level keys and avoid duplicates. Inspect with `nekocode-tui model list --json` and switch with `/model`.
+Set `active` in `~/.nekocode/config.json` to `provider/model`, using the model ID or alias. Models in a provider share `base_url`, `api_key` and the default `protocol` (`openai`, `openai-responses`, or `anthropic`). Each model can be an ID string or an object. Use lowercase top-level keys and avoid duplicates. Inspect with `nekocode-tui model list --json` and switch with `/model`.
 
 `context_window` takes precedence over the public catalog, built-in compatibility table and system default. Catalog entries match endpoint and model ID. Updates are cached for 24 hours and take effect at next startup. Set `NEKOCODE_MODEL_CATALOG_OFFLINE=1` for offline use. Leave `reasoning_effort` blank or use `auto` for the model default. `/effort` lists recognized settings.
 

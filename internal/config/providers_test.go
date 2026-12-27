@@ -39,6 +39,16 @@ func TestGroupedModelsResolveAndPersist(t *testing.T) {
 	if got, ok := cfg.LookupModelConfig("relay/model-c"); !ok || got.Protocol != "anthropic" {
 		t.Fatalf("protocol override lost: %+v", got)
 	}
+	var respCfg Config
+	if err := json.Unmarshal([]byte(`{"providers":[{"name":"openai","protocol":"openai-responses","models":["gpt-5.4"]}]}`), &respCfg); err != nil {
+		t.Fatal(err)
+	}
+	if err := Validate(&respCfg); err != nil {
+		t.Fatalf("openai-responses protocol rejected: %v", err)
+	}
+	if got := respCfg.ActiveModelConfig(); got.Protocol != "openai-responses" {
+		t.Fatalf("resolved protocol = %q, want openai-responses", got.Protocol)
+	}
 	if _, ok := cfg.LookupModelConfig("coder"); ok {
 		t.Fatal("unqualified reference accepted")
 	}

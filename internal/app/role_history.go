@@ -205,7 +205,7 @@ func (r *mainRole) resumeContext(snapshot *session.Snapshot) (contextmgr.Manager
 }
 
 func hasRoleHistory(snap *contextmgr.ManagerSnapshot) bool {
-	return snap.TranscriptBase > 0 || len(snap.Transcript) > 0 || len(snap.Messages) > 0 || snap.Archive != ""
+	return snap.TranscriptBase > 0 || len(snap.Transcript) > 0 || len(snap.Messages) > 0 || snap.Archive != "" || snap.CompactionBlob != ""
 }
 
 func projectRoleHistory(ctx context.Context, role types.RoleIdentity, window int, transcript session.Transcript) (*contextmgr.RoleHistory, error) {

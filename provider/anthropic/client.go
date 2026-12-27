@@ -185,6 +185,9 @@ func (c *Client) toMessages(messages []types.Message, reasoning types.ReasoningS
 	var out []message
 
 	for _, msg := range messages {
+		if msg.Source == types.MessageSourceCompaction {
+			continue
+		}
 		if msg.Role == "system" {
 			if msg.Source == types.MessageSourceVolatileTail {
 				out = append(out, message{Role: "user", Content: msg.Content})

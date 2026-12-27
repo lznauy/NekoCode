@@ -21,6 +21,8 @@ type ManagerSnapshot struct {
 	SystemPrompt          string
 	Skills                string
 	Archive               string
+	CompactionBlob        string
+	UserRequests          []string
 	Memory                string
 	Hints                 string
 	Messages              []types.Message
@@ -66,6 +68,8 @@ func (m *Manager) Snapshot() ManagerSnapshot {
 		SystemPrompt:          m.state.ctx.SystemPrompt,
 		Skills:                m.state.ctx.Skills,
 		Archive:               m.state.ctx.Archive,
+		CompactionBlob:        m.state.ctx.CompactionBlob,
+		UserRequests:          cloneStrings(m.state.ctx.UserRequests),
 		Memory:                m.state.ctx.Memory,
 		Hints:                 m.state.ctx.Hints,
 		Messages:              types.CloneMessages(m.state.ctx.Messages),
@@ -111,6 +115,8 @@ func (m *Manager) Restore(snap ManagerSnapshot) {
 	m.state.ctx.SystemPrompt = snap.SystemPrompt
 	m.state.ctx.Skills = snap.Skills
 	m.state.ctx.Archive = snap.Archive
+	m.state.ctx.CompactionBlob = snap.CompactionBlob
+	m.state.ctx.UserRequests = cloneStrings(snap.UserRequests)
 	m.state.ctx.Memory = snap.Memory
 	m.state.ctx.Hints = snap.Hints
 	m.state.runtimePolicy = ""
