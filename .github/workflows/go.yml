@@ -16,7 +16,47 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  go:
+  go-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Check formatting
+        run: |
+          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
+          test -z "$unformatted" || { printf '%s\n' "$unformatted"; exit 1; }
+      - name: Architecture boundaries
+        run: go test ./internal/architecture
+      - name: Build
+        run: go build ./...
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: make -f build/makefile test
+      - name: Compile external Runtime consumer
+        run: sh scripts/test-runtime-sdk.sh
+
+  # Race detector runs in parallel with the standard Go suite so failures remain
+  # clearly attributed without adding 5+ minutes serially to the critical path.
+  go-race:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Race detector
+        run: make -f build/makefile test TEST_FLAGS=-race
+
+  go-cross-and-security:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -29,21 +69,14 @@ jobs:
       - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: 0.16.0
-      - name: Create portable Linux amd64 Zig CC wrapper
+      - name: Portable Linux Zig build
         run: |
           cat > /tmp/zigcc-linux-amd64 <<'EOF'
           #!/bin/sh
           exec zig cc -target x86_64-linux-gnu "$@"
           EOF
           chmod +x /tmp/zigcc-linux-amd64
-      - name: Check formatting
-        run: |
-          unformatted="$(git ls-files -z '*.go' | xargs -0 gofmt -l)"
-          test -z "$unformatted" || { printf '%s\n' "$unformatted"; exit 1; }
-      - name: Build
-        run: CC=/tmp/zigcc-linux-amd64 go build ./...
-      - name: Compile external Runtime consumer
-        run: CC=/tmp/zigcc-linux-amd64 sh scripts/test-runtime-sdk.sh
+          CC=/tmp/zigcc-linux-amd64 go build ./cmd/nekocode ./cmd/headless ./cmd/daemon
       - name: Cross-compile Windows entry points
         env:
           GOOS: windows
@@ -57,13 +90,23 @@ jobs:
           EOF
           chmod +x /tmp/zigcc-windows-amd64
           go build ./adapter/headless ./adapter/acp ./cmd/headless ./cmd/daemon ./cmd/nekocode
-      - name: Architecture boundaries
-        run: go test ./internal/architecture
-      - name: Test
-        run: CC=/tmp/zigcc-linux-amd64 make -f build/makefile test
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
+
+  offline-evals:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ inputs.checkout_ref }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: evals/go.mod
+          cache-dependency-path: evals/go.sum
+          cache: true
       - name: Test standalone evals Go module
         working-directory: evals
-        run: CC=/tmp/zigcc-linux-amd64 go test -count=1 ./...
+        run: go test -count=1 ./...
       - name: Install evaluator sandbox
         run: |
           if ! command -v bwrap >/dev/null; then
@@ -77,13 +120,3 @@ jobs:
         run: |
           python3 -c 'import sys; assert sys.version_info >= (3, 11), "offline evals require Python 3.11+"'
           python3 -m unittest discover -s tests -v
-      - name: Vet
-        run: CC=/tmp/zigcc-linux-amd64 go vet ./...
-
-      # Race detector: agent/contextmgr/runtime are the concurrency-dense core.
-      # run separately so failures are attributed to races, not regular tests.
-      - name: Race detector
-        run: CC=/tmp/zigcc-linux-amd64 make -f build/makefile test TEST_FLAGS=-race
-
-      - name: govulncheck
-        run: go run golang.org/x/vuln/cmd/govulncheck@v1.3.0 ./...
