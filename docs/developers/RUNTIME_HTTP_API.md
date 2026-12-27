@@ -106,7 +106,7 @@ Check `GET /capabilities` for `worktrees: true`. Requests return JSON directly w
 
 Current-session items may include task `title`, task `status`, `repository` and a `summary` saved at handoff or application. Counts (`files`, `added`, `deleted`, `binary`) are relative to the initial checkout. The `state` is `none`, `changed`, `applied` or `unknown`. A checkout delta (`changed`, formerly `pending`) is independent of task completion and may already have been integrated manually. Treat missing summaries as unknown. The optional `applied_patch_id` identifies the last applied patch. When an agent integrated only a subset, this digest covers that subset and the summary remains `changed`. Later edits do not refresh this record. Use `verify` to check current files.
 
-Apply returns 409 if any target lies outside the writable roots or needs additional write or edit approval. Diff pages are at most 256 KiB before encoding. A changed patch invalidates the cursor and digest. Restart review on conflict. If application reports a checkpoint failure, verify the workspace before retrying. [Headless equivalents](STREAM_JSON.en.md#task-worktrees)
+Apply returns 409 if any target lies outside the writable roots or needs additional write or edit approval. Diff pages are at most 256 KiB before encoding. A changed patch invalidates the cursor and digest. Restart review on conflict. If application reports a checkpoint failure, verify the workspace before retrying. [Headless equivalents](STREAM_JSON.en.md#control-envelope-and-methods)
 
 ## Tasks and background management
 

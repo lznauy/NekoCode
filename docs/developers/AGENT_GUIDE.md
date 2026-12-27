@@ -140,14 +140,14 @@ nekocode-tui role mcp-login user/debugger self/docs
 
 ### 外接应用
 
-应用集成可直接使用结构化 [HTTP API](RUNTIME_HTTP_API.zh-CN.md#子任务工作树) 或 [Headless 控制请求](STREAM_JSON.md#子任务工作树)。各协议仍支持下方文本命令。
+应用集成可直接使用结构化 [HTTP API](RUNTIME_HTTP_API.zh-CN.md#子任务工作树) 或 [Headless 控制请求](STREAM_JSON.md#控制信封与方法)。各协议仍支持下方文本命令。
 
 每轮发送一条斜杠命令。先用 `/worktree list --all` 查所属会话和任务 ID，切换到该会话后，用原始任务 ID 执行 `/worktree diff <id>`、`/worktree apply <id>`、`/worktree verify <id>` 或 `/worktree remove <id>`。命令返回文本，即使请求成功，也要读取消息判断有无冲突。手动 apply 命令应用当前补丁，不校验审查摘要。斜杠命令和结构化 API 按整份补丁应用，预检发现冲突时不写入任何文件。
 
 | 协议 | 请求 | 读取结果 |
 | --- | --- | --- |
 | [HTTP](RUNTIME_HTTP_API.zh-CN.md) | POST `/input`，请求体为 `{"text":"/worktree list"}` | GET `/events?run_id=<run_id>&replay=1`，读取 `system_message` 事件的 `payload.content` |
-| [Headless](STREAM_JSON.md) | `{"type":"user","uuid":"wt-1","message":{"role":"user","content":"/worktree list"}}` | 在 `result` 前读取 `type=system, subtype=message` 的 `message` |
+| [Headless](STREAM_JSON.md) | `{"type":"user","id":"wt-1","content":"/worktree list"}` | 在 `result` 前读取 `type=system, subtype=message` 的 `text` |
 | ACP | 用 `session/prompt` 发送单个文本块 `/worktree list` | 读取 `session/update` 中的 `agent_message_chunk` |
 
 应用差异前预检，冲突保留副本，非空应用建立回退检查点。差异上限 64 MiB。`/worktree remove <id>` 仅清理干净副本，`--discard` 显式丢弃内容。活动副本受锁保护。[查看与应用工作树](../users/tasks/TASK_GUIDE.md) · [子任务交接](AGENT_HARNESS.md)

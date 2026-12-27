@@ -140,14 +140,14 @@ Use `worktree_verify(task_id)` when patch integration is unclear. On task or ses
 
 ### External clients
 
-Use the structured [HTTP API](RUNTIME_HTTP_API.md#task-worktrees) or [Headless control requests](STREAM_JSON.en.md#task-worktrees) for integrations. Text commands remain available across transports.
+Use the structured [HTTP API](RUNTIME_HTTP_API.md#task-worktrees) or [Headless control requests](STREAM_JSON.en.md#control-envelope-and-methods) for integrations. Text commands remain available across transports.
 
 Send one slash command per run in the owning session. Use `/worktree list --all` to find the session and task IDs, then `/worktree diff <id>`, `/worktree apply <id>`, `/worktree verify <id>` or `/worktree remove <id>`. Use the raw task ID. These commands return text. Check the message for conflicts even when the transport reports success. The manual apply command uses the current patch without a digest. Slash commands and structured APIs apply a whole patch and write no files on a preflight conflict.
 
 | Transport | Request | Result |
 | --- | --- | --- |
 | [HTTP](RUNTIME_HTTP_API.md) | POST `/input` with `{"text":"/worktree list"}` | GET `/events?run_id=<run_id>&replay=1`, read `system_message.payload.content` |
-| [Headless](STREAM_JSON.en.md) | `{"type":"user","uuid":"wt-1","message":{"role":"user","content":"/worktree list"}}` | Read `message` on `type=system, subtype=message` before `result` |
+| [Headless](STREAM_JSON.en.md) | `{"type":"user","id":"wt-1","content":"/worktree list"}` | Read `text` on `type=system, subtype=message` before `result` |
 | ACP | `session/prompt` with a single text block containing `/worktree list` | Read `agent_message_chunk` in `session/update` |
 
 Application checks the diff first, retains the copy on conflict and creates a rewind checkpoint for nonempty changes. The diff limit is 64 MiB. `/worktree remove <id>` cleans up only a clean copy. `--discard` explicitly discards its contents. Active copies are locked. [Inspect and apply worktrees](../users/tasks/TASK_GUIDE.en.md) · [Subtask handoff](AGENT_HARNESS.en.md)
