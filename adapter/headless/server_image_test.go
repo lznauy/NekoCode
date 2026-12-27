@@ -92,13 +92,47 @@ func TestStartRejectsEscapingImagePath(t *testing.T) {
 		t.Fatal(err)
 	}
 	frames := json.NewDecoder(&output)
-	for _, want := range []struct{ kind, subtype string }{{"system", "init"}, {"result", "error_during_execution"}} {
-		var frame map[string]any
-		if err := frames.Decode(&frame); err != nil {
-			t.Fatal(err)
-		}
-		if frame["type"] != want.kind || frame["subtype"] != want.subtype || frame["user_message_uuid"] != input.id || frame["run_id"] != nil {
-			t.Fatalf("expected %s/%s for rejected input, got %+v", want.kind, want.subtype, frame)
-		}
+	var initFrame, resultFrame map[string]any
+	if err := frames.Decode(&initFrame); err != nil {
+		t.Fatal(err)
+	}
+	if initFrame["type"] != "system" || initFrame["subtype"] != "init" || initFrame["input_id"] != input.id || initFrame["run_id"] != nil {
+		t.Fatalf("expected system/init for rejected input, got %+v", initFrame)
+	}
+	if err := frames.Decode(&resultFrame); err != nil {
+		t.Fatal(err)
+	}
+	if resultFrame["type"] != "result" || resultFrame["ok"] != false || resultFrame["stop_reason"] != "execution_error" || resultFrame["input_id"] != input.id || resultFrame["run_id"] != nil {
+		t.Fatalf("expected failed result for rejected input, got %+v", resultFrame)
+	}
+}
+
+func TestStartAcceptsImageInsideAttachmentDir(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	backend := &recordingStartBackend{}
+	var output bytes.Buffer
+	conn := newTransport(ctx, strings.NewReader(""), &output)
+	s := &server{
+		backend:       backend,
+		conn:          conn,
+		sessionID:     "session-test",
+		cwd:           "/app/workspace/chat-1",
+		attachmentDir: "/var/lib/host/attachments/chat-1",
+	}
+
+	input := userInput{
+		id:     "u-att",
+		text:   "看看\n\n[Image #1]",
+		images: []rt.ImageAttachment{{Label: "[Image #1]", Path: "/var/lib/host/attachments/chat-1/attachments-abc/01-shot.jpg"}},
+	}
+	if err := s.start(ctx, input); err != nil {
+		t.Fatal(err)
+	}
+	backend.mu.Lock()
+	got := backend.inputs[0]
+	backend.mu.Unlock()
+	if len(got.Images) != 1 || got.Images[0].Path != "/var/lib/host/attachments/chat-1/attachments-abc/01-shot.jpg" {
+		t.Fatalf("images = %#v", got.Images)
 	}
 }

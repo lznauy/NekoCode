@@ -72,7 +72,7 @@ NekoCode is an open-source **AI coding workbench** shipped as a single binary. R
 | --- | --- | --- |
 | Terminal coding | `nekocode-tui` | Keyboard-driven TUI, streaming output, task center, and approvals |
 | Editor integration | `nekocode-tui --acp` | ACP v1 over stdio — [ACP guide](docs/developers/ACP.en.md) |
-| Scripts & subprocesses | `nekocode-tui --headless` / `-p ... --output-format stream-json` | `nekocode-headless/2` NDJSON — [Headless](adapter/headless/README.md) · [Stream JSON](docs/developers/STREAM_JSON.en.md) |
+| Scripts & subprocesses | `nekocode-tui --headless` / `-p ... --output-format stream-json` | `nekocode-headless/3` NDJSON — [Headless](adapter/headless/README.md) · [Stream JSON](docs/developers/STREAM_JSON.en.md) |
 | IM connectors | Telegram / Feishu / QQ / WeCom | Approvals, questions, task progress, and `deliver` file output — [Connections](docs/users/integrations/CONNECTION_GUIDE.en.md) |
 | Apps & A2A | Runtime Go API / `cmd/daemon` (`-a2a`) | HTTP/SSE and A2A 1.0 — [Runtime](docs/developers/RUNTIME_APP_GUIDE.en.md) · [HTTP API](docs/developers/RUNTIME_HTTP_API.md) · [A2A](docs/users/integrations/A2A_GUIDE.en.md) |
 | Desktop app | `nekocode-desktop` | Maintained separately over the Headless protocol |

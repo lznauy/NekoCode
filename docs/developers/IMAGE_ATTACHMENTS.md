@@ -9,10 +9,10 @@ Runtime 在接受输入后将图片转存到 `~/.nekocode/tmp/images/<session>/`
 ### headless（NDJSON over stdio）
 
 ```json
-{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"Describe this image"},{"type":"image","path":"uploads/shot.jpg"}]}}
+{"type":"user","id":"u1","content":[{"type":"text","text":"Describe this image"},{"type":"image","path":"uploads/shot.jpg"}]}
 ```
 
-路径及解析符号链接后的目标都须在子进程工作目录内。适配器按部件顺序生成标签；纯图片输入仍有标签。
+路径及解析符号链接后的目标须位于子进程工作目录内；启动时指定 `--attachment-dir DIR` 时，也放行该目录内的绝对路径（且该目录注册为只读工作区根）。适配器按部件顺序生成标签；纯图片输入仍有标签。
 
 ### ACP
 

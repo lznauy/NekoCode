@@ -1,10 +1,12 @@
 package headless
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"sync"
 
 	rt "nekocode/runtime"
@@ -20,45 +22,46 @@ func (s *server) idle() error {
 	return nil
 }
 
-type managementRequest struct {
-	Execute           bool    `json:"execute"`
-	DiscardTarget     string  `json:"discard_target"`
-	All               bool    `json:"all"`
-	Cursor            string  `json:"cursor"`
-	PatchID           string  `json:"patch_id"`
-	Discard           bool    `json:"discard"`
-	IncludeBackground bool    `json:"include_background"`
-	AttentionOnly     bool    `json:"attention_only"`
-	GroupID           string  `json:"group_id"`
-	Kind              string  `json:"kind"`
-	TaskID            string  `json:"task_id"`
-	Model             string  `json:"model"`
-	Name              *string `json:"name"`
-	SessionID         string  `json:"session_id"`
-	CheckpointID      string  `json:"checkpoint_id"`
-	FullAccess        *bool   `json:"full_access"`
-	Text              string  `json:"text"`
-	Offset            int     `json:"offset"`
-	Limit             int     `json:"limit"`
-	Mode              string  `json:"mode"`
-	State             string  `json:"state"`
-	Source            string  `json:"source"`
-	RunID             string  `json:"run_id"`
+type emptyParams struct{}
+
+// decodeParams strictly decodes a control method's params JSON into T,
+// rejecting any unknown fields so typos or unsupported parameters fail loudly.
+func decodeParams[T any](raw json.RawMessage) (T, error) {
+	var zero T
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return zero, nil
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	dec.DisallowUnknownFields()
+	var out T
+	if err := dec.Decode(&out); err != nil {
+		return zero, fmt.Errorf("invalid params: %w", err)
+	}
+	if err := dec.Decode(&struct{}{}); err != io.EOF {
+		return zero, errors.New("invalid params")
+	}
+	return out, nil
 }
 
-func (s *server) manage(ctx context.Context, f frame, method string) error {
-	var request managementRequest
-	if err := json.Unmarshal(f.Request, &request); err != nil {
-		return s.respond(f.RequestID, nil, errors.New("invalid request fields"))
-	}
-	if method == "server.info" {
+func (s *server) manage(ctx context.Context, f frame) error {
+	if f.Method == "server.info" {
+		if _, err := decodeParams[emptyParams](f.Params); err != nil {
+			return s.respond(f.RequestID, nil, err)
+		}
 		return s.respond(f.RequestID, s.metadata(ctx), nil)
 	}
-	if method == "shutdown" {
-		return s.shutdownRequest(ctx, f.RequestID, request.Mode)
+	if f.Method == "shutdown" {
+		q, err := decodeParams[struct {
+			Mode string `json:"mode"`
+		}](f.Params)
+		if err != nil {
+			return s.respond(f.RequestID, nil, err)
+		}
+		return s.shutdownRequest(ctx, f.RequestID, q.Mode)
 	}
 	for _, op := range s.operations(s.manifest()) {
-		if op.name != method {
+		if op.name != f.Method {
 			continue
 		}
 		if op.idle {
@@ -66,9 +69,9 @@ func (s *server) manage(ctx context.Context, f frame, method string) error {
 				return s.respond(f.RequestID, nil, err)
 			}
 		}
-		return op.run(ctx, f.RequestID, request)
+		return op.run(ctx, f.RequestID, f.Params)
 	}
-	return s.respond(f.RequestID, nil, fmt.Errorf("unsupported method %q", method))
+	return s.respond(f.RequestID, nil, fmt.Errorf("unsupported method %q", f.Method))
 }
 
 func (s *server) shutdownRequest(ctx context.Context, id, mode string) error {
@@ -91,26 +94,43 @@ func (s *server) shutdownRequest(ctx context.Context, id, mode string) error {
 		}
 	}
 	s.shuttingDown = true
-	return s.respond(id, map[string]any{"state": "shutting_down", "cancelled_message_uuids": cancelled}, nil)
+	return s.respond(id, map[string]any{"state": "shutting_down", "cancelled_input_ids": cancelled}, nil)
 }
 
-func (s *server) taskRequest(ctx context.Context, id string, tasks taskMethods, cancel bool, request managementRequest) error {
-	if s.sessionID == "" || s.backend.CurrentSessionID() != s.sessionID || request.SessionID != "" && request.SessionID != s.sessionID {
+type taskListParams struct {
+	Kind          string `json:"kind"`
+	SessionID     string `json:"session_id"`
+	GroupID       string `json:"group_id"`
+	AttentionOnly bool   `json:"attention_only"`
+	Offset        int    `json:"offset"`
+	Limit         int    `json:"limit"`
+}
+
+type taskCancelParams struct {
+	SessionID string `json:"session_id"`
+	TaskID    string `json:"task_id"`
+}
+
+func (s *server) listTasks(id string, tasks taskMethods, q taskListParams) error {
+	if s.sessionID == "" || s.backend.CurrentSessionID() != s.sessionID || q.SessionID != "" && q.SessionID != s.sessionID {
 		return s.respond(id, nil, errors.New("task session mismatch"))
 	}
-	if (request.GroupID != "" || request.AttentionOnly) && (cancel || request.Kind != "worker") {
+	if (q.GroupID != "" || q.AttentionOnly) && q.Kind != "worker" {
 		return s.respond(id, nil, errors.New("task filters require worker tasks.list"))
 	}
-	if cancel {
-		if request.SessionID == "" {
-			return s.respond(id, nil, errors.New("session_id required for cancellation"))
-		}
-		err := tasks.cancelTask(ctx, s.sessionID, request.TaskID)
-		return s.respond(id, map[string]any{"task_id": request.TaskID, "stop_requested": err == nil}, err)
-	}
-	page, err := s.taskPage(tasks, request.Kind, request.GroupID, request.AttentionOnly, request.Offset, request.Limit)
+	page, err := s.taskPage(tasks, q.Kind, q.GroupID, q.AttentionOnly, q.Offset, q.Limit)
 	return s.respond(id, page, err)
+}
 
+func (s *server) cancelTask(ctx context.Context, id string, tasks taskMethods, q taskCancelParams) error {
+	if s.sessionID == "" || s.backend.CurrentSessionID() != s.sessionID || q.SessionID != "" && q.SessionID != s.sessionID {
+		return s.respond(id, nil, errors.New("task session mismatch"))
+	}
+	if q.SessionID == "" {
+		return s.respond(id, nil, errors.New("session_id required for cancellation"))
+	}
+	err := tasks.cancelTask(ctx, s.sessionID, q.TaskID)
+	return s.respond(id, map[string]any{"task_id": q.TaskID, "stop_requested": err == nil}, err)
 }
 
 func (s *server) contextSnapshot(reader contextReader, includeBackground bool) map[string]any {
@@ -139,10 +159,9 @@ func (s *server) contextSnapshot(reader contextReader, includeBackground bool) m
 	}
 	if s.active != nil {
 		body["run_id"] = s.active.runID
-		body["user_message_uuid"] = s.active.input.id
+		body["input_id"] = s.active.input.id
 	}
 	return body
-
 }
 
 // Changing the selected session also updates the transport binding. A backend

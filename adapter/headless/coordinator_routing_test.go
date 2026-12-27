@@ -101,14 +101,14 @@ func TestQueuedInputDoesNotHideAutomaticCoordinator(t *testing.T) {
 	}
 	close(backend.advance)
 	request := h.until(t, "control_request")
-	if request["request"].(map[string]any)["tool_use_id"] != "review-approval" {
+	if request["params"].(map[string]any)["tool_use_id"] != "review-approval" {
 		t.Fatal(request)
 	}
 	h.send(t, reply(request["request_id"], map[string]any{"behavior": "allow"}))
 	if result := h.until(t, "result"); result["result"] != "reviewed" {
 		t.Fatal(result)
 	}
-	if result := h.until(t, "result"); result["result"] != "next complete" || result["user_message_uuid"] != "second" {
+	if result := h.until(t, "result"); result["result"] != "next complete" || result["input_id"] != "second" {
 		t.Fatal(result)
 	}
 	h.finish(t)
@@ -166,7 +166,7 @@ func TestSessionSwitchCannotBindOldCoordinator(t *testing.T) {
 	if err := backend.WaitRun(t.Context(), event.RunID); err != nil {
 		t.Fatal(err)
 	}
-	if response := rpc(t, h, "session.new", nil); response["subtype"] == "error" {
+	if response := rpc(t, h, "session.new", nil); response["ok"] != true {
 		t.Fatal(response)
 	}
 	close(backend.advance)
@@ -196,7 +196,7 @@ func TestReviewDefaultInterruptBeforeStartEvent(t *testing.T) {
 		t.Fatal("runtime did not start")
 	}
 	response := rpc(t, h, "interrupt", nil)
-	if response["subtype"] == "error" {
+	if response["ok"] != true {
 		t.Fatal(response)
 	}
 	if err := backend.WaitRun(t.Context(), started.RunID); err != nil {
@@ -221,7 +221,7 @@ func TestReviewCancelQueuedBeforeStartEventKeepsResult(t *testing.T) {
 		t.Fatal("runtime did not start")
 	}
 	response := rpc(t, h, "interrupt", map[string]any{"cancel_queued": true})
-	if response["subtype"] == "error" {
+	if response["ok"] != true {
 		t.Fatal(response)
 	}
 	close(backend.advance)
@@ -241,7 +241,7 @@ func TestShutdownCancelBeforeStartEventKeepsTerminalResult(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("runtime did not start")
 	}
-	if response := rpc(t, h, "shutdown", map[string]any{"mode": "cancel"}); response["subtype"] == "error" {
+	if response := rpc(t, h, "shutdown", map[string]any{"mode": "cancel"}); response["ok"] != true {
 		t.Fatal(response)
 	}
 	close(backend.advance)
@@ -298,7 +298,11 @@ func TestIdleConnectionDoesNotCancelAnotherSourcesRun(t *testing.T) {
 				t.Fatal(err)
 			}
 			<-started
-			if result := rpc(t, h, method, map[string]any{"mode": "cancel"}); result["subtype"] == "error" {
+			var args map[string]any
+			if method == "shutdown" {
+				args = map[string]any{"mode": "cancel"}
+			}
+			if result := rpc(t, h, method, args); result["ok"] != true {
 				t.Fatal(result)
 			}
 			close(release)
@@ -330,13 +334,13 @@ func TestInterruptWithoutCurrentRunCanRetryAfterInit(t *testing.T) {
 	}
 	response := rpc(t, h, "interrupt", nil)
 	message, _ := response["error"].(string)
-	if response["subtype"] != "error" || !strings.Contains(message, "system/init") {
+	if response["ok"] != false || !strings.Contains(message, "system/init") {
 		t.Fatalf("expected instructions for retry, got %+v", response)
 	}
 	close(backend.advance)
 	for h.until(t, "system")["subtype"] != "init" {
 	}
-	if response := rpc(t, h, "interrupt", nil); response["subtype"] != "success" {
+	if response := rpc(t, h, "interrupt", nil); response["ok"] != true {
 		t.Fatal(response)
 	}
 	if result := h.until(t, "result"); result["stop_reason"] != "cancelled" {

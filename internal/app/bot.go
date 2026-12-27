@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 
 	"nekocode/agent"
@@ -39,6 +40,7 @@ type Bot struct {
 	role          mainRole
 	cwd           string
 	home          string
+	extraRoots    []workspace.Root
 	cfg           *config.Config
 	promptBuilder *prompt.Builder
 	project       *project.Project
@@ -51,6 +53,13 @@ type Bot struct {
 	operations    operationGate // One mutable agent and callback scope.
 }
 
+// Options configures construction of a standard Bot instance.
+type Options struct {
+	Cwd           string
+	RolePath      string
+	ReadOnlyRoots []string
+}
+
 // New assembles the standard bot and loads its persisted configuration,
 // memory, and current session.
 func New() (*Bot, error) {
@@ -58,28 +67,48 @@ func New() (*Bot, error) {
 }
 
 func NewWithRole(rolePath string) (*Bot, error) {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return nil, fmt.Errorf("bot: resolve working directory: %w", err)
-	}
-	return newAt(cwd, rolePath)
+	return NewWithOptions(Options{RolePath: rolePath})
 }
 
 // NewAt constructs an instance pinned to a project without changing process cwd.
 func NewAt(cwd string) (*Bot, error) {
-	return newAt(cwd, "")
+	return NewWithOptions(Options{Cwd: cwd})
 }
 
-func newAt(cwd, rolePath string) (*Bot, error) {
+// NewWithOptions constructs a Bot with explicit working directory, role and host read-only roots.
+func NewWithOptions(opts Options) (*Bot, error) {
+	cwd := opts.Cwd
+	if cwd == "" {
+		var err error
+		cwd, err = os.Getwd()
+		if err != nil {
+			return nil, fmt.Errorf("bot: resolve working directory: %w", err)
+		}
+	}
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return nil, fmt.Errorf("bot: resolve working directory: %w", err)
 	}
-	b := &Bot{cwd: abs}
-	if rolePath != "" {
-		profile, err := roles.LoadMain(abs, rolePath, nil)
+	var extraRoots []workspace.Root
+	for _, raw := range opts.ReadOnlyRoots {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		if !filepath.IsAbs(raw) {
+			raw = filepath.Join(abs, raw)
+		}
+		rootPath, err := filepath.Abs(raw)
 		if err != nil {
-			return nil, fmt.Errorf("load role %s: %w", rolePath, err)
+			return nil, fmt.Errorf("bot: resolve read-only root %q: %w", raw, err)
+		}
+		extraRoots = append(extraRoots, workspace.Root{Path: filepath.Clean(rootPath), Access: workspace.AccessReadOnly})
+	}
+	b := &Bot{cwd: abs, extraRoots: extraRoots}
+	if opts.RolePath != "" {
+		profile, err := roles.LoadMain(abs, opts.RolePath, nil)
+		if err != nil {
+			return nil, fmt.Errorf("load role %s: %w", opts.RolePath, err)
 		}
 		b.role.declared = &profile
 	}
@@ -275,6 +304,9 @@ func appendStoredWorkspaceRoots(roots []workspace.Root, persisted []permission.W
 func (b *Bot) initToolRegistry() {
 	persisted, err := permission.NewStore(b.cwd).WorkspaceRoots()
 	roots := b.configuredWorkspaceRoots(persisted)
+	if len(b.extraRoots) > 0 {
+		roots = append(roots, b.extraRoots...)
+	}
 	if err != nil {
 		slog.Warn("Cannot restore saved workspace permissions", "project", b.cwd, "error", err)
 	}

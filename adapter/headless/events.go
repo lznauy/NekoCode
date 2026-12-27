@@ -13,15 +13,6 @@ import (
 
 var errBlockTooLarge = errors.New("assistant block exceeds 4 MiB")
 
-// Blocks have adapter-owned IDs and boundaries. These are synthesized content
-// events, never provider-native Anthropic message events or thinking signatures.
-func (s *server) partial(event map[string]any) error {
-	if !s.options.IncludePartialMessages {
-		return nil
-	}
-	return s.sendTurn("stream_event", map[string]any{"event": event, "message_id": s.active.messageID, "parent_tool_use_id": nil})
-}
-
 func (s *server) delta(kind, text string) error {
 	t := s.active
 	if text == "" {
@@ -35,26 +26,27 @@ func (s *server) delta(kind, text string) error {
 	if t.kind == "" {
 		t.kind = kind
 		t.messageID = uuid.NewString()
-		block := map[string]any{"type": kind, kind: ""}
-		if err := s.partial(map[string]any{"type": "content_block_start", "index": 0, "content_block": block}); err != nil {
-			return err
-		}
 	}
 	if t.text.Len()+len(text) > maxFrameSize/2 {
 		return errBlockTooLarge
 	}
 	t.text.WriteString(text)
-	return s.partial(map[string]any{"type": "content_block_delta", "index": 0, "delta": map[string]any{"type": kind + "_delta", kind: text}})
+	if !s.options.IncludePartialMessages {
+		return nil
+	}
+	return s.sendTurn("delta", map[string]any{
+		"message_id": t.messageID,
+		"kind":       kind,
+		"text":       text,
+	})
 }
 
-func (s *server) assistant(id string, block map[string]any, extra map[string]any) error {
-	fields := map[string]any{"parent_tool_use_id": nil, "message": map[string]any{
-		"id": id, "role": "assistant", "model": s.backend.CurrentModel().Model, "content": []any{block},
-	}}
-	for k, v := range extra {
-		fields[k] = v
-	}
-	return s.sendTurn("assistant", fields)
+func (s *server) assistant(id, kind, text string) error {
+	return s.sendTurn("assistant", map[string]any{
+		"message_id": id,
+		"kind":       kind,
+		"text":       text,
+	})
 }
 
 func (s *server) flushBlock() error {
@@ -62,10 +54,7 @@ func (s *server) flushBlock() error {
 	if t.kind == "" {
 		return nil
 	}
-	if err := s.partial(map[string]any{"type": "content_block_stop", "index": 0}); err != nil {
-		return err
-	}
-	if err := s.assistant(t.messageID, map[string]any{"type": t.kind, t.kind: t.text.String()}, nil); err != nil {
+	if err := s.assistant(t.messageID, t.kind, t.text.String()); err != nil {
 		return err
 	}
 	if t.kind == "text" {
@@ -100,7 +89,7 @@ func (s *server) canonical(text string) error {
 		// A corrected canonical message replaces previously committed previews
 		// using their original IDs, so a reducer can retract the old text.
 		for _, id := range t.committedIDs {
-			if err := s.assistant(id, map[string]any{"type": "text", "text": ""}, nil); err != nil {
+			if err := s.assistant(id, "text", ""); err != nil {
 				return err
 			}
 		}
@@ -175,7 +164,7 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 		return s.canonical("")
 	case rt.EventSystemMessage:
 		p := event.Payload.(rt.MessagePayload)
-		return s.sendTurn("system", map[string]any{"subtype": "message", "message": p.Content})
+		return s.sendTurn("system", map[string]any{"subtype": "message", "text": p.Content})
 	case rt.EventToolStarted, rt.EventToolBlocked, rt.EventToolCompleted:
 		return s.toolEvent(event.Type, event.Payload.(rt.ToolPayload))
 	case rt.EventApprovalRequested:
@@ -187,15 +176,23 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 		if p.CallID != "" {
 			toolID = s.tool(toolKey{subagent: p.SubAgentID, call: p.CallID}, true).id
 		}
-		return s.request(ctx, pendingRequest{kind: "approval", id: p.ID, approval: &p, taskID: p.SubAgentID, attemptID: p.AttemptID, label: p.ToolName}, map[string]any{
-			"subtype": "can_use_tool", "tool_name": p.ToolName, "tool_use_id": toolID, "input": p.Args, "nekocode_subagent_id": p.SubAgentID, "nekocode_approval": p.Approval,
-		})
+		params := map[string]any{
+			"tool_name": p.ToolName, "tool_use_id": toolID, "input": p.Args, "approval": p.Approval,
+		}
+		if p.SubAgentID != "" {
+			params["subagent_id"] = p.SubAgentID
+		}
+		return s.request(ctx, pendingRequest{kind: "approval", id: p.ID, approval: &p, taskID: p.SubAgentID, attemptID: p.AttemptID, label: p.ToolName}, "approval", params)
 	case rt.EventQuestionRequested:
 		p := event.Payload.(rt.QuestionView)
 		if err := s.boundary(p.SubAgentID); err != nil {
 			return err
 		}
-		return s.request(ctx, pendingRequest{kind: "question", id: p.ID, taskID: p.SubAgentID, attemptID: p.AttemptID, label: questionLabel(p)}, map[string]any{"subtype": "nekocode_question", "questions": p.Questions})
+		params := map[string]any{"questions": p.Questions}
+		if p.SubAgentID != "" {
+			params["subagent_id"] = p.SubAgentID
+		}
+		return s.request(ctx, pendingRequest{kind: "question", id: p.ID, taskID: p.SubAgentID, attemptID: p.AttemptID, label: questionLabel(p)}, "question", params)
 	case rt.EventApprovalResolved:
 		p := event.Payload.(rt.ApprovalView)
 		if p.Status == rt.ApprovalRejected || p.Status == rt.ApprovalExpired {
@@ -207,10 +204,8 @@ func (s *server) event(ctx context.Context, event rt.Event) error {
 	case rt.EventMetricsUpdated:
 		p := event.Payload.(rt.MetricsSnapshot)
 		s.active.metrics = &p
-	case rt.EventSubAgentStarted, rt.EventSubAgentEnded, rt.EventTodosUpdated, rt.EventPhaseChanged, rt.EventToolPreview:
-		return s.sendTurn("system", map[string]any{"subtype": "nekocode_event", "event_type": event.Type, "payload": event.Payload})
-	case rt.EventContextUpdated:
-		return s.sendTurn("system", map[string]any{"subtype": "nekocode_event", "event_type": event.Type, "payload": map[string]any{"context": event.Payload}})
+	case rt.EventSubAgentStarted, rt.EventSubAgentEnded, rt.EventTodosUpdated, rt.EventPhaseChanged, rt.EventToolPreview, rt.EventContextUpdated:
+		return s.sendTurn("event", map[string]any{"event": event.Type, "payload": event.Payload})
 	case rt.EventSessionChanged:
 		return errors.New("session switching inside a stream-json turn is unsupported; use --resume on a new connection")
 	case rt.EventRunDone, rt.EventRunFailed, rt.EventRunCancelled:
@@ -226,13 +221,17 @@ func (s *server) toolEvent(kind rt.EventType, p rt.ToolPayload) error {
 	if err := s.boundary(p.SubAgentID); err != nil {
 		return err
 	}
-	extra := map[string]any{}
-	if p.SubAgentID != "" {
-		extra["nekocode_subagent_id"] = p.SubAgentID
-	}
 	tool := s.tool(toolKey{subagent: p.SubAgentID, call: p.CallID}, kind != rt.EventToolCompleted)
 	if !tool.started {
-		if err := s.assistant(uuid.NewString(), map[string]any{"type": "tool_use", "id": tool.id, "name": p.ToolName, "input": toolInput(p)}, extra); err != nil {
+		fields := map[string]any{
+			"id":    tool.id,
+			"name":  p.ToolName,
+			"input": toolInput(p),
+		}
+		if p.SubAgentID != "" {
+			fields["subagent_id"] = p.SubAgentID
+		}
+		if err := s.sendTurn("tool_use", fields); err != nil {
 			return err
 		}
 		tool.started = true
@@ -241,15 +240,21 @@ func (s *server) toolEvent(kind rt.EventType, p rt.ToolPayload) error {
 		return nil
 	}
 	tool.completed = true
+	fields := map[string]any{
+		"tool_use_id": tool.id,
+		"content":     p.Output,
+		"is_error":    p.IsError || kind == rt.EventToolBlocked,
+	}
+	if p.SubAgentID != "" {
+		fields["subagent_id"] = p.SubAgentID
+	}
 	if kind == rt.EventToolCompleted && p.Evidence.Schema != 0 {
-		extra["nekocode_evidence"] = p.Evidence
+		fields["evidence"] = p.Evidence
 	}
 	if p.NonExecution.Schema != 0 {
-		extra["nekocode_non_execution"] = p.NonExecution
+		fields["non_execution"] = p.NonExecution
 	}
-	extra["parent_tool_use_id"] = nil
-	extra["message"] = map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool.id, "content": p.Output, "is_error": p.IsError || kind == rt.EventToolBlocked}}}
-	return s.sendTurn("user", extra)
+	return s.sendTurn("tool_result", fields)
 }
 
 func (s *server) finishTurn(ctx context.Context, kind rt.EventType, p rt.RunResult) error {
@@ -271,22 +276,30 @@ func (s *server) finishTurn(ctx context.Context, kind rt.EventType, p rt.RunResu
 	if err := s.boundary(""); err != nil {
 		return err
 	}
-	subtype := "success"
+	defaultStop := "completed"
 	if kind == rt.EventRunFailed {
-		subtype = "error_during_execution"
+		defaultStop = "execution_error"
 	}
 	if kind == rt.EventRunCancelled {
-		subtype = "error_cancelled"
+		defaultStop = "cancelled"
 	}
 	for key, tool := range s.active.tools {
 		if tool.completed || !tool.started {
 			continue
 		}
-		if err := s.sendTurn("user", map[string]any{"parent_tool_use_id": nil, "nekocode_subagent_id": key.subagent, "message": map[string]any{"role": "user", "content": []any{map[string]any{"type": "tool_result", "tool_use_id": tool.id, "content": "run ended before tool completion", "is_error": true}}}}); err != nil {
+		fields := map[string]any{
+			"tool_use_id": tool.id,
+			"content":     "run ended before tool completion",
+			"is_error":    true,
+		}
+		if key.subagent != "" {
+			fields["subagent_id"] = key.subagent
+		}
+		if err := s.sendTurn("tool_result", fields); err != nil {
 			return err
 		}
 	}
-	if err := s.result(p, subtype); err != nil {
+	if err := s.result(p, defaultStop); err != nil {
 		return err
 	}
 	s.active.cancel()

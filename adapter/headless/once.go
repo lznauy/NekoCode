@@ -178,14 +178,14 @@ func (s *server) onceResult(ctx context.Context, err error) (map[string]any, err
 		}
 		result = map[string]any{"type": "result", "result": "", "session_id": backend.CurrentSessionID()}
 	}
-	runtimeFailed := err == nil && result["is_error"] == true
+	runtimeFailed := err == nil && result["ok"] != true
 	if runtimeFailed {
-		if result["subtype"] == "error_cancelled" {
+		if result["stop_reason"] == "cancelled" {
 			err = context.Canceled
 		} else {
-			err = fmt.Errorf("run failed (%v)", result["subtype"])
-			if details, ok := result["errors"].([]string); ok && len(details) > 0 {
-				err = fmt.Errorf("%w: %v", err, details[0])
+			err = fmt.Errorf("run failed (%v)", result["stop_reason"])
+			if detail, ok := result["error"].(string); ok && detail != "" {
+				err = fmt.Errorf("%w: %s", err, detail)
 			}
 		}
 	}
@@ -214,20 +214,20 @@ func (s *server) onceResult(ctx context.Context, err error) (map[string]any, err
 		err = ctx.Err()
 	}
 	if err != nil {
-		result["is_error"] = true
-		if !runtimeFailed || result["errors"] == nil || ctx.Err() != nil {
-			result["errors"] = []string{err.Error()}
+		result["ok"] = false
+		if !runtimeFailed || result["error"] == nil || ctx.Err() != nil {
+			result["error"] = err.Error()
 		}
 		switch {
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), result["subtype"] == "error_cancelled":
-			result["subtype"] = "error_cancelled"
+		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded), result["stop_reason"] == "cancelled":
+			result["stop_reason"] = "cancelled"
 		case outputValidationFailed:
-			result["subtype"] = "error_output_validation"
-		case result["subtype"] == nil, result["subtype"] == "success":
-			result["subtype"] = "error_during_execution"
+			result["stop_reason"] = "output_validation"
+		case result["stop_reason"] == nil, result["stop_reason"] == "completed":
+			result["stop_reason"] = "execution_error"
 		}
 	} else {
-		result["is_error"] = false
+		result["ok"] = true
 	}
 	return result, err
 }

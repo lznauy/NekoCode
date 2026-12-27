@@ -17,15 +17,15 @@ func TestContextEventForwardsItsSampleWithoutQueryingBackend(t *testing.T) {
 	select {
 	case frame := <-conn.writes:
 		var body struct {
-			Payload struct {
-				Context rt.ContextSnapshot `json:"context"`
-			} `json:"payload"`
+			Type    string             `json:"type"`
+			Event   string             `json:"event"`
+			Payload rt.ContextSnapshot `json:"payload"`
 		}
 		if err := json.Unmarshal(frame.data, &body); err != nil {
 			t.Fatal(err)
 		}
-		if body.Payload.Context.Used != 123 {
-			t.Fatalf("context = %+v", body.Payload.Context)
+		if body.Type != "event" || body.Event != string(rt.EventContextUpdated) || body.Payload.Used != 123 {
+			t.Fatalf("context event = %+v", body)
 		}
 	default:
 		t.Fatal("context event was not forwarded")
@@ -45,11 +45,8 @@ func TestAssistantResetBeforeToolDoesNotCommitPrefix(t *testing.T) {
 		if f["type"] == "result" {
 			break
 		}
-		if f["type"] == "assistant" {
-			block := f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-			if block["type"] == "text" && block["text"] == "injected" {
-				t.Error("reset prefix committed before tool")
-			}
+		if f["type"] == "assistant" && f["kind"] == "text" && f["text"] == "injected" {
+			t.Error("reset prefix committed before tool")
 		}
 	}
 	h.finish(t)

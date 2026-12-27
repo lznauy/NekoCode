@@ -30,6 +30,12 @@ func NewBotAt(cwd string) (*Bot, error) { return app.NewAt(cwd) }
 // LoadConfig reads the standard configuration without starting a runtime.
 func LoadConfig() (*Config, error) { return config.Load() }
 
+// Options configures construction of the standard runtime.
+type Options struct {
+	RolePath      string
+	ReadOnlyRoots []string
+}
+
 // New constructs the standard application runtime.
 func New() (*controlruntime.Runtime, error) {
 	return NewWithRole("")
@@ -37,6 +43,13 @@ func New() (*controlruntime.Runtime, error) {
 
 func NewWithRole(path string) (*controlruntime.Runtime, error) {
 	return fromApplication(app.NewWithRole(path))
+}
+
+func NewWithOptions(opts Options) (*controlruntime.Runtime, error) {
+	return fromApplication(app.NewWithOptions(app.Options{
+		RolePath:      opts.RolePath,
+		ReadOnlyRoots: opts.ReadOnlyRoots,
+	}))
 }
 
 func fromApplication(bot *Bot, err error) (*controlruntime.Runtime, error) {

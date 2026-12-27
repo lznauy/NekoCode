@@ -80,7 +80,7 @@ func TestOnceFinalOutput(t *testing.T) {
 				if err := json.Unmarshal(out.Bytes(), &result); err != nil {
 					t.Fatal(err)
 				}
-				if result["result"] != "final answer" || result["is_error"] != false || result["session_id"] != "once-session" {
+				if result["result"] != "final answer" || result["ok"] != true || result["stop_reason"] != "completed" || result["session_id"] != "once-session" {
 					t.Fatal(result)
 				}
 			}
@@ -169,19 +169,18 @@ func TestOnceFailures(t *testing.T) {
 			}
 			if kind != "cancelled" {
 				var result map[string]any
-				if json.Unmarshal(out.Bytes(), &result) != nil || result["is_error"] != true {
+				if json.Unmarshal(out.Bytes(), &result) != nil || result["ok"] != false {
 					t.Fatalf("missing failure JSON: %s", out.String())
 				}
 				if kind == "runner" {
-					details, ok := result["errors"].([]any)
-					if !ok || len(details) != 1 || details[0] != "model unavailable" {
-						t.Fatalf("runtime error details changed: %v", result["errors"])
+					if result["error"] != "model unavailable" {
+						t.Fatalf("runtime error details changed: %v", result["error"])
 					}
 				}
 				if kind == "step_limit" && strings.Contains(err.Error(), "<nil>") {
 					t.Fatalf("missing diagnostics rendered as nil: %v", err)
 				}
-				if kind == "incomplete" && (result["subtype"] != "error_incomplete" || result["stop_reason"] != "incomplete" || result["result"] != "incomplete") {
+				if kind == "incomplete" && (result["stop_reason"] != "incomplete" || result["result"] != "incomplete") {
 					t.Fatalf("partial report or completion status lost: %s", out.String())
 				}
 			}
@@ -201,15 +200,15 @@ func writeOnceSchema(t *testing.T, text string) string {
 func TestOnceSchema(t *testing.T) {
 	schema := writeOnceSchema(t, `{"type":"object","properties":{"count":{"$ref":"#/$defs/count"}},"required":["count"],"additionalProperties":false,"$defs":{"count":{"type":"integer"}}}`)
 	tests := []struct {
-		name, answer, subtype string
-		exit                  int
+		name, answer, stopReason string
+		exit                     int
 	}{
-		{name: "success", answer: `{"count":9007199254740993}`, subtype: "success"},
-		{name: "invalid_json", answer: "```json\n{\"count\":1}\n```", subtype: "error_output_validation", exit: 1},
-		{name: "extra_json_value", answer: `{"count":1} {"count":2}`, subtype: "error_output_validation", exit: 1},
-		{name: "trailing_content", answer: `{"count":1} garbage`, subtype: "error_output_validation", exit: 1},
-		{name: "schema_mismatch", answer: `{"count":"wrong"}`, subtype: "error_output_validation", exit: 1},
-		{name: "missing_required_property", answer: `{}`, subtype: "error_output_validation", exit: 1},
+		{name: "success", answer: `{"count":9007199254740993}`, stopReason: "completed"},
+		{name: "invalid_json", answer: "```json\n{\"count\":1}\n```", stopReason: "output_validation", exit: 1},
+		{name: "extra_json_value", answer: `{"count":1} {"count":2}`, stopReason: "output_validation", exit: 1},
+		{name: "trailing_content", answer: `{"count":1} garbage`, stopReason: "output_validation", exit: 1},
+		{name: "schema_mismatch", answer: `{"count":"wrong"}`, stopReason: "output_validation", exit: 1},
+		{name: "missing_required_property", answer: `{}`, stopReason: "output_validation", exit: 1},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -233,7 +232,7 @@ func TestOnceSchema(t *testing.T) {
 			if json.Unmarshal(out.Bytes(), &result) != nil {
 				t.Fatalf("invalid result JSON: %s", out.String())
 			}
-			if result["subtype"] != tc.subtype || result["is_error"] != (tc.exit != 0) {
+			if result["stop_reason"] != tc.stopReason || result["ok"] != (tc.exit == 0) {
 				t.Fatalf("result=%v", result)
 			}
 			if tc.exit == 0 {
@@ -286,7 +285,7 @@ func TestOnceCancellationOverridesOutputValidation(t *testing.T) {
 		t.Fatalf("exit=%d err=%v output=%s", ExitCode(err), err, out.String())
 	}
 	var result map[string]any
-	if json.Unmarshal(out.Bytes(), &result) != nil || result["subtype"] != "error_cancelled" || result["is_error"] != true {
+	if json.Unmarshal(out.Bytes(), &result) != nil || result["stop_reason"] != "cancelled" || result["ok"] != false {
 		t.Fatalf("cancellation did not take priority: %s", out.String())
 	}
 }

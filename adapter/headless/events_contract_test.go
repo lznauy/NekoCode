@@ -37,21 +37,14 @@ func TestSharedLifecycleContract(t *testing.T) {
 						t.Fatalf("result=%v", frame)
 					}
 				}
-				if frame["type"] != "assistant" {
+				if frame["type"] != "assistant" || frame["kind"] != "text" {
 					continue
 				}
-				message := frame["message"].(map[string]any)
-				id := message["id"].(string)
-				for _, raw := range message["content"].([]any) {
-					block := raw.(map[string]any)
-					if block["type"] != "text" {
-						continue
-					}
-					if _, exists := messages[id]; !exists {
-						order = append(order, id)
-					}
-					messages[id] = block["text"].(string)
+				id := frame["message_id"].(string)
+				if _, exists := messages[id]; !exists {
+					order = append(order, id)
 				}
+				messages[id] = frame["text"].(string)
 			}
 			var text strings.Builder
 			for _, id := range order {

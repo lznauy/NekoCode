@@ -10,6 +10,11 @@ import (
 type ModelSelection = api.ModelSelection
 type ModelOption = api.ModelOption
 
+const (
+	SessionDefaultModel  = api.SessionDefaultModel
+	SessionDefaultEffort = api.SessionDefaultEffort
+)
+
 type MemoryScope = api.MemoryScope
 type MemorySection = api.MemorySection
 type MemoryView = api.MemoryView

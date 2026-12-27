@@ -15,18 +15,19 @@ import (
 	rt "nekocode/runtime"
 )
 
-func rpc(t *testing.T, h *harness, method string, fields map[string]any) map[string]any {
+func rpc(t *testing.T, h *harness, method string, params map[string]any) map[string]any {
 	t.Helper()
-	if fields == nil {
-		fields = map[string]any{}
+	req := map[string]any{"type": "control_request", "request_id": method, "method": method}
+	if params != nil {
+		req["params"] = params
 	}
-	fields["subtype"] = method
-	h.send(t, map[string]any{"type": "control_request", "request_id": method, "request": fields})
-	return h.until(t, "control_response")["response"].(map[string]any)
+	h.send(t, req)
+	return h.until(t, "control_response")
 }
 
 func TestManagementModelPermissionsAndDiscovery(t *testing.T) {
 	model := "first"
+	effort := ""
 	full := false
 	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "done", nil }, Options{}, rt.ServiceGroups{
 		Commands: rt.CommandsServices{
@@ -38,11 +39,30 @@ func TestManagementModelPermissionsAndDiscovery(t *testing.T) {
 			},
 		},
 		Models: rt.ModelsServices{
-			CurrentModel: func() rt.ModelSelection { return rt.ModelSelection{Model: model} },
-			ModelOptions: func() ([]rt.ModelOption, string) { return []rt.ModelOption{{Name: "first"}, {Name: "second"}}, model },
-			SelectSessionModel: func(name string, _ *string) (rt.ModelSelection, error) {
-				model = name
-				return rt.ModelSelection{Model: name}, nil
+			CurrentModel: func() rt.ModelSelection { return rt.ModelSelection{Model: model, ReasoningEffort: effort} },
+			ModelOptions: func() ([]rt.ModelOption, string) {
+				return []rt.ModelOption{{Name: "first", ReasoningEffort: "medium", ReasoningEfforts: []string{"low", "medium", "high"}}, {Name: "second", ReasoningEfforts: []string{"low", "high"}}}, model
+			},
+			SelectSessionModel: func(name string, nextEffort *string) (rt.ModelSelection, error) {
+				switch name {
+				case "":
+				case rt.SessionDefaultModel:
+					model = "first"
+				default:
+					model = name
+				}
+				if nextEffort != nil {
+					if *nextEffort == rt.SessionDefaultEffort {
+						if model == "first" {
+							effort = "medium"
+						} else {
+							effort = ""
+						}
+					} else {
+						effort = *nextEffort
+					}
+				}
+				return rt.ModelSelection{Model: model, ReasoningEffort: effort}, nil
 			},
 		},
 		Permissions: rt.PermissionsServices{
@@ -63,21 +83,50 @@ func TestManagementModelPermissionsAndDiscovery(t *testing.T) {
 			ToolNames: func() []string { return []string{"read", "shell"} },
 		},
 	})
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	if len(info["tools"].([]any)) != 2 || len(info["commands"].([]any)) != 1 || info["protocol_version"] != ProtocolVersion {
 		t.Fatal(info)
 	}
-	if f := rpc(t, h, "models.list", nil); f["subtype"] != "success" {
+	for _, forbidden := range []string{"capabilities", "features"} {
+		if _, exists := info[forbidden]; exists {
+			t.Fatalf("unexpected redundant field %q: %v", forbidden, info)
+		}
+	}
+	if !slices.Contains(info["methods"].([]any), any("model.set")) {
+		t.Fatalf("missing model.set method: %v", info["methods"])
+	}
+	if f := rpc(t, h, "server.info", map[string]any{"unexpected": true}); f["ok"] != false {
+		t.Fatalf("unknown field accepted by server.info: %v", f)
+	}
+	if f := rpc(t, h, "models.list", nil); f["ok"] != true {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "model.set", map[string]any{"model": "second"}); f["response"].(map[string]any)["model"] != "second" {
+	if f := rpc(t, h, "model.set", nil); f["ok"] != false {
+		t.Fatalf("empty model.set accepted: %v", f)
+	}
+	if f := rpc(t, h, "model.set", map[string]any{"reasoningEffort": "high"}); f["ok"] != false {
+		t.Fatalf("unknown field accepted by model.set: %v", f)
+	}
+	if f := rpc(t, h, "model.set", map[string]any{"reasoning_effort": "default"}); f["ok"] != false {
+		t.Fatalf("literal default effort should be rejected on wire: %v", f)
+	}
+	if f := rpc(t, h, "model.set", map[string]any{"model": "second"}); f["ok"] != true || f["result"].(map[string]any)["model"] != "second" {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "permissions.set", map[string]any{"full_access": true}); f["response"].(map[string]any)["permission_mode"] != "full" {
+	if f := rpc(t, h, "model.set", map[string]any{"reasoning_effort": "high"}); f["ok"] != true || f["result"].(map[string]any)["model"] != "second" || f["result"].(map[string]any)["reasoning_effort"] != "high" {
+		t.Fatalf("effort-only update failed: %v", f)
+	}
+	if f := rpc(t, h, "model.set", map[string]any{"reasoning_effort": "auto"}); f["ok"] != true || f["result"].(map[string]any)["model"] != "second" || effort != "" {
+		t.Fatalf("auto effort override failed: %v effort=%q", f, effort)
+	}
+	if f := rpc(t, h, "model.set", map[string]any{"model": "", "reasoning_effort": ""}); f["ok"] != true || f["result"].(map[string]any)["model"] != "first" || f["result"].(map[string]any)["reasoning_effort"] != "medium" {
+		t.Fatalf("reset model and effort to configured defaults failed: %v effort=%q", f, effort)
+	}
+	if f := rpc(t, h, "permissions.set", map[string]any{"full_access": true}); f["ok"] != true || f["result"].(map[string]any)["permission_mode"] != "full" {
 		t.Fatal(f)
 	}
 	f := rpc(t, h, "extensions.list", nil)
-	if _, ok := f["response"].(map[string]any)["plugins"]; ok {
+	if _, ok := f["result"].(map[string]any)["plugins"]; ok {
 		t.Fatal("unexpected plugins field")
 	}
 	data, _ := json.Marshal(f)
@@ -104,19 +153,19 @@ func TestManagementBusySteerAndShutdown(t *testing.T) {
 	// input_queued acknowledges the frame before the run is eligible for steering.
 	for h.until(t, "system")["subtype"] != "init" {
 	}
-	if f := rpc(t, h, "text", nil); f["subtype"] != "error" || f["error"] != `unsupported method "text"` {
+	if f := rpc(t, h, "text", nil); f["ok"] != false || f["error"] != `unsupported method "text"` {
 		t.Fatalf("feature name reached idle-only dispatch: %v", f)
 	}
-	if f := rpc(t, h, "model.set", map[string]any{"model": "other"}); f["subtype"] != "error" {
+	if f := rpc(t, h, "model.set", map[string]any{"model": "other"}); f["ok"] != false {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "run.steer", map[string]any{"text": "change direction"}); f["subtype"] != "success" {
+	if f := rpc(t, h, "run.steer", map[string]any{"text": "change direction"}); f["ok"] != true {
 		t.Fatal(f)
 	}
 	if text := <-steered; text != "change direction" {
 		t.Fatal(text)
 	}
-	if f := rpc(t, h, "shutdown", map[string]any{"mode": "cancel"}); f["subtype"] != "success" {
+	if f := rpc(t, h, "shutdown", map[string]any{"mode": "cancel"}); f["ok"] != true {
 		t.Fatal(f)
 	}
 	if f := h.until(t, "result"); f["stop_reason"] != "cancelled" {
@@ -144,19 +193,19 @@ func TestInteractionModeSelection(t *testing.T) {
 			Resolve: func(string) (mode.Snapshot, error) { d, err := mode.Resolve(selected); return d.Snapshot, err },
 		},
 	})
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	view := info["interaction_mode"].(map[string]any)
-	if view["selected"] != "standard" || len(view["options"].([]any)) != len(mode.Definitions()) || !slices.Contains(info["capabilities"].([]any), any("mode.set")) {
+	if view["selected"] != "standard" || len(view["options"].([]any)) != len(mode.Definitions()) || !slices.Contains(info["methods"].([]any), any("mode.set")) {
 		t.Fatal(info)
 	}
 	for _, req := range []map[string]any{{"session_id": "old", "mode": "plan"}, {"mode": "plan"}, {"session_id": "current", "mode": "unknown"}} {
-		if f := rpc(t, h, "mode.set", req); f["subtype"] != "error" || selected != mode.Standard {
+		if f := rpc(t, h, "mode.set", req); f["ok"] != false || selected != mode.Standard {
 			t.Fatal(f)
 		}
 	}
 	for _, option := range mode.Definitions() {
 		f := rpc(t, h, "mode.set", map[string]any{"session_id": "current", "mode": option.ID})
-		if f["subtype"] != "success" || f["response"].(map[string]any)["selected"] != string(option.ID) || selected != option.ID {
+		if f["ok"] != true || f["result"].(map[string]any)["selected"] != string(option.ID) || selected != option.ID {
 			t.Fatal(f)
 		}
 	}
@@ -170,13 +219,13 @@ func TestSessionRename(t *testing.T) {
 		},
 	})
 	for _, req := range []map[string]any{{"session_id": "other"}, {"name": "label"}, {"session_id": "other", "name": nil}} {
-		if f := rpc(t, h, "session.rename", req); f["subtype"] != "error" || target != "" {
+		if f := rpc(t, h, "session.rename", req); f["ok"] != false || target != "" {
 			t.Fatal(f)
 		}
 	}
 	for _, value := range []string{" 审查 ", ""} {
 		f := rpc(t, h, "session.rename", map[string]any{"session_id": "other", "name": value})
-		if f["subtype"] != "success" || target != "other" || name != strings.TrimSpace(value) {
+		if f["ok"] != true || target != "other" || name != strings.TrimSpace(value) {
 			t.Fatal(f, target, name)
 		}
 	}
@@ -212,20 +261,20 @@ func TestManagementSessionsAndRewind(t *testing.T) {
 		},
 	})
 	for _, method := range []string{"sessions.list", "session.history", "workspace.checkpoints"} {
-		if f := rpc(t, h, method, nil); f["subtype"] != "success" {
+		if f := rpc(t, h, method, nil); f["ok"] != true {
 			t.Fatal(f)
 		}
 	}
-	if f := rpc(t, h, "session.resume", map[string]any{"session_id": "restored"}); f["subtype"] != "success" {
+	if f := rpc(t, h, "session.resume", map[string]any{"session_id": "restored"}); f["ok"] != true {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "session.history", nil); f["response"].(map[string]any)["session_id"] != "restored" {
+	if f := rpc(t, h, "session.history", nil); f["result"].(map[string]any)["session_id"] != "restored" {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "session.delete", map[string]any{"session_id": "restored"}); f["subtype"] != "error" {
+	if f := rpc(t, h, "session.delete", map[string]any{"session_id": "restored"}); f["ok"] != false {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "workspace.rewind", map[string]any{"checkpoint_id": "checkpoint-1"}); f["subtype"] != "success" || rewound != "checkpoint-1" {
+	if f := rpc(t, h, "workspace.rewind", map[string]any{"checkpoint_id": "checkpoint-1"}); f["ok"] != true || rewound != "checkpoint-1" {
 		t.Fatal(f)
 	}
 	h.send(t, user("one", "run"))
@@ -245,7 +294,7 @@ func TestRunSummaryDenialsAndSubagentOutput(t *testing.T) {
 	}, Options{IncludePartialMessages: true})
 	h.send(t, user("one", "run"))
 	f := h.until(t, "subagent")
-	if f["subagent_id"] != "child" || f["event"] != "text_delta" || f["user_message_uuid"] != "one" || f["run_id"] == nil {
+	if f["subagent_id"] != "child" || f["event"] != "text_delta" || f["input_id"] != "one" || f["run_id"] == nil {
 		t.Fatal(f)
 	}
 	f = h.until(t, "subagent")
@@ -255,7 +304,7 @@ func TestRunSummaryDenialsAndSubagentOutput(t *testing.T) {
 	p := h.until(t, "control_request")
 	h.send(t, reply(p["request_id"], map[string]any{"behavior": "deny"}))
 	f = h.until(t, "result")
-	if f["stop_reason"] != "step_limit" || f["step_count"] != float64(150) || f["is_error"] != true || len(f["permission_denials"].([]any)) != 1 {
+	if f["stop_reason"] != "step_limit" || f["step_count"] != float64(150) || f["ok"] != false || len(f["permission_denials"].([]any)) != 1 {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -278,7 +327,7 @@ func TestSummaryTerminalPrecedence(t *testing.T) {
 				if failed {
 					want = "execution_error"
 				}
-				if f["stop_reason"] != want || f["is_error"] != (want != "completed") {
+				if f["stop_reason"] != want || f["ok"] != (want == "completed") {
 					t.Fatal(f)
 				}
 				h.finish(t)
@@ -301,30 +350,61 @@ func TestHistoryLimitsAndFailedResumeBinding(t *testing.T) {
 			},
 		},
 	})
-	if f := rpc(t, h, "session.resume", map[string]any{"session_id": "restored"}); f["subtype"] != "error" {
+	if f := rpc(t, h, "session.resume", map[string]any{"session_id": "restored"}); f["ok"] != false {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "session.history", nil); f["subtype"] != "error" {
+	if f := rpc(t, h, "session.history", nil); f["ok"] != false {
 		t.Fatal(f)
 	}
-	f := rpc(t, h, "session.history", map[string]any{"limit": 1})["response"].(map[string]any)
+	f := rpc(t, h, "session.history", map[string]any{"limit": 1})["result"].(map[string]any)
 	if f["session_id"] != "restored" || f["has_more"] != true || f["next_offset"] != float64(1) {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "server.info", nil); f["subtype"] != "success" {
+	if f := rpc(t, h, "server.info", nil); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.finish(t)
 }
 
 func TestInitializeVersion(t *testing.T) {
-	h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{})
-	if f := rpc(t, h, "initialize", map[string]any{"protocol_version": "unknown"}); f["subtype"] != "error" {
+	h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "ok", nil }, Options{})
+	if f := rpc(t, h, "initialize", map[string]any{"protocol_version": "unknown"}); f["ok"] != false {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "initialize", map[string]any{"protocol_version": ProtocolVersion}); f["subtype"] != "success" {
-		t.Fatal(f)
+	resp := rpc(t, h, "initialize", map[string]any{"protocol_version": ProtocolVersion})
+	if resp["ok"] != true {
+		t.Fatal(resp)
 	}
+	info := resp["result"].(map[string]any)
+	if info["protocol_version"] != ProtocolVersion || info["methods"] == nil || info["version"] == nil {
+		t.Fatalf("initialize response missing flat metadata: %v", info)
+	}
+	for _, forbidden := range []string{"server", "capabilities", "features", "nekocode_version"} {
+		if _, exists := info[forbidden]; exists {
+			t.Fatalf("initialize response carried redundant field %q: %v", forbidden, info)
+		}
+	}
+	h.send(t, user("u-init", "hello"))
+	var initFrame map[string]any
+	for {
+		f := h.until(t, "system")
+		if f["subtype"] == "init" {
+			initFrame = f
+			break
+		}
+	}
+	if initFrame["protocol_version"] != ProtocolVersion || initFrame["permission_mode"] == nil || initFrame["input_id"] != "u-init" {
+		t.Fatalf("system/init missing v3 fields: %v", initFrame)
+	}
+	if _, ok := initFrame["model"].(map[string]any); !ok {
+		t.Fatalf("system/init model must be an object: %v", initFrame)
+	}
+	for _, forbidden := range []string{"server", "capabilities", "methods", "features", "permissionMode", "tools", "commands", "cwd", "version", "nekocode_version", "user_message_uuid", "uuid"} {
+		if _, exists := initFrame[forbidden]; exists {
+			t.Fatalf("system/init carried redundant field %q: %v", forbidden, initFrame)
+		}
+	}
+	h.until(t, "result")
 	h.finish(t)
 }
 
@@ -337,13 +417,13 @@ func TestShutdownDrainKeepsInteractionsAlive(t *testing.T) {
 	}, Options{})
 	h.send(t, user("one", "run"))
 	request := h.until(t, "control_request")
-	if f := rpc(t, h, "shutdown", map[string]any{"mode": "drain"}); f["subtype"] != "success" {
+	if f := rpc(t, h, "shutdown", map[string]any{"mode": "drain"}); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.send(t, user("two", "rejected"))
 	for {
 		f := h.until(t, "system")
-		if f["rejected_uuid"] == "two" {
+		if f["subtype"] == "error" && f["input_id"] == "two" {
 			break
 		}
 	}
@@ -359,11 +439,11 @@ func TestShutdownDrainKeepsInteractionsAlive(t *testing.T) {
 func TestCapabilitiesAreNotControlMethods(t *testing.T) {
 	h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "ok", nil }, Options{})
 	for _, method := range []string{"text", "fifo_turns", "subagent_output", "run_summary", "permission_denials", "can_use_tool", "nekocode_question"} {
-		if f := rpc(t, h, method, nil); f["subtype"] != "error" {
+		if f := rpc(t, h, method, nil); f["ok"] != false {
 			t.Fatalf("%s incorrectly accepted: %v", method, f)
 		}
 	}
-	if f := rpc(t, h, "server.info", nil); f["subtype"] != "success" {
+	if f := rpc(t, h, "server.info", nil); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -423,10 +503,10 @@ func TestManagementCapabilitiesMatchIndividualServices(t *testing.T) {
 			backend := rt.New(rt.RunnerFunc(func(context.Context, string, rt.RunHost) (string, error) { return "", nil }), tc.services)
 			defer testutil.Cleanup(t, backend.Close)
 			s := &server{backend: backend}
-			got := s.capabilities(s.manifest())
+			got := s.methods(s.manifest())
 			for _, method := range []string{"models.list", "sessions.list", "session.history", "session.new", "session.resume", "session.rename", "session.delete"} {
 				if slices.Contains(got, method) != slices.Contains(tc.want, method) {
-					t.Errorf("%s: capabilities=%v want management methods=%v", method, got, tc.want)
+					t.Errorf("%s: methods=%v want management methods=%v", method, got, tc.want)
 				}
 			}
 		})
@@ -454,23 +534,23 @@ func TestContextSnapshotExposesComposition(t *testing.T) {
 		}{r, r, coordinatorOwnershipBackend{current: "session-test"}}
 	})
 
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	var methods []string
-	for _, value := range info["capabilities"].([]any) {
+	for _, value := range info["methods"].([]any) {
 		methods = append(methods, value.(string))
 	}
 	if !slices.Contains(methods, "context.snapshot") {
-		t.Fatalf("capabilities = %v", methods)
+		t.Fatalf("methods = %v", methods)
 	}
 
-	body := rpc(t, h, "context.snapshot", nil)["response"].(map[string]any)
+	body := rpc(t, h, "context.snapshot", nil)["result"].(map[string]any)
 	if body["session_id"] != "session-test" {
 		t.Fatalf("session_id = %v", body["session_id"])
 	}
 	if _, ok := body["background_task_count"]; ok {
 		t.Fatal("background inspection should be opt-in")
 	}
-	withCount := rpc(t, h, "context.snapshot", map[string]any{"include_background": true})["response"].(map[string]any)
+	withCount := rpc(t, h, "context.snapshot", map[string]any{"include_background": true})["result"].(map[string]any)
 	if withCount["background_task_count"] != float64(0) || withCount["background_settlement"] != "settled" {
 		t.Fatalf("empty scheduler not identified: %v", withCount)
 	}
@@ -488,7 +568,7 @@ func TestContextSnapshotExposesComposition(t *testing.T) {
 
 	// Without the service the method is not advertised and must be rejected.
 	bare := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{})
-	if f := rpc(t, bare, "context.snapshot", nil); f["subtype"] != "error" {
+	if f := rpc(t, bare, "context.snapshot", nil); f["ok"] != false {
 		t.Fatalf("unsupported context.snapshot reported success: %v", f)
 	}
 	bare.finish(t)
@@ -506,26 +586,26 @@ func TestObserveControlMethods(t *testing.T) {
 			runObserver
 		}{r, r}
 	})
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	var methods []string
-	for _, value := range info["capabilities"].([]any) {
+	for _, value := range info["methods"].([]any) {
 		methods = append(methods, value.(string))
 	}
 	for _, method := range []string{"observe.overview", "observe.runs", "observe.run"} {
 		if !slices.Contains(methods, method) {
-			t.Fatalf("capability %s missing from %v", method, methods)
+			t.Fatalf("method %s missing from %v", method, methods)
 		}
 	}
 
 	// Publish a run into the runtime's store through its public events path.
-	h.send(t, map[string]any{"type": "user", "uuid": "u-obs", "message": map[string]any{"role": "user", "content": "hi"}})
+	h.send(t, user("u-obs", "hi"))
 	h.until(t, "result")
 
-	overview := rpc(t, h, "observe.overview", nil)["response"].(map[string]any)
+	overview := rpc(t, h, "observe.overview", nil)["result"].(map[string]any)
 	if overview["window"] == "" || overview["capabilities"] == nil {
 		t.Fatalf("overview = %v", overview)
 	}
-	runs := rpc(t, h, "observe.runs", map[string]any{"limit": 10})["response"].(map[string]any)["runs"].([]any)
+	runs := rpc(t, h, "observe.runs", map[string]any{"limit": 10})["result"].(map[string]any)["runs"].([]any)
 	if len(runs) == 0 {
 		t.Fatal("observe.runs returned no runs")
 	}
@@ -534,7 +614,7 @@ func TestObserveControlMethods(t *testing.T) {
 	if runID == "" || first["state"] == "" {
 		t.Fatalf("run summary = %v", first)
 	}
-	detail := rpc(t, h, "observe.run", map[string]any{"run_id": runID})["response"].(map[string]any)
+	detail := rpc(t, h, "observe.run", map[string]any{"run_id": runID})["result"].(map[string]any)
 	if detail["run"] == nil {
 		t.Fatalf("run detail = %v", detail)
 	}
@@ -547,10 +627,10 @@ func TestObserveControlMethods(t *testing.T) {
 		t.Fatalf("observation leaked run content: %s", raw)
 	}
 
-	if f := rpc(t, h, "observe.run", nil); f["subtype"] != "error" {
+	if f := rpc(t, h, "observe.run", nil); f["ok"] != false {
 		t.Fatalf("missing run_id reported success: %v", f)
 	}
-	if f := rpc(t, h, "observe.run", map[string]any{"run_id": "run_missing"}); f["subtype"] != "error" {
+	if f := rpc(t, h, "observe.run", map[string]any{"run_id": "run_missing"}); f["ok"] != false {
 		t.Fatalf("unknown run reported success: %v", f)
 	}
 	h.finish(t)
@@ -560,13 +640,13 @@ func TestObserveUnavailableWithoutReader(t *testing.T) {
 	bare := newHarnessWithBackend(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{}, func(r *rt.Runtime) Backend {
 		return struct{ Backend }{r}
 	})
-	info := rpc(t, bare, "server.info", nil)["response"].(map[string]any)
-	for _, value := range info["capabilities"].([]any) {
+	info := rpc(t, bare, "server.info", nil)["result"].(map[string]any)
+	for _, value := range info["methods"].([]any) {
 		if value == "observe.overview" {
-			t.Fatal("observe capability advertised without run observer")
+			t.Fatal("observe method advertised without run observer")
 		}
 	}
-	if f := rpc(t, bare, "observe.overview", nil); f["subtype"] != "error" {
+	if f := rpc(t, bare, "observe.overview", nil); f["ok"] != false {
 		t.Fatalf("observe.overview without capability = %v", f)
 	}
 	bare.finish(t)
@@ -578,7 +658,7 @@ func TestCheckpointsUnavailableReturnsError(t *testing.T) {
 			Rewind: func(context.Context, string) (string, error) { return "ok", nil },
 		},
 	})
-	if f := rpc(t, h, "workspace.checkpoints", nil); f["subtype"] != "error" {
+	if f := rpc(t, h, "workspace.checkpoints", nil); f["ok"] != false {
 		t.Fatalf("missing checkpoint query reported success: %v", f)
 	}
 	h.finish(t)
@@ -590,18 +670,18 @@ func TestCheckpointLookupFailureIsControlError(t *testing.T) {
 			Checkpoints: func() ([]rt.CheckpointInfo, error) { return nil, errors.New("checkpoint manifest unreadable") },
 		},
 	})
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	var methods []string
-	for _, value := range info["capabilities"].([]any) {
+	for _, value := range info["methods"].([]any) {
 		methods = append(methods, value.(string))
 	}
 	if !slices.Contains(methods, "workspace.checkpoints") || slices.Contains(methods, "workspace.rewind") {
 		t.Fatal(methods)
 	}
-	if f := rpc(t, h, "workspace.checkpoints", nil); f["subtype"] != "error" || !strings.Contains(f["error"].(string), "manifest unreadable") {
+	if f := rpc(t, h, "workspace.checkpoints", nil); f["ok"] != false || !strings.Contains(f["error"].(string), "manifest unreadable") {
 		t.Fatal(f)
 	}
-	if f := rpc(t, h, "server.info", nil); f["subtype"] != "success" {
+	if f := rpc(t, h, "server.info", nil); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -625,14 +705,14 @@ func TestHistoryUsesPageCallbackWithoutFullProjection(t *testing.T) {
 		},
 	})
 	response := rpc(t, h, "session.history", map[string]any{"offset": 20, "limit": 5})
-	if response["subtype"] != "success" {
+	if response["ok"] != true {
 		t.Fatal(response)
 	}
-	page := response["response"].(map[string]any)
+	page := response["result"].(map[string]any)
 	if page["total"] != float64(100) || page["next_offset"] != float64(21) || page["has_more"] != true || pages != 1 {
 		t.Fatal(page, pages)
 	}
-	if result := rpc(t, h, "session.history", map[string]any{"limit": 1001}); result["subtype"] != "error" || pages != 1 {
+	if result := rpc(t, h, "session.history", map[string]any{"limit": 1001}); result["ok"] != false || pages != 1 {
 		t.Fatal("invalid page reached callback", result, pages)
 	}
 	h.finish(t)
@@ -659,7 +739,7 @@ func TestSnapshotExplainsPendingRoleMismatch(t *testing.T) {
 		}, func(r *rt.Runtime) Backend {
 			return pendingReportBackend{r, protocol.RoleIdentity{ID: "reader", Revision: "old"}}
 		})
-		view := rpc(t, h, "context.snapshot", map[string]any{"include_background": true})["response"].(map[string]any)
+		view := rpc(t, h, "context.snapshot", map[string]any{"include_background": true})["result"].(map[string]any)
 		if (view["background_role_mismatch"] == true) == allowed || strings.Contains(fmt.Sprint(view), "private evidence") {
 			t.Fatal(view)
 		}
@@ -678,15 +758,15 @@ func (catalogBackend) ToolNames() []string                      { return []strin
 func TestDiscoveryUsesOnlyRequiredBackendMethods(t *testing.T) {
 	h := newHarnessWithBackend(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, rt.ServiceGroups{}, func(r *rt.Runtime) Backend { return catalogBackend{r} })
 	defer h.finish(t)
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
-	methods := info["capabilities"].([]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
+	methods := info["methods"].([]any)
 	if !slices.Contains(methods, any("models.list")) || slices.Contains(methods, any("session.delete")) || fmt.Sprint(info["tools"]) != "[inspect]" {
 		t.Errorf("wrong discovery %v", info)
 	}
-	if resp := rpc(t, h, "models.list", nil); resp["subtype"] != "success" || resp["response"].(map[string]any)["active"] != "catalog-model" {
+	if resp := rpc(t, h, "models.list", nil); resp["ok"] != true || resp["result"].(map[string]any)["active"] != "catalog-model" {
 		t.Error(resp)
 	}
-	if resp := rpc(t, h, "session.delete", map[string]any{"session_id": "other"}); resp["subtype"] != "error" {
+	if resp := rpc(t, h, "session.delete", map[string]any{"session_id": "other"}); resp["ok"] != false {
 		t.Error(resp)
 	}
 }

@@ -28,7 +28,7 @@ func TestSubagentSummaryKeepsExistingTerminalFrame(t *testing.T) {
 			found := false
 			for {
 				frame := h.next(t)
-				if frame["type"] == "system" && frame["event_type"] == string(rt.EventSubAgentEnded) {
+				if frame["type"] == "event" && frame["event"] == string(rt.EventSubAgentEnded) {
 					found = true
 					payload := frame["payload"].(map[string]any)
 					if payload["id"] != "child" || payload["attempt_id"] != "attempt" {
@@ -64,8 +64,8 @@ func TestToolResultCarriesNonExecutionForBlockedAndCompletedEvents(t *testing.T)
 				return "done", nil
 			}, Options{})
 			h.send(t, user("one", "run"))
-			frame := h.until(t, "user")
-			if frame["nekocode_non_execution"].(map[string]any)["id"] != "decision" || frame["nekocode_evidence"] != nil {
+			frame := h.until(t, "tool_result")
+			if frame["non_execution"].(map[string]any)["id"] != "decision" || frame["evidence"] != nil {
 				t.Fatal(frame)
 			}
 			h.until(t, "result")
@@ -91,28 +91,12 @@ func TestReviewToolInputPreservesLargeInteger(t *testing.T) {
 	}
 }
 
-func TestReviewUnchangedLargeIntegerApproval(t *testing.T) {
-	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
-		if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), ToolName: "read", Args: map[string]any{"id": int64(9007199254740993)}}).Allowed {
-			return "allowed", nil
-		}
-		return "denied", nil
-	}, Options{})
-	h.send(t, user("one", "run"))
-	request := h.until(t, "control_request")
-	h.send(t, reply(request["request_id"], map[string]any{"behavior": "allow", "updatedInput": json.RawMessage(`{"id":9007199254740993}`)}))
-	if f := h.until(t, "result"); f["result"] != "allowed" {
-		t.Fatal(f)
-	}
-	h.finish(t)
-}
-
 func TestReviewInitializeAfterCompletedTurnRejected(t *testing.T) {
 	h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "done", nil }, Options{})
 	h.send(t, user("one", "run"))
 	h.until(t, "result")
 	h.send(t, control("late", "initialize"))
-	if f := h.until(t, "control_response")["response"].(map[string]any); f["subtype"] != "error" {
+	if f := h.until(t, "control_response"); f["ok"] != false {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -134,11 +118,8 @@ func TestReviewInterleavedTextCanonicalDoesNotDuplicate(t *testing.T) {
 		if f["type"] == "result" {
 			break
 		}
-		if f["type"] == "assistant" {
-			b := f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-			if b["type"] == "text" {
-				text += b["text"].(string)
-			}
+		if f["type"] == "assistant" && f["kind"] == "text" {
+			text += f["text"].(string)
 		}
 	}
 	if text != "AB" {
@@ -163,19 +144,15 @@ func TestReviewReusedToolIDsRemainPaired(t *testing.T) {
 		if f["type"] == "result" {
 			break
 		}
-		if f["type"] == "assistant" {
-			b := f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-			if b["type"] == "tool_use" {
-				id := b["id"].(string)
-				if uses[id] {
-					t.Fatalf("duplicate wire ID %s", id)
-				}
-				uses[id] = true
+		if f["type"] == "tool_use" {
+			id := f["id"].(string)
+			if uses[id] {
+				t.Fatalf("duplicate wire ID %s", id)
 			}
+			uses[id] = true
 		}
-		if f["type"] == "user" {
-			b := f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-			if !uses[b["tool_use_id"].(string)] {
+		if f["type"] == "tool_result" {
+			if !uses[f["tool_use_id"].(string)] {
 				t.Fatal(f)
 			}
 			results++
@@ -203,15 +180,15 @@ func TestReviewSubagentPermissionUsesScopedWireID(t *testing.T) {
 	h.send(t, user("one", "run"))
 	ids := map[string]string{}
 	for len(ids) < 2 {
-		f := h.until(t, "assistant")
-		ids[f["nekocode_subagent_id"].(string)] = f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)["id"].(string)
+		f := h.until(t, "tool_use")
+		ids[f["subagent_id"].(string)] = f["id"].(string)
 	}
 	if ids["sub-a"] == ids["sub-b"] {
 		t.Fatal(ids)
 	}
 	for _, id := range []string{"sub-a", "sub-b"} {
 		request := h.until(t, "control_request")
-		if request["request"].(map[string]any)["tool_use_id"] != ids[id] {
+		if request["params"].(map[string]any)["tool_use_id"] != ids[id] {
 			t.Fatal(request)
 		}
 		h.send(t, reply(request["request_id"], map[string]any{"behavior": "allow"}))
@@ -239,16 +216,12 @@ func TestReviewCorrectedCanonicalReplacesEarlierText(t *testing.T) {
 		if f["type"] == "result" {
 			break
 		}
-		if f["type"] == "assistant" {
-			m := f["message"].(map[string]any)
-			b := m["content"].([]any)[0].(map[string]any)
-			if b["type"] == "text" {
-				id := m["id"].(string)
-				if _, ok := texts[id]; !ok {
-					order = append(order, id)
-				}
-				texts[id] = b["text"].(string)
+		if f["type"] == "assistant" && f["kind"] == "text" {
+			id := f["message_id"].(string)
+			if _, ok := texts[id]; !ok {
+				order = append(order, id)
 			}
+			texts[id] = f["text"].(string)
 		}
 	}
 	text := ""
@@ -261,8 +234,7 @@ func TestReviewCorrectedCanonicalReplacesEarlierText(t *testing.T) {
 	h.finish(t)
 }
 
-// A queued input must not inherit the running turn's user_message_uuid; its
-// documented correlation key is accepted_uuid.
+// A queued input must carry its own input_id, never the running turn's input_id.
 func TestReviewQueuedInputIsNotAttributedToTheRunningTurn(t *testing.T) {
 	h := newHarness(t, func(ctx context.Context, _ string, _ rt.RunHost) (string, error) {
 		<-ctx.Done()
@@ -276,16 +248,16 @@ func TestReviewQueuedInputIsNotAttributedToTheRunningTurn(t *testing.T) {
 		if f["subtype"] != "input_queued" {
 			continue
 		}
-		if f["accepted_uuid"] != "queued" {
-			t.Fatalf("accepted_uuid = %v", f["accepted_uuid"])
+		if f["input_id"] != "queued" {
+			t.Fatalf("input_id = %v", f["input_id"])
 		}
-		if id, ok := f["user_message_uuid"]; ok {
-			t.Fatalf("queued input attributed to running turn: %v", id)
+		if _, ok := f["run_id"]; ok {
+			t.Fatalf("queued input attributed to running turn: %v", f)
 		}
 		break
 	}
 	request := control("stop", "interrupt")
-	request["request"].(map[string]any)["cancel_queued"] = true
+	request["params"] = map[string]any{"cancel_queued": true}
 	h.send(t, request)
 	h.until(t, "result")
 	h.finish(t)
@@ -300,16 +272,16 @@ func TestReviewToolArgsWithoutStructuredInputStaysConnected(t *testing.T) {
 		return "done", nil
 	}, Options{})
 	h.send(t, user("one", "run"))
-	block := h.until(t, "assistant")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
+	block := h.until(t, "tool_use")
 	input, ok := block["input"].(map[string]any)
-	if block["type"] != "tool_use" || !ok || len(input) != 0 {
+	if !ok || len(input) != 0 {
 		t.Fatalf("tool_use = %v", block)
 	}
-	result := h.until(t, "user")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
+	result := h.until(t, "tool_result")
 	if result["tool_use_id"] != block["id"] || result["content"] != "ok" {
 		t.Fatalf("tool_result = %v", result)
 	}
-	if f := h.until(t, "result"); f["subtype"] != "success" || f["result"] != "done" {
+	if f := h.until(t, "result"); f["ok"] != true || f["stop_reason"] != "completed" || f["result"] != "done" {
 		t.Fatalf("result = %v", f)
 	}
 	h.finish(t)
@@ -325,7 +297,7 @@ func TestReviewInitCarriesAllocatedRunID(t *testing.T) {
 			init = f
 		}
 		if f["type"] == "result" {
-			if init == nil || init["run_id"] == "" || init["run_id"] != f["run_id"] || init["user_message_uuid"] != "one" {
+			if init == nil || init["run_id"] == "" || init["run_id"] != f["run_id"] || init["input_id"] != "one" {
 				t.Fatalf("init=%v result=%v", init, f)
 			}
 			break
@@ -343,11 +315,11 @@ func TestReviewCancelShutdownRejectsBufferedInteractions(t *testing.T) {
 			backend := rt.New(rt.RunnerFunc(func(context.Context, string, rt.RunHost) (string, error) { return "", nil }), rt.ServiceGroups{})
 			defer testutil.Cleanup(t, backend.Close)
 			s := &server{backend: backend, conn: &transport{ctx: ctx, writes: make(chan writeItem, 8)}, pending: make(map[string]pendingRequest)}
-			request, _ := json.Marshal(map[string]any{"subtype": "shutdown", "mode": mode})
-			if err := s.manage(ctx, frame{RequestID: "close", Request: request}, "shutdown"); err != nil {
+			params, _ := json.Marshal(map[string]any{"mode": mode})
+			if err := s.manage(ctx, frame{RequestID: "close", Method: "shutdown", Params: params}); err != nil {
 				t.Fatal(err)
 			}
-			if err := s.request(ctx, pendingRequest{kind: "question", id: "buffered"}, map[string]any{"subtype": "nekocode_question"}); err != nil {
+			if err := s.request(ctx, pendingRequest{kind: "question", id: "buffered"}, "question", nil); err != nil {
 				t.Fatal(err)
 			}
 			want := 0
@@ -379,8 +351,8 @@ func TestReviewFailedInterruptPreservesQueue(t *testing.T) {
 		active:  &turn{runID: "active"},
 		queue:   []userInput{{id: "queued", text: "next"}}, queueBytes: 4,
 	}
-	request := json.RawMessage(`{"subtype":"interrupt","cancel_queued":true}`)
-	if err := s.control(ctx, frame{RequestID: "stop", Request: request}); err != nil {
+	params := json.RawMessage(`{"cancel_queued":true}`)
+	if err := s.control(ctx, frame{RequestID: "stop", Method: "interrupt", Params: params}); err != nil {
 		t.Fatal(err)
 	}
 	if len(s.queue) != 1 || s.queue[0].id != "queued" || s.queueBytes != 4 {
@@ -402,43 +374,6 @@ func TestInvalidUserPreservesBodyError(t *testing.T) {
 	h.finish(t)
 }
 
-func TestApprovalEchoComparesOnlyToolInput(t *testing.T) {
-	for _, tc := range []struct {
-		name, input string
-		allowed     bool
-	}{
-		{"full_echo", `{"id":9007199254740993,"_id":"public","_preview":"diff"}`, true},
-		{"tool_input_echo", `{"id":9007199254740993,"_id":"public"}`, true},
-		{"different_display", `{"id":9007199254740993,"_id":"public","_preview":"another display"}`, true},
-		{"changed_real_arg", `{"id":9007199254740992,"_id":"public"}`, false},
-		{"changed_underscore_arg", `{"id":9007199254740993,"_id":"changed"}`, false},
-		{"array", `[]`, false},
-		{"null", `null`, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
-				args := map[string]any{"id": int64(9007199254740993), "_id": "public", "_preview": "diff"}
-				if host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("read"), ToolName: "read", Args: args}).Allowed {
-					return "allowed", nil
-				}
-				return "denied", nil
-			}, Options{})
-			h.send(t, user("one", "run"))
-			req := h.until(t, "control_request")
-			h.send(t, reply(req["request_id"], map[string]any{"behavior": "allow", "updatedInput": json.RawMessage(tc.input)}))
-			result := h.until(t, "result")
-			want := "denied"
-			if tc.allowed {
-				want = "allowed"
-			}
-			if result["result"] != want {
-				t.Fatal(result)
-			}
-			h.finish(t)
-		})
-	}
-}
-
 func TestToolCompletionEvidenceIsOptionalAndKeepsResultShape(t *testing.T) {
 	evidence := protocol.ToolEvidence{Schema: 1, ReturnedHash: "delivery", Executions: []protocol.ExecutionReceipt{{ID: "physical", Tool: "shell", Status: "error", Execution: protocol.ExecutionIdentity{TaskID: "child", AttemptID: "one"}}}}
 	h := newHarness(t, func(_ context.Context, _ string, host rt.RunHost) (string, error) {
@@ -453,17 +388,12 @@ func TestToolCompletionEvidenceIsOptionalAndKeepsResultShape(t *testing.T) {
 		if frame["type"] == "result" {
 			break
 		}
-		if frame["type"] != "user" {
+		if frame["type"] != "tool_result" {
 			continue
 		}
-		message := frame["message"].(map[string]any)
-		result := message["content"].([]any)[0].(map[string]any)
-		if result["type"] != "tool_result" {
-			t.Fatalf("legacy result shape changed: %+v", result)
-		}
 		results++
-		if result["content"] == "failed" {
-			raw, err := json.Marshal(frame["nekocode_evidence"])
+		if frame["content"] == "failed" {
+			raw, err := json.Marshal(frame["evidence"])
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -474,11 +404,11 @@ func TestToolCompletionEvidenceIsOptionalAndKeepsResultShape(t *testing.T) {
 			if len(got.Executions) != 1 || got.Executions[0].ID != "physical" || got.Executions[0].Execution.AttemptID != "one" || got.ReturnedHash != "delivery" || got.Admission != "" {
 				t.Fatalf("lost evidence: %+v", got)
 			}
-			if result["is_error"] != true || frame["nekocode_subagent_id"] != "child" {
-				t.Fatal("changed legacy result metadata")
+			if frame["is_error"] != true || frame["subagent_id"] != "child" {
+				t.Fatal("changed result metadata")
 			}
-		} else if _, exists := frame["nekocode_evidence"]; exists {
-			t.Fatal("legacy result gained evidence")
+		} else if _, exists := frame["evidence"]; exists {
+			t.Fatal("result without evidence gained evidence")
 		}
 	}
 	if results != 2 {
@@ -499,10 +429,10 @@ func TestHistoryPersistenceFailurePreservesOutputAndIncompleteFlag(t *testing.T)
 			}, Options{})
 			h.send(t, user("one", "run"))
 			result := h.until(t, "result")
-			if result["result"] != "already produced" || result["is_error"] != true {
+			if result["result"] != "already produced" || result["ok"] != false {
 				t.Fatalf("result=%+v", result)
 			}
-			flag, present := result["nekocode_evidence_incomplete"]
+			flag, present := result["evidence_incomplete"]
 			if present != marked || (marked && flag != true) {
 				t.Fatalf("incomplete evidence=%+v", result)
 			}

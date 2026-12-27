@@ -134,3 +134,39 @@ func TestCheckoutPromptWarnsOnDirtyParentForHeadWorktree(t *testing.T) {
 		t.Fatalf("unexpected dirty parent notice for snapshot worktree: %s", snapPrompt)
 	}
 }
+
+func TestNewWithOptionsReadOnlyRoots(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	root := t.TempDir()
+	attDir := t.TempDir()
+	note := filepath.Join(attDir, "01-note.txt")
+	if err := os.WriteFile(note, []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bot, err := NewWithOptions(Options{Cwd: root, ReadOnlyRoots: []string{attDir}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Check(t, bot.Close()) })
+	plain, err := NewAt(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { testutil.Check(t, plain.Close()) })
+
+	if bot.historyRole() != plain.historyRole() {
+		t.Fatalf("read-only host root altered role revision: with=%+v without=%+v", bot.historyRole(), plain.historyRole())
+	}
+
+	if _, _, allowed, err := bot.toolbox.Workspace().CheckRead(note); err != nil || !allowed {
+		t.Fatalf("read-only root denied read: allowed=%v err=%v", allowed, err)
+	}
+	if _, _, allowed, err := bot.toolbox.Workspace().CheckWrite(note); err != nil || allowed {
+		t.Fatalf("read-only root permitted write: allowed=%v err=%v", allowed, err)
+	}
+	for _, w := range bot.WorkspaceWriteRoots() {
+		if w == attDir {
+			t.Fatalf("read-only root leaked into write roots: %v", bot.WorkspaceWriteRoots())
+		}
+	}
+}

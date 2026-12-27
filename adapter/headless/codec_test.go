@@ -108,7 +108,7 @@ func TestControlResponseEncodesBodyOnce(t *testing.T) {
 		t.Fatalf("encoded body %d times", body.calls)
 	}
 	item := <-s.conn.writes
-	if !strings.Contains(string(item.data), `"response":{"value":"ok"}`) || item.data[len(item.data)-1] != '\n' {
+	if !strings.Contains(string(item.data), `"result":{"value":"ok"}`) || item.data[len(item.data)-1] != '\n' {
 		t.Fatalf("invalid response frame: %s", item.data)
 	}
 }

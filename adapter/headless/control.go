@@ -1,6 +1,7 @@
 package headless
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -25,18 +26,26 @@ func errorFields(err error) map[string]any {
 }
 
 func (s *server) respond(id string, body any, err error) error {
-	response := map[string]any{"subtype": "success", "request_id": id, "response": body}
-	if err != nil {
-		response = errorFields(err)
-		response["subtype"], response["request_id"] = "error", id
+	envelope := map[string]any{
+		"type":       "control_response",
+		"request_id": id,
+		"ok":         err == nil,
 	}
-	envelope := map[string]any{"type": "control_response", "response": response}
+	if err != nil {
+		for k, v := range errorFields(err) {
+			envelope[k] = v
+		}
+	} else {
+		envelope["result"] = body
+	}
 	data, marshalErr := json.Marshal(envelope)
 	if marshalErr != nil || len(data) >= maxFrameSize {
-		return s.conn.send(map[string]any{"type": "control_response", "response": map[string]any{
-			"subtype": "error", "request_id": id,
-			"error": "response exceeds frame limit or cannot be encoded; request a smaller page",
-		}})
+		return s.conn.send(map[string]any{
+			"type":       "control_response",
+			"request_id": id,
+			"ok":         false,
+			"error":      "response exceeds frame limit or cannot be encoded; request a smaller page",
+		})
 	}
 	return s.conn.sendEncoded(data)
 }
@@ -45,23 +54,24 @@ func (s *server) control(ctx context.Context, f frame) error {
 	if f.RequestID == "" {
 		return errors.New("control_request requires request_id")
 	}
-	var request struct {
-		Subtype      string `json:"subtype"`
-		CancelQueued bool   `json:"cancel_queued"`
+	if f.Method == "" {
+		return s.respond(f.RequestID, nil, errors.New("control_request requires method"))
 	}
-	if json.Unmarshal(f.Request, &request) != nil {
-		return s.respond(f.RequestID, nil, errors.New("invalid control request"))
-	}
-	switch request.Subtype {
+	switch f.Method {
 	case "initialize":
-		if err := s.initialize(f.Request); err != nil {
+		if err := s.initialize(f.Params); err != nil {
 			return s.respond(f.RequestID, nil, err)
 		}
-		info := s.metadata(ctx)
-		return s.respond(f.RequestID, map[string]any{"protocol_version": ProtocolVersion, "capabilities": info["capabilities"], "server": info}, nil)
+		return s.respond(f.RequestID, s.metadata(ctx), nil)
 	case "interrupt":
+		params, err := decodeParams[struct {
+			CancelQueued bool `json:"cancel_queued"`
+		}](f.Params)
+		if err != nil {
+			return s.respond(f.RequestID, nil, err)
+		}
 		cancelled := []string{}
-		result, err := s.cancelCurrentTurn(ctx, request.CancelQueued)
+		result, err := s.cancelCurrentTurn(ctx, params.CancelQueued)
 		if err != nil {
 			return s.respond(f.RequestID, nil, err)
 		}
@@ -70,7 +80,7 @@ func (s *server) control(ctx context.Context, f frame) error {
 				return err
 			}
 		}
-		if request.CancelQueued {
+		if params.CancelQueued {
 			cancelled, err = s.cancelQueuedTurns(ctx)
 			if err != nil {
 				return s.respond(f.RequestID, nil, err)
@@ -83,21 +93,23 @@ func (s *server) control(ctx context.Context, f frame) error {
 		for _, input := range s.queue {
 			queued = append(queued, input.id)
 		}
-		return s.respond(f.RequestID, map[string]any{"queued_message_uuids": queued, "cancelled_message_uuids": cancelled}, nil)
+		return s.respond(f.RequestID, map[string]any{"queued_input_ids": queued, "cancelled_input_ids": cancelled}, nil)
 	default:
-		return s.manage(ctx, f, request.Subtype)
+		return s.manage(ctx, f)
 	}
 }
 
 // Validate the entire request before publishing any limits. A rejected
 // initialize can be corrected and retried on the same connection.
-func (s *server) initialize(request json.RawMessage) error {
+func (s *server) initialize(params json.RawMessage) error {
 	if s.initialized || len(s.seen) != 0 || s.active != nil || len(s.pendingTurns) != 0 || len(s.queue) != 0 {
 		return errors.New("initialize must occur once, before user messages")
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(request, &fields); err != nil {
-		return errors.New("invalid control request")
+	fields := map[string]json.RawMessage{}
+	if trimmed := bytes.TrimSpace(params); len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &fields); err != nil {
+			return errors.New("invalid initialize params")
+		}
 	}
 	// Consuming the known fields also defines the exact, case-sensitive allowlist.
 	take := func(key string) json.RawMessage {
@@ -105,7 +117,6 @@ func (s *server) initialize(request json.RawMessage) error {
 		delete(fields, key)
 		return raw
 	}
-	delete(fields, "subtype")
 	if raw := take("protocol_version"); raw != nil {
 		var version string
 		if json.Unmarshal(raw, &version) != nil || version != ProtocolVersion {

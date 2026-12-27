@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"nekocode/internal/cleanup"
@@ -32,11 +33,12 @@ func ParseArgs(args []string) (Options, bool, error) {
 		"--include-partial-messages": &options.IncludePartialMessages,
 	}
 	values := map[string]*string{
-		"--role":          &options.RolePath,
-		"--input-format":  &options.InputFormat,
-		"--output-format": &options.OutputFormat,
-		"--output-schema": &options.OutputSchema,
-		"--resume":        &options.Resume,
+		"--role":           &options.RolePath,
+		"--attachment-dir": &options.AttachmentDir,
+		"--input-format":   &options.InputFormat,
+		"--output-format":  &options.OutputFormat,
+		"--output-schema":  &options.OutputSchema,
+		"--resume":         &options.Resume,
 	}
 	if execMode {
 		args = args[1:]
@@ -62,6 +64,9 @@ func ParseArgs(args []string) (Options, bool, error) {
 			}
 			if key == "--role" && options.RolePath != "" {
 				return options, true, errors.New("duplicate --role")
+			}
+			if key == "--attachment-dir" && options.AttachmentDir != "" {
+				return options, true, errors.New("duplicate --attachment-dir")
 			}
 			*values[key] = value
 			args = rest
@@ -189,7 +194,29 @@ func RunStdio(ctx context.Context, options Options) error {
 	if err != nil {
 		return err
 	}
-	backend, err := standard.NewWithRole(options.RolePath)
+	var readOnlyRoots []string
+	if dir := strings.TrimSpace(options.AttachmentDir); dir != "" {
+		if !filepath.IsAbs(dir) {
+			dir = filepath.Join(cwd, dir)
+		}
+		dir, err = filepath.Abs(dir)
+		if err != nil {
+			return fmt.Errorf("resolve --attachment-dir: %w", err)
+		}
+		info, err := os.Stat(dir)
+		if err != nil {
+			return fmt.Errorf("--attachment-dir: %w", err)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("--attachment-dir %q is not a directory", dir)
+		}
+		options.AttachmentDir = filepath.Clean(dir)
+		readOnlyRoots = append(readOnlyRoots, options.AttachmentDir)
+	}
+	backend, err := standard.NewWithOptions(standard.Options{
+		RolePath:      options.RolePath,
+		ReadOnlyRoots: readOnlyRoots,
+	})
 	if err != nil {
 		return err
 	}

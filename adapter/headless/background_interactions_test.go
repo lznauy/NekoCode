@@ -41,18 +41,18 @@ func TestBackgroundInteractionsAfterForegroundSettlement(t *testing.T) {
 	}, Options{}, rt.ServiceGroups{Modes: rt.ModesServices{Current: func() mode.ID { return mode.SuperAgent }, Set: func(mode.ID) error { return nil }, Options: mode.Definitions, Resolve: func(string) (mode.Snapshot, error) { d, err := mode.Resolve(mode.SuperAgent); return d.Snapshot, err }}, Sessions: rt.SessionsServices{BackgroundStatePath: func(id string) string { return filepath.Join(root, id, "background.json") }}})
 	h.send(t, user("initial", "start"))
 	h.until(t, "result")
-	if response := rpc(t, h, "session.new", nil); response["subtype"] != "error" {
+	if response := rpc(t, h, "session.new", nil); response["ok"] != false {
 		t.Fatal("session changed while background worker could still request an interaction", response)
 	}
 	close(release)
 	request := h.until(t, "control_request")
-	body := request["request"].(map[string]any)
-	if body["nekocode_subagent_id"] != "worker" || body["tool_use_id"] != "background-call" {
+	body := request["params"].(map[string]any)
+	if request["method"] != "approval" || body["subagent_id"] != "worker" || body["tool_use_id"] != "background-call" {
 		t.Fatal(request)
 	}
 	checkPending := func(kind, label string, original map[string]any) {
 		t.Helper()
-		response := rpc(t, h, "interactions.pending", nil)["response"].(map[string]any)
+		response := rpc(t, h, "interactions.pending", nil)["result"].(map[string]any)
 		items := response["items"].([]any)
 		if len(items) != 1 {
 			t.Fatalf("expected one live decision: %v", response)
@@ -64,22 +64,22 @@ func TestBackgroundInteractionsAfterForegroundSettlement(t *testing.T) {
 	}
 	checkPending("approval", "shell", request)
 	checkPending("approval", "shell", request)
-	if response := rpc(t, h, "session.new", nil); response["subtype"] != "error" {
+	if response := rpc(t, h, "session.new", nil); response["ok"] != false {
 		t.Fatal("session changed with a pending background interaction", response)
 	}
-	h.send(t, map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": request["request_id"], "response": map[string]any{"behavior": "allow"}}})
+	h.send(t, reply(request["request_id"], map[string]any{"behavior": "allow"}))
 	request = h.until(t, "control_request")
-	if request["request"].(map[string]any)["subtype"] != "nekocode_question" {
+	if request["method"] != "question" {
 		t.Fatal(request)
 	}
 	checkPending("question", "Choice", request)
-	h.send(t, map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": request["request_id"], "response": map[string]any{"answers": [][]string{{"yes"}}}}})
+	h.send(t, reply(request["request_id"], map[string]any{"answers": [][]string{{"yes"}}}))
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
 		t.Fatal("background interaction did not settle")
 	}
-	response := rpc(t, h, "interactions.pending", nil)["response"].(map[string]any)
+	response := rpc(t, h, "interactions.pending", nil)["result"].(map[string]any)
 	if len(response["items"].([]any)) != 0 {
 		t.Fatalf("resolved decision still listed: %v", response)
 	}
@@ -114,16 +114,16 @@ func TestAutomaticCoordinatorInteractionsAndResult(t *testing.T) {
 	foreground := h.until(t, "result")
 	close(release)
 	approval := h.until(t, "control_request")
-	body := approval["request"].(map[string]any)
-	if body["subtype"] != "can_use_tool" || body["tool_use_id"] != "coordinator-call" {
+	body := approval["params"].(map[string]any)
+	if approval["method"] != "approval" || body["tool_use_id"] != "coordinator-call" {
 		t.Fatal(approval)
 	}
-	if response := rpc(t, h, "session.new", nil); response["subtype"] != "error" {
+	if response := rpc(t, h, "session.new", nil); response["ok"] != false {
 		t.Fatal("session changed during automatic coordinator approval", response)
 	}
 	h.send(t, reply(approval["request_id"], map[string]any{"behavior": "allow"}))
 	question := h.until(t, "control_request")
-	if question["request"].(map[string]any)["subtype"] != "nekocode_question" {
+	if question["method"] != "question" {
 		t.Fatal(question)
 	}
 	h.send(t, reply(question["request_id"], map[string]any{"answers": [][]string{{"yes"}}}))
@@ -165,7 +165,7 @@ func TestAutomaticCoordinatorInterruptCancelsPendingApproval(t *testing.T) {
 	close(release)
 	request := h.until(t, "control_request")
 	h.send(t, control("stop-coordinator", "interrupt"))
-	if result := h.until(t, "result"); result["stop_reason"] != "cancelled" || result["is_error"] != true {
+	if result := h.until(t, "result"); result["stop_reason"] != "cancelled" || result["ok"] != false {
 		t.Fatal(result)
 	}
 	// A late reply to the cancelled interaction must not revive the run.
@@ -365,7 +365,7 @@ func TestPendingDecisionsReplayKeepsOriginalRequest(t *testing.T) {
 		"request-a": approval,
 		"request-b": {runID: "run", kind: "question", id: "question-1", taskID: "b", attemptID: "b1", label: "Choose target"},
 	}}
-	if err := s.request(t.Context(), approval, nil); err != nil {
+	if err := s.request(t.Context(), approval, "approval", nil); err != nil {
 		t.Fatal(err)
 	}
 	rows := s.pendingDecisions()

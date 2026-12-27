@@ -3,18 +3,19 @@ package headless
 import (
 	"context"
 
+	"nekocode/internal/version"
 	rt "nekocode/runtime"
 )
 
-// The handshake includes stream features as well as callable methods.
-// Only methods participate in management dispatch.
-func (s *server) capabilities(c rt.CapabilityManifest) []string {
-	features := []string{"text", "fifo_turns", "interrupt", "cancel_queued", "can_use_tool", "nekocode_question", "synthetic_content_stream", "subagent_output", "run_summary", "permission_denials"}
-	features = append(features, "server.info", "shutdown")
-	for _, op := range s.operations(c) {
-		features = append(features, op.name)
+// methods returns the callable control methods for this connection.
+func (s *server) methods(c rt.CapabilityManifest) []string {
+	ops := s.operations(c)
+	out := make([]string, 0, 3+len(ops))
+	out = append(out, "server.info", "shutdown", "interrupt")
+	for _, op := range ops {
+		out = append(out, op.name)
 	}
-	return features
+	return out
 }
 
 func (s *server) manifest() rt.CapabilityManifest {
@@ -30,7 +31,15 @@ func (s *server) manifest() rt.CapabilityManifest {
 
 func (s *server) metadata(ctx context.Context) map[string]any {
 	c := s.manifest()
-	info := map[string]any{"protocol_version": ProtocolVersion, "capabilities": s.capabilities(c), "cwd": s.cwd, "session_id": s.sessionID, "model": s.backend.CurrentModel(), "permission_mode": s.backend.PermissionMode()}
+	info := map[string]any{
+		"protocol_version": ProtocolVersion,
+		"version":          version.Version,
+		"cwd":              s.cwd,
+		"session_id":       s.sessionID,
+		"model":            s.backend.CurrentModel(),
+		"permission_mode":  s.backend.PermissionMode(),
+		"methods":          s.methods(c),
+	}
 	if m, ok := s.backend.(interactionModes); ok && c.InteractionModes {
 		info["interaction_mode"] = m.InteractionMode()
 	}

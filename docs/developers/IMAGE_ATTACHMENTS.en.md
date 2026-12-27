@@ -9,10 +9,10 @@ Runtime stages images in `~/.nekocode/tmp/images/<session>/` and releases connec
 ### Headless over stdio
 
 ```json
-{"type":"user","uuid":"u1","message":{"role":"user","content":[{"type":"text","text":"Describe this image"},{"type":"image","path":"uploads/shot.jpg"}]}}
+{"type":"user","id":"u1","content":[{"type":"text","text":"Describe this image"},{"type":"image","path":"uploads/shot.jpg"}]}
 ```
 
-Both the supplied path and the resolved symlink target must be inside the subprocess working directory. The adapter generates labels in block order, including for image-only input.
+Both the supplied path and the resolved symlink target must be inside the subprocess working directory, or an absolute path inside `--attachment-dir DIR` when configured (which is also mounted as a read-only workspace root). The adapter generates labels in block order, including for image-only input.
 
 ### ACP
 

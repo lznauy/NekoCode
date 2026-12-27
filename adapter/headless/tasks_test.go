@@ -57,7 +57,7 @@ func TestTaskControlPagesAndCancellation(t *testing.T) {
 		}
 		for _, session := range []string{"", "wrong", "session-test"} {
 			answer := rpc(t, h, "tasks.cancel", map[string]any{"session_id": session, "task_id": kind + ":same"})
-			if (answer["subtype"] == "success") != (session == "session-test") {
+			if (answer["ok"] == true) != (session == "session-test") {
 				t.Fatal(answer)
 			}
 		}
@@ -107,12 +107,12 @@ func TestTaskDiscoveryDoesNotRequireHistoryOrMutations(t *testing.T) {
 		}{r, r}
 	})
 	defer h.finish(t)
-	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "worker"}); got["subtype"] != "success" || !strings.Contains(fmt.Sprint(got), "worker:visible") {
+	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "worker"}); got["ok"] != true || !strings.Contains(fmt.Sprint(got), "worker:visible") {
 		t.Fatal(got)
 	}
 	for _, method := range []string{"tasks.cancel", "tasks.list"} {
 		got := rpc(t, h, method, map[string]any{"session_id": "session-test", "task_id": "worker:visible", "kind": "shell"})
-		if got["subtype"] != "error" {
+		if got["ok"] != false {
 			t.Fatal(got)
 		}
 	}
@@ -134,18 +134,21 @@ func TestShellOnlyCapabilities(t *testing.T) {
 	}}
 	h := newHarnessWithServices(t, func(context.Context, string, rt.RunHost) (string, error) { return "", nil }, Options{}, services)
 	defer h.finish(t)
-	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "shell"}); got["subtype"] != "success" || !strings.Contains(fmt.Sprint(got), "shell:only") {
+	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "shell"}); got["ok"] != true || !strings.Contains(fmt.Sprint(got), "shell:only") {
 		t.Fatal(got)
 	}
-	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "worker"}); got["subtype"] != "error" {
+	if got := rpc(t, h, "tasks.list", map[string]any{"kind": "worker"}); got["ok"] != false {
 		t.Fatal(got)
 	}
-	for _, tc := range []struct{ session, id, want string }{
-		{"wrong", "shell:only", "error"},
-		{"session-test", "worker:only", "error"},
-		{"session-test", "shell:only", "success"},
+	for _, tc := range []struct {
+		session, id string
+		wantOK      bool
+	}{
+		{"wrong", "shell:only", false},
+		{"session-test", "worker:only", false},
+		{"session-test", "shell:only", true},
 	} {
-		if got := rpc(t, h, "tasks.cancel", map[string]any{"session_id": tc.session, "task_id": tc.id}); got["subtype"] != tc.want {
+		if got := rpc(t, h, "tasks.cancel", map[string]any{"session_id": tc.session, "task_id": tc.id}); got["ok"] != tc.wantOK {
 			t.Fatal(got)
 		}
 	}

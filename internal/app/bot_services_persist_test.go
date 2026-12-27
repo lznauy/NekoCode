@@ -12,6 +12,7 @@ import (
 
 	"nekocode/internal/config"
 	"nekocode/internal/testutil"
+	"nekocode/protocol"
 	"nekocode/tools/permission"
 	"nekocode/tools/workspace"
 )
@@ -514,5 +515,30 @@ func TestSessionModelSurvivesUnrelatedEditsAndRetiresWithItsProfile(t *testing.T
 	}
 	if m := worker.ActiveModelConfig(); m.Name != alt || m.ReasoningEffort != "high" {
 		t.Fatal("admitted worker lost its model snapshot")
+	}
+}
+
+func TestSelectSessionModelDefaultReset(t *testing.T) {
+	b := newPersistTestBot(t)
+	base := b.Configuration()
+	draft := base.Clone()
+	draft.SetModelReasoning("deepseek/default", "low")
+	if err := b.ApplyConfigurationChanges(base, draft); err != nil {
+		t.Fatal(err)
+	}
+	if current, err := b.SelectSessionModel("deepseek/alt", new("high")); err != nil || current.Name != "deepseek/alt" || current.ReasoningEffort != "high" {
+		t.Fatalf("select alt+high = %+v, %v", current, err)
+	}
+	if current, err := b.SelectSessionModel("", new("")); err != nil || current.Name != "deepseek/alt" || current.ReasoningEffort != "" {
+		t.Fatalf("auto effort = %+v, %v", current, err)
+	}
+	if current, err := b.SelectSessionModel(protocol.SessionDefaultModel, new(protocol.SessionDefaultEffort)); err != nil || current.Name != "deepseek/default" || current.ReasoningEffort != "low" {
+		t.Fatalf("reset to configured defaults = %+v, %v", current, err)
+	}
+	if current, err := b.SelectSessionModel("", new("")); err != nil || current.ReasoningEffort != "" {
+		t.Fatalf("override default model to auto = %+v, %v", current, err)
+	}
+	if current, err := b.SelectSessionModel("", new(protocol.SessionDefaultEffort)); err != nil || current.ReasoningEffort != "low" {
+		t.Fatalf("reset effort to model default = %+v, %v", current, err)
 	}
 }

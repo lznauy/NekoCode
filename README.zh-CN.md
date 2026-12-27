@@ -72,7 +72,7 @@ NekoCode 是一个开源的 **AI 编程工作台**：单个可执行文件开箱
 | --- | --- | --- |
 | 终端开发 | `nekocode-tui` | 完整键盘交互、流式输出、任务中心与审批 |
 | 编辑器集成 | `nekocode-tui --acp` | ACP v1（stdio），见 [ACP 指南](docs/developers/ACP.md) |
-| 脚本与子进程 | `nekocode-tui --headless` / `-p ... --output-format stream-json` | `nekocode-headless/2` NDJSON 协议，见 [Headless](adapter/headless/README.md) · [协议契约](docs/developers/STREAM_JSON.md) |
+| 脚本与子进程 | `nekocode-tui --headless` / `-p ... --output-format stream-json` | `nekocode-headless/3` NDJSON 协议，见 [Headless](adapter/headless/README.md) · [协议契约](docs/developers/STREAM_JSON.md) |
 | IM 远程协作 | Telegram / 飞书 / QQ / 企业微信 | 审批、提问、任务进度与 `deliver` 文件回传，见 [接入指南](docs/users/integrations/CONNECTION_GUIDE.md) |
 | 自有应用 / A2A | Runtime Go API / `cmd/daemon`（`-a2a`） | HTTP/SSE 与 A2A 1.0，见 [Runtime](docs/developers/RUNTIME_APP_GUIDE.md) · [HTTP API](docs/developers/RUNTIME_HTTP_API.zh-CN.md) · [A2A](docs/users/integrations/A2A_GUIDE.md) |
 | 桌面端 | `nekocode-desktop` | 独立项目，通过 Headless 协议接入 |

@@ -24,7 +24,7 @@ func TestInitializeBudgetValidationAndPropagation(t *testing.T) {
 		return "done", nil
 	}, Options{})
 	for _, value := range []any{nil, 0, -1, 1.5, "10", 1000001} {
-		if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": value}); f["subtype"] != "error" {
+		if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": value}); f["ok"] != false {
 			t.Fatal(f)
 		}
 	}
@@ -41,18 +41,18 @@ func TestInitializeBudgetValidationAndPropagation(t *testing.T) {
 		{"parallel_step_sharing": true},
 		{"parallel_step_sharing": "true", "model_call_budget": 100},
 	} {
-		if f := rpc(t, h, "initialize", invalid); f["subtype"] != "error" {
+		if f := rpc(t, h, "initialize", invalid); f["ok"] != false {
 			t.Fatal(f)
 		}
 	}
-	info := rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info := rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	if info["run_token_limit"] != nil || info["execution_budget"] != nil {
 		t.Fatal("rejected initialize leaked limits")
 	}
-	if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": 100, "parallel_step_sharing": true, "external_token_limit": 999}); f["subtype"] != "success" {
+	if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": 100, "parallel_step_sharing": true, "external_token_limit": 999}); f["ok"] != true {
 		t.Fatal(f)
 	}
-	info = rpc(t, h, "server.info", nil)["response"].(map[string]any)
+	info = rpc(t, h, "server.info", nil)["result"].(map[string]any)
 	if b := info["execution_budget"].(map[string]any); b["limit"] != float64(100) || b["parallel_step_sharing"] != true || b["external_token_limit"] != float64(999) {
 		t.Fatal(info)
 	}
@@ -85,12 +85,12 @@ func TestForegroundCoordinatorReclaimsHandoffsAndReportsFinalBudget(t *testing.T
 		}
 		return "", fmt.Errorf("final request: %w", modelbudget.Admit(ctx))
 	}, Options{})
-	if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": 400}); f["subtype"] != "success" {
+	if f := rpc(t, h, "initialize", map[string]any{"model_call_budget": 400}); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.send(t, user("task", "review"))
 	f := h.until(t, "result")
-	if f["subtype"] != "error_call_budget" || f["stop_reason"] != "call_budget" {
+	if f["ok"] != false || f["stop_reason"] != "call_budget" {
 		t.Fatal(f)
 	}
 	b := f["execution_budget"].(map[string]any)
@@ -102,17 +102,17 @@ func TestForegroundCoordinatorReclaimsHandoffsAndReportsFinalBudget(t *testing.T
 
 func TestTerminalFramePreservesMixedFailures(t *testing.T) {
 	for _, tc := range []struct {
-		err     error
-		subtype string
+		err        error
+		stopReason string
 	}{
-		{errors.Join(modelbudget.ErrExhausted, protocol.MarkEvidenceIncomplete(errors.New("save failed"))), "error_during_execution"},
-		{errors.Join(modelbudget.ErrExhausted, errors.New("save failed")), "error_during_execution"},
-		{fmt.Errorf("provider: %w", protocol.ErrIncompleteResponse), "error_incomplete"},
-		{errors.Join(protocol.ErrIncompleteResponse, errors.New("save failed")), "error_during_execution"},
+		{errors.Join(modelbudget.ErrExhausted, protocol.MarkEvidenceIncomplete(errors.New("save failed"))), "execution_error"},
+		{errors.Join(modelbudget.ErrExhausted, errors.New("save failed")), "execution_error"},
+		{fmt.Errorf("provider: %w", protocol.ErrIncompleteResponse), "incomplete"},
+		{errors.Join(protocol.ErrIncompleteResponse, errors.New("save failed")), "execution_error"},
 	} {
 		h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "", tc.err }, Options{})
 		h.send(t, user("task", "review"))
-		if frame := h.until(t, "result"); frame["subtype"] != tc.subtype {
+		if frame := h.until(t, "result"); frame["ok"] != false || frame["stop_reason"] != tc.stopReason {
 			t.Fatal(frame)
 		}
 		h.finish(t)
@@ -126,15 +126,15 @@ func TestRunTokenLimitResult(t *testing.T) {
 		host.Step(protocol.StepEvent{Action: protocol.StepActionRunSummary, Summary: &protocol.RunSummary{StepCount: 1, StopReason: "token_limit", TokenBudget: modelbudget.Tokens(ctx)}})
 		return "partial", modelbudget.Admit(ctx)
 	}, Options{})
-	if r := rpc(t, h, "initialize", map[string]any{"run_token_limit": -1}); r["subtype"] != "error" {
+	if r := rpc(t, h, "initialize", map[string]any{"run_token_limit": -1}); r["ok"] != false {
 		t.Fatal(r)
 	}
-	if r := rpc(t, h, "initialize", map[string]any{"run_token_limit": 100}); r["subtype"] != "success" {
+	if r := rpc(t, h, "initialize", map[string]any{"run_token_limit": 100}); r["ok"] != true {
 		t.Fatal(r)
 	}
 	h.send(t, user("task", "check"))
 	r := h.until(t, "result")
-	if r["subtype"] != "error_token_limit" || r["stop_reason"] != "token_limit" || r["token_budget"] == nil || r["token_budget"].(map[string]any)["overage"] != float64(20) {
+	if r["ok"] != false || r["stop_reason"] != "token_limit" || r["token_budget"] == nil || r["token_budget"].(map[string]any)["overage"] != float64(20) {
 		t.Fatal(r)
 	}
 	h.finish(t)

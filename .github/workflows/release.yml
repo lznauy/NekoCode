@@ -123,7 +123,7 @@ jobs:
             echo "Skipping execution smoke test for $GOARCH"
             exit 0
           fi
-          printf '{"type":"control_request","request_id":"smoke-init","request":{"subtype":"initialize"}}\n' | timeout 60 "./$binary" --headless --input-format stream-json --output-format stream-json > smoke.json
+          printf '{"type":"control_request","request_id":"smoke-init","method":"initialize","params":{"protocol_version":"nekocode-headless/3"}}\n' | timeout 60 "./$binary" --headless --input-format stream-json --output-format stream-json > smoke.json
           python3 - <<'PYTHON'
           import json
           from pathlib import Path
@@ -131,8 +131,9 @@ jobs:
           frames = [json.loads(line) for line in Path("smoke.json").read_text().splitlines()]
           assert any(
               frame.get("type") == "control_response"
-              and frame.get("response", {}).get("request_id") == "smoke-init"
-              and frame.get("response", {}).get("subtype") == "success"
+              and frame.get("request_id") == "smoke-init"
+              and frame.get("ok") is True
+              and frame.get("result", {}).get("protocol_version") == "nekocode-headless/3"
               for frame in frames
           ), frames
           PYTHON

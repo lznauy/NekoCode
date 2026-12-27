@@ -58,3 +58,25 @@ func TestRoleCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachmentDirCLI(t *testing.T) {
+	for _, args := range [][]string{
+		{"--headless", "--attachment-dir", "/var/lib/attachments"},
+		{"--headless", "--attachment-dir=/var/lib/attachments"},
+		{"--headless", "--include-partial-messages", "--attachment-dir", "/var/lib/attachments"},
+	} {
+		opt, selected, err := ParseArgs(args)
+		if !selected || err != nil || opt.AttachmentDir != "/var/lib/attachments" {
+			t.Fatalf("%v: selected=%v opt=%+v err=%v", args, selected, opt, err)
+		}
+	}
+	for _, args := range [][]string{
+		{"--headless", "--attachment-dir"},
+		{"--headless", "--attachment-dir="},
+		{"--headless", "--attachment-dir", "/a", "--attachment-dir", "/b"},
+	} {
+		if _, _, err := ParseArgs(args); err == nil {
+			t.Fatalf("accepted %v", args)
+		}
+	}
+}

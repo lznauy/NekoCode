@@ -3,17 +3,19 @@
 package headless
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"strings"
 
 	"nekocode/protocol"
 	rt "nekocode/runtime"
 )
 
-const ProtocolVersion = "nekocode-headless/2"
+const ProtocolVersion = "nekocode-headless/3"
 const maxFrameSize = 8 << 20
 const maxQueuedTurns = 32
 
@@ -34,6 +36,7 @@ var _ Backend = (*rt.Runtime)(nil)
 
 type Options struct {
 	RolePath               string
+	AttachmentDir          string
 	OutputFormat           string
 	OutputSchema           string
 	schema                 *onceSchema
@@ -45,23 +48,16 @@ type Options struct {
 }
 
 type frame struct {
-	Type            string  `json:"type"`
-	UUID            string  `json:"uuid,omitempty"`
-	SessionID       string  `json:"session_id,omitempty"`
-	ParentToolUseID *string `json:"parent_tool_use_id,omitempty"`
-	Priority        string  `json:"priority,omitempty"`
-	ShouldQuery     *bool   `json:"shouldQuery,omitempty"`
-	Message         struct {
-		Role    string          `json:"role"`
-		Content json.RawMessage `json:"content"`
-	} `json:"message"`
+	Type      string          `json:"type"`
+	ID        string          `json:"id,omitempty"`
+	SessionID string          `json:"session_id,omitempty"`
+	Content   json.RawMessage `json:"content,omitempty"`
 	RequestID string          `json:"request_id,omitempty"`
-	Request   json.RawMessage `json:"request,omitempty"`
-	Response  struct {
-		Subtype   string          `json:"subtype"`
-		RequestID string          `json:"request_id"`
-		Response  json.RawMessage `json:"response"`
-	} `json:"response"`
+	Method    string          `json:"method,omitempty"`
+	Params    json.RawMessage `json:"params,omitempty"`
+	OK        bool            `json:"ok,omitempty"`
+	Result    json.RawMessage `json:"result,omitempty"`
+	Error     string          `json:"error,omitempty"`
 }
 
 type userInput struct {
@@ -78,16 +74,15 @@ func (input userInput) queuedBytes() int {
 	return size
 }
 
-// user numbers image markers within one user message starting
-// at 1; the marker must appear in the message text for the runtime's
-// attachment envelope to accept the image.
+// user numbers image markers within one user message starting at 1; the marker
+// must appear in the message text for the runtime's attachment envelope.
 func (f frame) user() (userInput, error) {
-	if f.Message.Role != "user" || f.ParentToolUseID != nil || (f.ShouldQuery != nil && !*f.ShouldQuery) || (f.Priority != "" && f.Priority != "next") {
-		return userInput{}, errors.New("only root user messages with shouldQuery=true and FIFO priority are supported")
+	if len(bytes.TrimSpace(f.Content)) == 0 {
+		return userInput{}, errors.New("content is required")
 	}
 	var text string
 	var images []rt.ImageAttachment
-	if json.Unmarshal(f.Message.Content, &text) == nil {
+	if json.Unmarshal(f.Content, &text) == nil {
 		// Plain string content: no images possible.
 	} else {
 		var blocks []struct {
@@ -95,7 +90,9 @@ func (f frame) user() (userInput, error) {
 			Text string `json:"text"`
 			Path string `json:"path"`
 		}
-		if json.Unmarshal(f.Message.Content, &blocks) != nil {
+		dec := json.NewDecoder(bytes.NewReader(f.Content))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&blocks); err != nil || dec.Decode(&struct{}{}) != io.EOF {
 			return userInput{}, errors.New("content must be text or content blocks")
 		}
 		parts := make([]protocol.ImagePromptPart, 0, len(blocks))
@@ -122,7 +119,7 @@ func (f frame) user() (userInput, error) {
 	if strings.TrimSpace(text) == "" {
 		return userInput{}, errors.New("empty user message")
 	}
-	return userInput{id: f.UUID, text: text, images: images}, nil
+	return userInput{id: f.ID, text: text, images: images}, nil
 }
 
 // Management is optional for embedded backends. Runtime implements it and

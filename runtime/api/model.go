@@ -1,5 +1,12 @@
 package api
 
+import "nekocode/protocol"
+
+const (
+	SessionDefaultModel  = protocol.SessionDefaultModel
+	SessionDefaultEffort = protocol.SessionDefaultEffort
+)
+
 // ModelSelection identifies the active provider and model.
 type ModelSelection struct {
 	Provider        string `json:"provider"`

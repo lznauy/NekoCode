@@ -16,43 +16,59 @@ import (
 	modelbudget "nekocode/agent/budget"
 	"nekocode/agent/mode"
 	"nekocode/internal/cleanup"
-	"nekocode/internal/version"
 	"nekocode/protocol"
 	rt "nekocode/runtime"
 )
 
-// resolveWithinCWD anchors an image block's path at the headless working
-// directory and refuses anything that escapes it. Hosts (e.g. wecom-bot)
-// drop downloads inside the per-chat workspace, so this keeps the file a
-// workspace citizen — readable by image tools, impossible to use as a
-// arbitrary-file exfiltration handle into the model's context.
+// resolveWithinCWD anchors an image block's path at the given base directory
+// and refuses anything that escapes it (lexically or through symlinks).
 func resolveWithinCWD(base, path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("image path is empty")
 	}
+	base = filepath.Clean(base)
 	if !filepath.IsAbs(path) {
 		path = filepath.Join(base, path)
 	}
 	path = filepath.Clean(path)
-	rel, err := filepath.Rel(base, path)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-		return "", errors.New("image path escapes the working directory")
+	within := func(root, target string) bool {
+		rel, err := filepath.Rel(root, target)
+		return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
 	}
-	// Lexical containment can be bypassed by a symlink pointing outside the
-	// base. Resolve the real paths when the file exists and re-check — a
-	// missing file is fine, the later read just fails harmlessly. The base
-	// is resolved too, so a symlinked working directory does not falsely
-	// reject or accept its own children.
-	if resolvedBase, err := filepath.EvalSymlinks(base); err == nil {
-		base = resolvedBase
-	}
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		rel, err := filepath.Rel(base, resolved)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+	lexicalOK := within(base, path)
+	resolvedBase, baseErr := filepath.EvalSymlinks(base)
+	resolvedPath, pathErr := filepath.EvalSymlinks(path)
+	if !lexicalOK {
+		if baseErr != nil || pathErr != nil || !within(resolvedBase, resolvedPath) {
 			return "", errors.New("image path escapes the working directory")
 		}
+		return resolvedPath, nil
+	}
+	if baseErr == nil {
+		base = resolvedBase
+	}
+	if pathErr == nil && !within(base, resolvedPath) {
+		return "", errors.New("image path escapes the working directory")
 	}
 	return path, nil
+}
+
+// resolveImagePath permits image paths inside cwd, or absolute paths inside
+// the host-configured read-only attachment directory when set.
+func resolveImagePath(cwd, attachmentDir, path string) (string, error) {
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("image path is empty")
+	}
+	if resolved, err := resolveWithinCWD(cwd, path); err == nil {
+		return resolved, nil
+	}
+	if strings.TrimSpace(attachmentDir) != "" && filepath.IsAbs(path) {
+		if resolved, err := resolveWithinCWD(attachmentDir, path); err == nil {
+			return resolved, nil
+		}
+		return "", errors.New("image path escapes the working directory and attachment directory")
+	}
+	return "", errors.New("image path escapes the working directory")
 }
 
 type turn struct {
@@ -86,7 +102,8 @@ type server struct {
 	conn               *transport     // nil in one-shot mode
 	final              map[string]any // one-shot result
 	options            Options
-	cwd, sessionID     string
+	cwd, attachmentDir string
+	sessionID          string
 	active             *turn
 	pendingTurns       map[rt.RunID]*turn // admitted inputs awaiting their first runtime event
 	queue              []userInput
@@ -111,7 +128,14 @@ func Serve(ctx context.Context, in io.ReadCloser, out io.WriteCloser, backend Ba
 		return errors.New("headless: nil backend")
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	s := &server{backend: backend, options: options, cwd: cwd, pending: make(map[string]pendingRequest), seen: make(map[string]bool)}
+	attachmentDir := strings.TrimSpace(options.AttachmentDir)
+	if attachmentDir != "" {
+		if !filepath.IsAbs(attachmentDir) {
+			attachmentDir = filepath.Join(cwd, attachmentDir)
+		}
+		attachmentDir = filepath.Clean(attachmentDir)
+	}
+	s := &server{backend: backend, options: options, cwd: cwd, attachmentDir: attachmentDir, pending: make(map[string]pendingRequest), seen: make(map[string]bool)}
 	s.conn = newTransport(ctx, in, out)
 	defer func() {
 		cancel()
@@ -296,11 +320,11 @@ func (s *server) start(ctx context.Context, input userInput) error {
 		if sendErr := s.sendTurn("system", init); sendErr != nil {
 			return sendErr
 		}
-		return s.result(rt.RunResult{Error: err.Error()}, "error_during_execution")
+		return s.result(rt.RunResult{Error: err.Error()}, "execution_error")
 	}
 	inputImages := make([]rt.ImageAttachment, 0, len(input.images))
 	for _, image := range input.images {
-		path, err := resolveWithinCWD(s.cwd, image.Path)
+		path, err := resolveImagePath(s.cwd, s.attachmentDir, image.Path)
 		if err != nil {
 			// Surface as a turn error so the host learns the frame was
 			// rejected instead of silently dropping the image.
@@ -330,22 +354,20 @@ func (s *server) start(ctx context.Context, input userInput) error {
 	return nil
 }
 
-func (s *server) initFields(ctx context.Context) map[string]any {
+func (s *server) initFields(_ context.Context) map[string]any {
 	if s.conn == nil {
 		return nil
 	}
-	info := s.metadata(ctx)
 	return map[string]any{
-		"subtype": "init", "protocol_version": ProtocolVersion,
-		"nekocode_version": version.Version, "cwd": s.cwd,
-		"model": s.backend.CurrentModel().Model, "permissionMode": s.backend.PermissionMode(),
-		"capabilities": info["capabilities"], "server": info,
+		"subtype":          "init",
+		"protocol_version": ProtocolVersion,
+		"model":            s.backend.CurrentModel(),
+		"permission_mode":  s.backend.PermissionMode(),
 	}
 }
 
 func (s *server) send(kind string, fields map[string]any) error {
 	fields["type"] = kind
-	fields["uuid"] = uuid.NewString()
 	fields["session_id"] = s.sessionID
 	if s.conn != nil {
 		return s.conn.send(fields)
@@ -363,17 +385,14 @@ func (s *server) send(kind string, fields map[string]any) error {
 	return nil
 }
 
-// sendTurn tags a frame with the identity of the turn it describes. Connection
-// and input-lifecycle frames must use send instead: attributing a queued or
-// rejected input to the running turn would misroute host correlation, whose
-// documented key for those frames is accepted_uuid/rejected_uuid.
+// sendTurn tags a frame with the identity of the turn it describes.
 func (s *server) sendTurn(kind string, fields map[string]any) error {
 	if s.conn == nil && kind != "result" {
 		return nil
 	}
 	if s.active != nil {
-		if _, ok := fields["user_message_uuid"]; !ok {
-			fields["user_message_uuid"] = s.active.input.id
+		if _, ok := fields["input_id"]; !ok {
+			fields["input_id"] = s.active.input.id
 		}
 		if s.active.runID != "" {
 			fields["run_id"] = string(s.active.runID)
@@ -382,20 +401,15 @@ func (s *server) sendTurn(kind string, fields map[string]any) error {
 	return s.send(kind, fields)
 }
 
-func (s *server) result(result rt.RunResult, subtype string) error {
+func (s *server) result(result rt.RunResult, defaultStop string) error {
 	fields := map[string]any{
 		"result":      result.Output,
 		"duration_ms": time.Since(s.active.started).Milliseconds(),
 	}
 	if result.EvidenceIncomplete {
-		fields["nekocode_evidence_incomplete"] = true
+		fields["evidence_incomplete"] = true
 	}
-	reason := "completed"
-	if subtype == "error_cancelled" {
-		reason = "cancelled"
-	} else if subtype != "success" {
-		reason = "execution_error"
-	}
+	reason := defaultStop
 	if s.active.summary != nil {
 		fields["step_count"] = s.active.summary.StepCount
 		if d := s.active.summary.Delivery; d.Finalized {
@@ -407,43 +421,27 @@ func (s *server) result(result rt.RunResult, subtype string) error {
 		if u := s.active.summary.TokenBudget; u.Limit > 0 {
 			fields["token_budget"] = u
 		}
-		if subtype == "success" {
+		if defaultStop == "completed" && s.active.summary.StopReason != "" {
 			reason = s.active.summary.StopReason
 		}
 	}
-	if subtype == "error_during_execution" && (result.StopReason == "token_limit" || result.StopReason == "call_budget" || result.StopReason == "incomplete") {
+	if defaultStop == "execution_error" && (result.StopReason == "token_limit" || result.StopReason == "call_budget" || result.StopReason == "incomplete") {
 		reason = result.StopReason
 		if result.ExecutionBudget != nil {
 			fields["execution_budget"] = result.ExecutionBudget
 		}
 	}
 	fields["stop_reason"] = reason
-	switch reason {
-	case "token_limit":
-		subtype = "error_token_limit"
-	case "call_budget":
-		subtype = "error_call_budget"
-	case "incomplete":
-		subtype = "error_incomplete"
-	case "step_limit":
-		subtype = "error_step_limit"
-	case "cancelled":
-		subtype = "error_cancelled"
-	case "execution_error":
-		subtype = "error_during_execution"
-	}
-	fields["subtype"], fields["is_error"] = subtype, subtype != "success"
+	fields["ok"] = reason == "completed"
 	if s.active.denials == nil {
 		s.active.denials = []map[string]any{}
 	}
 	fields["permission_denials"] = s.active.denials
 	if result.Error != "" {
-		fields["errors"] = []string{result.Error}
+		fields["error"] = result.Error
 	}
-	// Expose the runtime's own units and scope, without fabricating prices or
-	// claiming Anthropic cache accounting semantics.
 	if s.active.metrics != nil {
-		fields["nekocode_usage"] = s.active.metrics
+		fields["usage"] = s.active.metrics
 	}
 	return s.sendTurn("result", fields)
 }
@@ -506,32 +504,37 @@ func (s *server) budgetContext(ctx context.Context) context.Context {
 
 func (s *server) receive(ctx context.Context, f frame) error {
 	ctx = s.budgetContext(ctx)
-	if len(f.UUID) > 256 || len(f.RequestID) > 256 || len(f.Response.RequestID) > 256 || len(f.SessionID) > 256 {
+	if len(f.ID) > 256 || len(f.RequestID) > 256 || len(f.SessionID) > 256 {
 		return s.send("system", map[string]any{"subtype": "error", "error": "IDs must not exceed 256 bytes"})
 	}
 	switch f.Type {
-	case "keep_alive":
-		return nil
 	case "user":
+		rejectUser := func(msg string) error {
+			fields := map[string]any{"subtype": "error", "error": msg}
+			if f.ID != "" {
+				fields["input_id"] = f.ID
+			}
+			return s.send("system", fields)
+		}
 		if s.shuttingDown {
-			return s.send("system", map[string]any{"subtype": "error", "error": "connection is shutting down", "rejected_uuid": f.UUID})
+			return rejectUser("connection is shutting down")
 		}
 		input, err := f.user()
 		if err == nil && f.SessionID != "" && f.SessionID != s.sessionID {
 			err = errors.New("user session_id does not match the bound session")
 		}
 		if err != nil {
-			return s.send("system", map[string]any{"subtype": "error", "error": err.Error(), "rejected_uuid": f.UUID})
+			return rejectUser(err.Error())
 		}
 		if input.id == "" {
 			input.id = uuid.NewString()
 		}
 		if s.seen[input.id] {
-			return s.send("system", map[string]any{"subtype": "input_duplicate", "user_message_uuid": input.id})
+			return s.send("system", map[string]any{"subtype": "input_duplicate", "input_id": input.id})
 		}
 		size := input.queuedBytes()
 		if len(s.queue) >= maxQueuedTurns || s.queueBytes+size > 16<<20 {
-			return s.send("system", map[string]any{"subtype": "error", "error": "input queue full", "rejected_uuid": input.id})
+			return s.send("system", map[string]any{"subtype": "error", "error": "input queue full", "input_id": input.id})
 		}
 		if len(s.seen) >= 10000 {
 			return errors.New("connection input ID limit reached; reconnect")
@@ -539,15 +542,11 @@ func (s *server) receive(ctx context.Context, f frame) error {
 		s.seen[input.id] = true
 		s.queue = append(s.queue, input)
 		s.queueBytes += size
-		return s.send("system", map[string]any{"subtype": "input_queued", "accepted_uuid": input.id})
+		return s.send("system", map[string]any{"subtype": "input_queued", "input_id": input.id})
 	case "control_request":
 		return s.control(ctx, f)
 	case "control_response":
 		return s.resolve(ctx, f)
-	case "control_cancel_request":
-		// Hosts may cancel their own inbound requests. Those are synchronous
-		// here; this must never resolve an agent-originated permission request.
-		return nil
 	default:
 		return s.send("system", map[string]any{"subtype": "error", "error": fmt.Sprintf("unsupported frame type %q", f.Type)})
 	}

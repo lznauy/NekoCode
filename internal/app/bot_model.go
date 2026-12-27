@@ -3,8 +3,10 @@ package app
 import (
 	"cmp"
 	"fmt"
+	"strings"
 
 	"nekocode/internal/config"
+	"nekocode/protocol"
 )
 
 // Session preferences belong to the active transport. The settings editor and
@@ -55,6 +57,9 @@ func (s sessionModels) resolve(cfg *config.Config, name string, effort *string) 
 	}
 	if effort == nil {
 		return s.withEffort(model), nil
+	}
+	if strings.EqualFold(strings.TrimSpace(*effort), protocol.SessionDefaultEffort) {
+		return model, nil
 	}
 	value, ok := config.ParseReasoningEffort(*effort)
 	if !ok {
@@ -148,10 +153,12 @@ func (b *Bot) changeModel(name string, effort *string, persist bool) (config.Mod
 		return config.ModelConfig{}, fmt.Errorf("bot is closed: %w", err)
 	}
 	previous := b.activeRunModel()
-	if name == "" && (!persist || effort != nil) {
+	pinned := b.role.pinnedModel()
+	if name == protocol.SessionDefaultModel {
+		name = cmp.Or(pinned, b.cfg.Active)
+	} else if name == "" && (!persist || effort != nil) {
 		name = previous.Name
 	}
-	pinned := b.role.pinnedModel()
 	if pinned != "" && name != pinned {
 		return config.ModelConfig{}, fmt.Errorf("active role selects model %q", pinned)
 	}

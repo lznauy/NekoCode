@@ -28,7 +28,7 @@ func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) erro
 				s.active.started = time.Now()
 			}
 			if init := s.initFields(ctx); init != nil {
-				init["nekocode_source"] = event.Source
+				init["source"] = event.Source
 				return s.sendTurn("system", init)
 			}
 		}
@@ -45,17 +45,17 @@ func (s *server) backgroundInteraction(ctx context.Context, event rt.Event) erro
 		if !ok || !s.ownsBackgroundTask(p.SubAgentID, p.SessionID, p.AttemptID) {
 			return nil
 		}
-		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "approval", id: p.ID, approval: &p, taskID: p.SubAgentID, attemptID: p.AttemptID, label: p.ToolName}, map[string]any{
-			"subtype": "can_use_tool", "tool_name": p.ToolName, "tool_use_id": p.CallID, "input": p.Args,
-			"nekocode_subagent_id": p.SubAgentID, "nekocode_approval": p.Approval, "nekocode_run_id": event.RunID,
+		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "approval", id: p.ID, approval: &p, taskID: p.SubAgentID, attemptID: p.AttemptID, label: p.ToolName}, "approval", map[string]any{
+			"tool_name": p.ToolName, "tool_use_id": p.CallID, "input": p.Args,
+			"subagent_id": p.SubAgentID, "approval": p.Approval, "run_id": event.RunID,
 		})
 	case rt.EventQuestionRequested:
 		p, ok := event.Payload.(rt.QuestionView)
 		if !ok || !s.ownsBackgroundTask(p.SubAgentID, p.SessionID, p.AttemptID) {
 			return nil
 		}
-		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "question", id: p.ID, taskID: p.SubAgentID, attemptID: p.AttemptID, label: questionLabel(p)}, map[string]any{
-			"subtype": "nekocode_question", "questions": p.Questions, "nekocode_subagent_id": p.SubAgentID, "nekocode_run_id": event.RunID,
+		return s.request(ctx, pendingRequest{runID: event.RunID, kind: "question", id: p.ID, taskID: p.SubAgentID, attemptID: p.AttemptID, label: questionLabel(p)}, "question", map[string]any{
+			"questions": p.Questions, "subagent_id": p.SubAgentID, "run_id": event.RunID,
 		})
 	}
 	return nil

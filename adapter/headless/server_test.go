@@ -120,15 +120,15 @@ func (h *harness) finish(t *testing.T) {
 }
 
 func user(id, text string) map[string]any {
-	return map[string]any{"type": "user", "uuid": id, "message": map[string]any{"role": "user", "content": text}}
+	return map[string]any{"type": "user", "id": id, "content": text}
 }
 
-func control(id, subtype string) map[string]any {
-	return map[string]any{"type": "control_request", "request_id": id, "request": map[string]any{"subtype": subtype}}
+func control(id, method string) map[string]any {
+	return map[string]any{"type": "control_request", "request_id": id, "method": method}
 }
 
 func reply(id any, body any) map[string]any {
-	return map[string]any{"type": "control_response", "response": map[string]any{"subtype": "success", "request_id": id, "response": body}}
+	return map[string]any{"type": "control_response", "request_id": id, "ok": true, "result": body}
 }
 
 func TestMultipleTurnsAndCanonicalBlocks(t *testing.T) {
@@ -140,7 +140,7 @@ func TestMultipleTurnsAndCanonicalBlocks(t *testing.T) {
 		return "pre" + input, nil
 	}, Options{IncludePartialMessages: true})
 	h.send(t, control("init", "initialize"))
-	if f := h.until(t, "control_response"); f["response"].(map[string]any)["subtype"] != "success" {
+	if f := h.until(t, "control_response"); f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.send(t, user("one", "first"))
@@ -148,30 +148,24 @@ func TestMultipleTurnsAndCanonicalBlocks(t *testing.T) {
 	_ = h.in.Close()
 	var results []string
 	texts := []string{}
-	starts, stops := 0, 0
+	deltas := 0
 	for f := range h.frames {
 		switch f["type"] {
 		case "assistant":
-			block := f["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-			if block["type"] == "text" {
-				texts = append(texts, block["text"].(string))
+			if f["kind"] == "text" {
+				texts = append(texts, f["text"].(string))
 			}
-		case "stream_event":
-			switch f["event"].(map[string]any)["type"] {
-			case "content_block_start":
-				starts++
-			case "content_block_stop":
-				stops++
-			}
+		case "delta":
+			deltas++
 		case "result":
-			if f["is_error"] != false {
+			if f["ok"] != true || f["stop_reason"] != "completed" {
 				t.Fatal(f)
 			}
-			results = append(results, f["user_message_uuid"].(string))
+			results = append(results, f["input_id"].(string))
 		}
 	}
-	if strings.Join(results, ",") != "one,two" || strings.Join(texts, ",") != "prefirst,presecond" || starts != 4 || stops != starts {
-		t.Fatalf("results=%v texts=%v starts=%d stops=%d", results, texts, starts, stops)
+	if strings.Join(results, ",") != "one,two" || strings.Join(texts, ",") != "prefirst,presecond" || deltas != 6 {
+		t.Fatalf("results=%v texts=%v deltas=%d", results, texts, deltas)
 	}
 	if err := <-h.done; err != nil {
 		t.Fatal(err)
@@ -193,21 +187,21 @@ func TestPermissionAndQuestionRoundTrip(t *testing.T) {
 	}, Options{})
 	h.send(t, user("one", "run"))
 	permission := h.until(t, "control_request")
-	if permission["request"].(map[string]any)["subtype"] != "can_use_tool" {
+	if permission["method"] != "approval" {
 		t.Fatal(permission)
 	}
-	h.send(t, reply(permission["request_id"], map[string]any{"behavior": "allow", "updatedInput": map[string]any{"command": "test"}}))
-	tool := h.until(t, "assistant")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
-	result := h.until(t, "user")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
+	h.send(t, reply(permission["request_id"], map[string]any{"behavior": "allow"}))
+	tool := h.until(t, "tool_use")
+	result := h.until(t, "tool_result")
 	if tool["id"] != result["tool_use_id"] || result["content"] != "ok" {
 		t.Fatalf("tool=%v result=%v", tool, result)
 	}
 	question := h.until(t, "control_request")
-	if question["request"].(map[string]any)["subtype"] != "nekocode_question" {
+	if question["method"] != "question" {
 		t.Fatal(question)
 	}
 	h.send(t, reply(question["request_id"], map[string]any{"answers": [][]string{{"yes"}}}))
-	if f := h.until(t, "result"); f["result"] != "done" || f["is_error"] != false {
+	if f := h.until(t, "result"); f["result"] != "done" || f["ok"] != true {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -252,13 +246,13 @@ func TestInterruptCancelsCurrentAndQueuedTurns(t *testing.T) {
 	}
 	h.send(t, user("two", "second"))
 	request := control("stop", "interrupt")
-	request["request"].(map[string]any)["cancel_queued"] = true
+	request["params"] = map[string]any{"cancel_queued": true}
 	h.send(t, request)
-	ack := h.until(t, "control_response")["response"].(map[string]any)["response"].(map[string]any)
-	if ids := ack["cancelled_message_uuids"].([]any); len(ids) != 1 || ids[0] != "two" {
+	ack := h.until(t, "control_response")["result"].(map[string]any)
+	if ids := ack["cancelled_input_ids"].([]any); len(ids) != 1 || ids[0] != "two" {
 		t.Fatal(ack)
 	}
-	if f := h.until(t, "result"); f["subtype"] != "error_cancelled" || f["user_message_uuid"] != "one" {
+	if f := h.until(t, "result"); f["ok"] != false || f["stop_reason"] != "cancelled" || f["input_id"] != "one" {
 		t.Fatal(f)
 	}
 	h.send(t, user("three", "third"))
@@ -271,7 +265,7 @@ func TestInterruptCancelsCurrentAndQueuedTurns(t *testing.T) {
 	h.finish(t)
 }
 
-func TestChangedPermissionArgumentsAreRejected(t *testing.T) {
+func TestUnknownPermissionFieldsAreRejected(t *testing.T) {
 	h := newHarness(t, func(ctx context.Context, _ string, host rt.RunHost) (string, error) {
 		allowed := host.Confirm(rt.ConfirmRequest{Approval: (&rt.ApprovalContext{Scope: rt.ApprovalScopeProject}).WithDecisionOptions("shell"), ToolName: "shell", Args: map[string]any{"command": "safe"}}).Allowed
 		if allowed {
@@ -291,11 +285,11 @@ func TestChangedPermissionArgumentsAreRejected(t *testing.T) {
 func TestUnknownControlAndInvalidUserDoNotRun(t *testing.T) {
 	h := newHarness(t, func(context.Context, string, rt.RunHost) (string, error) { return "unexpected", nil }, Options{})
 	h.send(t, control("x", "unsupported"))
-	if f := h.until(t, "control_response")["response"].(map[string]any); f["subtype"] != "error" || f["request_id"] != "x" {
+	if f := h.until(t, "control_response"); f["ok"] != false || f["request_id"] != "x" {
 		t.Fatal(f)
 	}
 	f := user("bad", "run")
-	f["message"].(map[string]any)["content"] = []any{map[string]any{"type": "image"}}
+	f["content"] = []any{map[string]any{"type": "image"}}
 	h.send(t, f)
 	if f := h.until(t, "system"); f["subtype"] != "error" {
 		t.Fatal(f)
@@ -348,16 +342,16 @@ func TestStructuredToolInputAndInterruptSettlement(t *testing.T) {
 		return "", ctx.Err()
 	}, Options{})
 	h.send(t, user("one", "run"))
-	block := h.until(t, "assistant")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
+	block := h.until(t, "tool_use")
 	if block["input"].(map[string]any)["command"] != "echo hello" {
 		t.Fatal(block)
 	}
 	h.send(t, control("stop", "interrupt"))
-	toolResult := h.until(t, "user")["message"].(map[string]any)["content"].([]any)[0].(map[string]any)
+	toolResult := h.until(t, "tool_result")
 	if toolResult["tool_use_id"] != "pending" || toolResult["is_error"] != true {
 		t.Fatal(toolResult)
 	}
-	if f := h.until(t, "result"); f["subtype"] != "error_cancelled" {
+	if f := h.until(t, "result"); f["ok"] != false || f["stop_reason"] != "cancelled" {
 		t.Fatal(f)
 	}
 	h.finish(t)
@@ -381,14 +375,14 @@ func TestDuplicateQueuedInputKeepsItsOwnID(t *testing.T) {
 	for {
 		f := h.next(t)
 		if f["subtype"] == "input_duplicate" {
-			if f["user_message_uuid"] != "queued" {
+			if f["input_id"] != "queued" {
 				t.Fatal(f)
 			}
 			break
 		}
 	}
 	request := control("stop", "interrupt")
-	request["request"].(map[string]any)["cancel_queued"] = true
+	request["params"] = map[string]any{"cancel_queued": true}
 	h.send(t, request)
 	h.until(t, "result")
 	h.finish(t)

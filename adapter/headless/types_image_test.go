@@ -3,6 +3,8 @@ package headless
 import (
 	"encoding/json"
 	rt "nekocode/runtime"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -10,7 +12,7 @@ import (
 func mustFrame(t *testing.T, content string) frame {
 	t.Helper()
 	var f frame
-	raw := `{"type":"user","uuid":"u1","message":{"role":"user","content":` + content + `},"shouldQuery":true}`
+	raw := `{"type":"user","id":"u1","content":` + content + `}`
 	if err := json.Unmarshal([]byte(raw), &f); err != nil {
 		t.Fatal(err)
 	}
@@ -76,6 +78,54 @@ func TestResolveWithinCWD(t *testing.T) {
 		"empty":      "  ",
 	} {
 		if _, err := resolveWithinCWD(base, path); err == nil {
+			t.Fatalf("%s: path %q must be rejected", name, path)
+		}
+	}
+}
+
+func TestResolveImagePathWithAttachmentDir(t *testing.T) {
+	root := t.TempDir()
+	cwd := filepath.Join(root, "workspace")
+	attDir := filepath.Join(root, "attachments")
+	outside := filepath.Join(root, "secret")
+	for _, dir := range []string{cwd, attDir, outside} {
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	img := filepath.Join(attDir, "01-shot.png")
+	if err := os.WriteFile(img, []byte("png"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(outside, "key.png")
+	if err := os.WriteFile(secret, []byte("secret"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	escapeLink := filepath.Join(attDir, "link.png")
+	if err := os.Symlink(secret, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+
+	// Absolute path inside attachmentDir is accepted.
+	if got, err := resolveImagePath(cwd, attDir, img); err != nil || got != img {
+		t.Fatalf("attachmentDir image = %q err=%v", got, err)
+	}
+	// Relative path inside cwd still resolves against cwd.
+	if got, err := resolveImagePath(cwd, attDir, "sub/a.png"); err != nil || got != filepath.Join(cwd, "sub/a.png") {
+		t.Fatalf("cwd relative = %q err=%v", got, err)
+	}
+	// Escapes from attachmentDir (symlink, traversal, sibling dir) are rejected.
+	for name, path := range map[string]string{
+		"symlink escape":     escapeLink,
+		"outside abs":        secret,
+		"relative traversal": "../attachments/01-shot.png",
+		"no attachment dir":  img,
+	} {
+		dir := attDir
+		if name == "no attachment dir" {
+			dir = ""
+		}
+		if _, err := resolveImagePath(cwd, dir, path); err == nil {
 			t.Fatalf("%s: path %q must be rejected", name, path)
 		}
 	}
