@@ -7,6 +7,16 @@ on:
         description: Annotated release tag to publish (for example v0.5.7)
         required: true
         type: string
+      macos_runner:
+        description: GitHub-hosted macOS runner label for Darwin builds
+        required: false
+        default: macos-15-intel
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+          - macos-latest
   push:
     tags:
       - "v*"
@@ -70,7 +80,7 @@ jobs:
       checkout_ref: ${{ needs.validate-tag.outputs.commit }}
 
   build-linux:
-    needs: [validate-tag, validation]
+    needs: [validate-tag]
     strategy:
       matrix:
         include:
@@ -149,14 +159,58 @@ jobs:
           retention-days: 7
 
   build-darwin:
-    needs: [validate-tag, validation]
-    strategy:
-      matrix:
-        include:
-          - goarch: amd64
-          - goarch: arm64
+    needs: [validate-tag]
+    outputs:
+      acquired: ${{ steps.mark.outputs.acquired }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
+    steps:
+      - id: mark
+        name: Mark runner acquired
+        run: echo "acquired=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ needs.validate-tag.outputs.commit }}
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
-    runs-on: macos-latest
+      - name: Build Darwin binaries
+        env:
+          GOOS: darwin
+          CGO_ENABLED: "1"
+          LD_FLAGS: -s -w -X 'nekocode/internal/version.Version=${{ inputs.tag || github.ref_name }}'
+        run: |
+          set -euo pipefail
+          for target in amd64:x86_64 arm64:arm64; do
+            goarch="${target%%:*}"
+            clang_arch="${target#*:}"
+            GOARCH="$goarch" \
+            CC="clang -arch ${clang_arch}" \
+            CXX="clang++ -arch ${clang_arch}" \
+              go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-darwin-${goarch}" ./cmd/nekocode
+            lipo -info "dist/nekocode-tui-darwin-${goarch}" | grep -Fq "architecture: ${clang_arch}"
+          done
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: nekocode-tui-darwin
+          path: |
+            dist/nekocode-tui-darwin-amd64
+            dist/nekocode-tui-darwin-arm64
+          retention-days: 7
+
+  # Automatic cross-pool fallback when the primary macOS hosted pool fails to
+  # assign a runner (steps never started, so acquired != 'true').
+  build-darwin-fallback:
+    needs: [validate-tag, build-darwin]
+    if: >-
+      always() &&
+      needs.validate-tag.result == 'success' &&
+      needs.build-darwin.result != 'success' &&
+      needs.build-darwin.outputs.acquired != 'true'
+    runs-on: ${{ (inputs.macos_runner || 'macos-15-intel') == 'macos-15-intel' && 'macos-15' || 'macos-15-intel' }}
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -166,24 +220,40 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Build
+      - name: Build Darwin binaries
         env:
           GOOS: darwin
-          GOARCH: ${{ matrix.goarch }}
           CGO_ENABLED: "1"
           LD_FLAGS: -s -w -X 'nekocode/internal/version.Version=${{ inputs.tag || github.ref_name }}'
         run: |
-          go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-darwin-${GOARCH}" ./cmd/nekocode
+          set -euo pipefail
+          for target in amd64:x86_64 arm64:arm64; do
+            goarch="${target%%:*}"
+            clang_arch="${target#*:}"
+            GOARCH="$goarch" \
+            CC="clang -arch ${clang_arch}" \
+            CXX="clang++ -arch ${clang_arch}" \
+              go build -trimpath -ldflags="$LD_FLAGS" -o "dist/nekocode-tui-darwin-${goarch}" ./cmd/nekocode
+            lipo -info "dist/nekocode-tui-darwin-${goarch}" | grep -Fq "architecture: ${clang_arch}"
+          done
 
       - name: Upload artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: nekocode-tui-darwin-${{ matrix.goarch }}
-          path: dist/nekocode-tui-darwin-${{ matrix.goarch }}
+          name: nekocode-tui-darwin-fallback
+          path: |
+            dist/nekocode-tui-darwin-amd64
+            dist/nekocode-tui-darwin-arm64
           retention-days: 7
 
   release:
-    needs: [validate-tag, build-linux, build-darwin]
+    needs: [validate-tag, validation, build-linux, build-darwin, build-darwin-fallback]
+    if: >-
+      always() &&
+      needs.validate-tag.result == 'success' &&
+      needs.validation.result == 'success' &&
+      needs.build-linux.result == 'success' &&
+      (needs.build-darwin.result == 'success' || needs.build-darwin-fallback.result == 'success')
     runs-on: ubuntu-latest
     permissions:
       contents: write
