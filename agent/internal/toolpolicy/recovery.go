@@ -1,6 +1,8 @@
 package toolpolicy
 
 import (
+	"strings"
+
 	"nekocode/agent/policy"
 	"nekocode/tools/core"
 )
@@ -70,24 +72,128 @@ func (f *retryFailures) observe(key failureKey) *policy.Hint {
 	return &policy.Hint{Type: "repeated_failure", Content: "The same call failed twice with unchanged evidence. Check the failing input or prerequisite before retrying. Verify any side effects first. If blocked, report the missing prerequisite and preserve completed work."}
 }
 
-// Guidance emits at most one advisory per batch. Both observers must see
+const (
+	truncatedShellHintThreshold     = 4
+	truncatedShellHintRepeatGap     = 8
+	truncatedShellHintMaxReminders  = 2
+	prolongedShellOnlyHintThreshold = 12
+)
+
+// Guidance emits at most one advisory per batch. All observers must see
 // every batch to reset their independent histories.
 type Guidance struct {
-	investigation    Investigation
-	failures         retryFailures
-	lastShellDenials map[string]bool
-	denialReminded   bool
+	investigation        Investigation
+	failures             retryFailures
+	lastShellDenials     map[string]bool
+	denialReminded       bool
+	truncatedShellStreak int
+	truncatedShellHints  int
+	shellOnlyStreak      int
+	shellOnlyReminded    bool
 }
 
 func (g *Guidance) observe(results []core.ToolCallResult, key failureKey) *policy.Hint {
 	hint := g.investigation.Observe(results)
+	truncatedHint := g.observeTruncatedShell(results)
+	shellOnlyHint := g.observeProlongedShellOnly(results)
 	if failure := g.failures.observe(key); failure != nil {
 		return failure
 	}
 	if g.repeatedShellDenial(results) {
 		return &policy.Hint{Type: "repeated_shell_denial", Content: "The same shell permission restriction blocked multiple calls before execution. Stop repeating that pattern. Use available evidence or an allowed read-only tool such as list, tree or glob. If still blocked, report the limitation."}
 	}
-	return hint
+	if hint != nil {
+		return hint
+	}
+	if truncatedHint != nil {
+		return truncatedHint
+	}
+	return shellOnlyHint
+}
+
+func isTruncatedShellResult(r *core.ToolCallResult) bool {
+	if r.Name != "shell" || r.Error != "" || r.PermissionDenied || r.NonExecution.Stage != "" {
+		return false
+	}
+	if r.Evidence.Bounded {
+		return true
+	}
+	for i := range r.Evidence.Executions {
+		x := &r.Evidence.Executions[i]
+		if x.Artifact.Incomplete || (x.Process.State == "exited" && !x.Process.OutputComplete) {
+			return true
+		}
+	}
+	return strings.Contains(r.Output, "[Tool output truncated.") || strings.Contains(r.Output, "[Tool output truncated;")
+}
+
+func (g *Guidance) observeTruncatedShell(results []core.ToolCallResult) *policy.Hint {
+	if len(results) == 0 {
+		g.truncatedShellStreak = 0
+		return nil
+	}
+	hasTruncatedShell := false
+	for i := range results {
+		r := &results[i]
+		if r.Name != "shell" || r.Evidence.FileChanged {
+			g.truncatedShellStreak = 0
+			return nil
+		}
+		if isTruncatedShellResult(r) {
+			hasTruncatedShell = true
+		}
+	}
+	if !hasTruncatedShell {
+		g.truncatedShellStreak = 0
+		return nil
+	}
+	g.truncatedShellStreak++
+	if g.truncatedShellHints >= truncatedShellHintMaxReminders {
+		return nil
+	}
+	threshold := truncatedShellHintThreshold
+	if g.truncatedShellHints > 0 {
+		threshold = truncatedShellHintRepeatGap
+	}
+	if g.truncatedShellStreak < threshold {
+		return nil
+	}
+	g.truncatedShellStreak = 0
+	g.truncatedShellHints++
+	return &policy.Hint{
+		Type:    "truncated_shell_loop",
+		Content: "Multiple consecutive shell commands produced truncated output. Stop repeating broad shell probes; inspect the saved output file with read (startLine/endLine) or grep, or narrow the command output and move to the next concrete edit or verification step.",
+	}
+}
+
+func (g *Guidance) observeProlongedShellOnly(results []core.ToolCallResult) *policy.Hint {
+	if len(results) == 0 {
+		g.shellOnlyStreak = 0
+		return nil
+	}
+	executedShell := false
+	for i := range results {
+		r := &results[i]
+		if r.Name != "shell" || r.Evidence.FileChanged {
+			g.shellOnlyStreak = 0
+			return nil
+		}
+		if len(r.Evidence.Executions) > 0 && !r.PermissionDenied && r.NonExecution.Stage == "" {
+			executedShell = true
+		}
+	}
+	if !executedShell {
+		return nil
+	}
+	g.shellOnlyStreak++
+	if g.shellOnlyReminded || g.shellOnlyStreak < prolongedShellOnlyHintThreshold {
+		return nil
+	}
+	g.shellOnlyReminded = true
+	return &policy.Hint{
+		Type:    "prolonged_shell_loop",
+		Content: "Many consecutive shell-only turns have run without using file tools or making edits. Prefer read/grep/edit directly on files (including saved output files), and proceed toward implementing or verifying the requested changes.",
+	}
 }
 
 // Compare with the last batch containing denials. Parallel calls cannot

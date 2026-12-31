@@ -56,3 +56,52 @@ func TestProjectReasoningKeepsOnlySignedTextForSignedReplay(t *testing.T) {
 		t.Fatalf("signed projection = %+v", got)
 	}
 }
+
+func TestLogVisionStrippedDeduplicatesAcrossRequests(t *testing.T) {
+	base := &BaseClient{Model: "deepseek-chat", Vision: false}
+	req1 := base.ForRequest(RequestOptions{})
+	req2 := base.ForRequest(RequestOptions{})
+	if req1.visionStripKey == nil || req1.visionStripKey != req2.visionStripKey {
+		t.Fatal("ForRequest did not share deduplication key across scoped requests")
+	}
+	req1.LogVisionStripped("openai", 5, 5)
+	firstKey := req1.visionStripKey.Load()
+	if firstKey == 0 {
+		t.Fatal("expected deduplication key to record stripped counts")
+	}
+	// Identical count keeps the same key without resetting.
+	req2.LogVisionStripped("openai", 5, 5)
+	if req2.visionStripKey.Load() != firstKey {
+		t.Fatal("duplicate call mutated deduplication key")
+	}
+	// A new image changes the key so the new count is logged once.
+	req2.LogVisionStripped("openai", 6, 6)
+	if req2.visionStripKey.Load() == firstKey {
+		t.Fatal("changed count did not update deduplication key")
+	}
+}
+
+func TestProjectReasoningReplayToolCallsOnlyActiveTurn(t *testing.T) {
+	messages := []Message{
+		{Role: "user", Source: "user", Content: "turn 1"},
+		{Role: "assistant", ReasoningContent: "turn 1 thinking", ToolCalls: []ToolCall{{ID: "c1"}}},
+		{Role: "tool", ToolCallID: "c1", Content: "ok"},
+		{Role: "assistant", ReasoningContent: "turn 1 final", Content: "done 1"},
+		{Role: "user", Source: "user", Content: "turn 2"},
+		{Role: "assistant", ReasoningContent: "turn 2 thinking", ToolCalls: []ToolCall{{ID: "c2"}}},
+		{Role: "tool", ToolCallID: "c2", Content: "ok 2"},
+		// Internal user messages (runtime_context / hint) must not reset the active turn boundary.
+		{Role: "user", Source: MessageSourceRuntimeContext, Content: "<runtime_context/>"},
+		{Role: "user", Source: MessageSourceHint, Content: "<runtime_policy_hints/>"},
+	}
+	got := ProjectReasoning(messages, ReasoningSettings{Replay: reasoning.ReplayToolCalls})
+	if got[1].ReasoningContent != "" {
+		t.Fatalf("completed turn 1 tool-call reasoning was not stripped: %q", got[1].ReasoningContent)
+	}
+	if got[3].ReasoningContent != "" {
+		t.Fatalf("completed turn 1 plain reasoning was not stripped: %q", got[3].ReasoningContent)
+	}
+	if got[5].ReasoningContent != "turn 2 thinking" {
+		t.Fatalf("active turn 2 tool-call reasoning was lost: %q", got[5].ReasoningContent)
+	}
+}

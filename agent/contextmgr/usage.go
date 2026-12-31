@@ -98,9 +98,8 @@ func (m *Manager) totalTokenEstimate() int {
 }
 
 func (m *Manager) estimatedTokens() int {
-	estimated := m.totalTokenEstimate()
-	if calibrated := m.state.tracker.PromptEstimate(); calibrated > estimated {
+	if calibrated := m.state.tracker.PromptEstimate(); calibrated > 0 {
 		return calibrated
 	}
-	return estimated
+	return m.totalTokenEstimate()
 }

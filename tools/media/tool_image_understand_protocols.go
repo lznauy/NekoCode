@@ -16,6 +16,24 @@ import (
 
 const imageUnderstandingTruncated = "\n[Image result truncated at max_tokens; increase max_tokens (up to 4096) or narrow the question.]"
 
+type categorizedMediaError struct {
+	message  string
+	category string
+}
+
+func (e *categorizedMediaError) Error() string         { return e.message }
+func (e *categorizedMediaError) ErrorCategory() string { return e.category }
+
+var errEmptyImageResponse = &categorizedMediaError{
+	message:  "image model returned an empty response",
+	category: "empty image model response",
+}
+
+var errEmptyImageReasoningExhausted = &categorizedMediaError{
+	message:  "image model exhausted max_tokens on reasoning before returning text",
+	category: "empty image model response",
+}
+
 func (t *ImageUnderstandTool) executeOpenAIUnderstanding(ctx context.Context, cfg config.ImageUnderstandConfig, endpoint, prompt string, images []understandingImage, maxTokens int, onText func()) (string, error) {
 	content := []any{map[string]any{"type": "text", "text": prompt}}
 	for i, img := range images {
@@ -79,7 +97,7 @@ func (t *ImageUnderstandTool) executeOpenAIUnderstanding(ctx context.Context, cf
 		return "", err
 	}
 	if text == "" {
-		return "", fmt.Errorf("image model returned an empty response")
+		return "", errEmptyImageResponse
 	}
 	onText()
 	if response.Choices[0].FinishReason == "length" {
@@ -156,7 +174,7 @@ func readImageUnderstandingStreamUsage(reader io.Reader, onText func(), onUsage 
 	}
 	text := strings.TrimSpace(output.String())
 	if text == "" {
-		return "", fmt.Errorf("image model returned an empty response")
+		return "", errEmptyImageResponse
 	}
 	if truncated {
 		text += imageUnderstandingTruncated
@@ -246,7 +264,7 @@ func (t *ImageUnderstandTool) executeAnthropicUnderstanding(ctx context.Context,
 		}
 	}
 	if len(output) == 0 {
-		return "", fmt.Errorf("image model returned an empty response")
+		return "", errEmptyImageResponse
 	}
 	text := strings.Join(output, "\n")
 	if response.StopReason == "max_tokens" {
@@ -339,7 +357,7 @@ func (t *ImageUnderstandTool) executeOpenAIResponsesUnderstanding(ctx context.Co
 		}
 	}
 	if len(output) == 0 {
-		return "", fmt.Errorf("image model returned an empty response")
+		return "", errEmptyImageResponse
 	}
 	if onText != nil {
 		onText()

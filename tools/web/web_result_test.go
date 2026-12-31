@@ -101,3 +101,18 @@ func TestWebResultPreservationFailureAndCancellation(t *testing.T) {
 		t.Fatal("canceled result was saved")
 	}
 }
+
+func TestWebSearchInlineLimitAvoidsPrematureTruncation(t *testing.T) {
+	ctx := core.WithOutputStore(context.Background(), core.NewOutputStore(t.TempDir()))
+	content := strings.Repeat("result line\n", 1100) // ~13.2 KiB, above old 12000 cap, below 16 KiB tool cap
+	out, err := webResult(ctx, "", "exa", content, "", webSearchInlineRuneLimit, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.Artifact.Path != "" {
+		t.Fatalf("13.2 KiB search result was prematurely truncated to artifact %q", out.Artifact.Path)
+	}
+	if !strings.Contains(out.Text, strings.TrimSpace(content)) {
+		t.Fatal("inline search result omitted body content")
+	}
+}

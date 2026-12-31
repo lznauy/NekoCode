@@ -48,7 +48,7 @@ func (r *callRecord) finish(e *Executor, ctx context.Context, result *core.ToolC
 
 func (e *Executor) preserveOutput(result *core.ToolCallResult, evidence *protocol.ToolEvidence) {
 	store := e.state.OutputStore
-	bounded, err := store.BoundOutput(result.TextOutput(), core.MaxOutputBytes)
+	bounded, err := store.BoundOutput(result.TextOutput(), core.ToolOutputBudget(result.Name))
 	if err == nil {
 		err = store.AuthorizeDelivery(result.Artifact, bounded.Artifact, e.AllowOutputFile)
 	}

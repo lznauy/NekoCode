@@ -338,7 +338,7 @@ func (p *ProcessingItem) liveToolRows(w int, calls []*block.ContentBlock) []stri
 	return rows
 }
 
-func shellNonzeroDetail(content, fallback string) string {
+func shellNonzeroDetail(content, command string) string {
 	var code, snippet string
 	for line := range strings.SplitSeq(content, "\n") {
 		trimmed := strings.TrimSpace(line)
@@ -369,17 +369,18 @@ func shellNonzeroDetail(content, fallback string) string {
 		snippet = trimmed
 		break
 	}
-	if snippet == "" {
-		snippet = fallback
+	command = strings.Join(strings.Fields(ansi.Strip(command)), " ")
+	var parts []string
+	if code != "" {
+		parts = append(parts, "exit "+code)
 	}
-	switch {
-	case code != "" && snippet != "":
-		return "exit " + code + " · " + snippet
-	case code != "":
-		return "exit " + code
-	default:
-		return snippet
+	if command != "" {
+		parts = append(parts, command)
 	}
+	if snippet != "" && snippet != command {
+		parts = append(parts, snippet)
+	}
+	return strings.Join(parts, " · ")
 }
 
 // Only tool changes, language changes or a resize invalidate this work. A

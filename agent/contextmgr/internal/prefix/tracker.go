@@ -34,21 +34,24 @@ type TurnStats struct {
 }
 
 type Tracker struct {
-	compacted bool
-	previous  *Shape
-	pending   []string
-	calls     []CallStats
-	turn      TurnStats
+	compacted    bool
+	roleSwitched bool
+	previous     *Shape
+	pending      []string
+	calls        []CallStats
+	turn         TurnStats
 }
 
-// Baseline carries the last observed request's cache-relevant head
-// across a process boundary. Only the static system/tools head is retained;
-// historical data and messages remain in the session rather than being copied
-// into this diagnostic. A restored tracker can identify a changed head without
-// calling an unchanged resumed request a cold start.
+// Baseline carries the last observed request's cache-relevant head across a
+// process boundary: static system/tools digests plus the history prefix digest
+// and message count so a restored tracker can detect history rewrites (such as
+// role re-projection or rewind) instead of attributing large misses to
+// tail/provider.
 type Baseline struct {
-	System string // full hex digest of static system instructions (Layer 0)
-	Tools  string // full hex digest of the tool definitions
+	System       string // full hex digest of static system instructions (Layer 0)
+	Tools        string // full hex digest of the tool definitions
+	History      string // full hex digest of the history prefix message digests
+	HistoryCount int    // message count covered by History
 }
 
 // Baseline reports the head digests of the last observed request.
@@ -56,23 +59,34 @@ func (t *Tracker) Baseline() Baseline {
 	if t.previous == nil {
 		return Baseline{}
 	}
-	return Baseline{
+	baseline := Baseline{
 		System: hex.EncodeToString(t.previous.system[:]),
 		Tools:  hex.EncodeToString(t.previous.tools[:]),
 	}
+	if t.previous.historyCount > 0 {
+		baseline.History = hex.EncodeToString(t.previous.historyDigest[:])
+		baseline.HistoryCount = t.previous.historyCount
+	}
+	return baseline
 }
 
-// RestoreBaseline seeds previous from a persisted baseline. History stays
-// empty on purpose: it is append-only within an epoch, so the append-only
-// check passes and the first miss after a resume is attributed to
-// system/tools (we changed the head) rather than to cold-start.
+// RestoreBaseline seeds previous from a persisted baseline. When History and
+// HistoryCount are present, the first post-resume request also checks whether
+// the restored history remained append-only relative to the saved prefix.
 func (t *Tracker) RestoreBaseline(baseline Baseline) {
 	system, sysOK := decodePrefixDigest(baseline.System)
 	tools, toolsOK := decodePrefixDigest(baseline.Tools)
 	if !sysOK || !toolsOK {
 		return
 	}
-	t.previous = &Shape{system: system, tools: tools}
+	shape := Shape{system: system, tools: tools}
+	if baseline.HistoryCount > 0 {
+		if history, ok := decodePrefixDigest(baseline.History); ok {
+			shape.historyDigest = history
+			shape.historyCount = baseline.HistoryCount
+		}
+	}
+	t.previous = &shape
 }
 
 func decodePrefixDigest(value string) ([32]byte, bool) {
@@ -95,20 +109,30 @@ func (t *Tracker) Observe(current Shape) {
 	} else {
 		t.pending = changedPrefixParts(*t.previous, current)
 	}
-	// Compaction is a cause of a history rewrite, not a separate prefix
-	// segment. Consume it only on an observed request, not preflight drafts.
+	// Compaction and role re-projection explain a history rewrite rather than
+	// forming separate prefix segments. Consume them only on observed requests.
 	if t.compacted {
 		if slices.Contains(t.pending, "history") {
 			t.pending = append(t.pending, "compaction")
 		}
 		t.compacted = false
 	}
+	if t.roleSwitched {
+		if t.previous != nil {
+			if !slices.Contains(t.pending, "history") {
+				t.pending = append(t.pending, "history")
+			}
+			t.pending = append(t.pending, "role-switch")
+		}
+		t.roleSwitched = false
+	}
 	t.previous = &current
 	parts := t.missParts()
 	t.calls = append(t.calls, CallStats{Request: t.turn.Requests, Parts: parts})
 }
 
-func (t *Tracker) MarkCompacted() { t.compacted = true }
+func (t *Tracker) MarkCompacted()  { t.compacted = true }
+func (t *Tracker) MarkRoleSwitch() { t.roleSwitched = true }
 
 func (t *Tracker) missParts() []string {
 	if len(t.pending) == 0 {

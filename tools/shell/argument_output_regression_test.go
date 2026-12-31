@@ -113,7 +113,7 @@ func TestShellCaptureFailureDoesNotHideCommandExecution(t *testing.T) {
 }
 
 func TestCompletedShellPreviewPreservesMiddleForLaterRead(t *testing.T) {
-	log := "first\n" + strings.Repeat("setup\n", 320) + "middle failure\n" + strings.Repeat("detail\n", 320) + "last\n"
+	log := "first\n" + strings.Repeat("setup\n", 900) + "middle failure\n" + strings.Repeat("detail\n", 900) + "last\n"
 	task := observedTask(taskExited, 1, "", false)
 	task.outputStore = core.NewOutputStore(t.TempDir())
 	task.capture = core.NewOutputCapture(task.outputStore, core.MaxCapturedOutputBytes, nil)

@@ -8,6 +8,11 @@ import (
 // ErrIncompleteResponse identifies a provider response that cannot finish the model turn.
 var ErrIncompleteResponse = errors.New("model response incomplete")
 
+// ErrOutputTokenLimit identifies an incomplete response stopped by the provider's
+// output token limit (length / max_tokens). It wraps ErrIncompleteResponse so
+// callers checking OnlyIncompleteResponse continue to classify it identically.
+var ErrOutputTokenLimit = fmt.Errorf("%w: provider output token limit reached", ErrIncompleteResponse)
+
 // OnlyFailure reports whether every cause is the same terminal condition.
 // Persistence failures always retain execution-error priority.
 func OnlyFailure(err, target error) bool {

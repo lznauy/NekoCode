@@ -275,17 +275,21 @@ func (m *Manager) resolveScratchAlias(path string) (mapped, hostRoot string, mat
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	for alias, host := range m.scratchAliases {
-		if !insideRoot(path, alias) {
-			continue
+		if insideRoot(path, alias) {
+			if path == alias {
+				return host, host, true
+			}
+			rel, err := filepath.Rel(alias, path)
+			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				continue
+			}
+			return filepath.Join(host, rel), host, true
 		}
-		if path == alias {
-			return host, host, true
+		// Executor rewrites validated alias paths to their canonical host path
+		// before invoking read-only file tools, which re-validate readability.
+		if insideRoot(path, host) {
+			return path, host, true
 		}
-		rel, err := filepath.Rel(alias, path)
-		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			continue
-		}
-		return filepath.Join(host, rel), host, true
 	}
 	return "", "", false
 }

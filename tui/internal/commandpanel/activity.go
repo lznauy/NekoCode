@@ -29,19 +29,21 @@ const (
 )
 
 type activityBrowser struct {
-	Origin     *protocol.ShellProcess
-	Language   i18n.Language
-	reader     api.SessionActivityReader
-	Session    string
-	level      activityLevel
-	turns      []api.SessionTurn
-	turn, call int
-	Overview   *components.List
-	inspector  *components.List
-	answered   bool
-	request    int
-	cancel     context.CancelFunc
-	err        error
+	Origin           *protocol.ShellProcess
+	Language         i18n.Language
+	reader           api.SessionActivityReader
+	Session          string
+	level            activityLevel
+	turns            []api.SessionTurn
+	turn, call       int
+	Overview         *components.List
+	inspector        *components.List
+	answered         bool
+	hasReasoning     bool
+	callHasReasoning bool
+	request          int
+	cancel           context.CancelFunc
+	err              error
 }
 
 type ActivityLoaded struct {
@@ -49,7 +51,7 @@ type ActivityLoaded struct {
 	request  int
 	turns    []api.SessionTurn
 	turnText *api.TurnText
-	detail   *api.DisplayBlock
+	detail   *api.CallDetail
 	err      error
 }
 
@@ -148,7 +150,17 @@ func (p *Model) ApplyActivity(msg ActivityLoaded, session string) tea.Cmd {
 	args := components.CleanText(block.Args)
 	out = components.CleanText(out)
 	call := a.turns[a.turn].Calls[a.call]
-	a.inspector = components.ToolInspectorList(components.CleanText(call.Name), call.ID, args, out, block.IsError, true, p.Activity.Language.Text("参数", "Arguments"))
+	a.callHasReasoning = strings.TrimSpace(components.CleanText(block.Reasoning)) != ""
+	a.inspector = components.ToolInspectorList(components.ToolInspector{
+		Name:      components.CleanText(call.Name),
+		ID:        call.ID,
+		Args:      args,
+		Content:   out,
+		Reasoning: block.Reasoning,
+		Failed:    block.IsError,
+		ShowArgs:  true,
+		Language:  p.Activity.Language,
+	})
 	p.Content = args + "\n\n" + out
 	return nil
 }
@@ -184,8 +196,16 @@ func (p *Model) showTurnOverview(text api.TurnText) {
 	} else {
 		items = append(items, message.NewSystemMessageItem(&sty, tr("尚无最终回答记录", "No final answer recorded yet")))
 	}
+	reasoning := strings.TrimSpace(components.CleanText(text.Reasoning))
+	a.hasReasoning = reasoning != ""
+	if a.hasReasoning {
+		thought := message.NewReasoningMessageItem(&sty, reasoning)
+		thought.SetLanguage(p.Activity.Language)
+		items = append(items, thought)
+	}
 	if a.Overview == nil {
 		a.Overview = components.NewList(items...)
+		a.Overview.SetGap(1)
 	} else {
 		idx, line := a.Overview.ViewportAnchor()
 		a.Overview.SetItems(items...)
@@ -283,7 +303,13 @@ func (p *Model) activityBody(width, height int) (status, body, hint string) {
 	round := fmt.Sprintf(tr("第 %d 轮", "Turn %d"), a.turn+1)
 	if a.level == callDetail {
 		a.inspector.SetSize(width, height)
-		return round + " / " + components.CleanText(turn.Calls[a.call].Name), a.inspector.Render(), tr("↑↓ 滚动 · c 复制 · Esc 返回", "↑↓ scroll · c copy · Esc back")
+		rendered := a.inspector.Render()
+		status := round + " / " + components.CleanText(turn.Calls[a.call].Name)
+		if a.callHasReasoning {
+			status += tr(" · 含思考", " · thinking")
+		}
+		footer := scrollHint(a.inspector, p.Activity.Language) + tr(" · c 复制 · Esc 返回", " · c copy · Esc back")
+		return status, rendered, footer
 	}
 	count := len(turn.Calls)
 	visible := components.VisibleRows(width, height)
@@ -347,13 +373,32 @@ func (p *Model) activityOverviewPanel(w, h int) string {
 	if a.answered {
 		state = styles.GreenStyle.Bold(true).Render(tr("已回复", "Answered"))
 	}
+	if a.hasReasoning {
+		state += styles.MutedStyle.Render(tr(" · 含思考", " · thinking"))
+	}
 	header := components.OverviewHeader(title, state, width)
 	if !strings.Contains(header, "\n") {
 		height++
 	}
 	a.Overview.SetSize(width, height)
-	footer := tr("↑↓ 滚动 · / 轮次 · p 执行过程 · Esc 返回", "↑↓ scroll · / turns · p activity · Esc back")
-	return components.RenderBody(w, h, height, header, a.Overview.Render(), components.FitHints(footer, width))
+	rendered := a.Overview.Render()
+	footer := scrollHint(a.Overview, p.Activity.Language) + tr(" · / 轮次 · p 执行过程 · Esc 返回", " · / turns · p activity · Esc back")
+	return components.RenderBody(w, h, height, header, rendered, components.FitHints(footer, width))
+}
+
+func scrollHint(list *components.List, lang i18n.Language) string {
+	base := lang.Text("↑↓ 滚动", "↑↓ scroll")
+	if list == nil || list.TotalContentHeight() <= list.Height() {
+		return base
+	}
+	switch {
+	case list.ScrollY() == 0:
+		return base + " ↓"
+	case list.AtBottom():
+		return base + " ↑"
+	default:
+		return base + " ↕"
+	}
 }
 
 func (p *Model) StartActivity(lang i18n.Language, reader api.SessionActivityReader, id string) tea.Cmd {

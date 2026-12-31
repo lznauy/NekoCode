@@ -80,6 +80,7 @@ type engineRun struct {
 	handoffPhase       handoffPhase
 	finalizationReason string
 	argumentRetry      bool // Ordinary batches only. Report repairs have their own bound.
+	outputLimitRetry   bool // One bounded concise retry after hitting output token limit.
 	handoffRetries     int
 	plainReport        string // Latest standalone response, invalidated by further work.
 	correction         *submission.Correction

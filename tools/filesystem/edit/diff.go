@@ -49,6 +49,37 @@ func formatEditResult(path string, oldText, newText string, hunks []editHunk, ne
 	return sb.String()
 }
 
+func formatCompactEditResult(path, newTag string, hunks []editHunk, replaceAll bool, matchKind, lint string) string {
+	var sb strings.Builder
+	fmt.Fprintf(&sb, "%s Edited", diff.TagHeader(path, newTag))
+	if len(hunks) > 0 {
+		first := hunks[0]
+		last := hunks[len(hunks)-1]
+		if len(hunks) == 1 {
+			fmt.Fprintf(&sb, " (lines %d-%d).", first.NewStart, max(first.NewStart, first.NewEnd))
+		} else {
+			fmt.Fprintf(&sb, " (%d hunks, lines %d-%d).", len(hunks), first.NewStart, max(last.NewStart, last.NewEnd))
+		}
+	} else {
+		sb.WriteByte('.')
+	}
+	if replaceAll {
+		fmt.Fprintf(&sb, "\n(%d replacements)", len(hunks))
+	}
+	if matchKind != "exact" && matchKind != "" {
+		fmt.Fprintf(&sb, "\n(matched via %s)", matchKind)
+	}
+	if lint != "" {
+		const maxCompactLint = 4096
+		if len(lint) > maxCompactLint {
+			lint = lint[:maxCompactLint] + "\n... [lint output truncated]"
+		}
+		sb.WriteByte('\n')
+		sb.WriteString(lint)
+	}
+	return sb.String()
+}
+
 // shownLinesForHunks determines which lines to display given hunk positions.
 func shownLinesForHunks(hunks []editHunk, total, context int) map[int]bool {
 	shown := make(map[int]bool)

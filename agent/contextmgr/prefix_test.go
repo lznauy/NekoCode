@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"nekocode/provider/reasoning"
 	"nekocode/provider/types"
 )
 
@@ -136,5 +137,52 @@ func TestPrefixEfficiencyReplay(t *testing.T) {
 			}
 			t.Logf("common messages %d/%d, attribution %s", common, len(first), part)
 		})
+	}
+}
+
+func TestReplayToolCallsTurnTransitionKeepsAppendOnlyPrefixAttribution(t *testing.T) {
+	m := New(Config{
+		SystemPrompt: "stable",
+		Reasoning:    types.ReasoningSettings{Replay: reasoning.ReplayToolCalls},
+	})
+	m.Add("user", "turn 1")
+	m.AddAssistant(types.Message{
+		ReasoningContent: "turn 1 deep thinking",
+		ToolCalls:        []types.ToolCall{{ID: "c1", Function: types.FunctionCall{Name: "read"}}},
+	})
+	m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{ToolCallID: "c1", Content: "file"}}})
+	m.BuildRequest(ModelRequest{})
+
+	m.AddAssistant(types.Message{Content: "done 1"})
+	m.Add("user", "turn 2")
+	m.BuildRequest(ModelRequest{})
+	if got := m.PrefixDiagnostics().ChangedParts; !slices.Equal(got, []string{"tail/provider"}) {
+		t.Fatalf("turn transition with ReplayToolCalls misattributed as %v, want [tail/provider]", got)
+	}
+}
+
+func TestSetRoleAttributesNextCacheMissToRoleSwitch(t *testing.T) {
+	m := New(Config{SystemPrompt: "stable"})
+	m.Add("user", "turn 1")
+	m.Add("assistant", "answer 1")
+	m.BuildRequest(ModelRequest{})
+
+	h := NewRoleHistory(64000)
+	_ = h.AddForRole(types.Message{Role: "user", Source: "user", Content: "turn 1"}, types.RoleIdentity{})
+	m.SetRole(types.MessageActor{RoleIdentity: types.RoleIdentity{ID: "builtin/default", Revision: "rev-2"}}, h)
+	m.BuildRequest(ModelRequest{})
+	if got := m.PrefixDiagnostics().ChangedParts; !slices.Equal(got, []string{"history", "role-switch"}) {
+		t.Fatalf("role switch diagnosis = %v, want [history role-switch]", got)
+	}
+}
+
+func TestEstimatedTokensPrefersProviderCalibrationOverLocalOverestimate(t *testing.T) {
+	m := New(Config{ContextWindow: 1_048_576})
+	m.Add("user", strings.Repeat("中文长内容测试 ", 2000))
+	local := m.totalTokenEstimate()
+	calibrated := local / 2
+	m.RecordModelUsage(types.StreamUsage{PromptTokens: calibrated})
+	if got := m.estimatedTokens(); got != calibrated {
+		t.Fatalf("estimatedTokens() = %d, want calibrated %d (local=%d)", got, calibrated, local)
 	}
 }

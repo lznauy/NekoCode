@@ -271,6 +271,19 @@ func (m ModelConfig) MaxOutputTokens(preferred int) int {
 	return preferred
 }
 
+// MaxOutputCeiling returns the highest per-request max_tokens safe to escalate
+// to when a turn hits the default output token limit.
+func (m ModelConfig) MaxOutputCeiling() int {
+	ceiling := min(131072, max(1, m.EffectiveContextWindow()/4))
+	if limits, ok := m.catalogLimits(); ok && limits.Output > 0 {
+		ceiling = min(ceiling, limits.Output)
+	}
+	if m.MaxTokens > 0 {
+		ceiling = min(ceiling, m.MaxTokens)
+	}
+	return ceiling
+}
+
 func (m ModelConfig) effectiveBaseURL() string {
 	return types.ModelBaseURL(m.Protocol, m.BaseURL)
 }

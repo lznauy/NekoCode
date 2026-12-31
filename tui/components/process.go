@@ -126,24 +126,48 @@ func (r ProcessRow) Render(width int) string {
 	return prefix + base.Render(cell(name, nameWidth)) + muted.Render("  "+cell(summary, nameRoom-nameWidth-2)+" ") + tail
 }
 
-func ToolInspectorList(name, id, args, content string, failed, showArgs bool, argsLabel string) *List {
+type ToolInspector struct {
+	Name, ID, Args, Content string
+	Reasoning               string
+	ReasoningBeforeOutput   bool
+	Failed, ShowArgs        bool
+	Language                i18n.Language
+}
+
+func ToolInspectorList(spec ToolInspector) *List {
 	sty := styles.DefaultStyles()
 	var items []Item
-	if showArgs {
-		formatted := args
+	reasoning := strings.TrimSpace(CleanText(spec.Reasoning))
+	appendReasoning := func() {
+		if reasoning == "" {
+			return
+		}
+		item := message.NewReasoningMessageItem(&sty, reasoning)
+		item.SetLanguage(spec.Language)
+		items = append(items, item)
+	}
+	if spec.ShowArgs {
+		formatted := spec.Args
 		var pretty bytes.Buffer
-		if json.Indent(&pretty, []byte(args), "", "  ") == nil {
+		if json.Indent(&pretty, []byte(spec.Args), "", "  ") == nil {
 			formatted = pretty.String()
 		}
 		parameters := message.NewAssistantMessageItem(&sty, "")
-		parameters.SetBlocks([]block.ContentBlock{{Type: block.BlockTool, ToolName: argsLabel, Content: formatted, Done: true, FullOutput: true}})
+		parameters.SetBlocks([]block.ContentBlock{{Type: block.BlockTool, ToolName: spec.Language.Text("参数", "Arguments"), Content: formatted, Done: true, FullOutput: true}})
 		items = append(items, parameters)
+		if spec.ReasoningBeforeOutput {
+			appendReasoning()
+		}
 	}
 	tool := message.NewAssistantMessageItem(&sty, "")
-	toolBlock := block.NewTool(name, id, args)
-	toolBlock.Content, toolBlock.Done, toolBlock.IsError, toolBlock.FullOutput = content, true, failed, true
+	toolBlock := block.NewTool(spec.Name, spec.ID, spec.Args)
+	toolBlock.Content, toolBlock.Done, toolBlock.IsError, toolBlock.FullOutput = spec.Content, true, spec.Failed, true
 	tool.SetBlocks([]block.ContentBlock{toolBlock})
-	list := NewList(append(items, tool)...)
+	items = append(items, tool)
+	if !spec.ReasoningBeforeOutput {
+		appendReasoning()
+	}
+	list := NewList(items...)
 	list.SetGap(1)
 	return list
 }

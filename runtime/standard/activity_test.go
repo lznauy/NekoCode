@@ -228,3 +228,57 @@ func TestCompletionAfterLegacyTurnKeepsUnrelatedAnswer(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionActivityReturnsFullReasoningForTurnsAndCalls(t *testing.T) {
+	longCallReasoning := strings.Repeat("步骤分析：", 10000) + "CALL_TAIL_MARKER"
+	longAnswerReasoning := strings.Repeat("总结推理：", 10000) + "ANSWER_TAIL_MARKER"
+	reader, id := activityFixture(t, []types.Message{
+		{Role: "user", Actor: types.MessageActor{RunID: "r1"}, Content: "Turn with answer reasoning"},
+		{Role: "assistant", Actor: types.MessageActor{RunID: "r1"}, ReasoningContent: longCallReasoning, ToolCalls: []types.ToolCall{
+			{ID: "c1", Function: types.FunctionCall{Name: "read", Arguments: `{"path":"a.go"}`}},
+		}},
+		{Role: "tool", Actor: types.MessageActor{RunID: "r1"}, ToolCallID: "c1", Content: "file body"},
+		{Role: "assistant", Actor: types.MessageActor{RunID: "r1"}, ReasoningContent: longAnswerReasoning, Content: "Final answer"},
+		{Role: "user", Actor: types.MessageActor{RunID: "r2"}, Content: "Interrupted turn"},
+		{Role: "assistant", Actor: types.MessageActor{RunID: "r2"}, ReasoningContent: "interrupted draft reasoning", ToolCalls: []types.ToolCall{
+			{ID: "c2", Function: types.FunctionCall{Name: "shell", Arguments: `{"command":"pwd"}`}},
+		}},
+		{Role: "user", Actor: types.MessageActor{RunID: "r3"}, Content: "Answer without own reasoning"},
+		{Role: "assistant", Actor: types.MessageActor{RunID: "r3"}, ReasoningContent: "tool-only reasoning", ToolCalls: []types.ToolCall{
+			{ID: "c3", Function: types.FunctionCall{Name: "read", Arguments: `{"path":"b.go"}`}},
+		}},
+		{Role: "tool", Actor: types.MessageActor{RunID: "r3"}, ToolCallID: "c3", Content: "ok"},
+		{Role: "assistant", Actor: types.MessageActor{RunID: "r3"}, Content: "Plain answer"},
+	})
+
+	turns, err := reader.SessionTurns(t.Context(), id)
+	if err != nil || len(turns) != 3 {
+		t.Fatalf("turns = %+v, err = %v", turns, err)
+	}
+
+	// Turn 0: full answer reasoning and full call reasoning (neither truncated past 64KB).
+	t0, err := reader.SessionTurnText(id, turns[0])
+	if err != nil || t0.Answer != "Final answer" || t0.Reasoning != longAnswerReasoning {
+		t.Fatalf("turn 0 reasoning mismatch: err=%v len=%d suffix=%v", err, len(t0.Reasoning), strings.HasSuffix(t0.Reasoning, "ANSWER_TAIL_MARKER"))
+	}
+	c0, err := reader.SessionCallDetail(id, turns[0].Calls[0])
+	if err != nil || c0.Content != "file body" || c0.Reasoning != longCallReasoning {
+		t.Fatalf("call 0 reasoning mismatch: err=%v len=%d suffix=%v", err, len(c0.Reasoning), strings.HasSuffix(c0.Reasoning, "CALL_TAIL_MARKER"))
+	}
+
+	// Turn 1: no final answer yet -> falls back to latest assistant reasoning in the turn.
+	t1, err := reader.SessionTurnText(id, turns[1])
+	if err != nil || t1.Answer != "" || t1.Reasoning != "interrupted draft reasoning" {
+		t.Fatalf("turn 1 fallback reasoning = %+v, err = %v", t1, err)
+	}
+
+	// Turn 2: final answer has no reasoning -> overview does not misattribute earlier tool reasoning.
+	t2, err := reader.SessionTurnText(id, turns[2])
+	if err != nil || t2.Answer != "Plain answer" || t2.Reasoning != "" {
+		t.Fatalf("turn 2 leaked tool reasoning into answer overview: %+v, err = %v", t2, err)
+	}
+	c2, err := reader.SessionCallDetail(id, turns[2].Calls[0])
+	if err != nil || c2.Reasoning != "tool-only reasoning" {
+		t.Fatalf("turn 2 call detail reasoning = %+v, err = %v", c2, err)
+	}
+}

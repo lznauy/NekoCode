@@ -105,19 +105,42 @@ func TestDeferredSkillMismatchIsAtomicAndClippedPreviewNeverBecomesReady(t *test
 	if !reflect.DeepEqual(before, m.Snapshot()) {
 		t.Fatal("failed restoration partially changed history")
 	}
-	clipped := deferredSkillManager(t, strings.Repeat("long workflow ", 3000))
+	clipped := deferredSkillManager(t, strings.Repeat("long workflow ", 12000))
 	if clipped.Snapshot().Messages[0].SkillDelivery.State != types.SkillIncomplete {
 		t.Fatal("clipped deferred preview was called complete")
 	}
 	var loaded []string
 	clipped.SetSkillLoadedRecorder(func(name string) { loaded = append(loaded, name) })
 	clipped.SetSystemPrompt("")
-	clipped.ConfigureModel(ModelContext{Window: 64000})
+	clipped.ConfigureModel(ModelContext{Window: 256000})
 	if _, err := clipped.restoreDeferredResults(); err != nil {
 		t.Fatal(err)
 	}
 	if len(loaded) != 0 || clipped.Snapshot().Messages[0].SkillDelivery.State != types.SkillIncomplete || len(clipped.Snapshot().Transcript) != 1 {
 		t.Fatal("restoring a clipped preview fabricated ready admission")
+	}
+}
+
+func TestLargeSkillWithinSkillBudgetDeliveredReady(t *testing.T) {
+	m := New(Config{ContextWindow: 512000})
+	m.SetOutputStore(core.NewOutputStore(t.TempDir()))
+	var loaded []string
+	m.SetSkillLoadedRecorder(func(name string) { loaded = append(loaded, name) })
+	// 90 KiB skill (exceeds 16 KiB normal tool cap, fits inside 128 KiB skill budget).
+	body := "<skill_content name=\"design-taste-frontend\">\n" + strings.Repeat("rule line\n", 9000) + "</skill_content>"
+	m.AddToolResultsBatch([]ToolResultMsg{{
+		ToolName: "skill",
+		Message:  types.Message{ToolCallID: "sk-1", SkillName: "design-taste-frontend", Content: body},
+	}})
+	snap := m.Snapshot()
+	if snap.Messages[0].SkillDelivery.State != types.SkillReady {
+		t.Fatalf("large skill state = %q, want %q", snap.Messages[0].SkillDelivery.State, types.SkillReady)
+	}
+	if snap.Messages[0].Content != body || snap.Messages[0].SkillDelivery.ContentHash != types.SkillContentHash(body) {
+		t.Fatal("large skill content or hash altered on delivery")
+	}
+	if !reflect.DeepEqual(loaded, []string{"design-taste-frontend"}) {
+		t.Fatalf("loaded = %v, want [design-taste-frontend]", loaded)
 	}
 }
 

@@ -104,3 +104,27 @@ func TestTrimPathKeepsWorkspacePrefixForDotNames(t *testing.T) {
 		t.Fatal(got)
 	}
 }
+
+func TestDefaultLoggerFollowsHomeEnvChanges(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	t.Setenv("HOME", homeA)
+	Log("sentinel-home-a")
+	logA := filepath.Join(homeA, ".nekocode", "logs", defaultLogFile)
+	dataA, err := os.ReadFile(logA)
+	if err != nil || !strings.Contains(string(dataA), "sentinel-home-a") {
+		t.Fatalf("home A log = %q, err=%v", dataA, err)
+	}
+
+	t.Setenv("HOME", homeB)
+	Log("sentinel-home-b")
+	logB := filepath.Join(homeB, ".nekocode", "logs", defaultLogFile)
+	dataB, err := os.ReadFile(logB)
+	if err != nil || !strings.Contains(string(dataB), "sentinel-home-b") {
+		t.Fatalf("home B log = %q, err=%v", dataB, err)
+	}
+	dataAAfter, err := os.ReadFile(logA)
+	if err != nil || strings.Contains(string(dataAAfter), "sentinel-home-b") {
+		t.Fatalf("home B log leaked into home A: %q", dataAAfter)
+	}
+}

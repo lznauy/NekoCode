@@ -205,3 +205,37 @@ func TestSkillDiagnosticsUseExplicitActualDelivery(t *testing.T) {
 		t.Fatal("explicit workflow not counted")
 	}
 }
+
+func TestPrefixBaselineDetectsHistoryRewriteAcrossRestart(t *testing.T) {
+	system := []types.Message{{Role: "system", Content: "stable"}}
+	tools := []types.ToolDef{{Function: types.FunctionDef{Name: "read"}}}
+	history := []types.Message{
+		{Role: "user", Content: "turn 1"},
+		{Role: "assistant", Content: "answer 1"},
+		{Role: "user", Content: "turn 2"},
+	}
+
+	var first Tracker
+	first.Observe(prefixWithHistory(system, history, tools))
+	baseline := first.Baseline()
+	if baseline.History == "" || baseline.HistoryCount != len(history) {
+		t.Fatalf("baseline missing history fingerprint: %+v", baseline)
+	}
+
+	// Resuming append-only history reports tail/provider.
+	var resumedAppend Tracker
+	resumedAppend.RestoreBaseline(baseline)
+	resumedAppend.Observe(prefixWithHistory(system, append(history, types.Message{Role: "assistant", Content: "answer 2"}), tools))
+	if got := resumedAppend.Diagnostics().ChangedParts; !reflect.DeepEqual(got, []string{"tail/provider"}) {
+		t.Fatalf("append-only resume parts = %v, want [tail/provider]", got)
+	}
+
+	// Resuming with a rewritten/shortened history (e.g. role re-projection) reports history.
+	var resumedRewrite Tracker
+	resumedRewrite.RestoreBaseline(baseline)
+	resumedRewrite.MarkRoleSwitch()
+	resumedRewrite.Observe(prefixWithHistory(system, []types.Message{{Role: "user", Content: "reprojected"}}, tools))
+	if got := resumedRewrite.Diagnostics().ChangedParts; !reflect.DeepEqual(got, []string{"history", "role-switch"}) {
+		t.Fatalf("rewritten resume parts = %v, want [history role-switch]", got)
+	}
+}

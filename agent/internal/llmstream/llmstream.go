@@ -3,6 +3,7 @@ package llmstream
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"nekocode/internal/calllog"
 	logger "nekocode/internal/logging"
 	"nekocode/internal/modelretry"
+	"nekocode/protocol"
 	"nekocode/provider/llm"
 	"nekocode/provider/types"
 	"nekocode/tools/core"
@@ -56,11 +58,13 @@ type LLMCallResult struct {
 	ReplayBlocks       []types.ReplayBlock
 	SignedThinking     []types.SignedThinkingBlock
 	ToolCalls          []core.ToolCallItem
+	Usage              types.StreamUsage
 }
 
 // LLMCallOptions configures a single LLM call.
 type LLMCallOptions struct {
 	inputEstimate int // Computed only for capped requests, reused if provider usage is missing.
+	ContextWindow int // Optional active context window to bound output-limit escalation.
 	Request       types.RequestOptions
 	Ctx           context.Context
 	Messages      []types.Message
@@ -85,6 +89,13 @@ func (opts *LLMCallOptions) EstimateInput(client llm.Client) (*token.RequestBudg
 	return budget, err
 }
 
+type chatStreamFailedError struct{}
+
+func (chatStreamFailedError) Error() string         { return "chat stream failed" }
+func (chatStreamFailedError) ErrorCategory() string { return "chat stream failed" }
+
+var errChatStreamFailed error = chatStreamFailedError{}
+
 // CallLLM executes a single LLM stream call and returns the result. Every
 // call — success or failure — leaves one structured record in the evidence
 // log (calllog.Write).
@@ -108,7 +119,7 @@ func CallLLM(client llm.Client, opts LLMCallOptions) (*LLMCallResult, error) {
 	err := ConsumeStream(requestCtx, tokenCh, errCh, &stream, opts.Callbacks, opts.CheckDone)
 	if tokenCh == nil {
 		if err == nil {
-			err = errors.New("chat stream failed")
+			err = errChatStreamFailed
 		}
 		writeCallRecord(opts, &stream, start, err, "request")
 		return nil, err
@@ -124,6 +135,7 @@ func CallLLM(client llm.Client, opts LLMCallOptions) (*LLMCallResult, error) {
 		Text:               stream.TextBuf.String(),
 		Reasoning:          stream.ReasoningBuf.String(),
 		ReasoningSignature: stream.ReasoningSignature, ReplayBlocks: stream.ReplayBlocks, SignedThinking: stream.SignedThinking,
+		Usage: stream.Usage,
 	}
 	// The legacy signature field can describe only a single reasoning string.
 	if len(result.SignedThinking) > 0 {
@@ -131,6 +143,16 @@ func CallLLM(client llm.Client, opts LLMCallOptions) (*LLMCallResult, error) {
 	}
 	if err == nil {
 		result.ToolCalls, err = stream.CollectToolCalls()
+	}
+	if errors.Is(err, protocol.ErrOutputTokenLimit) {
+		limit := llm.MaxOutputTokensFor(client)
+		if opts.Request.MaxTokens != nil && *opts.Request.MaxTokens > 0 {
+			limit = *opts.Request.MaxTokens
+		}
+		if limit > 0 || stream.Usage.CompletionTokens > 0 || stream.Usage.ReasoningTokens > 0 {
+			err = fmt.Errorf("%w (max_tokens=%d, completion_tokens=%d, reasoning_tokens=%d)",
+				err, limit, stream.Usage.CompletionTokens, stream.Usage.ReasoningTokens)
+		}
 	}
 	if opts.Callbacks.OnUsage != nil && stream.Usage.HasTokens() {
 		opts.Callbacks.OnUsage(stream.Usage)
@@ -183,7 +205,29 @@ func CallLLMWithRetry(ctx context.Context, client llm.Client, buildOptions func(
 		return err
 	})
 	if err != nil {
-		return result, err
+		// Output-limit escalation: if the default max_tokens truncated a turn
+		// (common with high/max reasoning effort) and the model ceiling plus
+		// remaining context window allow a larger output budget, retry once
+		// with an expanded per-request max_tokens override.
+		if nextLimit := escalatedOutputLimit(client, lastOptions, result, err); nextLimit > 0 && ctx.Err() == nil {
+			logger.Log("llmstream: output token limit reached, retrying once with max_tokens=%d", nextLimit)
+			retryOpts := buildOptions()
+			if result != nil && result.Text != "" && retryOpts.Callbacks.OnTextReset != nil {
+				retryOpts.Callbacks.OnTextReset()
+			}
+			retryOpts.Request.MaxTokens = &nextLimit
+			retry, retryErr := CallLLM(client, retryOpts)
+			if retryErr != nil {
+				if retry != nil && retry.Text != "" && retryOpts.Callbacks.OnTextReset != nil {
+					retryOpts.Callbacks.OnTextReset()
+				}
+				return retry, retryErr
+			}
+			result = retry
+			err = nil
+		} else {
+			return result, err
+		}
 	}
 	// Reasoning-only retry: GLM-style thinking models occasionally end a
 	// stream with reasoning but no content and finish=stop — a "successful"
@@ -222,6 +266,48 @@ func retryEmptyContent(client llm.Client, result *LLMCallResult) bool {
 	return strings.TrimSpace(result.Text) == "" &&
 		strings.TrimSpace(result.Reasoning) != "" &&
 		len(result.ToolCalls) == 0
+}
+
+// escalatedOutputLimit returns a larger per-request max_tokens when a call was
+// stopped by ErrOutputTokenLimit below the model's safe ceiling and remaining
+// context window. Returns 0 when escalation is unavailable or unsafe.
+func escalatedOutputLimit(client llm.Client, opts LLMCallOptions, result *LLMCallResult, err error) int {
+	if client == nil || !errors.Is(err, protocol.ErrOutputTokenLimit) || !llm.SupportsRequestOptions(client) {
+		return 0
+	}
+	// Do not override a handoff-shrunk explicit limit.
+	if opts.Request.MaxTokens != nil {
+		return 0
+	}
+	current := llm.MaxOutputTokensFor(client)
+	ceiling := llm.MaxOutputCeilingFor(client)
+	if current <= 0 || ceiling <= current {
+		return 0
+	}
+	if budget := modelbudget.FromContext(opts.Ctx); budget != nil && budget.Snapshot().WorkRemaining <= 0 {
+		return 0
+	}
+	if opts.ContextWindow > 0 {
+		inputTokens := opts.inputEstimate
+		if result != nil && result.Usage.PromptTokens > inputTokens {
+			inputTokens = result.Usage.PromptTokens
+		}
+		if inputTokens == 0 {
+			if budget, estErr := opts.EstimateInput(client); estErr == nil {
+				inputTokens = budget.Messages + budget.Tools
+			}
+		}
+		safety := max(32, opts.ContextWindow/100)
+		room := opts.ContextWindow - inputTokens - safety
+		if room < ceiling {
+			ceiling = room
+		}
+	}
+	next := min(current*2, ceiling)
+	if next <= current {
+		return 0
+	}
+	return next
 }
 
 // WithRetry runs fn under the provider-default retry policy, logging each

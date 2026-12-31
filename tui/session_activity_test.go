@@ -33,8 +33,8 @@ func (r *activityTestRuntime) SessionTurnText(_ string, t api.SessionTurn) (api.
 	return api.TurnText{Prompt: t.Prompt + " question", Answer: t.Prompt + " answer"}, nil
 }
 
-func (r *activityTestRuntime) SessionCallDetail(string, api.SessionCall) (api.DisplayBlock, error) {
-	return api.DisplayBlock{Args: `{"path":"main.go"}`, Content: "hello from tool"}, nil
+func (r *activityTestRuntime) SessionCallDetail(string, api.SessionCall) (api.CallDetail, error) {
+	return api.CallDetail{DisplayBlock: api.DisplayBlock{Args: `{"path":"main.go"}`, Content: "hello from tool"}}, nil
 }
 
 func TestSessionActivityNavigation(t *testing.T) {
@@ -428,4 +428,106 @@ func TestLiveTodoStatusIgnoresMarkersInContent(t *testing.T) {
 			t.Fatalf("a real blocker was lost:\n%s", view)
 		}
 	})
+}
+
+type reasoningActivityTestRuntime struct {
+	activityTestRuntime
+	turnReasoning string
+	callReasoning string
+}
+
+func (r *reasoningActivityTestRuntime) SessionActivityReader() api.SessionActivityReader { return r }
+
+func (r *reasoningActivityTestRuntime) SessionTurnText(_ string, t api.SessionTurn) (api.TurnText, error) {
+	return api.TurnText{Prompt: t.Prompt + " question", Answer: t.Prompt + " answer", Reasoning: r.turnReasoning}, nil
+}
+
+func (r *reasoningActivityTestRuntime) SessionCallDetail(string, api.SessionCall) (api.CallDetail, error) {
+	return api.CallDetail{
+		DisplayBlock: api.DisplayBlock{Args: `{"path":"main.go"}`, Content: "hello from tool"},
+		Reasoning:    r.callReasoning,
+	}, nil
+}
+
+func TestSessionActivityShowsReasoningBelowAnswerAndToolOutput(t *testing.T) {
+	rt := &reasoningActivityTestRuntime{
+		activityTestRuntime: activityTestRuntime{session: "one"},
+		turnReasoning:       "final reply reasoning",
+		callReasoning:       "pre-tool call reasoning",
+	}
+	m, err := NewModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setLanguage(i18n.Chinese)
+	m.Update(tea.WindowSizeMsg{Width: 90, Height: 30})
+
+	_, load := m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModAlt})
+	m.Update(load())
+	enter := tea.KeyPressMsg{Code: tea.KeyEnter}
+	_, load = m.Update(enter)
+	m.Update(load())
+
+	overview := ansi.Strip(m.View().Content)
+	if n := m.panel.Activity.Overview.Len(); n != 3 {
+		t.Fatalf("expected question, answer, and reasoning items, got %d", n)
+	}
+	if !strings.Contains(overview, "已回复 · 含思考") {
+		t.Fatalf("overview header did not indicate reasoning:\n%s", overview)
+	}
+	qIdx := strings.Index(overview, "second question")
+	aIdx := strings.Index(overview, "second answer")
+	rIdx := strings.Index(overview, "final reply reasoning")
+	if qIdx < 0 || aIdx <= qIdx || rIdx <= aIdx {
+		t.Fatalf("expected order question -> answer -> reasoning:\n%s", overview)
+	}
+
+	m.Update(tea.KeyPressMsg{Code: 'p'})
+	_, load = m.Update(enter)
+	m.Update(load())
+
+	detail := ansi.Strip(m.View().Content)
+	if !strings.Contains(detail, "第 2 轮 / read · 含思考") {
+		t.Fatalf("call detail header did not indicate reasoning:\n%s", detail)
+	}
+	argsIdx := strings.Index(detail, "main.go")
+	outIdx := strings.Index(detail, "hello from tool")
+	callReasonIdx := strings.Index(detail, "pre-tool call reasoning")
+	if argsIdx < 0 || outIdx <= argsIdx || callReasonIdx <= outIdx {
+		t.Fatalf("expected order args -> output -> reasoning:\n%s", detail)
+	}
+	if strings.Contains(m.panel.Content, "pre-tool call reasoning") {
+		t.Fatalf("clipboard content should keep only args and output, got: %q", m.panel.Content)
+	}
+}
+
+func TestSessionActivityWheelScrollsThreeLinesAndShowsScrollDirection(t *testing.T) {
+	rt := &reasoningActivityTestRuntime{
+		activityTestRuntime: activityTestRuntime{session: "one"},
+		turnReasoning:       strings.Repeat("思考行\n", 40) + "BOTTOM_LINE",
+	}
+	m, err := NewModel(rt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.setLanguage(i18n.Chinese)
+	m.Update(tea.WindowSizeMsg{Width: 80, Height: 18})
+
+	_, load := m.Update(tea.KeyPressMsg{Code: 't', Mod: tea.ModAlt})
+	m.Update(load())
+	_, load = m.Update(tea.KeyPressMsg{Code: tea.KeyEnter})
+	m.Update(load())
+
+	topView := ansi.Strip(m.View().Content)
+	if !strings.Contains(topView, "↑↓ 滚动 ↓") {
+		t.Fatalf("expected downward scroll indicator at top:\n%s", topView)
+	}
+	m.Update(tea.MouseWheelMsg{Button: tea.MouseWheelDown})
+	if got := m.panel.Activity.Overview.ScrollY(); got != 3 {
+		t.Fatalf("wheel down scrolled %d lines, want 3", got)
+	}
+	midView := ansi.Strip(m.View().Content)
+	if !strings.Contains(midView, "↑↓ 滚动 ↕") {
+		t.Fatalf("expected bidirectional scroll indicator mid-page:\n%s", midView)
+	}
 }

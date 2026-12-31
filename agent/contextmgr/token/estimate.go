@@ -23,6 +23,7 @@ func EstimateModelTokens(msgs []types.Message, reasoning types.ReasoningSettings
 }
 
 func estimateTokens(msgs []types.Message, reasoning *types.ReasoningSettings, vision, framing bool) int {
+	turnStart := types.ReplayTurnStart(msgs)
 	n := 0
 	for i := range msgs {
 		m := &msgs[i]
@@ -43,7 +44,7 @@ func estimateTokens(msgs []types.Message, reasoning *types.ReasoningSettings, vi
 		} else if reasoning == nil {
 			n += EstimateString(m.ReasoningContent)
 			n += EstimateString(m.ReasoningSignature)
-		} else if content, send := types.ReasoningForRequest(*m, *reasoning); send {
+		} else if content, send := types.ReasoningForRequestInTurn(*m, *reasoning, i >= turnStart); send {
 			n += EstimateString(content)
 			if reasoning.Replay != replay.ReplaySignedText {
 				n += EstimateString(m.ReasoningSignature)

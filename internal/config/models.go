@@ -119,7 +119,7 @@ func (p ProviderConfig) Resolve(m ModelDefinition) ModelConfig {
 		Name: p.Name + "/" + m.LocalName(), Provider: p.Name,
 		APIKey: p.APIKey, BaseURL: p.BaseURL, Protocol: protocol,
 		Model: m.Model, BaseModel: m.BaseModel, ReasoningEffort: m.ReasoningEffort,
-		ContextWindow: m.ContextWindow, Vision: vision,
+		ContextWindow: m.ContextWindow, MaxTokens: m.MaxTokens, Vision: vision,
 	}
 }
 
@@ -308,6 +308,9 @@ func (c *Config) validateProviderModels(p *ProviderConfig) error {
 		}
 		if m.ContextWindow < 0 {
 			return fmt.Errorf("model %q context_window must not be negative", p.Name+"/"+name)
+		}
+		if m.MaxTokens < 0 {
+			return fmt.Errorf("model %q max_tokens must not be negative", p.Name+"/"+name)
 		}
 		// Auto is accepted for every model and needs no catalog lookup.
 		if automaticEffort(m.ReasoningEffort) {

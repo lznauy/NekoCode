@@ -683,3 +683,59 @@ func TestHistoryScrollCrossesWindowOneLineAtATime(t *testing.T) {
 		}
 	}
 }
+
+// byteCappedToolHistory simulates a session where large shell JSONL records hit
+// the raw disk byte cap after ~60 records, returning only one 3-line collapsed
+// shell summary per raw read even when limit is larger.
+type byteCappedToolHistory struct{ tickFakeBot }
+
+func (*byteCappedToolHistory) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
+	const total = 240
+	end := total
+	if before > 0 {
+		end = before - 1
+	}
+	// Simulate a raw byte cap of 60 records regardless of larger limit.
+	span := min(limit, 60)
+	start := max(1, end-span+1)
+	page := controlruntime.SessionHistoryWindow{Before: start, End: end, Total: total, HasMore: start > 1}
+	switch {
+	case end > 120:
+		// Pure shell-call stretch split across two byte-capped chunks (121..180 and 181..240).
+		blocks := make([]controlruntime.DisplayBlock, 0, 30)
+		for range 30 {
+			blocks = append(blocks, controlruntime.DisplayBlock{ToolName: "shell", Content: "output"})
+		}
+		page.Messages = []controlruntime.DisplayMessage{{Sequence: end, Role: "assistant", RoleID: "builtin/default", Blocks: blocks}}
+	default:
+		// Older conversation above the shell stretch fills the viewport.
+		for seq := start; seq <= end; seq += 2 {
+			page.Messages = append(page.Messages,
+				controlruntime.DisplayMessage{Sequence: seq, Role: "user", Content: fmt.Sprintf("user prompt %d", seq)},
+				controlruntime.DisplayMessage{Sequence: min(end, seq+1), Role: "assistant", RoleID: "builtin/default", Content: fmt.Sprintf("assistant reply %d", seq+1)},
+			)
+		}
+	}
+	return page, nil
+}
+
+func TestByteCappedToolHeavyHistoryStitchesToFillViewport(t *testing.T) {
+	m, err := NewModel(&byteCappedToolHistory{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: 32})
+	m.setLanguage(i18n.Chinese)
+	m.applySessionLoaded(sessionLoadResult(t, m.loadSessionMessages()))
+
+	if m.Messages.TotalContentHeight() <= m.Messages.Height() {
+		t.Fatalf("byte-capped shell stretch left viewport underfilled: content=%d viewport=%d", m.Messages.TotalContentHeight(), m.Messages.Height())
+	}
+	rendered := ansi.Strip(m.Messages.Render())
+	if !strings.Contains(rendered, "60 次调用") {
+		t.Fatalf("expected split shell chunks (30+30) to merge into one 60-call group, got:\n%s", rendered)
+	}
+	if !strings.Contains(rendered, "user prompt") {
+		t.Fatalf("expected stitched older conversation to appear above shell block, got:\n%s", rendered)
+	}
+}

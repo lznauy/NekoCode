@@ -8,11 +8,12 @@ import (
 )
 
 func TestReusedIDStaysWithinExchange(t *testing.T) {
-	first := api.SubagentRecord{Sequence: 1, Role: "assistant", Content: "saved", ToolCalls: []api.SubagentToolCall{{ID: "id", Name: protocol.SubmitResultTool, Arguments: `{"summary":"saved"}`}}}
-	draft := api.SubagentRecord{Sequence: 2, Role: "assistant", Content: "draft", ToolCalls: []api.SubagentToolCall{{ID: "id", Name: protocol.SubmitResultTool, Arguments: `{"summary":"draft"}`}}}
+	first := api.SubagentRecord{Sequence: 1, Role: "assistant", Content: "saved", Reasoning: "saved reasoning", ToolCalls: []api.SubagentToolCall{{ID: "id", Name: protocol.SubmitResultTool, Arguments: `{"summary":"saved"}`}}}
+	draft := api.SubagentRecord{Sequence: 2, Role: "assistant", Content: "draft", Reasoning: "rejected reasoning", ToolCalls: []api.SubagentToolCall{{ID: "id", Name: protocol.SubmitResultTool, Arguments: `{"summary":"draft"}`}}}
 	records := []api.SubagentRecord{first, draft, {Sequence: 3, Role: "user", RuntimeEvent: true}, {Sequence: 4, Role: "tool", ToolCallID: "id", IsError: true, Content: "invalid"}}
 	h := ReadHandoffs(records, nil, "completed")
-	if len(h) != 2 || h.LatestSummary() != "saved" || h[0].Text != "draft" || h[1].Text != "saved" {
+	summary, reasoning := h.LatestSummaryWithReasoning()
+	if len(h) != 2 || summary != "saved" || reasoning != "saved reasoning" || h.LatestSummary() != "saved" || h[0].Text != "draft" || h[1].Text != "saved" {
 		t.Fatalf("incorrect summary or order: %+v", h)
 	}
 	if h[0].Rejection == nil || *h[0].Rejection != "invalid" {

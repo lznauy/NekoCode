@@ -437,14 +437,51 @@ func (m *Messages) ContinueHistoryScroll(old *Messages, lines int) {
 }
 
 // ScrollbarMetrics projects the loaded window onto the whole transcript.
-// Unloaded line heights are unknown, so size is estimated from this window;
-// position uses stable raw sequence boundaries rather than restarting per page.
+// When visible items carry raw transcript sequences, position is derived
+// directly from the visible viewport's [topSeq, botSeq] interval so overlapping
+// page switches stay continuous and strictly monotonic even across dense tool
+// collapses.
 func (m *Messages) ScrollbarMetrics() (totalHeight, viewportHeight int, percent float64) {
 	m.flushPendingRendering()
 	totalHeight, viewportHeight = m.TotalContentHeight(), m.Height()
 	percent = m.ScrollPercent()
 	span := m.historyEnd - m.historyBefore + 1
 	if m.historyBefore < 1 || span < 1 || m.historyTotal < m.historyEnd {
+		return
+	}
+	if topSeq, botSeq, ok := m.sequenceRangeForViewport(viewportHeight); ok {
+		total := float64(m.historyTotal)
+		switch {
+		case !m.historyPageOlder && m.offsetIdx == 0 && m.offsetLine == 0 && totalHeight > viewportHeight:
+			percent = 0
+		case !m.historyPageNewer && m.AtBottom():
+			percent = 1
+		case totalHeight <= viewportHeight:
+			if !m.historyPageNewer {
+				percent = 1
+			} else if !m.historyPageOlder {
+				percent = 0
+			} else if denom := topSeq + (total - botSeq); denom > 0 {
+				percent = topSeq / denom
+			} else {
+				percent = float64(m.historyEnd) / total
+			}
+		default:
+			if denom := topSeq + (total - botSeq); denom > 0 {
+				percent = topSeq / denom
+			} else {
+				percent = 1
+			}
+		}
+		percent = max(0, min(1, percent))
+		// Clamp extrapolated lines-per-sequence density so thumb width does not
+		// wildly inflate on collapsed tool pages and shrink to 1 cell on prose pages.
+		density := float64(max(totalHeight, 1)) / float64(span)
+		density = max(0.5, min(4.0, density))
+		totalHeight = max(totalHeight, int(density*total))
+		if m.historyPageOlder || m.historyPageNewer {
+			totalHeight = max(totalHeight, viewportHeight+1)
+		}
 		return
 	}
 	start := float64(m.historyBefore-1) / float64(m.historyTotal)
@@ -460,6 +497,98 @@ func (m *Messages) ScrollbarMetrics() (totalHeight, viewportHeight int, percent 
 		totalHeight = max(totalHeight, viewportHeight+1)
 	}
 	return
+}
+
+func (m *Messages) itemLineSpan(idx int) int {
+	h := max(1, m.getItem(idx).height)
+	if idx < len(m.items)-1 {
+		h += max(m.gap, 0)
+	}
+	return h
+}
+
+func (m *Messages) sequenceBoundsForItem(idx int) (float64, float64) {
+	n := len(m.historySequences)
+	if n == 0 || idx < 0 {
+		return float64(m.historyBefore - 1), float64(m.historyBefore - 1)
+	}
+	if idx >= n {
+		end := float64(m.historyEnd)
+		if !m.historyPageNewer {
+			end = float64(m.historyTotal)
+		}
+		return float64(m.historyEnd), end
+	}
+	start := float64(m.historyBefore - 1)
+	if idx > 0 {
+		for prev := idx - 1; prev >= 0; prev-- {
+			if m.historySequences[prev] > 0 {
+				start = float64(m.historySequences[prev])
+				break
+			}
+		}
+	}
+	end := float64(m.historySequences[idx])
+	if idx == n-1 && m.historyEnd > m.historySequences[idx] {
+		end = float64(m.historyEnd)
+	}
+	if end < start {
+		end = start
+	}
+	return start, end
+}
+
+func (m *Messages) sequenceAt(idx, line int) float64 {
+	if len(m.items) == 0 || idx < 0 {
+		return float64(m.historyBefore - 1)
+	}
+	if idx >= len(m.items) {
+		if !m.historyPageNewer {
+			return float64(m.historyTotal)
+		}
+		return float64(m.historyEnd)
+	}
+	start, end := m.sequenceBoundsForItem(idx)
+	span := m.itemLineSpan(idx)
+	frac := max(0, min(1, float64(line)/float64(span)))
+	return start + (end-start)*frac
+}
+
+func (m *Messages) sequenceRangeForViewport(viewportHeight int) (topSeq, botSeq float64, ok bool) {
+	if len(m.historySequences) == 0 || m.historyBefore < 1 || m.historyTotal < m.historyEnd {
+		return 0, 0, false
+	}
+	hasSeq := false
+	for _, seq := range m.historySequences {
+		if seq > 0 {
+			hasSeq = true
+			break
+		}
+	}
+	if !hasSeq {
+		return 0, 0, false
+	}
+	topSeq = m.sequenceAt(m.offsetIdx, m.offsetLine)
+	rem := max(1, viewportHeight)
+	idx := m.offsetIdx
+	line := m.offsetLine
+	for idx < len(m.items) {
+		span := m.itemLineSpan(idx)
+		avail := span - line
+		if rem <= avail {
+			botSeq = m.sequenceAt(idx, line+rem)
+			return topSeq, max(topSeq, botSeq), true
+		}
+		rem -= avail
+		idx++
+		line = 0
+	}
+	if !m.historyPageNewer {
+		botSeq = float64(m.historyTotal)
+	} else {
+		botSeq = float64(m.historyEnd)
+	}
+	return topSeq, max(topSeq, botSeq), true
 }
 
 // HistoryWindowBytes conservatively counts source and rendered string bytes.

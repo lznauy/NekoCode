@@ -166,6 +166,12 @@ func (r *loopRunner) runTurn(input string, callback RunCallback) (finished bool)
 			a.turnRunner.retryAnswer(&policy.Hint{Type: "tool_arguments", Content: "The previous tool batch was rejected before execution because a tool call's JSON arguments were malformed or had duplicate keys. Re-send valid JSON objects with unique keys; if a large task_batch payload is error-prone, prefer separate parallel task calls."})
 			return false
 		}
+		if a.canRetryOutputLimit() {
+			a.run.outputLimitRetries++
+			a.run.err = nil
+			a.turnRunner.retryAnswer(&policy.Hint{Type: "output_token_limit", Content: "The previous response hit the provider output token limit before completing. Keep your reasoning concise, avoid re-verifying settled facts, and split large responses or file edits into smaller steps."})
+			return false
+		}
 		a.clearFinalState()
 		return true
 	}

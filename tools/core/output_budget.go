@@ -19,6 +19,19 @@ import (
 // also provide a conservative token bound for UTF-8 text without a tokenizer.
 const MaxOutputBytes = 16 * 1024
 
+// MaxSkillOutputBytes bounds on-demand skill workflow deliveries. Skill
+// documents often contain full design/workflow specifications larger than a
+// single 16 KiB tool excerpt and must be delivered intact without truncation.
+const MaxSkillOutputBytes = 128 * 1024
+
+// ToolOutputBudget returns the maximum byte budget for a tool's returned text.
+func ToolOutputBudget(toolName string) int {
+	if toolName == "skill" {
+		return MaxSkillOutputBytes
+	}
+	return MaxOutputBytes
+}
+
 const outputTruncated = "\n[Tool output truncated; narrow the query or read a smaller range.]\n"
 
 // LimitOutput preserves both ends without splitting UTF-8 characters. The

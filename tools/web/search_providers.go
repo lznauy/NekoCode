@@ -37,6 +37,14 @@ type searchHTTPError struct {
 
 func (e *searchHTTPError) Error() string { return fmt.Sprintf("%s: HTTP %d", e.provider, e.status) }
 
+type searchRateLimitError struct {
+	provider string
+	cooldown time.Duration
+	message  string
+}
+
+func (e *searchRateLimitError) Error() string { return e.message }
+
 func parseSearchOptions(args map[string]any) (searchOptions, error) {
 	o := searchOptions{provider: "auto"}
 	if raw, ok := args["provider"]; ok {
@@ -73,7 +81,7 @@ func (t *WebSearchTool) searchProviders(ctx context.Context, query string, n int
 			return "", "", false, err
 		}
 		if t.searchCoolingDown(provider) {
-			failures = append(failures, provider+": temporarily rate limited")
+			failures = append(failures, provider+": temporarily rate limited (cooling down; avoid repeating web_search immediately)")
 			continue
 		}
 		hopCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
@@ -113,6 +121,10 @@ func (t *WebSearchTool) searchProviders(ctx context.Context, query string, n int
 			if status.status == 400 || status.status == 422 {
 				return "", "", false, err
 			}
+		}
+		var limited *searchRateLimitError
+		if errors.As(err, &limited) {
+			t.coolSearchProvider(provider, limited.cooldown)
 		}
 		failures = append(failures, provider+": "+err.Error())
 	}

@@ -120,3 +120,21 @@ func TestTaskRegistryShutdownCanRetryAfterFailure(t *testing.T) {
 		t.Fatalf("terminate attempts = %d, want 2", process.attempts)
 	}
 }
+
+func TestStopTaskIsIdempotentAfterProcessExits(t *testing.T) {
+	registry := newTaskRegistry()
+	defer registry.cancel()
+	done := make(chan struct{})
+	close(done)
+	task := &shellTask{
+		name: "process_373", status: taskExited, exitCode: 0,
+		done: done, changed: make(chan struct{}, 1),
+	}
+	msg, err := registry.stopTask(task)
+	if err != nil {
+		t.Fatalf("stopping an already-done process should succeed idempotently, got err=%v", err)
+	}
+	if !strings.Contains(msg, "already done") || !strings.Contains(msg, "exit_code=0") {
+		t.Fatalf("unexpected idempotent stop message: %q", msg)
+	}
+}

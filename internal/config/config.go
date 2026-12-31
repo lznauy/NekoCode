@@ -36,6 +36,8 @@ type ModelConfig struct {
 	// ContextWindow overrides the context window for this model. When 0,
 	// the window is resolved from the public catalog, built-in table, then Default.
 	ContextWindow int `json:"context_window,omitempty"`
+	// MaxTokens optionally overrides the per-request output token limit for this model.
+	MaxTokens int `json:"max_tokens,omitempty"`
 	// Vision controls native image input (multimodal). nil resolves from
 	// the built-in model table (false for unknown models); an explicit
 	// value always overrides it. When enabled, pasted images are sent to

@@ -10,23 +10,23 @@ import (
 
 func TestToolIndexPreservesOrderAndLatestArguments(t *testing.T) {
 	records := []api.SubagentRecord{
-		{ContextOnly: true, ToolCalls: []api.SubagentToolCall{
+		{ContextOnly: true, Reasoning: "ignored context-only reasoning", ToolCalls: []api.SubagentToolCall{
 			{ID: "a", Name: "read", Arguments: "preview"},
 			{ID: "b", Name: "shell"},
 			{ID: "submit", Name: protocol.SubmitResultTool},
 			{Name: "read"},
 		}},
-		{Sequence: 9, ToolCalls: []api.SubagentToolCall{{ID: "a", Name: "read", Arguments: "saved"}}},
+		{Sequence: 9, Reasoning: "saved call reasoning", ToolCalls: []api.SubagentToolCall{{ID: "a", Name: "read", Arguments: "saved"}}},
 	}
 	index := IndexTools(records, 8, nil)
 	if !slices.Equal(index.Order, []string{"a", "b"}) {
 		t.Fatalf("display order: %v", index.Order)
 	}
-	if a := index.ByID["a"]; a.Sequence != 9 || a.Call.Arguments != "saved" {
-		t.Fatalf("saved arguments: %+v", a)
+	if a := index.ByID["a"]; a.Sequence != 9 || a.Call.Arguments != "saved" || a.Reasoning != "saved call reasoning" {
+		t.Fatalf("saved arguments or reasoning: %+v", a)
 	}
-	if b := index.ByID["b"]; b.Sequence != 7 {
-		t.Fatalf("context-only upper bound: %d", b.Sequence)
+	if b := index.ByID["b"]; b.Sequence != 7 || b.Reasoning != "" {
+		t.Fatalf("context-only upper bound or leaked reasoning: %+v", b)
 	}
 }
 

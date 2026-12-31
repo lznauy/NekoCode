@@ -700,3 +700,60 @@ func TestTaskProcessKeepsStableSequenceNumbersAcrossPages(t *testing.T) {
 		t.Fatalf("expected placeholder · for unanchored call, got:\n%s", unknownView)
 	}
 }
+
+func TestTaskDetailAndInspectorReasoningLayout(t *testing.T) {
+	m := openedTaskModel(t)
+	openTestDetail(m)
+	d := m.overlay.detail
+	d.info.Status = "completed"
+	d.attempt = &controlruntime.SubagentAttemptSummary{ID: "a1", Seq: 1, Status: "completed", Prompt: "inspect repo", TranscriptStart: 1, TranscriptEnd: 4}
+	d.page = controlruntime.SubagentHistoryPage{
+		Before: 1, End: 4, Total: 4,
+		Records: []controlruntime.SubagentRecord{
+			{Sequence: 1, Role: "assistant", Reasoning: "check go files first", ToolCalls: []controlruntime.SubagentToolCall{{ID: "c1", Name: "read", Arguments: `{"path":"main.go"}`}}},
+			{Sequence: 2, Role: "tool", ToolCallID: "c1", Content: "package main"},
+			{Sequence: 3, Role: "assistant", Reasoning: "final handoff reasoning", ToolCalls: []controlruntime.SubagentToolCall{{ID: "s1", Name: protocol.SubmitResultTool, Arguments: `{"summary":"all verified"}`}}},
+			{Sequence: 4, Role: "tool", ToolCallID: "s1", Content: "recorded"},
+		},
+	}
+	m.rebuildTaskDetail()
+	overview := ansi.Strip(m.View(90, 30))
+	summaryIdx := strings.Index(overview, "all verified")
+	reasonIdx := strings.Index(overview, "final handoff reasoning")
+	if summaryIdx < 0 || reasonIdx <= summaryIdx {
+		t.Fatalf("expected subtask overview summary -> reasoning:\n%s", overview)
+	}
+
+	// Single-page tool inspector places reasoning below output.
+	processKey(m, "p")
+	processKey(m, "enter")
+	single := ansi.Strip(m.View(90, 30))
+	argsIdx := strings.Index(single, "main.go")
+	outIdx := strings.Index(single, "package main")
+	callReasonIdx := strings.Index(single, "check go files first")
+	if argsIdx < 0 || outIdx <= argsIdx || callReasonIdx <= outIdx {
+		t.Fatalf("expected single-page inspector args -> output -> reasoning:\n%s", single)
+	}
+
+	// Paged output page 0 places reasoning between args and output; page 1 omits it.
+	d.output = &taskOutputWindow{
+		sequence: 2,
+		loaded:   true,
+		page:     controlruntime.SubagentOutputPage{Offset: 0, HasMore: true, Content: "page zero body"},
+	}
+	m.renderTaskInspector()
+	page0 := ansi.Strip(m.View(90, 30))
+	p0Args := strings.Index(page0, "main.go")
+	p0Reason := strings.Index(page0, "check go files first")
+	p0Out := strings.Index(page0, "page zero body")
+	if p0Args < 0 || p0Reason <= p0Args || p0Out <= p0Reason {
+		t.Fatalf("expected paged page-0 inspector args -> reasoning -> output:\n%s", page0)
+	}
+
+	d.output.page = controlruntime.SubagentOutputPage{Offset: 4096, HasMore: false, Content: "page one body"}
+	m.renderTaskInspector()
+	page1 := ansi.Strip(m.View(90, 30))
+	if !strings.Contains(page1, "page one body") || strings.Contains(page1, "check go files first") {
+		t.Fatalf("expected continuation page to omit repeated reasoning:\n%s", page1)
+	}
+}

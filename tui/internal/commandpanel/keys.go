@@ -87,3 +87,25 @@ func (p *Model) actionKey(msg tea.KeyPressMsg, lang i18n.Language, rt taskpanel.
 func (p *Model) NavigateByWheel() bool {
 	return p.Activity != nil || p.inbox != nil && !p.inbox.detail
 }
+
+// Wheel scrolls long activity reading views (turn overview / tool inspector)
+// by multiple lines, matching the main transcript and task panel feel.
+func (p *Model) Wheel(lines int) bool {
+	a := p.Activity
+	if a == nil || p.Busy || a.err != nil {
+		return false
+	}
+	switch a.level {
+	case turnOverview:
+		if a.Overview != nil {
+			a.Overview.ScrollBy(lines)
+			return true
+		}
+	case callDetail:
+		if a.inspector != nil {
+			a.inspector.ScrollBy(lines)
+			return true
+		}
+	}
+	return false
+}

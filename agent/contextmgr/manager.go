@@ -17,6 +17,7 @@ import (
 	"nekocode/agent/contextmgr/token"
 	"nekocode/agent/decision"
 	"nekocode/internal/calllog"
+	logger "nekocode/internal/logging"
 	"nekocode/internal/modelretry"
 	"nekocode/protocol"
 	"nekocode/provider/llm"
@@ -147,7 +148,27 @@ func (m *Manager) streamingSummarizerWithBudget(ctx context.Context, snap *compa
 			return "", err
 		}
 		var summary string
-		for attempt := 0; attempt < 2; attempt++ {
+		var opts types.RequestOptions
+		currentMax := llm.MaxOutputTokensFor(client)
+		window := snap.compressor.ModelWindow
+		if window <= 0 {
+			window = snap.budget
+		}
+		ceiling := min(32768, max(currentMax, token.EffectiveWindow(window)/4))
+		if snap.prefixFork != nil {
+			if mainMax := llm.MaxOutputTokensFor(snap.prefixFork.client); mainMax > 0 && mainMax < ceiling {
+				ceiling = mainMax
+			}
+		}
+		deltaSent := false
+		wrappedDelta := delta
+		if delta != nil {
+			wrappedDelta = func(chunk string) {
+				deltaSent = true
+				delta(chunk)
+			}
+		}
+		for attempt, expansions := 0, 0; attempt < 2; attempt++ {
 			if err := m.checkCompaction(ctx, snap); err != nil {
 				return "", err
 			}
@@ -155,10 +176,29 @@ func (m *Manager) streamingSummarizerWithBudget(ctx context.Context, snap *compa
 				return "", fmt.Errorf("compaction exceeded %d model calls; history preserved", compaction.MaxSummaryCalls)
 			}
 			*remaining--
-			summary, err = m.summarizeStreamOnceWithOptions(ctx, client, request, nil, types.RequestOptions{}, inputTokens, delta)
+			callDelta := wrappedDelta
+			if deltaSent {
+				// Never replay streamed deltas after partial output on an earlier attempt.
+				callDelta = nil
+			}
+			summary, err = m.summarizeStreamOnceWithOptions(ctx, client, request, nil, opts, inputTokens, callDelta)
+			if ctx.Err() != nil {
+				return summary, err
+			}
+			if errors.Is(err, protocol.ErrOutputTokenLimit) && llm.SupportsRequestOptions(client) && expansions < 2 && *remaining > 0 {
+				if next := nextCompactionMaxTokens(currentMax, inputTokens, token.EffectiveWindow(window), ceiling); next > 0 {
+					logger.Log("replacement_compact: output truncated at max_tokens=%d, retrying with max_tokens=%d", currentMax, next)
+					currentMax = next
+					nextCopy := next
+					opts.MaxTokens = &nextCopy
+					expansions++
+					attempt--
+					continue
+				}
+			}
 			// Never replay streamed deltas. Retry an empty response or a
 			// transient failure before the first token, within the call budget.
-			if strings.TrimSpace(summary) != "" || ctx.Err() != nil || (err != nil && !modelretry.IsRetryable(err)) {
+			if strings.TrimSpace(summary) != "" || (err != nil && !modelretry.IsRetryable(err)) {
 				return summary, err
 			}
 			if err != nil && attempt == 0 && *remaining > 0 {
@@ -226,6 +266,15 @@ func (m *Manager) summarizeStreamOnceWithOptions(ctx context.Context, client llm
 	modelbudget.ChargeTokens(ctx, usage.PromptTokens+usage.CompletionTokens, usage.UsageReported || usage.HasTokens(), func() int {
 		return inputTokens + token.EstimateString(summary.String())
 	})
+	if errors.Is(err, protocol.ErrOutputTokenLimit) {
+		limit := llm.MaxOutputTokensFor(client)
+		if options.MaxTokens != nil && *options.MaxTokens > 0 {
+			limit = *options.MaxTokens
+		}
+		if limit > 0 || usage.CompletionTokens > 0 || usage.ReasoningTokens > 0 {
+			err = fmt.Errorf("%w (max_tokens=%d, completion_tokens=%d, reasoning_tokens=%d)", err, limit, usage.CompletionTokens, usage.ReasoningTokens)
+		}
+	}
 	m.writeCompactionCall(ctx, client, usage, start, err)
 	return summary.String(), err
 }
@@ -316,12 +365,6 @@ func isNativeCompactor(client llm.Client) bool {
 }
 
 func (m *Manager) hasPrefixCacheSummarizer() bool {
-	m.usageMu.RLock()
-	hasPruner := m.toolPruner != nil
-	m.usageMu.RUnlock()
-	if hasPruner {
-		return false
-	}
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	c := m.state.compressor

@@ -8,6 +8,7 @@ import (
 	"nekocode/internal/config"
 	"nekocode/provider"
 	"nekocode/provider/llm"
+	"nekocode/provider/reasoning"
 )
 
 func modelEndpoint(m config.ModelConfig, limit int) provider.Config {
@@ -17,7 +18,44 @@ func modelEndpoint(m config.ModelConfig, limit int) provider.Config {
 		fallback.ReasoningEffort = ""
 		reasoning, _ = config.ResolveReasoning(fallback)
 	}
-	return provider.Config{APIKey: m.APIKey, BaseURL: m.BaseURL, Model: m.Model, Protocol: m.Protocol, Reasoning: reasoning, MaxTokens: m.MaxOutputTokens(limit)}
+	return provider.Config{
+		APIKey:           m.APIKey,
+		BaseURL:          m.BaseURL,
+		Model:            m.Model,
+		Protocol:         m.Protocol,
+		Reasoning:        reasoning,
+		MaxTokens:        m.MaxOutputTokens(limit),
+		MaxOutputCeiling: m.MaxOutputCeiling(),
+	}
+}
+
+// mainOutputLimit selects the default max_tokens for working turns. Standard
+// turns stay at 32768 to avoid crowding smaller windows; large-window models
+// running high/xhigh/max reasoning default to 65536 (bounded by window/4 and
+// catalog output limits) so extended reasoning does not starve visible output.
+func mainOutputLimit(m config.ModelConfig, settings reasoning.Settings) int {
+	if m.MaxTokens > 0 {
+		return m.MaxOutputTokens(m.MaxTokens)
+	}
+	desired := 32768
+	if !settings.Disabled && m.EffectiveContextWindow() >= 262144 &&
+		(settings.Effort == "high" || settings.Effort == "xhigh" || settings.Effort == "max") {
+		desired = 65536
+	}
+	return m.MaxOutputTokens(desired)
+}
+
+// compactionOutputLimit picks a default max_tokens ceiling for compaction
+// summaries. Models without an explicit wire switch to disable thinking share
+// max_tokens between reasoning and the <summary> body, so they need a larger
+// budget than 2000; smaller windows stay bounded to preserve batch input room.
+func compactionOutputLimit(m config.ModelConfig, settings reasoning.Settings) int {
+	desired := 8192
+	if settings.DisableEffort == "" && settings.ThinkingMode == "" {
+		desired = 16384
+	}
+	windowCap := max(2048, m.EffectiveContextWindow()/8)
+	return m.MaxOutputTokens(min(desired, windowCap))
 }
 
 func normalizedProtocol(protocol string) string {
@@ -32,7 +70,9 @@ func sameModelEndpoint(a, b config.ModelConfig) bool {
 }
 
 func workerModel(model config.ModelConfig) provider.LLM {
-	return provider.New(modelEndpoint(model, 32768))
+	cfg := modelEndpoint(model, 32768)
+	cfg.MaxTokens = mainOutputLimit(model, cfg.Reasoning)
+	return provider.New(cfg)
 }
 
 // A model switch and a full settings reload both replace the agent in the
@@ -52,12 +92,14 @@ func (b *Bot) rebuildAgentLocked() {
 		steps = p.MaxSteps
 	}
 	model := modelEndpoint(am, 32768)
+	model.MaxTokens = mainOutputLimit(am, model.Reasoning)
 	model.Vision = am.EffectiveVision()
 	mainClient := provider.New(model)
 
 	fm := b.cfg.CompactionModelFor(am)
 	// Summary requests are text-only even when the active model supports images.
-	summary := modelEndpoint(fm, 2000)
+	summary := modelEndpoint(fm, 8192)
+	summary.MaxTokens = compactionOutputLimit(fm, summary.Reasoning)
 	summary.Reasoning.Disabled = true
 	compactionModel := provider.New(summary)
 	var prefixCacheModel provider.LLM

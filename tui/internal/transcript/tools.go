@@ -7,10 +7,11 @@ import (
 
 // Tool holds the latest call and result visible on one history page.
 type Tool struct {
-	Call     *api.SubagentToolCall
-	Result   *api.SubagentRecord
-	Sequence int
-	Number   int // 1-based global tool-call ordinal when known (0 otherwise).
+	Call      *api.SubagentToolCall
+	Result    *api.SubagentRecord
+	Reasoning string
+	Sequence  int
+	Number    int // 1-based global tool-call ordinal when known (0 otherwise).
 }
 
 // Tools keeps display order separate from lookup. Handoffs are rendered
@@ -52,6 +53,9 @@ func IndexToolsFrom(records []api.SubagentRecord, before int, cached map[string]
 				}
 			}
 			entry.Call, entry.Sequence = call, sequence
+			if !record.ContextOnly && record.Reasoning != "" {
+				entry.Reasoning = record.Reasoning
+			}
 			t.ByID[call.ID] = entry
 		}
 		if id := record.ToolCallID; id != "" {

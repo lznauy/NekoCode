@@ -44,7 +44,12 @@ type runRecording struct {
 	latestMetricSequence uint64
 	pendingMetrics       core.Event
 	hasPendingMetrics    bool
+	pendingDelta         core.Event
+	pendingDeltaBuf      strings.Builder
+	hasPendingDelta      bool
 }
+
+const maxCoalescedDeltaBytes = 8 << 10
 
 type recordedEvent struct {
 	SessionID   string          `json:"session_id,omitempty"`
@@ -334,13 +339,91 @@ func (r *EventRecorder) RecordError(ev core.Event) (err error) {
 		if !run.lastMetrics.IsZero() && time.Since(run.lastMetrics) < time.Second {
 			return nil
 		}
+		if run.hasPendingDelta && run.pendingDelta.Sequence < run.pendingMetrics.Sequence {
+			if err := r.flushDeltaLocked(run); err != nil {
+				return err
+			}
+		}
 		return r.flushMetricsLocked(run)
 	}
-	// Flush before other events to preserve event ordering and final metrics.
-	if err := r.flushMetricsLocked(run); err != nil {
+	if ev.Type == core.EventReasoningDelta {
+		if payload, ok := ev.Payload.(core.DeltaPayload); ok {
+			return r.bufferDeltaLocked(run, ev, payload)
+		}
+	}
+	if ev.Type == core.EventAssistantDelta {
+		// Flush any buffered reasoning delta so stream transitions stay ordered,
+		// without letting streaming text deltas defeat the 1s metrics throttle.
+		if err := r.flushDeltaLocked(run); err != nil {
+			return err
+		}
+		return r.writeEventLocked(run, ev)
+	}
+	// Flush buffered deltas and pending metrics before other events to preserve
+	// event ordering and final metrics without letting streaming deltas defeat
+	// the metrics throttle.
+	if err := r.flushPendingLocked(run); err != nil {
 		return err
 	}
 	return r.writeEventLocked(run, ev)
+}
+
+func (r *EventRecorder) bufferDeltaLocked(run *runRecording, ev core.Event, payload core.DeltaPayload) error {
+	if run.hasPendingDelta {
+		sameStream := run.pendingDelta.Type == ev.Type &&
+			run.pendingDelta.Source == ev.Source &&
+			run.pendingDelta.SessionID == ev.SessionID
+		if !sameStream || run.pendingDeltaBuf.Len()+len(payload.Delta) > maxCoalescedDeltaBytes {
+			if err := r.flushDeltaLocked(run); err != nil {
+				return err
+			}
+		}
+	}
+	if !run.hasPendingDelta {
+		run.pendingDelta = ev
+		run.pendingDeltaBuf.Reset()
+		run.pendingDeltaBuf.WriteString(payload.Delta)
+		run.hasPendingDelta = true
+	} else {
+		run.pendingDeltaBuf.WriteString(payload.Delta)
+		if ev.Time.After(run.pendingDelta.Time) {
+			run.pendingDelta.Time = ev.Time
+		}
+	}
+	if run.pendingDeltaBuf.Len() >= maxCoalescedDeltaBytes {
+		return r.flushDeltaLocked(run)
+	}
+	return nil
+}
+
+func (r *EventRecorder) flushPendingLocked(run *runRecording) error {
+	if run.hasPendingDelta && run.hasPendingMetrics {
+		if run.pendingMetrics.Sequence < run.pendingDelta.Sequence {
+			if err := r.flushMetricsLocked(run); err != nil {
+				return err
+			}
+			return r.flushDeltaLocked(run)
+		}
+	}
+	if err := r.flushDeltaLocked(run); err != nil {
+		return err
+	}
+	return r.flushMetricsLocked(run)
+}
+
+func (r *EventRecorder) flushDeltaLocked(run *runRecording) error {
+	if !run.hasPendingDelta {
+		return nil
+	}
+	ev := run.pendingDelta
+	ev.Payload = core.DeltaPayload{Delta: run.pendingDeltaBuf.String()}
+	if err := r.writeEventLocked(run, ev); err != nil {
+		return err
+	}
+	run.pendingDelta = core.Event{}
+	run.pendingDeltaBuf.Reset()
+	run.hasPendingDelta = false
+	return nil
 }
 
 func (r *EventRecorder) flushMetricsLocked(run *runRecording) error {
@@ -682,7 +765,7 @@ func payloadTypeName(payload any) string {
 // closeEventsLocked preserves close errors for Close's caller. Writes are
 // unbuffered; a run owns at most one log descriptor until EndRun or Close.
 func (r *EventRecorder) closeEventsLocked(run *runRecording) error {
-	flushErr := r.flushMetricsLocked(run)
+	flushErr := r.flushPendingLocked(run)
 	r.rememberErrorLocked(run, flushErr)
 	if run.events == nil {
 		return flushErr

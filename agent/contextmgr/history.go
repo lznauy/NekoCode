@@ -129,12 +129,13 @@ func (m *Manager) AddToolResultsBatch(results []ToolResultMsg) {
 	for i := range results {
 		r := &results[i]
 		left := len(results) - i
-		limit := min(core.MaxOutputBytes, max(0, remaining)/left)
-		// worktree_diff already paginates to core.MaxOutputBytes; avoid slicing
-		// a page across sibling tool calls when the turn budget can hold it.
-		if r.ToolName == "worktree_diff" && !r.Message.IsError {
+		maxBytes := core.ToolOutputBudget(r.ToolName)
+		limit := min(maxBytes, max(0, remaining)/left)
+		// worktree_diff and skill already enforce their own budgets; avoid slicing
+		// across sibling tool calls when the turn budget can hold them intact.
+		if (r.ToolName == "worktree_diff" || r.ToolName == "skill") && !r.Message.IsError {
 			reserve := (left - 1) * 512
-			limit = min(core.MaxOutputBytes, max(limit, remaining-reserve))
+			limit = min(maxBytes, max(limit, remaining-reserve))
 		}
 		msg := types.Message{Role: "tool", Actor: m.state.actor, ToolCallID: r.Message.ToolCallID, IsError: r.Message.IsError}
 		if msg.ToolCallID == "" {
@@ -207,8 +208,9 @@ func (r *ToolResultMsg) preview(bounded core.ToolOutput) string {
 func (r *ToolResultMsg) deferOutput(store *core.OutputStore, output core.ToolOutput, original string, msg *types.Message) error {
 	var err error
 	msg.DeferredContent = original
-	if len(original) > core.MaxOutputBytes {
-		output, err = store.BoundOutput(output, core.MaxOutputBytes)
+	maxBytes := core.ToolOutputBudget(r.ToolName)
+	if len(original) > maxBytes {
+		output, err = store.BoundOutput(output, maxBytes)
 		if err != nil {
 			return err
 		}

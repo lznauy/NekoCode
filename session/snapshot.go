@@ -101,11 +101,14 @@ type Snapshot struct {
 	CheckpointNext  int             `json:"checkpoint_next,omitempty"`
 	Ledger          ledger.Snapshot `json:"ledger"`
 
-	// Last request's cache-relevant head (static instructions and tools). Restoring it
-	// lets the next process attribute its first cache miss to a real prefix
-	// change instead of reporting cold-start.
-	PrefixSystemHash string `json:"prefix_system_hash,omitempty"`
-	PrefixToolsHash  string `json:"prefix_tools_hash,omitempty"`
+	// Last request's cache-relevant head (static instructions, tools, and
+	// history prefix). Restoring it lets the next process attribute its first
+	// cache miss to a real prefix or history change instead of cold-start or
+	// tail/provider.
+	PrefixSystemHash   string `json:"prefix_system_hash,omitempty"`
+	PrefixToolsHash    string `json:"prefix_tools_hash,omitempty"`
+	PrefixHistoryHash  string `json:"prefix_history_hash,omitempty"`
+	PrefixHistoryCount int    `json:"prefix_history_count,omitempty"`
 
 	// PrefixTurn is the last turn's cache summary (one slot, no history), kept
 	// so /context still shows the previous turn right after a reload.
@@ -769,6 +772,8 @@ func (s *Snapshot) CaptureContext(snap ctxmgr.ManagerSnapshot, promptTokens, com
 	s.SubCacheMiss = snap.Tracker.Sub.CacheMissTokens
 	s.PrefixSystemHash = snap.PrefixBaseline.System
 	s.PrefixToolsHash = snap.PrefixBaseline.Tools
+	s.PrefixHistoryHash = snap.PrefixBaseline.History
+	s.PrefixHistoryCount = snap.PrefixBaseline.HistoryCount
 	s.PrefixTurn = snap.PrefixTurn
 	s.CompactCount = snap.CompactCount
 	s.TrimCount = snap.TrimCount
@@ -811,10 +816,15 @@ func (s *Snapshot) ContextSnapshot() ctxmgr.ManagerSnapshot {
 				CacheMissTokens: s.SubCacheMiss,
 			},
 		},
-		PrefixBaseline: ctxmgr.PrefixBaseline{System: s.PrefixSystemHash, Tools: s.PrefixToolsHash},
-		PrefixTurn:     s.PrefixTurn,
-		CompactCount:   s.CompactCount,
-		TrimCount:      s.TrimCount,
+		PrefixBaseline: ctxmgr.PrefixBaseline{
+			System:       s.PrefixSystemHash,
+			Tools:        s.PrefixToolsHash,
+			History:      s.PrefixHistoryHash,
+			HistoryCount: s.PrefixHistoryCount,
+		},
+		PrefixTurn:   s.PrefixTurn,
+		CompactCount: s.CompactCount,
+		TrimCount:    s.TrimCount,
 	}
 }
 

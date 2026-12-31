@@ -13,8 +13,16 @@ import (
 	"nekocode/tools/core"
 )
 
+type toolArgumentsError struct{}
+
+func (toolArgumentsError) Error() string {
+	return protocol.ErrIncompleteResponse.Error() + ": invalid tool arguments"
+}
+func (toolArgumentsError) Unwrap() error         { return protocol.ErrIncompleteResponse }
+func (toolArgumentsError) ErrorCategory() string { return "invalid tool call arguments" }
+
 // ErrToolArguments identifies a rejected batch before any dispatch.
-var ErrToolArguments = fmt.Errorf("%w: invalid tool arguments", protocol.ErrIncompleteResponse)
+var ErrToolArguments error = toolArgumentsError{}
 
 // SingleCallArgumentsError identifies the intended tool without exposing
 // malformed arguments or treating an unexecuted mixed batch as a handoff.
@@ -23,8 +31,9 @@ type SingleCallArgumentsError struct {
 	cause error
 }
 
-func (e *SingleCallArgumentsError) Error() string { return e.cause.Error() }
-func (e *SingleCallArgumentsError) Unwrap() error { return e.cause }
+func (e *SingleCallArgumentsError) Error() string         { return e.cause.Error() }
+func (e *SingleCallArgumentsError) Unwrap() error         { return e.cause }
+func (e *SingleCallArgumentsError) ErrorCategory() string { return "invalid tool call arguments" }
 
 // addToolDelta returns the name only on its first appearance so repeated
 // headers never inflate the live token estimate.

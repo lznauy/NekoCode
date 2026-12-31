@@ -34,12 +34,12 @@ func (m *Model) rebuildTaskDetail() {
 	}
 	sty := styles.DefaultStyles()
 	records := d.visibleRecords()
-	entries := make([]taskEntry, 0, 4)
+	entries := make([]taskEntry, 0, 5)
 	addText := func(key, role, text string) {
 		if text == "" {
 			return
 		}
-		// The overview has at most four entries in fixed order.
+		// The overview has at most five entries in fixed order.
 		if i := len(entries); i < len(d.entries) {
 			old := d.entries[i]
 			if old.key == key && old.role == role && old.text == text {
@@ -55,6 +55,8 @@ func (m *Model) rebuildTaskDetail() {
 			entry.item = message.NewSystemMessageItem(&sty, text)
 		case "plain":
 			entry.item = message.NewPlainSystemMessageItem(&sty, text)
+		case "reasoning":
+			entry.item = message.NewReasoningMessageItem(&sty, text)
 		default:
 			entry.item = message.NewAssistantMessageItem(&sty, text)
 		}
@@ -68,10 +70,16 @@ func (m *Model) rebuildTaskDetail() {
 		addText("workspace-note", "system", note)
 	}
 	var lines []string
+	var finalReasoning string
 	if !d.active() {
 		d.processing = nil
 		handoffs := transcript.ReadHandoffs(records, d.committedResults, d.detailStatus())
-		role, result := m.taskFinalText(d, handoffs.LatestSummary())
+		summary, reasoning := handoffs.LatestSummaryWithReasoning()
+		if summary == "" {
+			reasoning = latestSubagentReasoning(records)
+		}
+		finalReasoning = strings.TrimSpace(components.CleanText(reasoning))
+		role, result := m.taskFinalText(d, summary)
 		addText("final", role, result)
 		if role != "system" && d.attempt != nil && d.attempt.Status == "partial" {
 			if reason := m.partialTaskReason(d.attempt.Summary.StopReason); reason != "" {
@@ -83,11 +91,21 @@ func (m *Model) rebuildTaskDetail() {
 		lines = append(lines, m.backgroundStatusLines(d.info)...)
 	}
 	addText("background-status", "plain", strings.Join(lines, "\n"))
+	addText("reasoning", "reasoning", finalReasoning)
 	if d.active() {
 		p := m.taskProcessingItem(d, &sty, records, d.indexToolRecords(records))
 		entries = append(entries, taskEntry{key: "processing", item: p})
 	}
 	m.applyTaskEntries(d, entries)
+}
+
+func latestSubagentReasoning(records []controlruntime.SubagentRecord) string {
+	for i := len(records) - 1; i >= 0; i-- {
+		if records[i].Role == "assistant" && !records[i].ContextOnly && strings.TrimSpace(records[i].Reasoning) != "" {
+			return records[i].Reasoning
+		}
+	}
+	return ""
 }
 
 func (d *taskDetail) promptText() string {
@@ -243,8 +261,11 @@ func (m *Model) applyTaskEntries(d *taskDetail, entries []taskEntry) {
 	}
 	items := make([]components.Item, len(entries))
 	for i, entry := range entries {
-		if assistant, ok := entry.item.(*message.AssistantMessageItem); ok {
-			assistant.SetLanguage(m.language)
+		switch item := entry.item.(type) {
+		case *message.AssistantMessageItem:
+			item.SetLanguage(m.language)
+		case *message.ReasoningMessageItem:
+			item.SetLanguage(m.language)
 		}
 		items[i] = entry.item
 	}

@@ -68,9 +68,34 @@ description: A test skill
 	}
 }
 
+func TestLargeSkillWithinSkillBudgetLoadsIntact(t *testing.T) {
+	reg := newRegistry()
+	// Matches real-world skills like kami (~36 KiB) and design-taste-frontend (~87 KiB).
+	for _, tc := range []struct {
+		name string
+		size int
+	}{
+		{"kami-like", 38 * 1024},
+		{"design-taste-like", 90 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := strings.Repeat("design guideline\n", tc.size/len("design guideline\n"))
+			reg.Register(&Skill{Name: tc.name, Content: body})
+			output, err := newSkillTool(reg).Execute(context.Background(), map[string]any{"name": tc.name})
+			if err != nil {
+				t.Fatalf("skill %s (%d bytes) should load intact: %v", tc.name, len(body), err)
+			}
+			if !strings.Contains(output.Render(), body) {
+				t.Fatalf("skill %s content was truncated", tc.name)
+			}
+		})
+	}
+}
+
 func TestOversizedSkillIsNotLoaded(t *testing.T) {
 	reg := newRegistry()
-	reg.Register(&Skill{Name: "large", Content: strings.Repeat("instruction\n", 4000)})
+	// Exceeds core.MaxSkillOutputBytes (128 KiB).
+	reg.Register(&Skill{Name: "large", Content: strings.Repeat("instruction\n", 12000)})
 	output, err := newSkillTool(reg).Execute(context.Background(), map[string]any{"name": "large"})
 	if err == nil || output.Render() != "" || reg.IsLoaded("large") {
 		t.Fatalf("oversized skill must be rejected intact, got %d bytes, err=%v", len(output.Render()), err)

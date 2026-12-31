@@ -200,9 +200,23 @@ func TestScratchReadAliasIsActorScopedReadOnly(t *testing.T) {
 	if lex, _, ok, err := manager.CheckReadLexical(alias + "/note.txt"); err != nil || !ok || lex != want {
 		t.Fatalf("self scratch alias lexical check failed: lex=%q ok=%v err=%v", lex, ok, err)
 	}
-	// Symlink escape inside scratch must be denied.
+	// Re-checking the rewritten canonical host path (as file tools do after
+	// executor access normalization) must still succeed read-only and reject writes/escapes.
+	if rechecked, _, ok, err := manager.CheckRead(resolved); err != nil || !ok || rechecked != want {
+		t.Fatalf("rewritten self scratch host path should stay readable: resolved=%q want=%q ok=%v err=%v", rechecked, want, ok, err)
+	}
+	if lex, _, ok, err := manager.CheckReadLexical(resolved); err != nil || !ok || lex != want {
+		t.Fatalf("rewritten self scratch host lexical check failed: lex=%q ok=%v err=%v", lex, ok, err)
+	}
+	if _, _, ok, _ := manager.CheckWrite(resolved); ok {
+		t.Fatal("rewritten self scratch host path must not be writable via file tools")
+	}
+	// Symlink escape inside scratch must be denied via both alias and host path.
 	if _, _, ok, err := manager.CheckRead(alias + "/escape.txt"); err != nil || ok {
 		t.Fatalf("symlink escape inside scratch was allowed: ok=%v err=%v", ok, err)
+	}
+	if _, _, ok, err := manager.CheckRead(filepath.Join(filepath.Dir(want), "escape.txt")); err != nil || ok {
+		t.Fatalf("symlink escape via host scratch path was allowed: ok=%v err=%v", ok, err)
 	}
 	// Writes through the alias remain forbidden.
 	if _, _, ok, _ := manager.CheckWrite(alias + "/note.txt"); ok {

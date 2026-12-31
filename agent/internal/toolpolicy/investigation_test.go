@@ -196,3 +196,116 @@ func TestTaskReadUsesEffectiveTargetAndArguments(t *testing.T) {
 	result.Evidence.Executions[0].CallID = "foreign"
 	check("")
 }
+
+func TestGuidanceDetectsTruncatedShellLoopAndResetsOnProgress(t *testing.T) {
+	truncShell := func(id string) ([]core.ToolCallItem, []core.ToolCallResult) {
+		return []core.ToolCallItem{{ID: id, Name: "shell", Args: map[string]any{"command": "cat big.log"}}},
+			[]core.ToolCallResult{{
+				ID:     id,
+				Name:   "shell",
+				Output: "[Tool output truncated. Full result: /tmp/out.txt]",
+				Evidence: protocol.ToolEvidence{
+					Bounded: true,
+					Executions: []protocol.ExecutionReceipt{{
+						CallID: id, Tool: "shell", Status: "success",
+						Process: protocol.ProcessObservation{State: "exited", ExitCodeKnown: true, OutputComplete: false},
+					}},
+				},
+			}}
+	}
+	cleanEdit := func(id string) ([]core.ToolCallItem, []core.ToolCallResult) {
+		return []core.ToolCallItem{{ID: id, Name: "edit"}},
+			[]core.ToolCallResult{{
+				ID:   id,
+				Name: "edit",
+				Evidence: protocol.ToolEvidence{
+					FileChanged: true,
+					Executions:  []protocol.ExecutionReceipt{{CallID: id, Tool: "edit", Status: "success"}},
+				},
+			}}
+	}
+
+	var g Guidance
+	// 3 consecutive truncated shell probes should not trigger yet; 4th triggers.
+	for i := 1; i <= 3; i++ {
+		calls, results := truncShell(strconv.Itoa(i))
+		if hint, _, _ := g.ObserveBatch(calls, results); hint != nil {
+			t.Fatalf("batch %d triggered early: %+v", i, hint)
+		}
+	}
+	calls, results := truncShell("4")
+	hint, _, _ := g.ObserveBatch(calls, results)
+	if hint == nil || hint.Type != "truncated_shell_loop" {
+		t.Fatalf("expected truncated_shell_loop hint on 4th consecutive batch, got %+v", hint)
+	}
+	// An edit resets the streak.
+	ec, er := cleanEdit("edit-1")
+	if h, _, _ := g.ObserveBatch(ec, er); h != nil {
+		t.Fatalf("unexpected hint on edit: %+v", h)
+	}
+	// Second reminder requires the larger repeat gap (8 consecutive batches).
+	for i := 1; i <= 7; i++ {
+		c, r := truncShell("r2-" + strconv.Itoa(i))
+		if h, _, _ := g.ObserveBatch(c, r); h != nil {
+			t.Fatalf("second cycle batch %d triggered early: %+v", i, h)
+		}
+	}
+	c, r := truncShell("r2-8")
+	if h, _, _ := g.ObserveBatch(c, r); h == nil || h.Type != "truncated_shell_loop" {
+		t.Fatalf("expected second truncated_shell_loop hint, got %+v", h)
+	}
+	// Capped at 2 reminders per run: further batches must not spam.
+	for i := 1; i <= 10; i++ {
+		c, r := truncShell("cap-" + strconv.Itoa(i))
+		if h, _, _ := g.ObserveBatch(c, r); h != nil && h.Type == "truncated_shell_loop" {
+			t.Fatalf("exceeded reminder cap at batch %d", i)
+		}
+	}
+}
+
+func TestGuidanceDetectsProlongedShellOnlyLoop(t *testing.T) {
+	shellCall := func(i int) ([]core.ToolCallItem, []core.ToolCallResult) {
+		id := strconv.Itoa(i)
+		return []core.ToolCallItem{{ID: id, Name: "shell", Args: map[string]any{"command": "echo " + id}}},
+			[]core.ToolCallResult{{
+				ID:     id,
+				Name:   "shell",
+				Output: id,
+				Evidence: protocol.ToolEvidence{
+					Executions: []protocol.ExecutionReceipt{{
+						CallID: id, Tool: "shell", ArgumentsHash: "args-" + id, OutputHash: "out-" + id, Status: "success", RawComplete: true,
+						Process: protocol.ProcessObservation{State: "exited", ExitCodeKnown: true, OutputComplete: true},
+					}},
+				},
+			}}
+	}
+	var g Guidance
+	// 11 shell-only batches followed by a read resets the streak.
+	for i := range 11 {
+		c, r := shellCall(i)
+		if h, _, _ := g.ObserveBatch(c, r); h != nil {
+			t.Fatalf("shell %d triggered early: %+v", i, h)
+		}
+	}
+	readCall := []core.ToolCallItem{{ID: "rd", Name: "read"}}
+	readRes := []core.ToolCallResult{{ID: "rd", Name: "read", Evidence: protocol.ToolEvidence{Executions: []protocol.ExecutionReceipt{{CallID: "rd", Tool: "read", ArgumentsHash: "f", OutputHash: "o", Status: "success"}}}}}
+	if h, _, _ := g.ObserveBatch(readCall, readRes); h != nil {
+		t.Fatalf("unexpected hint on read: %+v", h)
+	}
+	// 12 consecutive shell-only batches trigger prolonged_shell_loop once.
+	for i := 100; i < 111; i++ {
+		c, r := shellCall(i)
+		if h, _, _ := g.ObserveBatch(c, r); h != nil {
+			t.Fatalf("shell %d triggered early after reset: %+v", i, h)
+		}
+	}
+	c, r := shellCall(111)
+	if h, _, _ := g.ObserveBatch(c, r); h == nil || h.Type != "prolonged_shell_loop" {
+		t.Fatalf("expected prolonged_shell_loop hint, got %+v", h)
+	}
+	// Does not repeat after reminding once.
+	c, r = shellCall(112)
+	if h, _, _ := g.ObserveBatch(c, r); h != nil {
+		t.Fatalf("expected no duplicate prolonged_shell_loop hint, got %+v", h)
+	}
+}

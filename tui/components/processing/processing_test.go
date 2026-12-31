@@ -473,12 +473,12 @@ func TestLiveToolRowsFormatShellNonzero(t *testing.T) {
 		ShellFailure: block.ShellNonzero,
 		Content:      "status: failed\nexit_code: 1\nrecovery_hint: ignore",
 	}
-	rows := p.liveToolRows(100, []*block.ContentBlock{withOutput, quiet})
+	rows := p.liveToolRows(120, []*block.ContentBlock{withOutput, quiet})
 	if !strings.Contains(rows[0], sty.Yellow.Render("非零  ")) {
 		t.Fatalf("nonzero state should be yellow: %q", rows[0])
 	}
 	plain0, plain1 := ansi.Strip(rows[0]), ansi.Strip(rows[1])
-	if !strings.Contains(plain0, "exit 128 · fatal: Unable to create index.lock") || strings.Contains(plain0, "status: failed") {
+	if !strings.Contains(plain0, "exit 128 · git checkout -- a.go · fatal: Unable to create index.lock") || strings.Contains(plain0, "status: failed") {
 		t.Fatalf("unexpected row with output: %q", plain0)
 	}
 	if !strings.Contains(plain1, "exit 1 · grep needle foo.go") || strings.Contains(plain1, "status: failed") {

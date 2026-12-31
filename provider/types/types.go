@@ -7,12 +7,14 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
 	"nekocode/internal/attachment"
 	utilfs "nekocode/internal/fs"
 	utilhttp "nekocode/internal/httpx"
+	logger "nekocode/internal/logging"
 	textutil "nekocode/internal/text"
 	"nekocode/protocol"
 	"nekocode/provider/reasoning"
@@ -321,7 +323,7 @@ func StreamCompletionError(finishReason string, refused bool) error {
 	}
 	switch finishReason {
 	case "length", "max_tokens", "model_context_window_exceeded":
-		return fmt.Errorf("%w: provider output token limit reached", protocol.ErrIncompleteResponse)
+		return protocol.ErrOutputTokenLimit
 	case "content_filter", "refusal":
 		return fmt.Errorf("%w: provider stopped generation (%s)", protocol.ErrIncompleteResponse, finishReason)
 	}
@@ -486,18 +488,20 @@ func ModelBaseURL(protocol, configured string) string {
 // BaseClient holds common fields and setters shared by all LLM client implementations.
 // Embed this in concrete clients to avoid duplicating struct fields and trivial methods.
 type BaseClient struct {
-	APIKey      string
-	BaseURL     string
-	Model       string
-	MaxTokens   int
-	Temperature float64
+	APIKey           string
+	BaseURL          string
+	Model            string
+	MaxTokens        int
+	MaxOutputCeiling int
+	Temperature      float64
 	// Vision enables native image input on the wire. Compaction/flash
 	// clients keep it false so image-bearing history is always safe to send.
 	Vision bool
 
-	reasoning   ReasoningSettings
-	reasoningMu sync.RWMutex // protects reasoning configuration mutated by subagent setup
-	maxTokensMu sync.RWMutex // protects MaxTokens (merge/summarize mutates concurrently)
+	reasoning      ReasoningSettings
+	reasoningMu    sync.RWMutex // protects reasoning configuration mutated by subagent setup
+	maxTokensMu    sync.RWMutex // protects MaxTokens (merge/summarize mutates concurrently)
+	visionStripKey *atomic.Uint64
 }
 
 // RequestOptions override defaults for one call. Pointer fields distinguish
@@ -517,8 +521,29 @@ func (c *BaseClient) ForRequest(options RequestOptions) BaseClient {
 	if options.DisableThinking != nil {
 		settings.Disabled = *options.DisableThinking
 	}
+	c.maxTokensMu.Lock()
+	if c.visionStripKey == nil {
+		c.visionStripKey = new(atomic.Uint64)
+	}
+	stripKey := c.visionStripKey
+	c.maxTokensMu.Unlock()
 	return BaseClient{APIKey: c.APIKey, BaseURL: c.BaseURL, Model: c.Model, MaxTokens: maxTokens,
-		Temperature: c.Temperature, Vision: c.Vision, reasoning: settings}
+		MaxOutputCeiling: c.GetMaxOutputCeiling(), Temperature: c.Temperature, Vision: c.Vision,
+		reasoning: settings, visionStripKey: stripKey}
+}
+
+// LogVisionStripped records an aggregated log line when images are stripped
+// from a non-vision model request, deduplicating repeated calls with the same
+// image/message counts on the same client.
+func (c *BaseClient) LogVisionStripped(protocol string, images, messages int) {
+	if images <= 0 || messages <= 0 {
+		return
+	}
+	key := uint64(messages)<<32 | uint64(images)
+	if c.visionStripKey != nil && c.visionStripKey.Swap(key) == key {
+		return
+	}
+	logger.Log("%s vision: model %s is not vision-capable, %d image(s) across %d message(s) stripped from request", protocol, c.Model, images, messages)
 }
 
 // VisionEnabled reports whether images contribute to native request input.
@@ -531,16 +556,37 @@ func (b *BaseClient) SetVision(vision bool) {
 
 type ReasoningSettings = reasoning.Settings
 
+// ReplayTurnStart returns the index of the latest conversation user message in
+// messages, or 0 when no conversation user turn boundary exists.
+// Under ReplayToolCalls, reasoning_content is only required within the active
+// turn starting at ReplayTurnStart; earlier completed turns omit it.
+func ReplayTurnStart(messages []Message) int {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].IsConversationUser() {
+			return i
+		}
+	}
+	return 0
+}
+
 // ReasoningForRequest returns the provider-issued reasoning and whether its
 // wire field/block must be present for the active model contract. A required
 // tool-call field may intentionally contain an empty string.
 func ReasoningForRequest(message Message, settings ReasoningSettings) (string, bool) {
+	return ReasoningForRequestInTurn(message, settings, true)
+}
+
+// ReasoningForRequestInTurn applies the reasoning replay contract for message,
+// restricting ReplayToolCalls to assistant tool-call turns within the active
+// user turn so completed earlier turns do not keep re-uploading or re-counting
+// discarded reasoning_content.
+func ReasoningForRequestInTurn(message Message, settings ReasoningSettings, inActiveTurn bool) (string, bool) {
 	if message.Role != "assistant" {
 		return "", false
 	}
 	switch settings.Replay {
 	case reasoning.ReplayToolCalls:
-		return message.ReasoningContent, len(message.ToolCalls) > 0
+		return message.ReasoningContent, inActiveTurn && len(message.ToolCalls) > 0
 	case reasoning.ReplaySigned, reasoning.ReplaySignedText:
 		if len(message.SignedThinking) == 1 {
 			return message.SignedThinking[0].Text, true
@@ -561,9 +607,10 @@ func ReasoningForRequest(message Message, settings ReasoningSettings) (string, b
 // ProjectReasoning returns the model-visible conversation projection while
 // leaving the durable session messages unchanged.
 func ProjectReasoning(messages []Message, settings ReasoningSettings) []Message {
+	turnStart := ReplayTurnStart(messages)
 	var projected []Message
 	for i, message := range messages {
-		content, replay := ReasoningForRequest(message, settings)
+		content, replay := ReasoningForRequestInTurn(message, settings, i >= turnStart)
 		if !replay {
 			content = ""
 		}
@@ -603,6 +650,16 @@ func (c *BaseClient) GetMaxTokens() int {
 	c.maxTokensMu.RLock()
 	defer c.maxTokensMu.RUnlock()
 	return c.MaxTokens
+}
+func (c *BaseClient) SetMaxOutputCeiling(n int) {
+	c.maxTokensMu.Lock()
+	c.MaxOutputCeiling = n
+	c.maxTokensMu.Unlock()
+}
+func (c *BaseClient) GetMaxOutputCeiling() int {
+	c.maxTokensMu.RLock()
+	defer c.maxTokensMu.RUnlock()
+	return c.MaxOutputCeiling
 }
 func (c *BaseClient) SetDisableThinking(d bool) {
 	c.reasoningMu.Lock()

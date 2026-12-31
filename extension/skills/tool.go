@@ -60,8 +60,8 @@ func (t *skillTool) Execute(ctx context.Context, args map[string]any) (core.Tool
 // FormatForTool returns the complete workflow a model can load on demand.
 func FormatForTool(sk *Skill) (string, error) {
 	content := FormatForContext(sk)
-	if len(content) > core.MaxOutputBytes {
-		return "", fmt.Errorf("skill %q exceeds the %d-byte tool output budget; shorten its instructions or resource list", sk.Name, core.MaxOutputBytes)
+	if len(content) > core.MaxSkillOutputBytes {
+		return "", fmt.Errorf("skill %q exceeds the %d-byte skill output budget; shorten its instructions or resource list", sk.Name, core.MaxSkillOutputBytes)
 	}
 	return content, nil
 }

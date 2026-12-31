@@ -142,7 +142,7 @@ func (m *Model) conversationView(l chatLayout) []string {
 	}
 	parts = append(parts, m.sessionHeaderView(time.Now()))
 	if m.Messages.Height() > 0 {
-		parts = append(parts, lipgloss.NewStyle().Width(m.Width).Render(m.Messages.Render()))
+		parts = append(parts, lipgloss.NewStyle().Width(m.Width).Height(m.Messages.Height()).Render(m.Messages.Render()))
 	}
 	return parts
 }

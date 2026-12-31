@@ -499,8 +499,8 @@ func (r *taskRegistry) stop(owner, ref string) (core.ToolOutput, error) {
 func (r *taskRegistry) stopTask(t *shellTask) (string, error) {
 	proc, ok := t.beginStop()
 	if !ok {
-		if status := t.summary().status; status != "running" {
-			return "", fmt.Errorf("process %q is already %s", t.name, status)
+		if info := t.summary(); info.status != "running" {
+			return fmt.Sprintf("process %s already %s (exit_code=%d)", t.name, info.status, info.exitCode), nil
 		}
 		if waitForCleanup(t.done, 3*time.Second) {
 			return fmt.Sprintf("process %s stopped", t.name), nil

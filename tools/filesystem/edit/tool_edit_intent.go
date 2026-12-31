@@ -8,12 +8,19 @@ import (
 	"strings"
 
 	"nekocode/internal/secrets"
+	"nekocode/protocol"
 	"nekocode/tools/core"
 	"nekocode/tools/diff"
 	"nekocode/tools/execution"
 	"nekocode/tools/filesystem/internal/atomicfile"
 	"nekocode/tools/toolutil"
 )
+
+// editEchoLimitBytes caps inline echoes of model-authored edits before
+// preserving the full diff as an artifact and returning a compact receipt.
+// Staying well below core.MaxOutputBytes ensures executor output bounding never
+// truncates an edit receipt and silently invalidates its ReadID.
+const editEchoLimitBytes = 8 * 1024
 
 type editRequest struct {
 	Path       string
@@ -127,14 +134,28 @@ func (t *EditTool) Execute(ctx context.Context, args map[string]any) (core.ToolO
 	if plan.MatchKind != "exact" {
 		msg += fmt.Sprintf("\n(matched via %s)", plan.MatchKind)
 	}
-	if lint := lintFile(plan.SafePath); lint != "" {
+	lint := lintFile(plan.SafePath)
+	if lint != "" {
 		msg += "\n" + lint
 	}
 	output := core.ToolOutput{Text: msg}
+	// Preserve large diffs in OutputStore and return a compact receipt so the
+	// shared 16 KiB tool budget never truncates the edit result and revokes
+	// its ReadID authorization for subsequent edits on the same file.
+	if state := execution.ExecutionStateFromContext(ctx); state != nil && state.OutputStore != nil && len(msg) > editEchoLimitBytes {
+		if artifact, err := state.OutputStore.PreserveOutput(msg); err == nil {
+			output.Text = formatCompactEditResult(plan.SafePath, newTag, plan.Hunks, req.ReplaceAll, plan.MatchKind, lint)
+			output.Artifact = protocol.ToolOutputArtifact{Path: artifact, FullDiff: true}
+		}
+	}
 	if changed {
 		output.ChangedPath = plan.SafePath
 	}
-	return execution.MutationOutput(ctx, plan.SafePath, []byte(plan.RawAfter), output), nil
+	output = execution.MutationOutput(ctx, plan.SafePath, []byte(plan.RawAfter), output)
+	if output.Artifact.FullDiff {
+		output.DisplayDiff = core.LimitOutput(msg, core.MaxOutputBytes-len(output.Render())-1)
+	}
+	return output, nil
 }
 
 func buildEditPlan(ctx context.Context, req editRequest) (editPlan, error) {

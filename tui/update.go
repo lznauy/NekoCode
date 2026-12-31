@@ -243,6 +243,9 @@ func (m *Model) routeMouse(msg tea.MouseMsg) tea.Cmd {
 		if p := m.panel; p != nil {
 			if p.NavigateByWheel() {
 				if key.Code != 0 {
+					if p.Wheel(lines) {
+						return nil
+					}
 					return m.handlePanelKey(key)
 				}
 				return nil

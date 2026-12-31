@@ -9,9 +9,16 @@ import (
 )
 
 const (
-	workingSetRecentBatches = 4
-	workingSetPreviewBytes  = 1024
+	workingSetRecentBatches         = 4
+	workingSetRecentHistoricalTools = 16
+	workingSetPreviewBytes          = 1024
+	workingSetMaxHysteresisTokens   = 32768
 )
+
+func isHistoricalToolStub(msg types.Message) bool {
+	return msg.Role == "user" && msg.Source == types.MessageSourceRoleHistory &&
+		strings.Contains(msg.Content, `"kind":"historical_tool"`)
+}
 
 // settledWorkingSetResults pairs results with calls in the same assistant
 // exchange. Only complete, unambiguous batches contribute to the recent window.
@@ -73,18 +80,28 @@ func (m *Manager) checkpointWorkingSetIfSufficient(deficit int) bool {
 func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 	m.state.mu.Lock()
 	defer m.state.mu.Unlock()
-	if m.state.outputStore == nil {
-		return false
-	}
 	if deficit <= 0 {
 		return false
 	}
 	history := m.state.ctx.Messages
 	names, batches := settledWorkingSetResults(history)
-	if len(batches) <= workingSetRecentBatches {
+	cutoff := 0
+	if m.state.outputStore != nil && len(batches) > workingSetRecentBatches {
+		cutoff = batches[len(batches)-workingSetRecentBatches]
+	}
+	var historicalToolIndices []int
+	for i := range history {
+		if isHistoricalToolStub(history[i]) {
+			historicalToolIndices = append(historicalToolIndices, i)
+		}
+	}
+	var pruneHistorical []int
+	if len(historicalToolIndices) > workingSetRecentHistoricalTools {
+		pruneHistorical = historicalToolIndices[:len(historicalToolIndices)-workingSetRecentHistoricalTools]
+	}
+	if cutoff == 0 && len(pruneHistorical) == 0 {
 		return false
 	}
-	cutoff := batches[len(batches)-workingSetRecentBatches]
 	type plannedEdit struct {
 		index   int
 		next    string
@@ -92,10 +109,14 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 	}
 	var edits []plannedEdit
 	saved := 0
+	for _, idx := range pruneHistorical {
+		saved += token.EstimateString(history[idx].Role) + token.EstimateString(history[idx].Content)
+	}
+	// Once a working-set checkpoint mutates history[:cutoff], the provider KV
+	// prefix cache is already invalidated from the earliest mutated message
+	// onward. Shrink all eligible old retrieval previews in a single batch so
+	// subsequent turns stay append-only instead of busting the cache every turn.
 	for i := range history[:cutoff] {
-		if saved >= deficit {
-			break
-		}
 		switch names[i] {
 		case "read", "grep", "glob", "tree", "list", "shell":
 		default:
@@ -136,7 +157,13 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 		saved += token.EstimateString(msg.Content) - token.EstimateString(next)
 		edits = append(edits, plannedEdit{index: i, next: next})
 	}
-	if len(edits) == 0 || (requireFull && saved < deficit) {
+	minTarget := deficit
+	if requireFull {
+		if window := token.EffectiveWindow(m.state.contextWindow); window > 0 {
+			minTarget = max(deficit, min(window/20, workingSetMaxHysteresisTokens))
+		}
+	}
+	if (len(edits) == 0 && len(pruneHistorical) == 0) || (requireFull && saved < minTarget) {
 		return false
 	}
 	applied := 0
@@ -164,6 +191,22 @@ func (m *Manager) checkpointWorkingSetPlan(deficit int, requireFull bool) bool {
 		// A shortened preview cannot authorize edits to the original source file.
 		msg.ReadID = ""
 		applied++
+	}
+	if len(pruneHistorical) > 0 {
+		drop := make(map[int]struct{}, len(pruneHistorical))
+		for _, idx := range pruneHistorical {
+			drop[idx] = struct{}{}
+			actualSaved += token.EstimateString(history[idx].Role) + token.EstimateString(history[idx].Content)
+			applied++
+		}
+		kept := history[:0]
+		for i, msg := range history {
+			if _, ok := drop[i]; !ok {
+				kept = append(kept, msg)
+			}
+		}
+		clear(history[len(kept):])
+		m.state.ctx.Messages = kept
 	}
 	if applied == 0 {
 		return false

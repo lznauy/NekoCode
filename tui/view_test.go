@@ -227,3 +227,21 @@ func TestTerminalEventPreservesManualReadingPosition(t *testing.T) {
 		})
 	}
 }
+
+func TestShortConversationAnchorsComposerAtBottom(t *testing.T) {
+	m, err := NewModel(&statusFakeBot{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const termHeight = 36
+	m.Update(tea.WindowSizeMsg{Width: 100, Height: termHeight})
+	m.Messages.AddMessage(message.ChatMessage{Role: "assistant", Title: "Default", Content: "short reply"})
+	v := m.View()
+	lines := strings.Split(ansi.Strip(v.Content), "\n")
+	if len(lines) != termHeight {
+		t.Fatalf("short conversation collapsed frame to %d rows (want %d with bottom-anchored composer)", len(lines), termHeight)
+	}
+	if v.Cursor == nil || v.Cursor.Y < termHeight-8 {
+		t.Fatalf("composer floated to top of terminal: cursor=%+v height=%d", v.Cursor, termHeight)
+	}
+}

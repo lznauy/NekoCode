@@ -98,6 +98,18 @@ func (m *Model) renderTaskInspector() {
 	if d.output != nil && d.output.loaded {
 		content = d.output.page.Content
 	}
-	d.inspector = components.ToolInspectorList(entry.call.Name, entry.call.ID, entry.call.Arguments, content, entry.isError, d.output == nil || d.output.page.Offset == 0, m.language.Text("参数", "Arguments"))
+	showArgs := d.output == nil || d.output.page.Offset == 0
+	paged := d.output != nil && (d.output.page.Offset > 0 || d.output.page.HasMore)
+	d.inspector = components.ToolInspectorList(components.ToolInspector{
+		Name:                  entry.call.Name,
+		ID:                    entry.call.ID,
+		Args:                  entry.call.Arguments,
+		Content:               content,
+		Reasoning:             entry.reasoning,
+		ReasoningBeforeOutput: paged,
+		Failed:                entry.isError,
+		ShowArgs:              showArgs,
+		Language:              m.language,
+	})
 	m.resizeTasks()
 }

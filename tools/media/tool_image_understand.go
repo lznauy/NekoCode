@@ -82,7 +82,7 @@ func (t *ImageUnderstandTool) Description() string {
 
 func (t *ImageUnderstandTool) Parameters() []core.Parameter {
 	return []core.Parameter{
-		{Name: "path", Type: "string", Description: "Local PNG, JPEG, WebP, or GIF. For shell-generated previews/crops, use a workspace path; shell-private /tmp is inaccessible. Provide either path or paths."},
+		{Name: "path", Type: "string", Description: "Local PNG, JPEG, WebP, or GIF. For shell-generated previews/crops, use a path inside $NEKOCODE_SCRATCH or the workspace (other shell-private /tmp paths are inaccessible). Provide either path or paths."},
 		{Name: "paths", Type: "array", Items: &core.Schema{Type: "string"}, Description: "1–4 related local images in order. Combined source size must not exceed 20 MiB. Provide either path or paths."},
 		{Name: "prompt", Type: "string", Required: false, Description: "Focused question or analysis instruction. A concise mode-specific prompt is used when omitted."},
 		{Name: "mode", Type: "string", Required: false, Enum: []string{string(imageUnderstandModeFast), string(imageUnderstandModeAccurate)}, Description: "fast (default) scales down large PNG/JPEG images. accurate preserves the original for OCR and fine details. Both work with the same model."},
@@ -240,22 +240,37 @@ func (t *ImageUnderstandTool) sendImages(ctx context.Context, cfg config.ImageUn
 			t.cooldownMu.Unlock()
 		}
 	}()
-	switch protocol {
-	case "openai":
-		toolText, toolErr := t.executeOpenAIUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens, onText)
-		return core.ToolOutput{Text: toolText}, toolErr
-	case "openai-responses":
-		toolText, toolErr := t.executeOpenAIResponsesUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens, onText)
-		return core.ToolOutput{Text: toolText}, toolErr
-	case "anthropic":
-		toolText, toolErr := t.executeAnthropicUnderstanding(ctx, cfg, endpoint, prompt, images, maxTokens)
-		if toolErr == nil {
-			onText()
+	callOnce := func(limit int) (string, error) {
+		switch protocol {
+		case "openai":
+			return t.executeOpenAIUnderstanding(ctx, cfg, endpoint, prompt, images, limit, onText)
+		case "openai-responses":
+			return t.executeOpenAIResponsesUnderstanding(ctx, cfg, endpoint, prompt, images, limit, onText)
+		case "anthropic":
+			toolText, toolErr := t.executeAnthropicUnderstanding(ctx, cfg, endpoint, prompt, images, limit)
+			if toolErr == nil {
+				onText()
+			}
+			return toolText, toolErr
+		default:
+			return "", fmt.Errorf("unsupported image understand protocol: %s", protocol)
 		}
-		return core.ToolOutput{Text: toolText}, toolErr
-	default:
-		return core.ToolOutput{}, fmt.Errorf("unsupported image understand protocol: %s", protocol)
 	}
+	toolText, toolErr := callOnce(maxTokens)
+	if errors.Is(toolErr, errEmptyImageResponse) && ctx.Err() == nil {
+		retryLimit := maxTokens
+		reasoningExhausted := usage.usage.ReasoningTokens > 0 && usage.usage.CompletionTokens >= maxTokens
+		if reasoningExhausted {
+			retryLimit = min(max(maxTokens*2, 4096), 8192)
+		}
+		logger.Log("image_understand: empty response from model=%s (completion=%d reasoning=%d), retrying once with max_tokens=%d",
+			cfg.Model, usage.usage.CompletionTokens, usage.usage.ReasoningTokens, retryLimit)
+		toolText, toolErr = callOnce(retryLimit)
+		if errors.Is(toolErr, errEmptyImageResponse) && (reasoningExhausted || usage.usage.ReasoningTokens > 0) {
+			toolErr = errEmptyImageReasoningExhausted
+		}
+	}
+	return core.ToolOutput{Text: toolText}, toolErr
 }
 
 func parseImageUnderstandMode(args map[string]any) (imageUnderstandMode, error) {

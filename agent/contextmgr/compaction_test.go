@@ -183,7 +183,7 @@ func TestRepeatedCompactionEmitsOneStartedEventEach(t *testing.T) {
 	}
 }
 
-func TestCompactionInvalidatesReadReceiptsOnlyOnCommit(t *testing.T) {
+func TestCompactionInvalidatesCompactedReadReceiptsAndPreservesRecent(t *testing.T) {
 	for _, fail := range []bool{false, true} {
 		t.Run(fmt.Sprint(fail), func(t *testing.T) {
 			m := New(Config{SystemPrompt: "system", Summarizer: func([]types.Message, string) (string, error) {
@@ -192,12 +192,16 @@ func TestCompactionInvalidatesReadReceiptsOnlyOnCommit(t *testing.T) {
 				}
 				return "<summary>Compacted context summary that replaces the hidden full conversation history.</summary>", nil
 			}})
+			// Old read in the prefix that will be compacted away.
+			m.AddAssistant(types.Message{ToolCalls: []types.ToolCall{{ID: "old-read", Function: types.FunctionCall{Name: "read"}}}})
+			m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{Content: "old preview", ToolCallID: "old-read", ReadID: "old-receipt"}}})
 			for i := 0; i < 8; i++ {
 				m.Add("user", "old question")
 				m.Add("assistant", "old answer")
 			}
-			m.AddAssistant(types.Message{ToolCalls: []types.ToolCall{{ID: "read-call", Function: types.FunctionCall{Name: "read"}}}})
-			m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{Content: "preview", ToolCallID: "read-call", ReadID: "receipt"}}})
+			// Recent read retained verbatim after compaction.
+			m.AddAssistant(types.Message{ToolCalls: []types.ToolCall{{ID: "recent-read", Function: types.FunctionCall{Name: "read"}}}})
+			m.AddToolResultsBatch([]ToolResultMsg{{ToolName: "read", Message: types.Message{Content: "recent preview", ToolCallID: "recent-read", ReadID: "recent-receipt"}}})
 			applied, err := m.Summarize(context.Background())
 			if fail && (err == nil || applied) {
 				t.Fatalf("failed summary = %v, %v", applied, err)
@@ -205,14 +209,20 @@ func TestCompactionInvalidatesReadReceiptsOnlyOnCommit(t *testing.T) {
 			if !fail && (err != nil || !applied) {
 				t.Fatalf("successful summary = %v, %v", applied, err)
 			}
-			found := false
+			hasOld, hasRecent := false, false
 			for _, msg := range m.Snapshot().Messages {
-				if msg.ReadID != "" {
-					found = true
+				switch msg.ReadID {
+				case "old-receipt":
+					hasOld = true
+				case "recent-receipt":
+					hasRecent = true
 				}
 			}
-			if found != fail {
-				t.Fatalf("receipt survived = %v, failed compaction = %v", found, fail)
+			if hasOld != fail {
+				t.Fatalf("compacted prefix receipt survived = %v, failed compaction = %v", hasOld, fail)
+			}
+			if !hasRecent {
+				t.Fatal("verbatim retained recent read receipt was dropped")
 			}
 		})
 	}

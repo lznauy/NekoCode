@@ -20,17 +20,19 @@ const (
 )
 
 type Logger struct {
-	mu   sync.Mutex
-	file *os.File
-	path string
-	now  func() time.Time
+	mu          sync.Mutex
+	file        *os.File
+	openPath    string
+	path        string
+	resolvePath func() string
+	now         func() time.Time
 }
 
 func NewLogger(path string) *Logger {
 	return &Logger{path: path, now: time.Now}
 }
 
-var defaultLogger = NewLogger(defaultPath())
+var defaultLogger = &Logger{resolvePath: defaultPath, now: time.Now}
 
 // Log writes a timestamped, caller-annotated debug message.
 func Log(format string, args ...any) {
@@ -65,29 +67,36 @@ func (l *Logger) Log(skip int, level, prefix, format string, args ...any) {
 }
 
 func (l *Logger) logFile() *os.File {
+	target := l.path
+	if l.resolvePath != nil {
+		target = l.resolvePath()
+	} else if target == "" {
+		target = defaultPath()
+	}
 	if l.file != nil {
-		info, err := l.file.Stat()
-		if err == nil && info.Size() <= maxSize {
-			return l.file
+		if l.openPath == target {
+			info, err := l.file.Stat()
+			if err == nil && info.Size() <= maxSize {
+				return l.file
+			}
 		}
 		_ = l.file.Close()
 		l.file = nil
+		l.openPath = ""
 	}
-	if l.path == "" {
-		l.path = defaultPath()
-	}
-	dir := filepath.Dir(l.path)
+	dir := filepath.Dir(target)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil
 	}
 	_ = os.Chmod(dir, 0o700)
-	rotateIfNeeded(l.path, maxSize)
-	f, err := os.OpenFile(l.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	rotateIfNeeded(target, maxSize)
+	f, err := os.OpenFile(target, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil
 	}
 	_ = f.Chmod(0o600)
 	l.file = f
+	l.openPath = target
 	return l.file
 }
 

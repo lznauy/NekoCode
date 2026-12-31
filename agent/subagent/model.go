@@ -110,10 +110,11 @@ func (r *engineRun) reason(ctx context.Context, report submission.Options) (*llm
 	result, err := llmstream.CallLLMWithRetry(ctx, e.llmClient, func() llmstream.LLMCallOptions {
 		emitOutput(protocol.StepActionSubAgentReset, "", "")
 		return llmstream.LLMCallOptions{
-			Ctx:      ctx,
-			Messages: messages,
-			ToolDefs: request.Tools,
-			Request:  options,
+			Ctx:           ctx,
+			ContextWindow: mgr.Status().Budget,
+			Messages:      messages,
+			ToolDefs:      request.Tools,
+			Request:       options,
 			Callbacks: llmstream.StreamCallbacks{
 				OnPhase: r.phase,
 				OnText: func(text string) {

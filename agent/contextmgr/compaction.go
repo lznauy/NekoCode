@@ -95,7 +95,11 @@ func (m *Manager) restoreDeferredResults() (bool, error) {
 		if err := m.state.outputStore.CheckArtifact(msg.ToolOutput); err != nil {
 			return false, fmt.Errorf("deferred tool result unavailable: %w; start a new session", err)
 		}
-		if msg.DeferredContent == "" || len(msg.DeferredContent) > core.MaxOutputBytes {
+		maxBytes := core.MaxOutputBytes
+		if msg.SkillName != "" {
+			maxBytes = core.MaxSkillOutputBytes
+		}
+		if msg.DeferredContent == "" || len(msg.DeferredContent) > maxBytes {
 			return false, fmt.Errorf("deferred tool result has no valid bounded preview; start a new session")
 		}
 		if msg.SkillDelivery.Schema == 1 && msg.SkillDelivery.State == types.SkillDeferred && msg.SkillDelivery.ContentHash != types.SkillContentHash(msg.DeferredContent) {
@@ -350,9 +354,9 @@ func (m *Manager) compact(ctx context.Context, force bool, outputTokens int, too
 	m.state.ctx.CompactionBlob = compactionBlob
 	m.state.ctx.UserRequests = userRequests
 	m.state.ctx.Messages = recent
-	for i := range m.state.ctx.Messages {
-		m.state.ctx.Messages[i].ReadID = ""
-	}
+	// Compacted-away prefix reads are revoked automatically by ReadEvidence.Observe
+	// on the next model request; verbatim retained recent messages keep their ReadIDs
+	// so edits on files still visible in context do not require redundant re-reads.
 	m.restoreRuntimeContextLocked()
 	m.state.revision++
 	m.state.compactCount++
@@ -436,40 +440,67 @@ func (m *Manager) tryCachePreservingSummary(ctx context.Context, snap *compactio
 		ev.Status = protocol.CompactionStarted
 		m.compaction.Observe(ctx, *ev)
 	}
-	*remaining--
 	maxOut := plan.maxOutput
-	var opts types.RequestOptions
-	if llm.SupportsRequestOptions(plan.client) {
-		opts.MaxTokens = &maxOut
+	clientMax := llm.MaxOutputTokensFor(plan.client)
+	effectiveWindow := token.EffectiveWindow(snap.budget)
+	if snap.compressor.ModelWindow > 0 && snap.compressor.ModelWindow < effectiveWindow {
+		effectiveWindow = token.EffectiveWindow(snap.compressor.ModelWindow)
 	}
-	// Gate live CompactionDelta delivery until <summary> opens so tool-call
-	// preambles or refusals never pollute the UI before falling back.
-	var forkEmitDelta func(string)
-	if emitDelta != nil {
-		var gateBuf strings.Builder
-		gateOpen := false
-		forkEmitDelta = func(chunk string) {
-			if gateOpen {
-				emitDelta(chunk)
-				return
+	var raw string
+	var err error
+	for expand := 0; expand < 3; expand++ {
+		if expand > 0 {
+			if err := m.checkCompaction(ctx, snap); err != nil {
+				return "", false, err
 			}
-			gateBuf.WriteString(chunk)
-			if idx := strings.Index(gateBuf.String(), "<summary>"); idx >= 0 {
-				gateOpen = true
-				emitDelta(gateBuf.String()[idx:])
-				gateBuf.Reset()
+			if *remaining <= 0 {
+				break
 			}
 		}
-	}
-	raw, err := m.summarizeStreamOnceWithOptions(ctx, plan.client, plan.messages, plan.tools, opts, plan.inputTokens, forkEmitDelta)
-	if ctx.Err() != nil {
-		return "", false, ctx.Err()
-	}
-	if checkErr := m.checkCompaction(ctx, snap); checkErr != nil {
-		return "", false, checkErr
-	}
-	if errors.Is(err, modelbudget.ErrTokenLimit) || errors.Is(err, modelbudget.ErrExhausted) {
-		return "", false, err
+		*remaining--
+		callMaxOut := maxOut
+		var opts types.RequestOptions
+		if llm.SupportsRequestOptions(plan.client) {
+			opts.MaxTokens = &callMaxOut
+		}
+		// Gate live CompactionDelta delivery until <summary> opens so tool-call
+		// preambles or refusals never pollute the UI before falling back.
+		// Never replay streamed deltas on an output-limit retry.
+		var forkEmitDelta func(string)
+		if emitDelta != nil && expand == 0 {
+			var gateBuf strings.Builder
+			gateOpen := false
+			forkEmitDelta = func(chunk string) {
+				if gateOpen {
+					emitDelta(chunk)
+					return
+				}
+				gateBuf.WriteString(chunk)
+				if idx := strings.Index(gateBuf.String(), "<summary>"); idx >= 0 {
+					gateOpen = true
+					emitDelta(gateBuf.String()[idx:])
+					gateBuf.Reset()
+				}
+			}
+		}
+		raw, err = m.summarizeStreamOnceWithOptions(ctx, plan.client, plan.messages, plan.tools, opts, plan.inputTokens, forkEmitDelta)
+		if ctx.Err() != nil {
+			return "", false, ctx.Err()
+		}
+		if checkErr := m.checkCompaction(ctx, snap); checkErr != nil {
+			return "", false, checkErr
+		}
+		if errors.Is(err, modelbudget.ErrTokenLimit) || errors.Is(err, modelbudget.ErrExhausted) {
+			return "", false, err
+		}
+		if errors.Is(err, protocol.ErrOutputTokenLimit) && llm.SupportsRequestOptions(plan.client) {
+			if next := nextCompactionMaxTokens(maxOut, plan.inputTokens, effectiveWindow, clientMax); next > 0 {
+				logger.Log("cache_preserving_compact: output truncated at max_tokens=%d, retrying with max_tokens=%d", maxOut, next)
+				maxOut = next
+				continue
+			}
+		}
+		break
 	}
 	if err == nil {
 		archive = compaction.ExtractSummaryBlock(raw)
@@ -497,10 +528,6 @@ func (m *Manager) compactionInput(force bool) (*compactionSnapshot, error) {
 }
 
 func (m *Manager) compactionInputWithTools(force bool, tools []types.ToolDef) (*compactionSnapshot, error) {
-	m.usageMu.RLock()
-	hasPruner := m.toolPruner != nil
-	m.usageMu.RUnlock()
-
 	m.state.mu.RLock()
 	defer m.state.mu.RUnlock()
 	messages := m.state.ctx.Messages
@@ -529,7 +556,10 @@ func (m *Manager) compactionInputWithTools(force bool, tools []types.ToolDef) (*
 		history: history, archive: m.state.ctx.Archive, compressor: *c,
 		budget: window, estimate: estimate, revision: m.state.revision,
 	}
-	if m.state.prefixCacheModel != nil && c.Summarizer == nil && !hasPruner {
+	// Prefer cache-preserving prefix fork whenever viable even if a tool pruner
+	// is configured; the pruner still applies when falling back to isolated
+	// compaction where cold input tokens matter.
+	if m.state.prefixCacheModel != nil && c.Summarizer == nil {
 		activeTools := tools
 		if activeTools == nil {
 			activeTools = m.state.lastTools
@@ -569,8 +599,14 @@ func (m *Manager) buildPrefixForkPlanLocked(window int, c *compaction.Compactor,
 	reasoningActive := !m.state.reasoning.Disabled &&
 		(m.state.reasoning.Effort != "" || m.state.reasoning.ThinkingMode != "" ||
 			m.state.reasoning.DisableEffort != "" || m.state.reasoning.Replay != 0)
-	if reasoningActive && maxOut < 4096 && effectiveForkWindow >= 16384 {
-		maxOut = 4096
+	if reasoningActive && effectiveForkWindow >= 16384 {
+		// Reasoning models share max_tokens between thinking and the <summary>
+		// body. Keep the archive text bounded by outputReserve while giving the
+		// wire request enough headroom so thinking does not truncate the summary.
+		floor := min(16384, effectiveForkWindow/4)
+		if maxOut < floor {
+			maxOut = floor
+		}
 	}
 	if clientMax := llm.MaxOutputTokensFor(m.state.prefixCacheModel); clientMax > 0 && maxOut > clientMax {
 		maxOut = clientMax
@@ -589,4 +625,27 @@ func (m *Manager) buildPrefixForkPlanLocked(window int, c *compaction.Compactor,
 		outputReserve: outputReserve,
 		maxOutput:     maxOut,
 	}
+}
+
+// nextCompactionMaxTokens doubles a truncated compaction output limit up to
+// ceiling and the remaining context window room. Returns 0 if no larger limit fits.
+func nextCompactionMaxTokens(current, inputTokens, window, ceiling int) int {
+	if current <= 0 {
+		return 0
+	}
+	if ceiling <= 0 {
+		ceiling = 32768
+	}
+	if window > 0 {
+		safety := max(32, window/100)
+		room := window - inputTokens - safety
+		if room < ceiling {
+			ceiling = room
+		}
+	}
+	next := min(current*2, ceiling)
+	if next <= current {
+		return 0
+	}
+	return next
 }

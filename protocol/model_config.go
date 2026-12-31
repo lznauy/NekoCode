@@ -16,6 +16,7 @@ type ModelDefinition struct {
 	Protocol        string `json:"protocol,omitempty"`
 	ReasoningEffort string `json:"reasoning_effort,omitempty"`
 	ContextWindow   int    `json:"context_window,omitempty"`
+	MaxTokens       int    `json:"max_tokens,omitempty"`
 	Vision          *bool  `json:"vision,omitempty"`
 	object          bool
 }
@@ -60,7 +61,7 @@ func (m *ModelDefinition) UnmarshalJSON(data []byte) error {
 }
 
 func (m ModelDefinition) MarshalJSON() ([]byte, error) {
-	if !m.object && m.Name == "" && m.BaseModel == "" && m.Protocol == "" && m.ReasoningEffort == "" && m.ContextWindow == 0 && m.Vision == nil {
+	if !m.object && m.Name == "" && m.BaseModel == "" && m.Protocol == "" && m.ReasoningEffort == "" && m.ContextWindow == 0 && m.MaxTokens == 0 && m.Vision == nil {
 		return json.Marshal(m.Model)
 	}
 	type plain ModelDefinition

@@ -44,6 +44,30 @@ func TestEstimateModelTokensUsesReasoningReplayPolicy(t *testing.T) {
 	}
 }
 
+func TestEstimateModelTokensReplayToolCallsExcludesCompletedTurns(t *testing.T) {
+	settings := types.ReasoningSettings{Replay: reasoning.ReplayToolCalls}
+	longThinking := "deep historical chain of thought that should not be counted after turn completion"
+	msgs := []types.Message{
+		{Role: "user", Source: "user", Content: "turn 1"},
+		{Role: "assistant", ReasoningContent: longThinking, ToolCalls: []types.ToolCall{{ID: "c1"}}},
+		{Role: "tool", ToolCallID: "c1", Content: "ok"},
+		{Role: "assistant", Content: "done"},
+		{Role: "user", Source: "user", Content: "turn 2"},
+		{Role: "assistant", ReasoningContent: "active thinking", ToolCalls: []types.ToolCall{{ID: "c2"}}},
+		{Role: "tool", ToolCallID: "c2", Content: "ok"},
+	}
+	stripped := append([]types.Message(nil), msgs...)
+	stripped[1].ReasoningContent = ""
+	if got, want := EstimateModelTokens(msgs, settings, false), EstimateModelTokens(stripped, settings, false); got != want {
+		t.Fatalf("completed-turn reasoning counted in model estimate: got=%d want=%d", got, want)
+	}
+	strippedActive := append([]types.Message(nil), msgs...)
+	strippedActive[5].ReasoningContent = ""
+	if got, withoutActive := EstimateModelTokens(msgs, settings, false), EstimateModelTokens(strippedActive, settings, false); got <= withoutActive {
+		t.Fatalf("active-turn tool-call reasoning not counted: got=%d withoutActive=%d", got, withoutActive)
+	}
+}
+
 func TestEstimateModelTokensChargesImagesOnlyOnVision(t *testing.T) {
 	msg := []types.Message{{Role: "user", Content: "hi", Images: []types.MessageImage{{Path: "/tmp/a.png", Width: 800, Height: 600}}}}
 	nonVision := EstimateModelTokens(msg, types.ReasoningSettings{}, false)

@@ -11,11 +11,22 @@ import (
 	"nekocode/provider/types"
 )
 
+const (
+	// Keep projected role history bounded to at most 256 KiB (~64K tokens)
+	// and at most 64 recent historical_tool receipts so a role-revision switch
+	// on a long transcript does not flood the active context with thousands of
+	// ancient tool stubs. Full receipts remain durable in transcript.jsonl and
+	// inspectable via context_refs.
+	maxRoleHistoryBytes     = 256 << 10
+	maxRoleHistoryToolFacts = 64
+)
+
 // RoleHistory consumes the canonical transcript in order. It keeps a bounded
 // working window, never raw tool output, reasoning, or the previous archive.
 type RoleHistory struct {
 	limit, size, sequence int
 	messages              []types.Message
+	toolFactIdx           []int
 	batch                 types.MessageActor
 	calls                 []types.ToolCall
 	callSequence          int
@@ -23,13 +34,13 @@ type RoleHistory struct {
 }
 
 func NewRoleHistory(window int) *RoleHistory {
-	return &RoleHistory{limit: max(2048, min(window, 1<<20))}
+	return &RoleHistory{limit: max(2048, min(window/4, maxRoleHistoryBytes))}
 }
 
 // ConversationExcerpt uses the same disclosure rules as a role handoff for
 // exact lookups of public dialogue outside the retained working window.
 func ConversationExcerpt(msg types.Message, seq int) string {
-	h := NewRoleHistory(16 << 10)
+	h := &RoleHistory{limit: 16 << 10}
 	h.sequence = seq - 1
 	if err := h.AddForRole(msg, types.RoleIdentity{}); err != nil || len(h.messages) == 0 {
 		return ""
@@ -38,13 +49,46 @@ func ConversationExcerpt(msg types.Message, seq int) string {
 }
 
 func (h *RoleHistory) append(msg types.Message) {
+	h.appendWithKind(msg, "")
+}
+
+func (h *RoleHistory) appendWithKind(msg types.Message, kind string) {
 	h.size += len(msg.Content) + 64
 	h.messages = append(h.messages, msg)
-	for h.size > h.limit && len(h.messages) > 1 {
-		h.size -= len(h.messages[0].Content) + 64
-		h.messages[0] = types.Message{}
-		h.messages = h.messages[1:]
+	if kind == "historical_tool" {
+		h.toolFactIdx = append(h.toolFactIdx, len(h.messages)-1)
+		for len(h.toolFactIdx) > maxRoleHistoryToolFacts {
+			h.removeAt(h.toolFactIdx[0])
+		}
 	}
+	for h.size > h.limit && len(h.messages) > 1 {
+		// Evict the oldest historical_tool receipt before dropping public user
+		// turns or assistant statements so dialogue survives long tool runs.
+		if len(h.toolFactIdx) > 0 {
+			h.removeAt(h.toolFactIdx[0])
+			continue
+		}
+		h.removeAt(0)
+	}
+}
+
+func (h *RoleHistory) removeAt(idx int) {
+	if idx < 0 || idx >= len(h.messages) {
+		return
+	}
+	h.size -= len(h.messages[idx].Content) + 64
+	h.messages = slices.Delete(h.messages, idx, idx+1)
+	out := h.toolFactIdx[:0]
+	for _, ti := range h.toolFactIdx {
+		if ti == idx {
+			continue
+		}
+		if ti > idx {
+			ti--
+		}
+		out = append(out, ti)
+	}
+	h.toolFactIdx = out
 }
 
 func (h *RoleHistory) clip(value string) string {
@@ -83,7 +127,7 @@ func (h *RoleHistory) fact(actor types.MessageActor, f historyFact) {
 	data, _ := json.Marshal(struct {
 		Fact historyFact `json:"context_data"`
 	}{f})
-	h.append(types.Message{Role: "user", Source: types.MessageSourceRoleHistory, Content: string(data)})
+	h.appendWithKind(types.Message{Role: "user", Source: types.MessageSourceRoleHistory, Content: string(data)}, f.Kind)
 }
 
 func (h *RoleHistory) finishBatch() {
@@ -290,6 +334,7 @@ func (m *Manager) SetRole(actor types.MessageActor, history *RoleHistory) {
 	m.state.ctx.Archive, m.state.ctx.Hints = "", ""
 	m.state.ctx.Memory = m.hostMemory
 	m.state.mixedRoles = true
+	m.state.prefix.MarkRoleSwitch()
 	m.resetRuntimeContextLocked()
 	m.state.tracker.RecordPrompt(m.totalTokenEstimate())
 	m.state.revision++

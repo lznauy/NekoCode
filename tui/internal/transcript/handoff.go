@@ -13,6 +13,7 @@ import (
 type Handoff struct {
 	Arguments   string
 	Text        string
+	Reasoning   string
 	Rejection   *string
 	Unconfirmed bool
 }
@@ -42,7 +43,7 @@ func ReadHandoffs(records []api.SubagentRecord, cached map[string]api.SubagentRe
 			if call.Name != protocol.SubmitResultTool {
 				continue
 			}
-			item := Handoff{Arguments: call.Arguments, Text: record.Content}
+			item := Handoff{Arguments: call.Arguments, Text: record.Content, Reasoning: record.Reasoning}
 			reply := replies[call.ID]
 			// Only the last exchange can continue onto the next page.
 			if reply == nil && lastExchange && call.ID != "" {
@@ -66,14 +67,19 @@ func ReadHandoffs(records []api.SubagentRecord, cached map[string]api.SubagentRe
 // Completed attempts can supply a full answer without a visible receipt.
 // Other attempts need confirmation before a draft can replace the saved result.
 func (h Handoffs) LatestSummary() string {
+	summary, _ := h.LatestSummaryWithReasoning()
+	return summary
+}
+
+func (h Handoffs) LatestSummaryWithReasoning() (string, string) {
 	for _, item := range h {
 		if item.Rejection != nil || item.Unconfirmed {
 			continue
 		}
 		var result struct{ Summary string }
 		if json.Unmarshal([]byte(item.Arguments), &result) == nil && strings.TrimSpace(result.Summary) != "" {
-			return result.Summary
+			return result.Summary, item.Reasoning
 		}
 	}
-	return ""
+	return "", ""
 }

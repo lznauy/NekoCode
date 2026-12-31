@@ -7,14 +7,21 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"syscall"
+	"time"
 
 	"nekocode/internal/cleanup"
 	"nekocode/internal/fs"
 )
 
+const maxPreCompactBackups = 3
+
 // BackupCurrent copies the durable pre-compaction snapshot without replacing
-// any prior backup. The transcript is append-only and shared by every backup.
+// any prior backup, then prunes older pre-compact backups beyond
+// maxPreCompactBackups so long-lived sessions do not accumulate unbounded
+// snapshots. The transcript is append-only and shared by every backup.
 func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 	m.persistMu.Lock()
 	defer m.persistMu.Unlock()
@@ -66,10 +73,56 @@ func (m *Manager) BackupCurrent(compactionID string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	pruneOldPreCompactBackups(backupDir, target, maxPreCompactBackups)
 	if err := fs.SyncDirectory(backupDir); err != nil {
 		return "", err
 	}
 	return filepath.Join(target, "session.json"), nil
+}
+
+func pruneOldPreCompactBackups(backupDir, keepPath string, keep int) {
+	if keep <= 0 {
+		return
+	}
+	entries, err := os.ReadDir(backupDir)
+	if err != nil {
+		return
+	}
+	type backupItem struct {
+		path string
+		mod  time.Time
+	}
+	var items []backupItem
+	for _, entry := range entries {
+		if !entry.IsDir() || !strings.HasPrefix(entry.Name(), "pre-compact-") {
+			continue
+		}
+		path := filepath.Join(backupDir, entry.Name())
+		if path == keepPath {
+			continue
+		}
+		info, err := entry.Info()
+		if err != nil {
+			continue
+		}
+		items = append(items, backupItem{
+			path: path,
+			mod:  info.ModTime(),
+		})
+	}
+	maxOthers := keep - 1
+	if len(items) <= maxOthers {
+		return
+	}
+	sort.Slice(items, func(i, j int) bool {
+		if items[i].mod.Equal(items[j].mod) {
+			return items[i].path < items[j].path
+		}
+		return items[i].mod.Before(items[j].mod)
+	})
+	for _, item := range items[:len(items)-maxOthers] {
+		_ = os.RemoveAll(item.path)
+	}
 }
 
 func writeBackupFiles(stage string, slot int, messages, manifest []byte) error {

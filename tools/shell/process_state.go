@@ -180,8 +180,9 @@ func (t *shellTask) completeObservation(max int) processResult {
 }
 
 // Completed commands have a recoverable transcript, so their default preview
-// can be smaller than the live watch window.
-const completedPreviewBytes = 2048
+// matches the 8 KiB live log window; older results are later narrowed by
+// working-set checkpointing when context pressure rises.
+const completedPreviewBytes = 8 * 1024
 
 func (t *shellTask) finishOutput() {
 	t.mu.Lock()

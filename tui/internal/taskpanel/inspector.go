@@ -54,6 +54,9 @@ func (c *taskProcessCall) merge(call controlruntime.SubagentToolCall, saved tran
 	if saved.Number > 0 {
 		c.number = saved.Number
 	}
+	if saved.Reasoning != "" {
+		c.reasoning = saved.Reasoning
+	}
 	if live.duration != "" {
 		c.duration = live.duration
 	}

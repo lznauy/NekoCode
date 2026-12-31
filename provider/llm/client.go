@@ -72,3 +72,11 @@ func MaxOutputTokensFor(client Client) int {
 	}
 	return 0
 }
+
+// MaxOutputCeilingFor reads the highest per-request max_tokens safe for output-limit escalation.
+func MaxOutputCeilingFor(client Client) int {
+	if configured, ok := client.(interface{ GetMaxOutputCeiling() int }); ok {
+		return max(0, configured.GetMaxOutputCeiling())
+	}
+	return 0
+}

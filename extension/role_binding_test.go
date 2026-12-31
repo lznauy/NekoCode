@@ -58,7 +58,7 @@ func TestRoleOnDemandSkillMustFitToolOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The body alone fits. Formatting and the resource directory tip it over.
-	body := strings.Repeat("x", core.MaxOutputBytes-128)
+	body := strings.Repeat("x", core.MaxSkillOutputBytes-128)
 	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: handbook\ndescription: Handbook\n---\n"+body), 0600); err != nil {
 		t.Fatal(err)
 	}

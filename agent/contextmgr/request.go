@@ -7,6 +7,7 @@ import (
 
 	"nekocode/agent/contextmgr/internal/prefix"
 	"nekocode/agent/contextmgr/token"
+	"nekocode/provider/reasoning"
 	"nekocode/provider/types"
 )
 
@@ -103,7 +104,7 @@ func (m *Manager) projectRequest(request ModelRequest, observe bool) ([]types.Me
 	}
 	out = append(out, request.ExtraMessages...)
 	out = types.ProjectReasoning(out, m.state.reasoning)
-	shape := prefix.BuildShape(out, systemEnd, historyEnd, encoded)
+	shape := prefix.BuildShapeForReplay(out, systemEnd, historyEnd, encoded, m.state.reasoning.Replay == reasoning.ReplayToolCalls)
 	if observe {
 		m.state.prefix.Observe(shape)
 		m.state.lastTools = slices.Clone(request.Tools)

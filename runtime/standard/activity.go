@@ -66,6 +66,9 @@ func (t *turnIndex) add(msg types.Message) error {
 	case msg.IsConversationAssistant():
 		turn := t.selectTurn(id, false)
 		clear(t.pending)
+		if strings.TrimSpace(msg.ReasoningContent) != "" {
+			turn.ReasoningSequence = t.sequence
+		}
 		if len(msg.ToolCalls) != 0 {
 			turn.AnswerSequence = t.previousAnswer
 		} else if strings.TrimSpace(msg.Content) != "" {
@@ -111,9 +114,11 @@ func (t *turnIndex) selectTurn(id string, user bool) *api.SessionTurn {
 }
 
 func (a *adapter) SessionTurnText(sessionID string, turn api.SessionTurn) (api.TurnText, error) {
-	sequences := turn.PromptSequences
+	sequences := slices.Clip(turn.PromptSequences)
 	if turn.AnswerSequence != 0 {
-		sequences = append(slices.Clip(sequences), turn.AnswerSequence)
+		sequences = append(sequences, turn.AnswerSequence)
+	} else if turn.ReasoningSequence != 0 {
+		sequences = append(sequences, turn.ReasoningSequence)
 	}
 	records, err := a.bot.HistoryRecords(sessionID, sequences)
 	if err != nil {
@@ -134,32 +139,39 @@ func (a *adapter) SessionTurnText(sessionID string, turn api.SessionTurn) (api.T
 			return api.TurnText{}, errors.New("turn answer changed")
 		}
 		out.Answer = msg.PublicAssistantText()
+		out.Reasoning = msg.ReasoningContent
+	} else if turn.ReasoningSequence != 0 {
+		msg := records[turn.ReasoningSequence]
+		if !msg.IsConversationAssistant() {
+			return api.TurnText{}, errors.New("turn reasoning changed")
+		}
+		out.Reasoning = msg.ReasoningContent
 	}
 	return out, nil
 }
 
-func (a *adapter) SessionCallDetail(sessionID string, call api.SessionCall) (api.DisplayBlock, error) {
+func (a *adapter) SessionCallDetail(sessionID string, call api.SessionCall) (api.CallDetail, error) {
 	sequences := []int{call.Sequence}
 	if call.ResultSequence != 0 {
 		sequences = append(sequences, call.ResultSequence)
 	}
 	records, err := a.bot.HistoryRecords(sessionID, sequences)
 	if err != nil {
-		return api.DisplayBlock{}, err
+		return api.CallDetail{}, err
 	}
 	msg := records[call.Sequence]
 	if !msg.IsConversationAssistant() || call.Index < 0 || call.Index >= len(msg.ToolCalls) {
-		return api.DisplayBlock{}, errors.New("tool call unavailable")
+		return api.CallDetail{}, errors.New("tool call unavailable")
 	}
 	tc := msg.ToolCalls[call.Index]
 	if msg.Actor.RunID != call.RunID || tc.ID != call.ID || tc.Function.Name != call.Name {
-		return api.DisplayBlock{}, errors.New("tool call changed")
+		return api.CallDetail{}, errors.New("tool call changed")
 	}
 	block := api.DisplayBlock{ToolName: call.Name, CallID: call.ID, Args: historyPreview(tc.Function.Arguments)}
 	if call.ResultSequence != 0 {
 		result := records[call.ResultSequence]
 		if !result.IsToolResultForRun(call.RunID) || result.ToolCallID != call.ID {
-			return api.DisplayBlock{}, errors.New("tool result changed")
+			return api.CallDetail{}, errors.New("tool result changed")
 		}
 		output := result.Content
 		if result.DeferredContent != "" {
@@ -167,5 +179,5 @@ func (a *adapter) SessionCallDetail(sessionID string, call api.SessionCall) (api
 		}
 		block.Content, block.IsError = historyPreview(output), result.IsError
 	}
-	return block, nil
+	return api.CallDetail{DisplayBlock: block, Reasoning: msg.ReasoningContent}, nil
 }

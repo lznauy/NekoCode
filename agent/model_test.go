@@ -13,6 +13,8 @@ import (
 	"nekocode/protocol"
 	"nekocode/provider/reasoning"
 	"nekocode/provider/types"
+	"nekocode/tools"
+	"nekocode/tools/core"
 )
 
 type fakeLLM struct {
@@ -376,7 +378,7 @@ func TestTokenLimitIsIncompleteRun(t *testing.T) {
 	for _, reason := range []string{"length", "max_tokens"} {
 		a, llm := newTestAgentWithLLM(types.StreamToken{Content: "partial answer"}, types.StreamToken{FinishReason: reason})
 		result := a.RunContext(t.Context(), "write a report", nil, nil)
-		if result.Error == nil || result.StopReason != "incomplete" || result.FinalOutput != "" || llm.calls != 1 {
+		if result.Error == nil || result.StopReason != "incomplete" || result.FinalOutput != "" || llm.calls != 1+maxOutputLimitRetries {
 			t.Fatalf("reason=%s result=%+v calls=%d", reason, result, llm.calls)
 		}
 	}
@@ -490,5 +492,81 @@ func TestSynthesisRejectsUnfinishedToolRequest(t *testing.T) {
 	before := a.deps.ctxMgr.Len()
 	if got := a.modelRunner.synthesize(); got != "" || !errors.Is(a.run.err, protocol.ErrIncompleteResponse) || (a.run.finalText != "") || a.deps.ctxMgr.Len() != before {
 		t.Fatalf("synthesis = %q, persisted = %v, err = %v", got, (a.run.finalText != ""), a.run.err)
+	}
+}
+
+type synthesizeToolCheckLLM struct {
+	receivedTools [][]types.ToolDef
+	responses     [][]types.StreamToken
+}
+
+func (c *synthesizeToolCheckLLM) Chat(context.Context, []types.Message, []types.ToolDef) (*types.Response, error) {
+	return nil, errors.New("unused")
+}
+
+func (c *synthesizeToolCheckLLM) ChatStream(_ context.Context, _ []types.Message, defs []types.ToolDef) (<-chan types.StreamToken, <-chan error) {
+	c.receivedTools = append(c.receivedTools, append([]types.ToolDef(nil), defs...))
+	var batch []types.StreamToken
+	if len(c.responses) > 0 {
+		batch = c.responses[0]
+		c.responses = c.responses[1:]
+	}
+	toks := make(chan types.StreamToken, len(batch))
+	for _, tok := range batch {
+		toks <- tok
+	}
+	close(toks)
+	errs := make(chan error)
+	close(errs)
+	return toks, errs
+}
+
+type dummySynthTool struct{}
+
+func (dummySynthTool) Name() string        { return "read" }
+func (dummySynthTool) Description() string { return "read a file" }
+func (dummySynthTool) Parameters() []core.Parameter {
+	return nil
+}
+func (dummySynthTool) ExecutionMode(map[string]any) core.ExecutionMode { return core.ModeParallel }
+func (dummySynthTool) Execute(context.Context, map[string]any) (core.ToolOutput, error) {
+	return core.ToolOutput{}, nil
+}
+
+func TestSynthesizePreservesToolsForCacheAndFallsBackWithoutTools(t *testing.T) {
+	// 1. Happy path: keeps active tool definitions so provider KV cache stays warm.
+	llm1 := &synthesizeToolCheckLLM{
+		responses: [][]types.StreamToken{{{Content: "final warm summary", FinishReason: "stop"}}},
+	}
+	a1 := New(t.Context(), Config{Context: contextmgr.New(contextmgr.Config{}), Model: llm1, Tools: tools.New(dummySynthTool{})})
+	msg, err := a1.modelRunner.streamSynthesize(t.Context())
+	if err != nil || msg.Content != "final warm summary" {
+		t.Fatalf("warm synthesize: msg=%+v err=%v", msg, err)
+	}
+	if len(llm1.receivedTools) != 1 || len(llm1.receivedTools[0]) != 1 {
+		t.Fatalf("expected 1 call preserving active tool defs, got %+v", llm1.receivedTools)
+	}
+
+	// 2. Fallback path: if model ignores directive and requests a tool, retry without tool definitions.
+	llm2 := &synthesizeToolCheckLLM{
+		responses: [][]types.StreamToken{
+			{
+				{Content: "Let me check..."},
+				{ToolCallDelta: &types.ToolCallDelta{ID: "tc-1", Name: "read", Arguments: "{}"}},
+				{FinishReason: "tool_calls"},
+			},
+			{
+				{Content: "tool-free fallback summary", FinishReason: "stop"},
+			},
+		},
+	}
+	resets := 0
+	a2 := New(t.Context(), Config{Context: contextmgr.New(contextmgr.Config{}), Model: llm2, Tools: tools.New(dummySynthTool{}), Output: Output{ResetText: func() { resets++ }}})
+	msg, err = a2.modelRunner.streamSynthesize(t.Context())
+	if err != nil || msg.Content != "tool-free fallback summary" {
+		t.Fatalf("fallback synthesize: msg=%+v err=%v", msg, err)
+	}
+	if len(llm2.receivedTools) != 2 || len(llm2.receivedTools[0]) != 1 || len(llm2.receivedTools[1]) != 0 || resets != 1 {
+		t.Fatalf("expected fallback from 1 tool to 0 tools with 1 reset, got tools=%+v resets=%d", llm2.receivedTools, resets)
 	}
 }

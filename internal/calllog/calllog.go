@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	modelbudget "nekocode/agent/budget"
 	"nekocode/internal/fs"
 	utilhttp "nekocode/internal/httpx"
 	"nekocode/internal/text"
@@ -213,7 +214,7 @@ func ErrorSummary(err error) string {
 	if strings.HasPrefix(err.Error(), "stream idle timeout:") {
 		return "stream idle timeout"
 	}
-	if errors.Is(err, io.EOF) {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 		return "stream ended unexpectedly"
 	}
 	var networkErr net.Error
@@ -227,6 +228,24 @@ func ErrorSummary(err error) string {
 	if errors.As(err, &httpErr) {
 		return fmt.Sprintf("API error (HTTP %d)", httpErr.StatusCode)
 	}
+	if errors.Is(err, modelbudget.ErrTokenLimit) {
+		return "token budget limit reached"
+	}
+	if errors.Is(err, modelbudget.ErrExhausted) {
+		return "call budget exhausted"
+	}
+	var categorized interface{ ErrorCategory() string }
+	if errors.As(err, &categorized) {
+		if category := strings.TrimSpace(categorized.ErrorCategory()); category != "" {
+			return category
+		}
+	}
+	if errors.Is(err, protocol.ErrOutputTokenLimit) {
+		return "output token limit reached"
+	}
+	if errors.Is(err, protocol.ErrIncompleteResponse) {
+		return "incomplete model response"
+	}
 	t := reflect.TypeOf(err)
 	if t == nil {
 		return "error"
@@ -239,13 +258,19 @@ func ErrorSummary(err error) string {
 
 var (
 	seq         atomic.Uint64
-	defaultSink = &sink{path: filepath.Join(fs.NekocodeLogDir(), logFileName)}
+	defaultSink = &sink{resolvePath: defaultLogPath}
 )
 
+func defaultLogPath() string {
+	return filepath.Join(fs.NekocodeLogDir(), logFileName)
+}
+
 type sink struct {
-	mu   sync.Mutex
-	path string
-	file *os.File
+	mu          sync.Mutex
+	path        string
+	resolvePath func() string
+	openPath    string
+	file        *os.File
 }
 
 // Write appends one record to the JSONL call log. Best-effort: logging must
@@ -272,28 +297,43 @@ func (s *sink) write(rec Record) {
 	if _, err := f.Write(append(data, '\n')); err != nil {
 		_ = f.Close()
 		s.file = nil
+		s.openPath = ""
 	}
 }
 
 func (s *sink) logFile() *os.File {
-	if s.file != nil {
-		return s.file
+	target := s.path
+	if s.resolvePath != nil {
+		target = s.resolvePath()
+	} else if target == "" {
+		target = defaultLogPath()
 	}
-	if err := os.MkdirAll(filepath.Dir(s.path), 0o700); err != nil {
+	if s.file != nil {
+		if s.openPath == target {
+			if fi, err := s.file.Stat(); err == nil && fi.Size() <= maxSize {
+				return s.file
+			}
+		}
+		_ = s.file.Close()
+		s.file = nil
+		s.openPath = ""
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
 		return nil
 	}
-	if fi, err := os.Stat(s.path); err == nil && fi.Size() > maxSize {
-		rotated := s.path + ".1"
+	if fi, err := os.Stat(target); err == nil && fi.Size() > maxSize {
+		rotated := target + ".1"
 		_ = os.Remove(rotated)
-		if err := os.Rename(s.path, rotated); err == nil {
+		if err := os.Rename(target, rotated); err == nil {
 			_ = os.Chmod(rotated, 0o600)
 		}
 	}
-	f, err := os.OpenFile(s.path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(target, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return nil
 	}
 	s.file = f
+	s.openPath = target
 	return s.file
 }
 

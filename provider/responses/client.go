@@ -134,6 +134,7 @@ func toTools(tools []types.ToolDef) []map[string]any {
 func (c *Client) toInput(messages []types.Message) (string, []any) {
 	var instructions strings.Builder
 	input := make([]any, 0, len(messages))
+	strippedImages, strippedMessages := 0, 0
 	for _, m := range messages {
 		if m.Source == types.MessageSourceCompaction {
 			if m.Content != "" {
@@ -203,13 +204,17 @@ func (c *Client) toInput(messages []types.Message) (string, []any) {
 				content = parts
 			}
 		} else if !c.Vision && m.Role == "user" && len(m.Images) > 0 {
-			logger.Log("openai-responses vision: model is not vision-capable, %d image(s) stripped from request", len(m.Images))
+			strippedImages += len(m.Images)
+			strippedMessages++
 		}
 		input = append(input, map[string]any{
 			"type":    "message",
 			"role":    "user",
 			"content": content,
 		})
+	}
+	if strippedImages > 0 {
+		c.LogVisionStripped("openai-responses", strippedImages, strippedMessages)
 	}
 	return instructions.String(), input
 }

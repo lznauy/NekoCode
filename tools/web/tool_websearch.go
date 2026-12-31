@@ -77,13 +77,28 @@ func (t *WebSearchTool) Execute(ctx context.Context, args map[string]any) (core.
 	if switched {
 		content = "[Search provider switched after an unavailable or rate-limited provider.]\n\n" + content
 	}
-	return webResult(ctx, "", method, content, "", 12000, false)
+	return webResult(ctx, "", method, content, "", webSearchInlineRuneLimit, false)
 }
 
 // --- Exa MCP (JSON-RPC over SSE) ---
 
+const webSearchInlineRuneLimit = 15500
+
+var exaEOFRetryDelay = 250 * time.Millisecond
+
 func exaEndpoint() string {
 	return "https://mcp.exa.ai/mcp"
+}
+
+func isTransientSearchEOF(err error) bool {
+	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
+func isRateLimitMessage(msg string) bool {
+	lower := strings.ToLower(msg)
+	return strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rate-limit") ||
+		strings.Contains(lower, "too many requests")
 }
 
 func (t *WebSearchTool) searchExa(ctx context.Context, query string, n int) (string, error) {
@@ -106,6 +121,23 @@ func (t *WebSearchTool) searchExa(ctx context.Context, query string, n int) (str
 		return "", fmt.Errorf("encode search request: %w", err)
 	}
 
+	content, err := t.searchExaOnce(ctx, body)
+	if err != nil && ctx.Err() == nil && isTransientSearchEOF(err) {
+		if exaEOFRetryDelay > 0 {
+			timer := time.NewTimer(exaEOFRetryDelay)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return "", ctx.Err()
+			case <-timer.C:
+			}
+		}
+		return t.searchExaOnce(ctx, body)
+	}
+	return content, err
+}
+
+func (t *WebSearchTool) searchExaOnce(ctx context.Context, body []byte) (string, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, exaEndpoint(), bytes.NewReader(body))
 	if err != nil {
 		return "", fmt.Errorf("build search request: %w", err)
@@ -126,16 +158,18 @@ func (t *WebSearchTool) searchExa(ctx context.Context, query string, n int) (str
 		return "", &searchHTTPError{provider: "exa", status: resp.StatusCode, cooldown: searchCooldown(resp.Header.Get("Retry-After"))}
 	}
 	if strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "application/json") {
-		body, err := readWebBody(resp.Body, maxSearchBody)
+		respBody, err := readWebBody(resp.Body, maxSearchBody)
 		if err != nil {
 			return "", err
 		}
-		return parseExaResult(body)
+		return parseExaResult(respBody)
 	}
 	return parseExaSSE(resp.Body)
 }
 
 const maxSearchBody = 2 << 20
+
+const exaMCPRateLimitCooldown = 2 * time.Minute
 
 func parseExaResult(data []byte) (string, error) {
 	var v struct {
@@ -154,7 +188,15 @@ func parseExaResult(data []byte) (string, error) {
 		return "", fmt.Errorf("invalid search response: %w", err)
 	}
 	if v.Error != nil {
-		return "", fmt.Errorf("exa RPC error %d: %s", v.Error.Code, text.TruncateByRune(v.Error.Message, 1000))
+		msg := text.TruncateByRune(v.Error.Message, 1000)
+		if isRateLimitMessage(msg) {
+			return "", &searchRateLimitError{
+				provider: "exa",
+				cooldown: exaMCPRateLimitCooldown,
+				message:  fmt.Sprintf("exa RPC rate limit (%d): %s (cooling down; proceed with available sources or configure EXA_API_KEY/TAVILY_API_KEY)", v.Error.Code, msg),
+			}
+		}
+		return "", fmt.Errorf("exa RPC error %d: %s", v.Error.Code, msg)
 	}
 	var blocks []string
 	for _, block := range v.Result.Content {
@@ -164,7 +206,15 @@ func parseExaResult(data []byte) (string, error) {
 	}
 	content := strings.Join(blocks, "\n\n")
 	if v.Result.IsError {
-		return "", fmt.Errorf("exa search failed: %s", text.TruncateByRune(content, 1000))
+		msg := text.TruncateByRune(content, 1000)
+		if isRateLimitMessage(msg) {
+			return "", &searchRateLimitError{
+				provider: "exa",
+				cooldown: exaMCPRateLimitCooldown,
+				message:  fmt.Sprintf("exa search rate limited: %s (cooling down; do not retry immediately — proceed with available sources or configure EXA_API_KEY/TAVILY_API_KEY)", msg),
+			}
+		}
+		return "", fmt.Errorf("exa search failed: %s", msg)
 	}
 	if content == "" {
 		return "", fmt.Errorf("exa returned no search content")

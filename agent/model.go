@@ -98,6 +98,15 @@ func (a *Agent) canRepairToolBatch() bool {
 	return ctx.Err() == nil && (budget == nil || budget.Snapshot().WorkRemaining > 0)
 }
 
+func (a *Agent) canRetryOutputLimit() bool {
+	if a.run.outputLimitRetries >= maxOutputLimitRetries || a.run.step+1 >= a.maxSteps || a.run.deliveryOnly || !errors.Is(a.run.err, protocol.ErrOutputTokenLimit) || !protocol.OnlyIncompleteResponse(a.run.err) {
+		return false
+	}
+	ctx := a.getCtx()
+	budget := modelbudget.FromContext(ctx)
+	return ctx.Err() == nil && (budget == nil || budget.Snapshot().WorkRemaining > 0)
+}
+
 func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstream.LLMCallResult, error) {
 	a := r.agent
 	snapshot, _ := mode.FromContext(ctx)
@@ -142,6 +151,7 @@ func (r *modelRunner) callLLMForTool(ctx context.Context, input string) (*llmstr
 	toolpolicy.ObserveReadContext(execution.WithExecutionState(ctx, a.deps.toolExecutor.ExecutionState()), call.Messages)
 
 	result, err := llmstream.CallLLMWithRetry(ctx, a.deps.llmClient, func() llmstream.LLMCallOptions {
+		call.ContextWindow = a.deps.ctxMgr.Status().Budget
 		call.Callbacks = r.streamCallbacks()
 		call.CheckDone = a.life.Finished().Load
 		call.Source = "main"
@@ -261,26 +271,57 @@ func (r *modelRunner) streamSynthesize(ctx context.Context) (types.Message, erro
 		return types.Message{}, err
 	}
 	ctx = a.modelContext(ctx)
-	messages, err := a.deps.ctxMgr.PrepareRequest(ctx, contextmgr.ModelRequest{RecordNotice: a.run.recordNotice, TaskReferences: r.taskReferences(ctx), PolicyHints: policyHints, OutputTokens: llm.MaxOutputTokensFor(a.deps.llmClient), ExtraMessages: []types.Message{{Role: "user", Content: synthesizePrompt}}})
+	var toolDefs []types.ToolDef
+	if a.deps.toolExecutor != nil {
+		toolDefs = core.ToToolDefs(a.deps.toolExecutor.ToolDescriptors())
+	}
+	// Keep active tool definitions on the first synthesis attempt so providers
+	// reuse the warm main-conversation KV prefix cache instead of invalidating
+	// the entire prompt. Fall back to a strict tool-free call only if tools do
+	// not fit the budget or the model ignores the no-tools directive.
+	if len(toolDefs) > 0 {
+		msg, retryWithoutTools, err := r.runSynthesizeAttempt(ctx, policyHints, toolDefs)
+		if err == nil || !retryWithoutTools || ctx.Err() != nil {
+			return msg, err
+		}
+		a.stream.discardText()
+		logger.Log("synthesize: retrying without tool definitions (%v)", err)
+	}
+	msg, _, err := r.runSynthesizeAttempt(ctx, policyHints, nil)
+	return msg, err
+}
+
+func (r *modelRunner) runSynthesizeAttempt(ctx context.Context, policyHints string, toolDefs []types.ToolDef) (types.Message, bool, error) {
+	a := r.agent
+	messages, err := a.deps.ctxMgr.PrepareRequest(ctx, contextmgr.ModelRequest{
+		RecordNotice:   a.run.recordNotice,
+		TaskReferences: r.taskReferences(ctx),
+		Tools:          toolDefs,
+		PolicyHints:    policyHints,
+		OutputTokens:   llm.MaxOutputTokensFor(a.deps.llmClient),
+		ExtraMessages:  []types.Message{{Role: "user", Content: synthesizePrompt}},
+	})
 	if err != nil {
-		return types.Message{}, err
+		var budgetErr *contextmgr.RequestBudgetError
+		return types.Message{}, len(toolDefs) > 0 && errors.As(err, &budgetErr), err
 	}
 
 	result, err := llmstream.CallLLM(a.deps.llmClient, llmstream.LLMCallOptions{
 		Ctx:         ctx,
 		Messages:    messages,
+		ToolDefs:    toolDefs,
 		Callbacks:   r.streamCallbacks(),
 		Source:      "synthesize",
 		SessionID:   a.sessionID(),
 		Diagnostics: a.deps.ctxMgr.PrefixDiagnostics,
 	})
 	if err != nil {
-		return types.Message{}, err
+		return types.Message{}, false, err
 	}
 	if len(result.ToolCalls) != 0 {
-		return types.Message{}, fmt.Errorf("%w: final synthesis requested a tool", protocol.ErrIncompleteResponse)
+		return types.Message{}, len(toolDefs) > 0, fmt.Errorf("%w: final synthesis requested a tool", protocol.ErrIncompleteResponse)
 	}
-	return types.Message{Role: "assistant", Content: result.Text, ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature, SignedThinking: result.SignedThinking, ReplayBlocks: result.ReplayBlocks}, nil
+	return types.Message{Role: "assistant", Content: result.Text, ReasoningContent: result.Reasoning, ReasoningSignature: result.ReasoningSignature, SignedThinking: result.SignedThinking, ReplayBlocks: result.ReplayBlocks}, false, nil
 }
 
 func (r *modelRunner) preModelHints(ctx context.Context) (string, error) {

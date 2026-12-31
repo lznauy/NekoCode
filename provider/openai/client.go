@@ -337,7 +337,9 @@ func (c *Client) buildBody(messages []types.Message, tools []types.ToolDef, stre
 // image_attachments envelope remain the only image trace.
 func (c *Client) toAPIMessages(messages []types.Message, reasoning types.ReasoningSettings) []apiMessage {
 	out := make([]apiMessage, 0, len(messages))
-	for _, m := range messages {
+	strippedImages, strippedMessages := 0, 0
+	turnStart := types.ReplayTurnStart(messages)
+	for i, m := range messages {
 		if m.Source == types.MessageSourceCompaction {
 			continue
 		}
@@ -351,7 +353,7 @@ func (c *Client) toAPIMessages(messages []types.Message, reasoning types.Reasoni
 			ToolCalls:  m.ToolCalls,
 			ToolCallID: m.ToolCallID,
 		}
-		if content, replay := types.ReasoningForRequest(m, reasoning); replay {
+		if content, replay := types.ReasoningForRequestInTurn(m, reasoning, i >= turnStart); replay {
 			wire.ReasoningContent = &content
 		}
 		if c.Vision && m.Role == "user" && len(m.Images) > 0 {
@@ -359,9 +361,13 @@ func (c *Client) toAPIMessages(messages []types.Message, reasoning types.Reasoni
 				wire.Content = parts
 			}
 		} else if !c.Vision && m.Role == "user" && len(m.Images) > 0 {
-			logger.Log("openai vision: model is not vision-capable, %d image(s) stripped from request", len(m.Images))
+			strippedImages += len(m.Images)
+			strippedMessages++
 		}
 		out = append(out, wire)
+	}
+	if strippedImages > 0 {
+		c.LogVisionStripped("openai", strippedImages, strippedMessages)
 	}
 	return out
 }

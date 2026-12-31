@@ -2,6 +2,7 @@
 package components
 
 import (
+	"math"
 	"strings"
 
 	"nekocode/tui/styles"
@@ -76,14 +77,19 @@ func (s *Scrollbar) ViewHorizontal(width int) string {
 	if s.totalHeight <= s.viewportHeight || s.viewportHeight <= 0 || width <= 0 {
 		return ""
 	}
-	thumbSize := max(1, width*s.viewportHeight/s.totalHeight)
+	minThumb := 1
+	if width >= 20 {
+		minThumb = min(width/4, max(4, width/24))
+	}
+	thumbSize := max(minThumb, width*s.viewportHeight/s.totalHeight)
 	if thumbSize > width {
 		thumbSize = width
 	}
 	trackSpace := width - thumbSize
+	pct := max(0, min(1, s.scrollPercent))
 	thumbPos := 0
 	if trackSpace > 0 {
-		thumbPos = min(trackSpace, int(float64(trackSpace)*s.scrollPercent))
+		thumbPos = min(trackSpace, max(0, int(math.Round(float64(trackSpace)*pct))))
 	}
 
 	// Slim thumb on a thin rule. Track color matches the header bottom border
@@ -96,8 +102,13 @@ func (s *Scrollbar) ViewHorizontal(width int) string {
 		thumbStyle = s.sty.Primary
 	}
 
-	left := trackStyle.Render(strings.Repeat(styles.Horizontal, thumbPos))
+	var left, right string
+	if thumbPos > 0 {
+		left = trackStyle.Render(strings.Repeat(styles.Horizontal, thumbPos))
+	}
 	thumb := thumbStyle.Render(strings.Repeat(styles.Horizontal, thumbSize))
-	right := trackStyle.Render(strings.Repeat(styles.Horizontal, trackSpace-thumbPos))
+	if rem := trackSpace - thumbPos; rem > 0 {
+		right = trackStyle.Render(strings.Repeat(styles.Horizontal, rem))
+	}
 	return left + thumb + right
 }

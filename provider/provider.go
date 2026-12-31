@@ -50,8 +50,9 @@ type Config struct {
 	// placeholder text plus image_attachments envelope remain the only image
 	// trace, so a non-vision model never receives a request it cannot parse.
 	// Flash/compaction clients must always pass false.
-	Vision    bool
-	MaxTokens int
+	Vision           bool
+	MaxTokens        int
+	MaxOutputCeiling int
 }
 
 // New creates an LLM client. Protocol may be "openai", "openai-responses", or "anthropic".
@@ -64,6 +65,9 @@ func New(config Config) LLM {
 		if config.MaxTokens > 0 {
 			client.SetMaxTokens(config.MaxTokens)
 		}
+		if config.MaxOutputCeiling > 0 {
+			client.SetMaxOutputCeiling(config.MaxOutputCeiling)
+		}
 		return client
 	case "openai-responses":
 		client := responses.New(config.APIKey, config.BaseURL, config.Model)
@@ -72,6 +76,9 @@ func New(config Config) LLM {
 		if config.MaxTokens > 0 {
 			client.SetMaxTokens(config.MaxTokens)
 		}
+		if config.MaxOutputCeiling > 0 {
+			client.SetMaxOutputCeiling(config.MaxOutputCeiling)
+		}
 		return client
 	default:
 		client := openai.New(config.APIKey, config.BaseURL, config.Model)
@@ -79,6 +86,9 @@ func New(config Config) LLM {
 		client.SetVision(config.Vision)
 		if config.MaxTokens > 0 {
 			client.SetMaxTokens(config.MaxTokens)
+		}
+		if config.MaxOutputCeiling > 0 {
+			client.SetMaxOutputCeiling(config.MaxOutputCeiling)
 		}
 		return client
 	}

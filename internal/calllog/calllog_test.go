@@ -4,12 +4,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	modelbudget "nekocode/agent/budget"
 	"nekocode/extension/roles"
 	utilhttp "nekocode/internal/httpx"
 	"nekocode/protocol"
@@ -203,5 +206,64 @@ func TestNewRecordCarriesAccessObservation(t *testing.T) {
 	}
 	if NewRecord(t.Context(), "main", "session", time.Now()).Access != (protocol.AccessObservation{}) {
 		t.Fatal("invented access observation")
+	}
+}
+
+type sampleCategorizedErr struct {
+	msg string
+	cat string
+}
+
+func (e *sampleCategorizedErr) Error() string         { return e.msg }
+func (e *sampleCategorizedErr) ErrorCategory() string { return e.cat }
+
+func TestErrorSummaryClassifiesHarnessErrorsSafely(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"output token limit", fmt.Errorf("%w (max_tokens=32768, secret=sk-123)", protocol.ErrOutputTokenLimit), "output token limit reached"},
+		{"incomplete response", fmt.Errorf("%w: truncated stream", protocol.ErrIncompleteResponse), "incomplete model response"},
+		{"token budget", fmt.Errorf("request denied: %w", modelbudget.ErrTokenLimit), "token budget limit reached"},
+		{"call budget", fmt.Errorf("request denied: %w", modelbudget.ErrExhausted), "call budget exhausted"},
+		{"unexpected eof", fmt.Errorf("stream: %w", io.ErrUnexpectedEOF), "stream ended unexpectedly"},
+		{"categorized error", fmt.Errorf("wrapped: %w", &sampleCategorizedErr{msg: "secret body", cat: "invalid tool call arguments"}), "invalid tool call arguments"},
+		{"unknown plain error", errors.New("contains secret prompt"), "error: *errors.errorString"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ErrorSummary(tc.err)
+			if got != tc.want {
+				t.Fatalf("ErrorSummary(%v) = %q, want %q", tc.err, got, tc.want)
+			}
+			if strings.Contains(got, "secret") || strings.Contains(got, "sk-123") {
+				t.Fatalf("ErrorSummary leaked sensitive text: %q", got)
+			}
+		})
+	}
+}
+
+func TestDefaultSinkFollowsHomeEnvChanges(t *testing.T) {
+	homeA := t.TempDir()
+	homeB := t.TempDir()
+	t.Setenv("HOME", homeA)
+	Write(Record{Source: "test-a", SessionID: "sess-a"})
+	logA := filepath.Join(homeA, ".nekocode", "logs", logFileName)
+	dataA, err := os.ReadFile(logA)
+	if err != nil || !strings.Contains(string(dataA), `"sess-a"`) {
+		t.Fatalf("home A calllog = %q, err=%v", dataA, err)
+	}
+
+	t.Setenv("HOME", homeB)
+	Write(Record{Source: "test-b", SessionID: "sess-b"})
+	logB := filepath.Join(homeB, ".nekocode", "logs", logFileName)
+	dataB, err := os.ReadFile(logB)
+	if err != nil || !strings.Contains(string(dataB), `"sess-b"`) {
+		t.Fatalf("home B calllog = %q, err=%v", dataB, err)
+	}
+	dataAAfter, err := os.ReadFile(logA)
+	if err != nil || strings.Contains(string(dataAAfter), `"sess-b"`) {
+		t.Fatalf("home B calllog leaked into home A: %q", dataAAfter)
 	}
 }

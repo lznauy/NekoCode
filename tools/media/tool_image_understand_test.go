@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	"nekocode/internal/calllog"
 	"nekocode/internal/config"
 	"nekocode/internal/testutil"
 	"nekocode/tools/workspace"
@@ -681,5 +682,87 @@ func TestNativeOpenAIImageCompletionLimit(t *testing.T) {
 	out, err := tool.Execute(ctx, map[string]any{"path": path, "max_tokens": 1024})
 	if err != nil || out.Text != "ok" {
 		t.Fatalf("result = %q, error = %v", out.Text, err)
+	}
+}
+
+func TestImageUnderstandRetriesOnceOnEmptyResponse(t *testing.T) {
+	ctx, path := imageUnderstandTestContext(t)
+	attempts := 0
+	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
+		Name: "fast", Protocol: "openai", Model: "vision-1", BaseURL: "https://api.example.com/v1",
+	}})
+	tool.client = &http.Client{Transport: generationTransport(func(*http.Request) (*http.Response, error) {
+		attempts++
+		body := `{"choices":[{"message":{"content":""}}]}`
+		if attempts == 2 {
+			body = `{"choices":[{"message":{"content":"recovered visual description"}}]}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(body))}, nil
+	})}
+	out, err := tool.Execute(ctx, map[string]any{"path": path, "prompt": "describe"})
+	if err != nil || out.Text != "recovered visual description" || attempts != 2 {
+		t.Fatalf("attempts=%d text=%q err=%v", attempts, out.Text, err)
+	}
+
+	// Persistent empty responses fail after 1 retry (2 total attempts) with a categorized calllog error.
+	attempts = 0
+	tool.client = &http.Client{Transport: generationTransport(func(*http.Request) (*http.Response, error) {
+		attempts++
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"choices":[{"message":{"content":""}}]}`))}, nil
+	})}
+	_, err = tool.Execute(ctx, map[string]any{"path": path, "prompt": "describe"})
+	if err == nil || attempts != 2 {
+		t.Fatalf("expected failure after 2 attempts, got attempts=%d err=%v", attempts, err)
+	}
+	if got := calllog.ErrorSummary(err); got != "empty image model response" {
+		t.Fatalf("calllog.ErrorSummary = %q, want %q", got, "empty image model response")
+	}
+}
+
+func TestImageUnderstandEscalatesMaxTokensOnReasoningExhaustion(t *testing.T) {
+	ctx, path := imageUnderstandTestContext(t)
+	var seenMaxTokens []int
+	tool := NewImageUnderstandTool([]config.ImageUnderstandConfig{{
+		Name: "accurate", Protocol: "openai", Model: "glm-5.3-flash", BaseURL: "https://api.example.com/v1",
+	}})
+	tool.client = &http.Client{Transport: generationTransport(func(req *http.Request) (*http.Response, error) {
+		var body map[string]any
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil {
+			return nil, err
+		}
+		if raw, ok := body["max_tokens"].(float64); ok {
+			seenMaxTokens = append(seenMaxTokens, int(raw))
+		}
+		respBody := `{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"prompt_tokens":7894,"completion_tokens":2000,"completion_tokens_details":{"reasoning_tokens":2000}}}`
+		if len(seenMaxTokens) == 2 {
+			respBody = `{"choices":[{"finish_reason":"stop","message":{"content":"visual layout verified"}}],"usage":{"prompt_tokens":7894,"completion_tokens":2400,"completion_tokens_details":{"reasoning_tokens":2000}}}`
+		}
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(respBody))}, nil
+	})}
+	out, err := tool.Execute(ctx, map[string]any{"path": path, "mode": "accurate", "max_tokens": 2000})
+	if err != nil || out.Text != "visual layout verified" {
+		t.Fatalf("expected escalated retry to succeed, out=%q err=%v", out.Text, err)
+	}
+	if len(seenMaxTokens) != 2 || seenMaxTokens[0] != 2000 || seenMaxTokens[1] != 4096 {
+		t.Fatalf("expected max_tokens escalation 2000 -> 4096, got %v", seenMaxTokens)
+	}
+
+	// If escalated retry still exhausts reasoning tokens, report diagnostic error.
+	seenMaxTokens = nil
+	tool.client = &http.Client{Transport: generationTransport(func(req *http.Request) (*http.Response, error) {
+		var body map[string]any
+		_ = json.NewDecoder(req.Body).Decode(&body)
+		if raw, ok := body["max_tokens"].(float64); ok {
+			seenMaxTokens = append(seenMaxTokens, int(raw))
+		}
+		respBody := `{"choices":[{"finish_reason":"length","message":{"content":""}}],"usage":{"prompt_tokens":7894,"completion_tokens":4096,"completion_tokens_details":{"reasoning_tokens":4096}}}`
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(respBody))}, nil
+	})}
+	_, err = tool.Execute(ctx, map[string]any{"path": path, "mode": "accurate", "max_tokens": 2000})
+	if err == nil || !strings.Contains(err.Error(), "exhausted max_tokens on reasoning") {
+		t.Fatalf("expected reasoning-exhaustion error, got %v", err)
+	}
+	if got := calllog.ErrorSummary(err); got != "empty image model response" {
+		t.Fatalf("calllog.ErrorSummary = %q, want %q", got, "empty image model response")
 	}
 }

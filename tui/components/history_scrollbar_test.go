@@ -99,3 +99,56 @@ func TestShortHistoryWindowStillShowsGlobalScrollbar(t *testing.T) {
 		t.Fatal("session replacement retained previous history coordinates")
 	}
 }
+
+func TestSequenceScrollbarStaysMonotonicAcrossOverlappingToolHeavyWindows(t *testing.T) {
+	sty := styles.DefaultStyles()
+	// Simulate Page 0 [2701..3100]: one 3-line collapsed shell block (seq 2701..2900)
+	// followed by a tall 80-line prose answer (seq 3100).
+	page0 := []message.ChatMessage{
+		{Sequence: 2900, Role: "assistant", Content: "shell summary\nline 2"},
+		{Sequence: 3100, Role: "assistant", Content: strings.Repeat("prose answer line\n", 80)},
+	}
+	// Overlapping Page 1 [2401..2950]: 80-line older prose (seq 2700) followed by
+	// the same shell summary (seq 2900) and part of the newer answer (seq 2950).
+	page1 := []message.ChatMessage{
+		{Sequence: 2700, Role: "assistant", Content: strings.Repeat("older prose line\n", 80)},
+		{Sequence: 2900, Role: "assistant", Content: "shell summary\nline 2"},
+		{Sequence: 2950, Role: "assistant", Content: strings.Repeat("prose answer line\n", 40)},
+	}
+
+	m0 := NewMessages(80, 12, &sty)
+	m0.ReplaceHistoryWindow(page0, 2701, 3100, 3100, true, false)
+	_, _, bottomPct := m0.ScrollbarMetrics()
+	if bottomPct != 1 {
+		t.Fatalf("bottom of newest window = %v, want 1", bottomPct)
+	}
+	m0.ScrollToTop()
+	_, _, topOfPage0 := m0.ScrollbarMetrics()
+
+	m1 := NewMessages(80, 12, &sty)
+	m1.ReplaceHistoryWindow(page1, 2401, 2950, 3100, true, true)
+	m1.ContinueHistoryScroll(m0, -1)
+	_, _, afterScrollUp := m1.ScrollbarMetrics()
+	if afterScrollUp > topOfPage0 {
+		t.Fatalf("scrolling UP across overlapping page jumped scrollbar RIGHT: %v -> %v", topOfPage0, afterScrollUp)
+	}
+	if topOfPage0-afterScrollUp > 0.05 {
+		t.Fatalf("scrolling UP 1 line caused excessive scrollbar jump: %v -> %v", topOfPage0, afterScrollUp)
+	}
+}
+
+func TestHorizontalScrollbarKeepsLegibleThumbOnHugeTranscript(t *testing.T) {
+	sty := styles.DefaultStyles()
+	bar := NewScrollbar(&sty)
+	bar.Update(12000, 28, 1.0)
+	track := bar.ViewHorizontal(120)
+	if track == "" {
+		t.Fatal("expected visible horizontal scrollbar")
+	}
+	// On width 120, minThumb = max(4, 120/24) = 5; at percent=1.0 the thumb sits flush right.
+	wantThumb := sty.Primary.Render(strings.Repeat(styles.Horizontal, 5))
+	wantLeft := sty.Border.Render(strings.Repeat(styles.Horizontal, 115))
+	if track != wantLeft+wantThumb {
+		t.Fatalf("unexpected flush-right horizontal scrollbar track: got len=%d want len=%d", len(track), len(wantLeft+wantThumb))
+	}
+}

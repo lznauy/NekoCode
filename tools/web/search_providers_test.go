@@ -3,6 +3,7 @@ package web
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"os"
 	"strings"
@@ -129,5 +130,65 @@ func TestOverlappingSearchCooldownsKeepLaterDeadline(t *testing.T) {
 	tool.coolSearchProvider("exa", 8*time.Minute)
 	if !tool.coolUntil["exa"].After(deadline) || tool.searchCoolingDown("tavily") {
 		t.Fatal("cooldown was not extended independently")
+	}
+}
+
+func TestSearchExaRetriesOnceOnTransientEOF(t *testing.T) {
+	t.Setenv("EXA_API_KEY", "")
+	t.Setenv("TAVILY_API_KEY", "")
+	prevDelay := exaEOFRetryDelay
+	exaEOFRetryDelay = 0
+	t.Cleanup(func() { exaEOFRetryDelay = prevDelay })
+
+	calls := 0
+	body, _ := json.Marshal(map[string]any{"result": map[string]any{"content": []map[string]string{{"text": "recovered exa result"}}}})
+	tool := &WebSearchTool{client: &http.Client{Transport: webRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return nil, io.EOF
+		}
+		r := stubResponse(200, string(body))
+		r.Header.Set("Content-Type", "application/json")
+		return r, nil
+	})}}
+
+	got, err := tool.Execute(context.Background(), map[string]any{"query": "transient eof"})
+	if err != nil {
+		t.Fatalf("expected EOF retry to succeed: %v", err)
+	}
+	if calls != 2 || !strings.Contains(got.Text, "recovered exa result") {
+		t.Fatalf("calls=%d text=%q", calls, got.Text)
+	}
+}
+
+func TestSearchExaMCPRateLimitEngagesCooldown(t *testing.T) {
+	t.Setenv("EXA_API_KEY", "")
+	t.Setenv("TAVILY_API_KEY", "")
+
+	exaCalls := 0
+	rateLimitBody, _ := json.Marshal(map[string]any{
+		"result": map[string]any{
+			"isError": true,
+			"content": []map[string]string{{"text": "You've hit Exa's free MCP rate limit. Add an EXA_API_KEY."}},
+		},
+	})
+	tool := &WebSearchTool{client: &http.Client{Transport: webRoundTripFunc(func(*http.Request) (*http.Response, error) {
+		exaCalls++
+		r := stubResponse(200, string(rateLimitBody))
+		r.Header.Set("Content-Type", "application/json")
+		return r, nil
+	})}}
+
+	if _, err := tool.Execute(context.Background(), map[string]any{"query": "first"}); err == nil || !strings.Contains(err.Error(), "rate limited") {
+		t.Fatalf("expected rate limit error, got %v", err)
+	}
+	if !tool.searchCoolingDown("exa") {
+		t.Fatal("Exa MCP text rate limit did not engage cooldown")
+	}
+	if _, err := tool.Execute(context.Background(), map[string]any{"query": "second"}); err == nil || !strings.Contains(err.Error(), "cooling down") {
+		t.Fatalf("expected immediate cooldown error, got %v", err)
+	}
+	if exaCalls != 1 {
+		t.Fatalf("expected 1 network call while cooling down, got %d", exaCalls)
 	}
 }

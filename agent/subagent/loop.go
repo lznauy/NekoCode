@@ -179,12 +179,23 @@ func (r *engineRun) handleReasonError(ctx context.Context, err error) bool {
 		return true
 	case errors.Is(err, llmstream.ErrToolArguments) && protocol.OnlyIncompleteResponse(err) && ctx.Err() == nil:
 		return r.rejectArguments(err)
+	case errors.Is(err, protocol.ErrOutputTokenLimit) && protocol.OnlyIncompleteResponse(err) && ctx.Err() == nil:
+		return r.retryOutputLimit(err)
 	default:
 		return r.failReason(err)
 	}
 	// No request was admitted. Retry directly in report-only mode.
 	r.step--
 	r.beginFinalization(reason)
+	return false
+}
+
+func (r *engineRun) retryOutputLimit(err error) bool {
+	if r.handoffPhase != handoffWorking || r.outputLimitRetry {
+		return r.failReason(err)
+	}
+	r.outputLimitRetry = true
+	r.ctxMgr.Add("user", "The previous response hit the provider output token limit before completing. Keep your reasoning concise, avoid re-verifying settled facts, and split large responses or edits into smaller steps.", types.MessageSourceRuntimeEvent)
 	return false
 }
 

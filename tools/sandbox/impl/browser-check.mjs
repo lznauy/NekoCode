@@ -2,7 +2,7 @@
 import { spawn } from 'node:child_process'
 import { createServer } from 'node:http'
 import { once } from 'node:events'
-import { mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { networkInterfaces, tmpdir } from 'node:os'
 import { basename, dirname, extname, join, relative } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -176,7 +176,9 @@ try {
     if (ready.result?.value !== true) throw Error('Document or images failed to load')
     const { data } = await call('Page.captureScreenshot', { format: 'png', clip }, sessionId)
     // Publish only a complete PNG, including when refreshing a prior preview.
-    const staging = await mkdtemp(join(dirname(output), '.nekocode-preview-'))
+    const outputDir = dirname(output)
+    await mkdir(outputDir, { recursive: true })
+    const staging = await mkdtemp(join(outputDir, '.nekocode-preview-'))
     try {
       const file = join(staging, 'preview.png')
       await writeFile(file, Buffer.from(data, 'base64'))

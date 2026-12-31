@@ -180,8 +180,14 @@ func (a *adapter) SessionMessagesPage(offset, limit int) (controlruntime.Session
 	return page, err
 }
 
+// maxHistoryPageRawBytes bounds the raw on-disk JSONL read for one history
+// window before historyPreview and DisplayMessagesWindow collapse tool batches
+// into compact display items. Long shell/tool chains easily exceed 1 MiB on disk
+// while rendering as a single 3-line summary group.
+const maxHistoryPageRawBytes = 8 << 20
+
 func (a *adapter) SessionHistoryWindow(before, limit int) (controlruntime.SessionHistoryWindow, error) {
-	raw, err := a.bot.HistoryPage(before, limit, 1<<20)
+	raw, err := a.bot.HistoryPage(before, limit, maxHistoryPageRawBytes)
 	if err != nil {
 		return controlruntime.SessionHistoryWindow{}, err
 	}

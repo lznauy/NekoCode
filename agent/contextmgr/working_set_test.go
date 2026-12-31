@@ -323,7 +323,7 @@ func TestWorkingSetDoesNotPairResultsAcrossTurns(t *testing.T) {
 	}
 }
 
-func TestSmallDeficitShrinksOnlyOldestRecoverablePreview(t *testing.T) {
+func TestSmallDeficitBatchShrinksAllEligiblePreviewsToPreventCacheThrashing(t *testing.T) {
 	store := core.NewOutputStore(t.TempDir())
 	m := New(Config{ContextWindow: 1_000_000})
 	m.SetOutputStore(store)
@@ -334,10 +334,11 @@ func TestSmallDeficitShrinksOnlyOldestRecoverablePreview(t *testing.T) {
 	if m.checkpointWorkingSet(0) {
 		t.Fatal("changed a warm prefix without pressure")
 	}
-	// The two eligible previews are below the old 64 KiB cutoff.
+	// A small deficit still shrinks all eligible old previews in one batch so
+	// subsequent turns stay append-only instead of busting prefix cache every turn.
 	m.ConfigureModel(ModelContext{Window: (m.estimatedTokens() - 100) * 100 / 80, AutoCompactPercent: 80})
 	m.state.compressor.Summarizer = func([]types.Message, string) (string, error) {
-		t.Fatal("one recoverable preview should suffice")
+		t.Fatal("recoverable previews should suffice")
 		return "", nil
 	}
 	if changed, err := m.AutoCompactIfNeeded(t.Context()); !changed || err != nil {
@@ -345,9 +346,10 @@ func TestSmallDeficitShrinksOnlyOldestRecoverablePreview(t *testing.T) {
 	}
 	after := m.Snapshot()
 	if len(after.Messages[1].Content) >= len(before.Messages[1].Content) ||
-		!reflect.DeepEqual(after.Messages[2:], before.Messages[2:]) ||
+		len(after.Messages[3].Content) >= len(before.Messages[3].Content) ||
+		!reflect.DeepEqual(after.Messages[4:], before.Messages[4:]) ||
 		!reflect.DeepEqual(after.Transcript, before.Transcript) {
-		t.Fatal("expected only the oldest tool preview to change")
+		t.Fatal("expected all eligible old previews to shrink in one batch while preserving recent batches and transcript")
 	}
 }
 
@@ -422,8 +424,8 @@ func TestWorkingSetCoversRequestDeficitBeforeSummary(t *testing.T) {
 					shortened++
 				}
 			}
-			if shortened < 2 || shortened >= 5 {
-				t.Fatalf("shortened %d of 5 eligible previews", shortened)
+			if shortened != 5 {
+				t.Fatalf("expected all 5 eligible previews to shrink in one batch, got %d", shortened)
 			}
 		})
 	}
@@ -506,5 +508,67 @@ func TestWarmCompactionStillChecksDeferredResults(t *testing.T) {
 	}
 	if snap, err := m.compactionInput(true); err != nil || snap == nil || len(snap.history) != 2 {
 		t.Fatal("manual recovery lost history", err)
+	}
+}
+
+func TestWorkingSetHysteresisPreservesWarmPrefixOnTinySavings(t *testing.T) {
+	store := core.NewOutputStore(t.TempDir())
+	fork := &cacheForkTestClient{replies: []types.StreamToken{{Content: "<summary>clean archive</summary>"}}}
+	m := New(Config{ContextWindow: 1_000_000, PrefixCacheModel: fork})
+	m.SetOutputStore(store)
+	// Build a large window context (~805K tokens on 1M window) with only ONE
+	// eligible old read (~3K tokens savable). Busting an 800K warm prefix to
+	// save 3K tokens would immediately hit compaction on the next turn.
+	appendWorkingSetBatch(t, m, store, "tiny-old", "read", false)
+	m.Add("user", strings.Repeat("steady conversation history ", 110_000))
+	for i := range workingSetRecentBatches {
+		appendWorkingSetBatch(t, m, store, fmt.Sprintf("recent-%d", i), "read", false)
+	}
+	m.ConfigureModel(ModelContext{Window: 1_000_000, AutoCompactPercent: 80, PrefixCacheModel: fork})
+
+	before := m.Snapshot()
+	if m.checkpointWorkingSetIfSufficient(500) {
+		t.Fatal("expected hysteresis to skip tiny 3K shrink on 1M window when prefix-cache summary is available")
+	}
+	if !reflect.DeepEqual(before.Messages, m.Snapshot().Messages) {
+		t.Fatal("aborted hysteresis check mutated history")
+	}
+}
+
+func TestWorkingSetPreventsPrefixCacheThrashingReplay(t *testing.T) {
+	// Replay of the real-session cache-thrashing pattern: history accumulates
+	// many large retrieval results until crossing the 80% threshold, then new
+	// tool turns keep arriving. Batch shrinking must mutate old history at most
+	// once rather than every turn.
+	store := core.NewOutputStore(t.TempDir())
+	fork := &cacheForkTestClient{replies: []types.StreamToken{{Content: "<summary>should not compact while working set has headroom</summary>"}}}
+	m := New(Config{ContextWindow: 400_000, AutoCompactPercent: 80, PrefixCacheModel: fork})
+	m.SetOutputStore(store)
+	m.Add("user", "deep architecture audit")
+	// Seed reads right up to ~79% of the 400K window (~316K tokens, below 320K auto-compact threshold)
+	// while leaving >16 KiB turn delivery budget so new 16 KiB reads are not deferred.
+	for i := 0; i < 77; i++ {
+		appendWorkingSetBatch(t, m, store, fmt.Sprintf("seed-%d", i), "read", false)
+	}
+	m.ConfigureModel(ModelContext{Window: 400_000, AutoCompactPercent: 80, PrefixCacheModel: fork})
+
+	prefixMutations := 0
+	prevPrefix := types.CloneMessages(m.Snapshot().Messages)
+	for turn := 0; turn < 20; turn++ {
+		appendWorkingSetBatch(t, m, store, fmt.Sprintf("turn-%d", turn), "read", false)
+		if _, err := m.PrepareRequest(t.Context(), ModelRequest{OutputTokens: 1000}); err != nil {
+			t.Fatalf("turn %d PrepareRequest: %v", turn, err)
+		}
+		cur := m.Snapshot().Messages
+		if !reflect.DeepEqual(prevPrefix, cur[:len(prevPrefix)]) {
+			prefixMutations++
+		}
+		prevPrefix = types.CloneMessages(cur)
+	}
+	if prefixMutations != 1 {
+		t.Fatalf("prefix mutated %d times across 20 turns (cache thrashing regression); want exactly 1 batch shrink", prefixMutations)
+	}
+	if len(fork.requests) != 0 {
+		t.Fatalf("expected working-set batch shrink to absorb growth without summary calls, got %d", len(fork.requests))
 	}
 }

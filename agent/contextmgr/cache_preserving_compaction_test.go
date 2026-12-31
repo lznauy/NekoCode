@@ -500,9 +500,96 @@ func TestPrefixForkRaisesOutputFloorForAutoReasoningModels(t *testing.T) {
 	if err != nil || snap == nil || snap.prefixFork == nil {
 		t.Fatalf("expected viable prefixFork, got snap=%v err=%v", snap, err)
 	}
-	if snap.prefixFork.outputReserve != 2000 || snap.prefixFork.maxOutput != 4096 {
-		t.Fatalf("auto-reasoning model should keep outputReserve=2000 and raise maxOutput=4096, got reserve=%d maxOut=%d",
+	if snap.prefixFork.outputReserve != 2000 || snap.prefixFork.maxOutput != 16000 {
+		t.Fatalf("auto-reasoning model should keep outputReserve=2000 and raise maxOutput=16000, got reserve=%d maxOut=%d",
 			snap.prefixFork.outputReserve, snap.prefixFork.maxOutput)
+	}
+}
+
+func TestPrefixForkExpandsMaxTokensOnOutputLimit(t *testing.T) {
+	fork := &cacheForkTestClient{
+		maxTokens: 32768,
+		replies: []types.StreamToken{
+			{FinishReason: "length", Usage: &types.StreamUsage{CompletionTokens: 16384, ReasoningTokens: 15000}},
+			{Content: "<summary>expanded fork archive</summary>"},
+		},
+	}
+	isolated := &cacheForkTestClient{maxTokens: 8192, replies: []types.StreamToken{{Content: "<summary>should not fallback</summary>"}}}
+	m := New(Config{ContextWindow: 200000, CompactionModel: isolated, PrefixCacheModel: fork})
+	m.ConfigureModel(ModelContext{
+		Window:           200000,
+		CompactionModel:  isolated,
+		PrefixCacheModel: fork,
+		Reasoning:        reasoning.Settings{Effort: "high"},
+	})
+	for i := range 8 {
+		m.Add("user", fmt.Sprintf("turn %d", i))
+		m.Add("assistant", fmt.Sprintf("reply %d", i))
+	}
+	applied, err := m.Summarize(t.Context())
+	if err != nil || !applied {
+		t.Fatalf("Summarize failed: applied=%v err=%v", applied, err)
+	}
+	if len(fork.options) != 2 || fork.options[0].MaxTokens == nil || fork.options[1].MaxTokens == nil {
+		t.Fatalf("expected 2 fork calls with explicit MaxTokens, got %+v", fork.options)
+	}
+	if *fork.options[0].MaxTokens != 16384 || *fork.options[1].MaxTokens != 32768 {
+		t.Fatalf("expected MaxTokens expansion 16384 -> 32768, got %d -> %d", *fork.options[0].MaxTokens, *fork.options[1].MaxTokens)
+	}
+	if len(isolated.requests) != 0 {
+		t.Fatalf("expected cache-preserving fork to succeed without falling back, isolated calls=%d", len(isolated.requests))
+	}
+	if m.Snapshot().Archive != "expanded fork archive" {
+		t.Fatalf("unexpected archive: %q", m.Snapshot().Archive)
+	}
+}
+
+func TestIsolatedCompactionExpandsMaxTokensOnOutputLimit(t *testing.T) {
+	isolated := &cacheForkTestClient{
+		maxTokens: 8192,
+		replies: []types.StreamToken{
+			{FinishReason: "length", Usage: &types.StreamUsage{CompletionTokens: 8192, ReasoningTokens: 7800}},
+			{Content: "<summary>recovered isolated archive</summary>"},
+		},
+	}
+	m := New(Config{ContextWindow: 200000, CompactionModel: isolated})
+	for i := range 8 {
+		m.Add("user", fmt.Sprintf("turn %d", i))
+		m.Add("assistant", fmt.Sprintf("reply %d", i))
+	}
+	applied, err := m.Summarize(t.Context())
+	if err != nil || !applied {
+		t.Fatalf("Summarize failed: applied=%v err=%v", applied, err)
+	}
+	if len(isolated.options) != 2 || isolated.options[0].MaxTokens != nil || isolated.options[1].MaxTokens == nil || *isolated.options[1].MaxTokens != 16384 {
+		t.Fatalf("expected isolated compaction to expand MaxTokens to 16384, got %+v", isolated.options)
+	}
+	if m.Snapshot().Archive != "recovered isolated archive" {
+		t.Fatalf("unexpected archive: %q", m.Snapshot().Archive)
+	}
+
+	// When every expansion still hits length, error reports diagnostic token counters.
+	alwaysTruncated := &cacheForkTestClient{
+		maxTokens: 16384,
+		replies: []types.StreamToken{
+			{FinishReason: "length", Usage: &types.StreamUsage{CompletionTokens: 16384, ReasoningTokens: 16000}},
+			{FinishReason: "length", Usage: &types.StreamUsage{CompletionTokens: 32768, ReasoningTokens: 32000}},
+		},
+	}
+	m2 := New(Config{ContextWindow: 200000, CompactionModel: alwaysTruncated})
+	for i := range 8 {
+		m2.Add("user", fmt.Sprintf("turn %d", i))
+		m2.Add("assistant", fmt.Sprintf("reply %d", i))
+	}
+	applied, err = m2.Summarize(t.Context())
+	if applied || !errors.Is(err, protocol.ErrOutputTokenLimit) || !errors.Is(err, protocol.ErrIncompleteResponse) {
+		t.Fatalf("expected ErrOutputTokenLimit, got applied=%v err=%v", applied, err)
+	}
+	if !strings.Contains(err.Error(), "max_tokens=32768") || !strings.Contains(err.Error(), "reasoning_tokens=32000") {
+		t.Fatalf("expected diagnostic token counts in error, got: %v", err)
+	}
+	if got := nextCompactionMaxTokens(8192, 1000, 128000, 8192); got != 0 {
+		t.Fatalf("nextCompactionMaxTokens must respect explicit ceiling 8192, got %d", got)
 	}
 }
 
@@ -552,5 +639,27 @@ func TestPrefixForkOutputReserveRespectsSmallWindowWhenModelWindowUnset(t *testi
 	}
 	if m.Snapshot().Archive != "compact fallback" {
 		t.Fatalf("archive = %q, want %q", m.Snapshot().Archive, "compact fallback")
+	}
+}
+
+func TestPrefixForkRunsEvenWhenToolPrunerConfigured(t *testing.T) {
+	fork := &cacheForkTestClient{replies: []types.StreamToken{{Content: "<summary>warm prefix archive</summary>"}}}
+	isolated := &cacheForkTestClient{replies: []types.StreamToken{{Content: "<summary>isolated archive</summary>"}}}
+	pruner := &fakePruner{ok: true, pruned: []bool{true}}
+	m := New(Config{ContextWindow: 64000, CompactionModel: isolated, PrefixCacheModel: fork, ToolPruner: pruner})
+	for i := range 8 {
+		m.Add("user", fmt.Sprintf("turn %d", i))
+		m.Add("assistant", fmt.Sprintf("reply %d", i))
+	}
+
+	applied, err := m.Summarize(t.Context())
+	if err != nil || !applied {
+		t.Fatalf("Summarize: applied=%v err=%v", applied, err)
+	}
+	if len(fork.requests) != 1 || len(isolated.requests) != 0 {
+		t.Fatalf("expected prefixFork to preserve warm KV cache even with ToolPruner configured, got fork=%d isolated=%d", len(fork.requests), len(isolated.requests))
+	}
+	if m.Snapshot().Archive != "warm prefix archive" {
+		t.Fatalf("archive = %q, want %q", m.Snapshot().Archive, "warm prefix archive")
 	}
 }

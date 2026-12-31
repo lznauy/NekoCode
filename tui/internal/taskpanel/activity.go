@@ -33,6 +33,7 @@ type taskProcessPage struct {
 type taskProcessCall struct {
 	liveTaskTool
 	sequence, number, outputSequence int
+	reasoning                        string
 	outputPath                       string
 	outputIncomplete                 bool
 }

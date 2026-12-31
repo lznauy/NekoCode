@@ -70,7 +70,7 @@ func ValidatePathReadableContext(ctx context.Context, path string) (string, erro
 	if allowed {
 		return safePath, nil
 	}
-	return "", fmt.Errorf("path %s is outside readable workspaces (roots: %v)", safePath, manager.Snapshot())
+	return "", fmt.Errorf("path %s is outside readable workspaces (roots: %s)", safePath, formatRootsForError(manager.Snapshot()))
 }
 
 func ValidatePathWritableContext(ctx context.Context, path string) (string, error) {
@@ -94,7 +94,26 @@ func validateWritable(ctx context.Context, path string, directory bool) (string,
 	if allowed {
 		return safePath, nil
 	}
-	return "", fmt.Errorf("path %s is outside writable workspaces (roots: %v)", safePath, manager.Snapshot())
+	return "", fmt.Errorf("path %s is outside writable workspaces (roots: %s)", safePath, formatRootsForError(manager.Snapshot()))
+}
+
+// formatRootsForError lists directory roots while summarizing single-file
+// grants (such as pasted images or tool output artifacts) so errors stay compact.
+func formatRootsForError(roots []workspace.Root) string {
+	dirs := make([]string, 0, len(roots))
+	fileGrants := 0
+	for _, r := range roots {
+		if r.FileOnly {
+			fileGrants++
+			continue
+		}
+		dirs = append(dirs, fmt.Sprintf("%s (%s)", r.Path, r.Access))
+	}
+	out := "[" + strings.Join(dirs, ", ") + "]"
+	if fileGrants > 0 {
+		out += fmt.Sprintf(" (+%d file grants)", fileGrants)
+	}
+	return out
 }
 
 func workspaceManager(ctx context.Context) *workspace.Manager {
